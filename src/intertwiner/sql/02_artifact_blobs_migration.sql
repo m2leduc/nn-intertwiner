@@ -1,0 +1,40 @@
+-- =============================================================================
+-- Off-Blackboard Content-Addressed Blob Registry (Extends blackboard_schema.sql)
+-- =============================================================================
+
+BEGIN;
+
+CREATE TYPE blob_kind_enum AS ENUM (
+    'GUT_YUKAWA_BOUNDARY',
+    'COUPLED_RG_RESULT',
+    'JET_TRAJECTORY_ENSEMBLE'
+);
+
+CREATE TABLE artifact_blobs (
+    blob_hash      CHAR(64)       PRIMARY KEY CHECK (blob_hash ~ '^[0-9a-f]{64}$'),
+    blob_kind      blob_kind_enum NOT NULL,
+    storage_format TEXT           NOT NULL CHECK (storage_format IN ('npz', 'parquet')),
+    rel_path       TEXT           NOT NULL UNIQUE,
+    byte_size      BIGINT         NOT NULL CHECK (byte_size >= 0),
+    metadata       JSONB          NOT NULL DEFAULT '{}'::JSONB,
+    created_at     TIMESTAMPTZ    NOT NULL DEFAULT now()
+);
+
+-- Many-to-many link table so one immutable blob (e.g. a JetSpaceSample ensemble)
+-- can be referenced by both DISCRETE_COMPLEX and DYNAMICAL_INVARIANT artifacts.
+CREATE TABLE artifact_blob_links (
+    artifact_hash  CHAR(64)    NOT NULL
+        REFERENCES blackboard_artifacts(canonical_hash) ON DELETE CASCADE,
+    blob_hash      CHAR(64)    NOT NULL
+        REFERENCES artifact_blobs(blob_hash) ON DELETE RESTRICT,
+    link_role      TEXT        NOT NULL, -- e.g. 'gut_boundary', 'rg_states', 'sindy_jets'
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (artifact_hash, blob_hash, link_role)
+);
+
+CREATE INDEX idx_blob_links_blob ON artifact_blob_links (blob_hash);
+CREATE INDEX idx_blobs_kind_created ON artifact_blobs (blob_kind, created_at DESC);
+CREATE INDEX idx_blobs_metadata_gin ON artifact_blobs USING GIN (metadata jsonb_path_ops);
+
+COMMIT;
+

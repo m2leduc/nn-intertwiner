@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline-suite:
+    name: Lint & Offline Integration (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install CPU PyTorch and package extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -e ".[parquet,dev]"
+
+      - name: Ruff lint check
+        run: ruff check src tests
+
+      - name: Run full offline pytest suite
+        run: pytest -v tests/test_full_stack_integration.py
+
+  live-verification-gates:
+    name: Live Gates (PostgreSQL 16 + GAP/SLA + Lean 4)
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.ref == 'refs/heads/main' ||
+      contains(github.event.pull_request.labels.*.name, 'run-live')
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: blackboard
+          POSTGRES_PASSWORD: blackboard_ci
+          POSTGRES_DB: physics_blackboard_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U blackboard -d physics_blackboard_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+    env:
+      BLACKBOARD_TEST_DSN: postgresql://blackboard:blackboard_ci@127.0.0.1:5432/physics_blackboard_test
+      SLA_VERSION: "1.6.2"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install GAP + SLA package and PostgreSQL client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gap gap-core gap-gapdoc gap-libs postgresql-client
+          sudo mkdir -p /usr/share/gap/pkg/sla
+          curl -fsSL "https://github.com/gap-packages/sla/releases/download/v${SLA_VERSION}/sla-${SLA_VERSION}.tar.gz" \
+            | sudo tar -xz --strip-components=1 -C /usr/share/gap/pkg/sla
+          gap -q -b --norepl -c 'if LoadPackage("sla") <> true then QuitGap(1); fi; QuitGap(0);'
+
+      - name: Install Lean 4 (elan)
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain leanprover/lean4:stable
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version
+
+      - name: Install package with postgres + parquet + dev extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -e ".[all]"
+
+      - name: Initialize PostgreSQL schema and blob migration
+        run: intertwiner init-db --dsn "$BLACKBOARD_TEST_DSN"
+
+      - name: Run full live pytest suite (GAP + Lean 4 + PostgreSQL)
+        run: pytest -v --run-live tests/test_full_stack_integration.py
+

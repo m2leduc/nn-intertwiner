@@ -1,0 +1,455 @@
+-- =============================================================================
+-- Symbolic Physics Blackboard DDL (PostgreSQL 16+)
+-- Append-only, content-addressed, certificate-gated mathematical artifact store
+-- =============================================================================
+
+BEGIN;
+
+-- ---------------------------------------------------------------------------
+-- 1. Core Domain Enums
+-- ---------------------------------------------------------------------------
+
+CREATE TYPE artifact_kind_enum AS ENUM (
+    'ALGEBRAIC_SPEC',
+    'SYMMETRY_CHAIN',
+    'DISCRETE_COMPLEX',
+    'DYNAMICAL_INVARIANT',
+    'BRIDGE_MORPHISM'
+);
+
+CREATE TYPE epistemic_state_enum AS ENUM (
+    'CONJECTURED',
+    'NUMERICAL_PASS',
+    'SYMBOLIC_PASS',
+    'FORMALLY_PROVEN',
+    'REFUTED'
+);
+
+CREATE TYPE invariance_class_enum AS ENUM (
+    'STRICT_INVARIANT',
+    'EQUIVARIANT_TENSOR',
+    'GAUGE_FIXED_REP'
+);
+
+CREATE TYPE producer_module_enum AS ENUM (
+    'clifford_gatr',
+    'equivariant_gnn',
+    'jet_sindy',
+    'rg_generator',
+    'bridge_opt',
+    'verifier'
+);
+
+CREATE TYPE verifier_engine_enum AS ENUM (
+    'SYMPY',
+    'GAP',
+    'GAP_SLA',
+    'GAP_SLA_CHAIN',
+    'CHAIN_COMPLEX',
+    'FP64_INTEGRATOR',
+    'PYTORCH_SPINOR',
+    'STIM_OOD',
+    'LEAN4'
+);
+
+CREATE TYPE verdict_enum AS ENUM (
+    'PASS',
+    'FAIL',
+    'TIMEOUT',
+    'UNDECIDED'
+);
+
+-- ---------------------------------------------------------------------------
+-- 2. Universal Blackboard Envelope + Typed JSONB Payload
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE blackboard_artifacts (
+    artifact_id      UUID                  PRIMARY KEY,
+    canonical_hash   CHAR(64)              NOT NULL UNIQUE,
+    artifact_kind    artifact_kind_enum    NOT NULL,
+    producer_module  producer_module_enum  NOT NULL,
+    model_version    TEXT                  NOT NULL,
+    precision_mode   TEXT                  NOT NULL
+        CHECK (precision_mode IN ('bf16', 'fp32', 'fp64', 'exact')),
+    ood_regime_tag   TEXT                  NOT NULL,
+    invariance_class invariance_class_enum NOT NULL,
+    epistemic_state  epistemic_state_enum  NOT NULL DEFAULT 'CONJECTURED',
+    residual_l2      DOUBLE PRECISION
+        CHECK (residual_l2 IS NULL OR residual_l2 >= 0.0),
+    precision_floor  DOUBLE PRECISION
+        CHECK (precision_floor IS NULL OR precision_floor >= 0.0),
+    payload          JSONB                 NOT NULL,
+    created_at       TIMESTAMPTZ           NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ           NOT NULL DEFAULT now(),
+
+    -- Content-address integrity
+    CONSTRAINT chk_canonical_hash_hex
+        CHECK (canonical_hash ~ '^[0-9a-f]{64}$'),
+
+    -- Raw neural latents are schema-illegal on the blackboard
+    CONSTRAINT chk_no_raw_latents
+        CHECK (NOT (
+            payload ? 'raw_latent'
+            OR payload ? 'hidden_state'
+            OR payload ? 'embedding_vector'
+        )),
+
+    -- AlgebraicSpec cannot hold SYMBOLIC_PASS / FORMALLY_PROVEN with non-zero anomalies
+    CONSTRAINT chk_algebraic_anomaly_free_on_pass
+        CHECK (
+            artifact_kind <> 'ALGEBRAIC_SPEC'
+            OR epistemic_state NOT IN ('SYMBOLIC_PASS', 'FORMALLY_PROVEN')
+            OR (
+                COALESCE((payload->'anomaly_cubic_gauge'->>'p')::INT, 0) = 0
+                AND COALESCE((payload->'anomaly_mixed_grav'->>'p')::INT, 0) = 0
+                AND COALESCE((payload->>'witten_su2_parity')::INT, 0) = 0
+            )
+        ),
+
+    -- BridgeMorphism must always carry explicit commuting_checks
+    CONSTRAINT chk_bridge_requires_commuting_checks
+        CHECK (
+            artifact_kind <> 'BRIDGE_MORPHISM'
+            OR (
+                jsonb_typeof(payload->'commuting_checks') = 'array'
+                AND jsonb_array_length(payload->'commuting_checks') > 0
+                AND payload ? 'source_hash'
+                AND payload ? 'target_hash'
+            )
+        )
+);
+
+-- ---------------------------------------------------------------------------
+-- 3. Provenance DAG Edges (Referentially Enforced Parent Links)
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE artifact_provenance (
+    child_hash    CHAR(64) NOT NULL
+        REFERENCES blackboard_artifacts(canonical_hash) ON DELETE RESTRICT,
+    parent_hash   CHAR(64) NOT NULL
+        REFERENCES blackboard_artifacts(canonical_hash) ON DELETE RESTRICT,
+    relation_role TEXT     NOT NULL DEFAULT 'derived_from',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (child_hash, parent_hash),
+    CHECK (child_hash <> parent_hash)
+);
+
+-- ---------------------------------------------------------------------------
+-- 4. Cross-Model Canonical ExprAST Index (O(1) Invariant Collision Joins)
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE expr_ast_index (
+    expr_hash     CHAR(64) NOT NULL CHECK (expr_hash ~ '^[0-9a-f]{64}$'),
+    artifact_hash CHAR(64) NOT NULL
+        REFERENCES blackboard_artifacts(canonical_hash) ON DELETE CASCADE,
+    role          TEXT     NOT NULL, -- e.g. 'invariant_poly', 'beta_2loop', 'conserved_invariant', 'casimir_2'
+    label         TEXT     NOT NULL,
+    is_monic      BOOLEAN  NOT NULL DEFAULT TRUE,
+    canonical_ast JSONB    NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (expr_hash, artifact_hash, role, label)
+);
+
+-- ---------------------------------------------------------------------------
+-- 5. Immutable Verification Certificate Audit Trail
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE verification_certificates (
+    cert_id                BIGSERIAL            PRIMARY KEY,
+    target_hash            CHAR(64)             NOT NULL
+        REFERENCES blackboard_artifacts(canonical_hash) ON DELETE RESTRICT,
+    verifier_engine        verifier_engine_enum NOT NULL,
+    verdict                verdict_enum         NOT NULL,
+    granted_state          epistemic_state_enum, -- Target state certified when verdict = 'PASS'
+    checked_axioms         TEXT[]               NOT NULL,
+    proof_or_log_hash      CHAR(64)             NOT NULL CHECK (proof_or_log_hash ~ '^[0-9a-f]{64}$'),
+    counterexample_witness JSONB,
+    elapsed_ms             INTEGER              CHECK (elapsed_ms IS NULL OR elapsed_ms >= 0),
+    created_at             TIMESTAMPTZ          NOT NULL DEFAULT now(),
+
+    CONSTRAINT chk_fail_requires_witness
+        CHECK (verdict <> 'FAIL' OR counterexample_witness IS NOT NULL),
+    CONSTRAINT chk_pass_forbids_witness
+        CHECK (verdict <> 'PASS' OR counterexample_witness IS NULL),
+    CONSTRAINT chk_pass_requires_granted_state
+        CHECK (
+            verdict <> 'PASS'
+            OR granted_state IN ('NUMERICAL_PASS', 'SYMBOLIC_PASS', 'FORMALLY_PROVEN')
+        )
+);
+
+-- ---------------------------------------------------------------------------
+-- 6. Verification Job Queue (FOR UPDATE SKIP LOCKED)
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE verification_jobs (
+    job_id         BIGSERIAL PRIMARY KEY,
+    target_hash    CHAR(64)  NOT NULL
+        REFERENCES blackboard_artifacts(canonical_hash) ON DELETE CASCADE,
+    requested_gate TEXT      NOT NULL DEFAULT 'AUTO',
+    status         TEXT      NOT NULL DEFAULT 'PENDING'
+        CHECK (status IN ('PENDING', 'RUNNING', 'DONE', 'FAILED')),
+    priority       SMALLINT  NOT NULL DEFAULT 50,
+    attempts       SMALLINT  NOT NULL DEFAULT 0,
+    max_attempts   SMALLINT  NOT NULL DEFAULT 3,
+    worker_id      TEXT,
+    error_text     TEXT,
+    available_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    locked_at      TIMESTAMPTZ,
+    finished_at    TIMESTAMPTZ,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Prevent duplicate active jobs for the same (artifact, gate)
+CREATE UNIQUE INDEX uq_active_verification_job
+    ON verification_jobs (target_hash, requested_gate)
+    WHERE status IN ('PENDING', 'RUNNING');
+
+-- ---------------------------------------------------------------------------
+-- 7. Active Counterexample Routing Queue (For Replay Buffers & Search)
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE counterexample_feedback (
+    feedback_id          BIGSERIAL            PRIMARY KEY,
+    cert_id              BIGINT               NOT NULL UNIQUE
+        REFERENCES verification_certificates(cert_id) ON DELETE RESTRICT,
+    target_hash          CHAR(64)             NOT NULL
+        REFERENCES blackboard_artifacts(canonical_hash) ON DELETE RESTRICT,
+    target_producer      producer_module_enum NOT NULL,
+    violation_code       TEXT                 NOT NULL,
+    witness              JSONB                NOT NULL,
+    consumed_by_training BOOLEAN              NOT NULL DEFAULT FALSE,
+    consumed_at          TIMESTAMPTZ,
+    created_at           TIMESTAMPTZ          NOT NULL DEFAULT now()
+);
+
+-- ---------------------------------------------------------------------------
+-- 8. High-Selectivity JSONB, Graph & Queue Indexes
+-- ---------------------------------------------------------------------------
+
+CREATE INDEX idx_artifacts_kind_state
+    ON blackboard_artifacts (artifact_kind, epistemic_state, created_at DESC);
+
+CREATE INDEX idx_artifacts_payload_gin
+    ON blackboard_artifacts USING GIN (payload jsonb_path_ops);
+
+CREATE INDEX idx_artifacts_algebraic_cartan
+    ON blackboard_artifacts ((payload->>'cartan_type'), (payload->>'subgroup_cartan'))
+    WHERE artifact_kind = 'ALGEBRAIC_SPEC';
+
+CREATE INDEX idx_artifacts_discrete_wl_hash
+    ON blackboard_artifacts ((payload->>'canonical_graph_hash'))
+    WHERE artifact_kind = 'DISCRETE_COMPLEX';
+
+CREATE INDEX idx_artifacts_dynamical_gap
+    ON blackboard_artifacts (((payload->>'invariant_count_gap')::INT))
+    WHERE artifact_kind = 'DYNAMICAL_INVARIANT';
+
+CREATE INDEX idx_artifacts_bridge_endpoints
+    ON blackboard_artifacts ((payload->>'source_hash'), (payload->>'target_hash'))
+    WHERE artifact_kind = 'BRIDGE_MORPHISM';
+
+CREATE INDEX idx_provenance_parent
+    ON artifact_provenance (parent_hash);
+
+CREATE INDEX idx_expr_ast_hash_lookup
+    ON expr_ast_index (expr_hash, role);
+
+CREATE INDEX idx_certs_target_time
+    ON verification_certificates (target_hash, created_at DESC);
+
+CREATE INDEX idx_jobs_claimable
+    ON verification_jobs (priority DESC, available_at ASC)
+    WHERE status = 'PENDING';
+
+CREATE INDEX idx_feedback_unconsumed
+    ON counterexample_feedback (target_producer, created_at ASC)
+    WHERE NOT consumed_by_training;
+
+-- ---------------------------------------------------------------------------
+-- 9. Epistemic State Machine & Immutability Triggers
+-- ---------------------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION epistemic_state_rank(s epistemic_state_enum)
+RETURNS SMALLINT LANGUAGE SQL IMMUTABLE AS $$
+    SELECT CASE s
+        WHEN 'REFUTED'         THEN -1
+        WHEN 'CONJECTURED'     THEN  0
+        WHEN 'NUMERICAL_PASS'  THEN  1
+        WHEN 'SYMBOLIC_PASS'   THEN  2
+        WHEN 'FORMALLY_PROVEN' THEN  3
+    END;
+$$;
+
+-- Guard inserts/updates on blackboard_artifacts: immutable payloads, gate-only state upgrades
+CREATE OR REPLACE FUNCTION trg_guard_artifact_immutability()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.epistemic_state <> 'CONJECTURED' AND NEW.producer_module <> 'verifier' THEN
+            RAISE EXCEPTION 'Non-verifier producers must insert artifacts in CONJECTURED state (got %)', NEW.epistemic_state;
+        END IF;
+        RETURN NEW;
+    END IF;
+
+    -- UPDATE path: freeze content-addressed fields
+    IF NEW.canonical_hash <> OLD.canonical_hash
+       OR NEW.artifact_kind <> OLD.artifact_kind
+       OR NEW.payload <> OLD.payload
+       OR NEW.producer_module <> OLD.producer_module THEN
+        RAISE EXCEPTION 'blackboard_artifacts payloads and canonical hashes are strictly immutable.';
+    END IF;
+
+    IF NEW.epistemic_state <> OLD.epistemic_state THEN
+        IF current_setting('blackboard.internal_gate', true) IS DISTINCT FROM 'on' THEN
+            RAISE EXCEPTION 'epistemic_state can only be modified via inserting a verification_certificates record.';
+        END IF;
+
+        IF OLD.epistemic_state IN ('FORMALLY_PROVEN', 'REFUTED') THEN
+            RAISE EXCEPTION 'Terminal epistemic_state % cannot transition to %.', OLD.epistemic_state, NEW.epistemic_state;
+        END IF;
+
+        IF NEW.epistemic_state <> 'REFUTED'
+           AND epistemic_state_rank(NEW.epistemic_state) <= epistemic_state_rank(OLD.epistemic_state) THEN
+            RAISE EXCEPTION 'Invalid epistemic_state downgrade from % to %.', OLD.epistemic_state, NEW.epistemic_state;
+        END IF;
+    END IF;
+
+    NEW.updated_at := now();
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER t_guard_artifact_immutability
+    BEFORE INSERT OR UPDATE ON blackboard_artifacts
+    FOR EACH ROW EXECUTE FUNCTION trg_guard_artifact_immutability();
+
+-- Auto-enqueue verification job + notify worker whenever a CONJECTURED artifact arrives
+CREATE OR REPLACE FUNCTION trg_enqueue_verification_job()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.epistemic_state = 'CONJECTURED' THEN
+        INSERT INTO verification_jobs (target_hash, requested_gate, priority)
+        VALUES (
+            NEW.canonical_hash,
+            'AUTO',
+            CASE NEW.artifact_kind
+                WHEN 'BRIDGE_MORPHISM'     THEN 80
+                WHEN 'DYNAMICAL_INVARIANT' THEN 70
+                WHEN 'SYMMETRY_CHAIN'      THEN 65
+                WHEN 'ALGEBRAIC_SPEC'      THEN 60
+                ELSE 50
+            END
+        )
+        ON CONFLICT DO NOTHING;
+
+        PERFORM pg_notify('blackboard_jobs', NEW.canonical_hash);
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER t_enqueue_verification_job
+    AFTER INSERT ON blackboard_artifacts
+    FOR EACH ROW EXECUTE FUNCTION trg_enqueue_verification_job();
+
+-- Enforce append-only audit log on verification_certificates
+CREATE OR REPLACE FUNCTION trg_forbid_cert_mutation()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'verification_certificates is strictly append-only (UPDATE/DELETE forbidden).';
+END;
+$$;
+
+CREATE TRIGGER t_forbid_cert_mutation
+    BEFORE UPDATE OR DELETE ON verification_certificates
+    FOR EACH ROW EXECUTE FUNCTION trg_forbid_cert_mutation();
+
+-- Certificate insert drives epistemic_state upgrade & routes counterexample witnesses
+CREATE OR REPLACE FUNCTION trg_apply_verification_certificate()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    v_cur_state epistemic_state_enum;
+    v_producer  producer_module_enum;
+    v_violation TEXT;
+BEGIN
+    SELECT epistemic_state, producer_module
+      INTO v_cur_state, v_producer
+      FROM blackboard_artifacts
+     WHERE canonical_hash = NEW.target_hash
+       FOR UPDATE;
+
+    PERFORM set_config('blackboard.internal_gate', 'on', true);
+
+    IF NEW.verdict = 'PASS' THEN
+        IF v_cur_state NOT IN ('FORMALLY_PROVEN', 'REFUTED')
+           AND epistemic_state_rank(NEW.granted_state) > epistemic_state_rank(v_cur_state) THEN
+            UPDATE blackboard_artifacts
+               SET epistemic_state = NEW.granted_state
+             WHERE canonical_hash = NEW.target_hash;
+        END IF;
+
+        PERFORM pg_notify(
+            'blackboard_verified',
+            json_build_object(
+                'target_hash', NEW.target_hash,
+                'verdict', 'PASS',
+                'state', NEW.granted_state,
+                'engine', NEW.verifier_engine
+            )::TEXT
+        );
+
+    ELSIF NEW.verdict = 'FAIL' THEN
+        IF v_cur_state NOT IN ('FORMALLY_PROVEN', 'REFUTED') THEN
+            UPDATE blackboard_artifacts
+               SET epistemic_state = 'REFUTED'
+             WHERE canonical_hash = NEW.target_hash;
+        END IF;
+
+        v_violation := COALESCE(
+            NEW.counterexample_witness->>'violation',
+            NEW.counterexample_witness->'failures'->0->>'violation',
+            'VERIFICATION_FAILED'
+        );
+
+        INSERT INTO counterexample_feedback (
+            cert_id, target_hash, target_producer, violation_code, witness
+        ) VALUES (
+            NEW.cert_id, NEW.target_hash, v_producer, v_violation, NEW.counterexample_witness
+        );
+
+        PERFORM pg_notify(
+            'blackboard_counterexamples',
+            json_build_object(
+                'target_hash', NEW.target_hash,
+                'producer', v_producer,
+                'violation', v_violation
+            )::TEXT
+        );
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER t_apply_verification_certificate
+    AFTER INSERT ON verification_certificates
+    FOR EACH ROW EXECUTE FUNCTION trg_apply_verification_certificate();
+
+-- Convenient view: verified cross-module invariant collisions (same ExprAST hash, >= 2 artifacts)
+CREATE VIEW v_cross_module_invariant_matches AS
+SELECT
+    e.expr_hash,
+    COUNT(DISTINCT e.artifact_hash)                   AS artifact_count,
+    ARRAY_AGG(DISTINCT a.artifact_kind::TEXT)         AS artifact_kinds,
+    ARRAY_AGG(DISTINCT a.producer_module::TEXT)       AS producers,
+    ARRAY_AGG(DISTINCT e.artifact_hash)               AS artifact_hashes,
+    (ARRAY_AGG(e.canonical_ast))[1]                   AS canonical_ast
+FROM expr_ast_index e
+JOIN blackboard_artifacts a ON a.canonical_hash = e.artifact_hash
+WHERE a.epistemic_state IN ('NUMERICAL_PASS', 'SYMBOLIC_PASS', 'FORMALLY_PROVEN')
+GROUP BY e.expr_hash
+HAVING COUNT(DISTINCT a.producer_module) >= 2;
+
+COMMIT;
+

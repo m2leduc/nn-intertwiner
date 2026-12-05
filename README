@@ -1,0 +1,20 @@
+# nn-intertwiner
+
+**A compact, single-GPU neuro-symbolic system for out-of-distribution mathematical bridge discovery toward Grand Unified Theories (GUT).**
+
+`nn-intertwiner` pairs a lightweight AST transformer with three neuro-symbolic engines to search for structural connections across quantum error correction (QEC), Standard Model gauge structures, coset spaces, and unification candidates—without the footprint or failure modes of a full-scale LLM.
+
+In representation theory, an *intertwiner* is a structure-preserving map between representations. This project treats unification search the same way: discovering and validating cross-domain mathematical bridges that generalize outside the training distribution.
+
+## Core Architecture
+
+* **AST Transformer:** Operates directly on typed mathematical syntax trees rather than flat token streams, trading LLM scale for structural inductive bias and single-GPU trainability.
+* **Three Neuro-Symbolic Engines:** Couple learned neural proposals with exact symbolic manipulation and algebraic constraints so exploration stays grounded in valid mathematics.
+* **OOD Bridge Discovery:** Searches beyond the training distribution for invariant-preserving maps, embeddings, and structural equivalences linking QEC, gauge theory, and coset geometry toward a complete GUT.
+
+## Design Goals
+
+* **Single-GPU native:** End-to-end training, search, and inference on a single local GPU.
+* **Structure over scale:** Uses syntax-tree representations and algebraic invariants instead of brute-force text modeling.
+* **Verifiable extrapolation:** Treats every OOD proposal as a formal hypothesis subject to exact symbolic verification rather than statistical fluency.
+

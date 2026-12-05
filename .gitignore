@@ -1,0 +1,108 @@
+# =============================================================================
+# Python & Packaging (Hatchling / pip / venv)
+# =============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# =============================================================================
+# Testing, Linting & Type Checking (pytest, ruff, mypy, coverage)
+# =============================================================================
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.tox/
+.nox/
+.hypothesis/
+
+# =============================================================================
+# PyTorch, Scientific Data, Off-Blackboard Blobs & Checkpoints
+# =============================================================================
+blackboard_blobs/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.parquet
+*.npz
+*.npy
+*.h5
+*.hdf5
+runs/
+wandb/
+mlruns/
+
+# =============================================================================
+# Lean 4 / Lake Build Artifacts
+# =============================================================================
+.lake/
+lake-packages/
+*.olean
+*.ilean
+*.trace
+
+# =============================================================================
+# PostgreSQL, Local Databases & Environment Secrets
+# =============================================================================
+.env
+.env.*
+!.env.example
+pg_data/
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+docker-compose.override.yml
+
+# =============================================================================
+# Jupyter, Browser Captures & Scratch Exports
+# =============================================================================
+.ipynb_checkpoints/
+*.mhtml
+*.mht
+
+# =============================================================================
+# Editors, OS & Logs
+# =============================================================================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+*.log
+logs/

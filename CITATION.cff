@@ -1,0 +1,47 @@
+cff-version: 1.2.0
+type: software
+title: "nn-intertwiner"
+message: "If you use this software or its discoveries in your research, please cite it using the metadata from this file."
+authors:
+  - family-names: "Leduc"
+    given-names: "Martin"
+    # orcid: "https://orcid.org/0000-0000-0000-0000"
+repository-code: "https://github.com/m2leduc/nn-intertwiner"
+url: "https://github.com/m2leduc/nn-intertwiner"
+abstract: >-
+  A compact, single-GPU neuro-symbolic system pairing an AST transformer with
+  three neuro-symbolic engines for out-of-distribution mathematical bridge
+  discovery across quantum error correction, Standard Model gauge structures,
+  and coset geometry toward Grand Unified Theories.
+keywords:
+  - "neuro-symbolic AI"
+  - "AST transformer"
+  - "Grand Unified Theory"
+  - "quantum error correction"
+  - "representation theory"
+  - "mathematical physics"
+  - "out-of-distribution generalization"
+license: "Apache-2.0"
+version: "0.1.0"
+date-released: "2026-12-05"
+
+# Uncomment after your first Zenodo-archived GitHub Release using the
+# Concept DOI ("Cite all versions") so future releases stay accurate.
+# identifiers:
+#   - type: doi
+#     value: "10.5281/zenodo.XXXXXXX"
+#     description: "Concept DOI representing all versions of nn-intertwiner on Zenodo"
+
+# Uncomment once a companion paper or arXiv preprint is published so GitHub
+# points readers to cite the manuscript alongside the code.
+# preferred-citation:
+#   type: article
+#   title: "Paper Title"
+#   authors:
+#     - family-names: "Leduc"
+#       given-names: "Martin"
+#   year: 2026
+#   identifiers:
+#     - type: other
+#       value: "arXiv:26XX.XXXXX"
+

@@ -1,0 +1,1422 @@
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Callable, Literal, Optional, Sequence
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F_nn
+
+from intertwiner.blackboard_controller import CounterexampleRow
+from intertwiner.off_blackboard_store import LocalArtifactStore
+from intertwiner.rg_beta_generator import JetSpaceSample
+from intertwiner.training_generators_base import (
+    BaseTrainingGenerator,
+    CheckpointManifest,
+    ContentAddressedCheckpointStore,
+    CounterexampleReplayBuffer,
+    CurriculumState,
+    ReplaySample,
+)
+
+SystemFamily = Literal[
+    "duffing_2d",
+    "euler_rigid_3d",
+    "sm_rg_1loop_3d",
+    "sm_rg_2loop_3d",
+    "osc_incomm_4d",
+    "henon_heiles_4d",
+    "iso_anharm_6d",
+    "coupled_sm_rg_1loop_7d",
+    "coupled_sm_rg_2loop_7d",
+]
+
+MAX_AMBIENT_DIM = 8
+INVARIANT_FEATURE_DIM = 16
+TERM_FEATURE_DIM = 8
+
+# =============================================================================
+# 1. Exact Dynamical-System Integrators (Hamiltonian, Euler & 1L/2L Coupled RG)
+# =============================================================================
+
+# Exact SM Machacek-Vaughn gauge coefficients (U1_Y_GUT, SU2_L, SU3_C)
+_SM_B1 = np.array([41.0 / 10.0, -19.0 / 6.0, -7.0], dtype=np.float64)
+_SM_B2 = np.array(
+    [
+        [199.0 / 50.0, 27.0 / 10.0, 44.0 / 5.0],
+        [9.0 / 10.0, 35.0 / 6.0, 12.0],
+        [11.0 / 10.0, 9.0 / 2.0, -26.0],
+    ],
+    dtype=np.float64,
+)
+
+def _rk4_integrate(
+    rhs: Callable[[np.ndarray], np.ndarray],
+    x0: np.ndarray,
+    t_span: tuple[float, float],
+    n_points: int,
+    *,
+    substeps: int = 8,
+    max_norm: float = 1e6,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """FP64 RK4 integrator returning (t_grid, X (T, D), dX_dt (T, D))."""
+    t_grid = np.linspace(t_span[0], t_span[1], n_points, dtype=np.float64)
+    D = len(x0)
+    X = np.empty((n_points, D), dtype=np.float64)
+    dX = np.empty((n_points, D), dtype=np.float64)
+    y = x0.astype(np.float64).copy()
+    X[0] = y
+    dX[0] = rhs(y)
+
+    for idx in range(n_points - 1):
+        h = float(t_grid[idx + 1] - t_grid[idx]) / substeps
+        for _ in range(substeps):
+            k1 = rhs(y)
+            k2 = rhs(y + 0.5 * h * k1)
+            k3 = rhs(y + 0.5 * h * k2)
+            k4 = rhs(y + h * k3)
+            y = y + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+            if not np.all(np.isfinite(y)) or float(np.linalg.norm(y)) > max_norm:
+                raise RuntimeError("Trajectory diverged during RK4 integration.")
+        X[idx + 1] = y
+        dX[idx + 1] = rhs(y)
+    return t_grid, X, dX
+
+def _coupled_sm_7d_rhs(x: np.ndarray, *, loop_order: Literal[1, 2]) -> np.ndarray:
+    """
+    Exact 7D coupled SM gauge-Yukawa-quartic beta functions in loop couplings
+    x = [a_1, a_2, a_3, a_lam, a_t, a_b, a_tau], matching rg_gauge_yukawa_blackboard.py.
+    """
+    a1, a2, a3, alam, at, ab, atau = (float(v) for v in x)
+    T = 3.0 * at + 3.0 * ab + atau
+    tr_H2 = 3.0 * at * at + 3.0 * ab * ab + atau * atau
+
+    d1 = 2.0 * a1 * a1 * (41.0 / 10.0)
+    d2 = 2.0 * a2 * a2 * (-19.0 / 6.0)
+    d3 = 2.0 * a3 * a3 * (-7.0)
+    dlam = (
+        24.0 * alam * alam
+        - 3.0 * alam * (0.6 * a1 + 3.0 * a2)
+        + 0.375 * (0.36 * a1 * a1 + 1.2 * a1 * a2 + 3.0 * a2 * a2)
+        + 4.0 * alam * T
+        - 2.0 * tr_H2
+    )
+    dt = 2.0 * at * (1.5 * at - 1.5 * ab + T - (17.0 / 20.0) * a1 - 2.25 * a2 - 8.0 * a3)
+    db = 2.0 * ab * (1.5 * ab - 1.5 * at + T - 0.25 * a1 - 2.25 * a2 - 8.0 * a3)
+    dtau = 2.0 * atau * (1.5 * atau + T - 2.25 * a1 - 2.25 * a2)
+
+    if loop_order == 1:
+        return np.array([d1, d2, d3, dlam, dt, db, dtau], dtype=np.float64)
+
+    tr_H3 = 3.0 * (at ** 3) + 3.0 * (ab ** 3) + (atau ** 3)
+    tr_H2_mix = 3.0 * (at * at * ab + at * ab * ab)
+    chi4_H = 2.25 * tr_H2 - 1.5 * at * ab
+    Y4_g = (
+        ((17.0 / 20.0) * a1 + 2.25 * a2 + 8.0 * a3) * at
+        + (0.25 * a1 + 2.25 * a2 + 8.0 * a3) * ab
+        + (0.75 * a1 + 0.75 * a2) * atau
+    )
+    sc = 6.0 * alam * alam - chi4_H + 2.5 * Y4_g
+
+    d1 += 2.0 * a1 * a1 * (
+        (199.0 / 50.0) * a1 + (27.0 / 10.0) * a2 + (44.0 / 5.0) * a3
+        - (17.0 / 10.0) * at - 0.5 * ab - 1.5 * atau
+    )
+    d2 += 2.0 * a2 * a2 * (
+        (9.0 / 10.0) * a1 + (35.0 / 6.0) * a2 + 12.0 * a3
+        - 1.5 * at - 1.5 * ab - 0.5 * atau
+    )
+    d3 += 2.0 * a3 * a3 * ((11.0 / 10.0) * a1 + 4.5 * a2 - 26.0 * a3 - 2.0 * at - 2.0 * ab)
+    dlam += (
+        -312.0 * (alam ** 3)
+        + 36.0 * (alam ** 2) * (0.6 * a1 + 3.0 * a2)
+        + alam * ((1887.0 / 200.0) * a1 * a1 + (117.0 / 20.0) * a1 * a2 - (73.0 / 8.0) * a2 * a2)
+        - (3411.0 / 2000.0) * (a1 ** 3)
+        - (1677.0 / 400.0) * a1 * a1 * a2
+        - (289.0 / 80.0) * a1 * a2 * a2
+        + (305.0 / 16.0) * (a2 ** 3)
+        - 48.0 * (alam ** 2) * T
+        - alam * (tr_H2 + 42.0 * at * ab)
+        + 10.0 * alam * Y4_g
+        + 10.0 * tr_H3
+        - 2.0 * tr_H2_mix
+        - (1.6 * a1 + 32.0 * a3) * at * at
+        - (-0.8 * a1 + 32.0 * a3) * ab * ab
+        - 2.4 * a1 * atau * atau
+        + (-1.71 * a1 * a1 + 6.3 * a1 * a2 - 2.25 * a2 * a2) * at
+        + (0.45 * a1 * a1 + 2.7 * a1 * a2 - 2.25 * a2 * a2) * ab
+        + (-2.25 * a1 * a1 + 3.3 * a1 * a2 - 0.75 * a2 * a2) * atau
+    )
+    dt += 2.0 * at * (
+        1.5 * at * at - 1.25 * at * ab + 2.75 * ab * ab
+        + T * (-2.25 * at + 1.25 * ab)
+        - 12.0 * alam * at
+        + ((223.0 / 80.0) * a1 + (135.0 / 16.0) * a2 + 16.0 * a3) * at
+        - ((43.0 / 80.0) * a1 - (9.0 / 16.0) * a2 + 16.0 * a3) * ab
+        + sc
+        + (1187.0 / 600.0) * a1 * a1 - 5.75 * a2 * a2 - 108.0 * a3 * a3
+        - 0.45 * a1 * a2 + (19.0 / 15.0) * a1 * a3 + 9.0 * a2 * a3
+    )
+    db += 2.0 * ab * (
+        1.5 * ab * ab - 1.25 * at * ab + 2.75 * at * at
+        + T * (-2.25 * ab + 1.25 * at)
+        - 12.0 * alam * ab
+        + ((187.0 / 80.0) * a1 + (135.0 / 16.0) * a2 + 16.0 * a3) * ab
+        - ((79.0 / 80.0) * a1 - (9.0 / 16.0) * a2 + 16.0 * a3) * at
+        + sc
+        - (127.0 / 600.0) * a1 * a1 - 5.75 * a2 * a2 - 108.0 * a3 * a3
+        - 1.35 * a1 * a2 + (31.0 / 15.0) * a1 * a3 + 9.0 * a2 * a3
+    )
+    dtau += 2.0 * atau * (
+        1.5 * atau * atau - 2.25 * T * atau - 12.0 * alam * atau
+        + ((387.0 / 80.0) * a1 + (135.0 / 16.0) * a2) * atau
+        + sc
+        + (1371.0 / 200.0) * a1 * a1 - 5.75 * a2 * a2 + 1.35 * a1 * a2
+    )
+    return np.array([d1, d2, d3, dlam, dt, db, dtau], dtype=np.float64)
+
+# =============================================================================
+# 2. Coordinate-Free Invariant & SINDy Term Feature Extractors
+# =============================================================================
+
+@dataclass(frozen=True)
+class CandidateInvariantTrainingItem:
+    label: str
+    is_exact: bool                   # True iff exact algebraic invariant (passes Lean 4)
+    cegar_tag: str                   # e.g. 'exact_laurent', 'cegar_1loop_on_2loop', 'cegar_harmonic_approx'
+    features: np.ndarray             # (INVARIANT_FEATURE_DIM,) float64
+    max_rel_drift: float
+
+@dataclass(frozen=True)
+class SINDyTermTrainingItem:
+    is_true_term: bool
+    features: np.ndarray             # (TERM_FEATURE_DIM,) float64
+
+@dataclass(frozen=True)
+class SINDyTrajectorySample:
+    system_family: str
+    ambient_dim: int
+    true_intrinsic_dim: int
+    symbol_names: tuple[str, ...]
+    t_grid: np.ndarray               # (T,)
+    X_clean: np.ndarray              # (T, D)
+    dX_clean: np.ndarray             # (T, D)
+    X_noisy: np.ndarray              # (T, D)
+    dX_noisy: np.ndarray             # (T, D)
+    noise_level: float
+    invariant_items: tuple[CandidateInvariantTrainingItem, ...]
+    term_items: tuple[SINDyTermTrainingItem, ...]
+
+    def to_jet_samples(self, *, noisy: bool = False) -> list[JetSpaceSample]:
+        X_use = self.X_noisy if noisy else self.X_clean
+        dX_use = self.dX_noisy if noisy else self.dX_clean
+        return [
+            JetSpaceSample(
+                scale_log_mu=float(self.t_grid[k]),
+                jet_order=1,
+                jets={
+                    sym: [float(X_use[k, j]), float(dX_use[k, j])]
+                    for j, sym in enumerate(self.symbol_names)
+                },
+            )
+            for k in range(len(self.t_grid))
+        ]
+
+def _estimate_fd_derivatives(t_grid: np.ndarray, X: np.ndarray) -> np.ndarray:
+    """Second-order central finite differences (matching noisy observations)."""
+    return np.gradient(X, t_grid, axis=0, edge_order=2)
+
+def extract_invariant_pruner_features(
+    h_vals: np.ndarray,
+    dh_dt_vals: np.ndarray,
+    grad_h_norms: np.ndarray,
+    vf_norms: np.ndarray,
+    t_grid: np.ndarray,
+    *,
+    complexity_nodes: int = 8,
+    is_laurent: bool = False,
+) -> tuple[np.ndarray, float]:
+    """
+    Compute 16 scale-invariant diagnostic features distinguishing exact algebraic
+    invariants (even under measurement noise) from CEGAR hard-negative approximate
+    invariants (such as 1-loop invariants on 2-loop RG flows where dh/dt = O(a^3)).
+    """
+    eps = 1e-18
+    h = np.asarray(h_vals, dtype=np.float64)
+    dh = np.asarray(dh_dt_vals, dtype=np.float64)
+    gn = np.asarray(grad_h_norms, dtype=np.float64)
+    fn = np.asarray(vf_norms, dtype=np.float64)
+    t = np.asarray(t_grid, dtype=np.float64)
+
+    dt_span = max(abs(float(t[-1] - t[0])), 1e-12)
+    h_scale = max(float(np.mean(np.abs(h))), float(np.std(h)), 1e-12)
+    rate_ref = 1.0 / dt_span
+
+    # Normalized Lie-derivative orthogonality cosine: |grad h . F| / (||grad h|| ||F||)
+    gf_scale = gn * fn + eps
+    orth = np.abs(dh) / gf_scale
+    rms_orth = float(np.sqrt(np.mean(orth * orth)))
+    max_orth = float(np.max(orth))
+
+    # Relative temporal drifts
+    rel_dh = np.abs(dh) / (h_scale * rate_ref + eps)
+    max_rel_drift = float(np.max(rel_dh))
+    rms_rel_drift = float(np.sqrt(np.mean(rel_dh * rel_dh)))
+    cum_rel_change = abs(float(h[-1] - h[0])) / (h_scale + eps)
+    range_rel_change = float(np.max(h) - np.min(h)) / (h_scale + eps)
+
+    # Temporal coherence separates systematic physics mismatch from zero-mean noise
+    rms_dh = float(np.sqrt(np.mean(dh * dh))) + eps
+    signed_coherence = abs(float(np.mean(dh))) / rms_dh
+
+    if len(dh) >= 4:
+        dh_c = dh - float(np.mean(dh))
+        denom_ac = float(np.sum(dh_c[:-1] ** 2)) + eps
+        autocorr_lag1 = float(np.clip(np.sum(dh_c[:-1] * dh_c[1:]) / denom_ac, -1.0, 1.0))
+        # High-frequency roughness ratio (large for white noise, small for smooth 2-loop drift)
+        d2_dh = np.diff(dh, n=2)
+        roughness = float(np.sqrt(np.mean(d2_dh * d2_dh))) / (2.0 * rms_dh)
+    else:
+        autocorr_lag1 = 0.0
+        roughness = 0.0
+
+    deltas_h = np.diff(h)
+    monotonicity = abs(float(np.sum(deltas_h))) / (float(np.sum(np.abs(deltas_h))) + eps)
+
+    # Correlation & log-log power slope of |dh/dt| against flow speed ||F||
+    abs_dh = np.abs(dh)
+    if float(np.std(abs_dh)) > 1e-15 and float(np.std(fn)) > 1e-15:
+        corr_df = abs(float(np.corrcoef(abs_dh, fn)[0, 1]))
+        lx = np.log(fn + 1e-15)
+        ly = np.log(abs_dh + 1e-15)
+        lx_c = lx - float(np.mean(lx))
+        slope = float(np.clip(np.sum(lx_c * (ly - float(np.mean(ly)))) / (np.sum(lx_c * lx_c) + 1e-12), -6.0, 6.0))
+    else:
+        corr_df = 0.0
+        slope = 0.0
+
+    h_over_grad = h_scale / (float(np.mean(gn)) + 1e-12)
+
+    def _sl10(val: float) -> float:
+        return float(np.clip(math.log10(max(val, 1e-16)), -16.0, 6.0))
+
+    feats = np.array(
+        [
+            _sl10(max_rel_drift),
+            _sl10(rms_rel_drift),
+            _sl10(cum_rel_change),
+            _sl10(range_rel_change),
+            _sl10(rms_orth),
+            _sl10(max_orth),
+            signed_coherence,
+            autocorr_lag1,
+            monotonicity,
+            corr_df,
+            slope / 6.0,
+            _sl10(h_over_grad) / 6.0,
+            math.log10(max(1, complexity_nodes)),
+            1.0 if is_laurent else 0.0,
+            _sl10(dt_span) / 4.0,
+            float(np.clip(roughness, 0.0, 4.0)),
+        ],
+        dtype=np.float64,
+    )
+    return feats, max_rel_drift
+
+def _eval_invariant_item(
+    label: str,
+    is_exact: bool,
+    cegar_tag: str,
+    h_fn: Callable[[np.ndarray], np.ndarray],
+    grad_fn: Callable[[np.ndarray], np.ndarray],
+    X: np.ndarray,
+    dX: np.ndarray,
+    t_grid: np.ndarray,
+    *,
+    complexity_nodes: int = 8,
+    is_laurent: bool = False,
+) -> CandidateInvariantTrainingItem:
+    h_vals = h_fn(X)
+    grads = grad_fn(X)                           # (T, D)
+    dh_dt = np.sum(grads * dX, axis=-1)          # Exact chain-rule Lie derivative L_F(h)
+    g_norms = np.linalg.norm(grads, axis=-1)
+    f_norms = np.linalg.norm(dX, axis=-1)
+    feats, max_rel = extract_invariant_pruner_features(
+        h_vals, dh_dt, g_norms, f_norms, t_grid,
+        complexity_nodes=complexity_nodes, is_laurent=is_laurent,
+    )
+    return CandidateInvariantTrainingItem(
+        label=label,
+        is_exact=is_exact,
+        cegar_tag=cegar_tag,
+        features=feats,
+        max_rel_drift=max_rel,
+    )
+
+def _rational_snap_distance(val: float, max_den: int = 60) -> float:
+    """Distance from `val` to nearest small-denominator rational (strong cue for exact physics)."""
+    from fractions import Fraction
+
+    frac = Fraction(float(val)).limit_denominator(max_den)
+    return abs(float(val) - float(frac)) / max(1.0, abs(float(val)))
+
+def build_sindy_term_items(
+    X: np.ndarray,
+    dX: np.ndarray,
+    true_support_pairs: Sequence[tuple[int, int]],
+    *,
+    max_degree: int = 2,
+    rng: Optional[np.random.Generator] = None,
+) -> tuple[SINDyTermTrainingItem, ...]:
+    """
+    Fit dense degree-<=2 SINDy least-squares on (X, dX) across 2 trajectory halves
+    and extract 8-D term features for training SINDyTermPrunerHead.
+    """
+    T, D = X.shape
+    if D > 4 or T < 16:
+        return ()
+
+    # Build normalized monomial library [1, x_i, x_i x_j]
+    cols = [np.ones(T, dtype=np.float64)]
+    degs = [0]
+    for i in range(D):
+        cols.append(X[:, i])
+        degs.append(1)
+    if max_degree >= 2:
+        for i in range(D):
+            for j in range(i, D):
+                cols.append(X[:, i] * X[:, j])
+                degs.append(2)
+    Theta = np.column_stack(cols)
+    n_lib = Theta.shape[1]
+
+    # Ridge-stabilized full & split-half least squares
+    reg = 1e-10 * np.eye(n_lib, dtype=np.float64)
+    Xi_full = np.linalg.solve(Theta.T @ Theta + reg, Theta.T @ dX)  # (n_lib, D)
+    half = T // 2
+    Xi_h1 = np.linalg.solve(Theta[:half].T @ Theta[:half] + reg, Theta[:half].T @ dX[:half])
+    Xi_h2 = np.linalg.solve(Theta[half:].T @ Theta[half:] + reg, Theta[half:].T @ dX[half:])
+
+    col_norms = np.linalg.norm(Theta, axis=0) + 1e-12
+    true_set = set(true_support_pairs)
+    items: list[SINDyTermTrainingItem] = []
+
+    for out_d in range(D):
+        y = dX[:, out_d]
+        y_norm = float(np.linalg.norm(y)) + 1e-12
+        pred_all = Theta @ Xi_full[:, out_d]
+        base_res = float(np.linalg.norm(y - pred_all)) / y_norm
+        contrib = np.abs(Xi_full[:, out_d]) * col_norms / y_norm
+        max_c = float(np.max(contrib)) + 1e-12
+
+        for lib_k in range(n_lib):
+            c_val = float(Xi_full[lib_k, out_d])
+            rel_contrib = float(contrib[lib_k])
+            rel_to_dom = rel_contrib / max_c
+
+            # Drop-one residual jump when removing term lib_k
+            pred_drop = pred_all - c_val * Theta[:, lib_k]
+            drop_res = float(np.linalg.norm(y - pred_drop)) / y_norm
+            delta_res = max(0.0, drop_res - base_res)
+
+            # Split-half coefficient stability (CV)
+            c1, c2 = float(Xi_h1[lib_k, out_d]), float(Xi_h2[lib_k, out_d])
+            split_cv = abs(c1 - c2) / (abs(c1) + abs(c2) + 1e-10)
+            rat_dist = _rational_snap_distance(c_val)
+
+            feat = np.array(
+                [
+                    float(np.clip(math.log10(max(abs(c_val), 1e-14)), -14.0, 4.0)) / 6.0,
+                    float(np.clip(math.log10(max(rel_contrib, 1e-14)), -14.0, 2.0)) / 6.0,
+                    float(np.clip(math.log10(max(rel_to_dom, 1e-14)), -14.0, 0.0)) / 6.0,
+                    float(np.clip(math.log10(max(delta_res, 1e-14)), -14.0, 2.0)) / 6.0,
+                    float(np.clip(split_cv, 0.0, 2.0)),
+                    float(np.clip(math.log10(max(rat_dist, 1e-12)), -12.0, 0.0)) / 6.0,
+                    degs[lib_k] / 2.0,
+                    float(np.clip(math.log10(max(base_res, 1e-14)), -14.0, 2.0)) / 6.0,
+                ],
+                dtype=np.float64,
+            )
+            items.append(SINDyTermTrainingItem(is_true_term=((out_d, lib_k) in true_set), features=feat))
+
+    # Balance true and spurious terms if a generator rng is supplied
+    if rng is not None:
+        trues = [it for it in items if it.is_true_term]
+        falses = [it for it in items if not it.is_true_term]
+        if len(falses) > max(4, 2 * len(trues)):
+            pick = rng.choice(len(falses), size=max(4, 2 * len(trues)), replace=False)
+            falses = [falses[int(i)] for i in pick]
+        return tuple(trues + falses)
+    return tuple(items)
+
+# =============================================================================
+# 3. SINDyTrajectoryGenerator (Multi-Noise Physics + CEGAR Hard Negatives)
+# =============================================================================
+
+class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
+    """
+    Generates multi-noise dynamical jet ensembles with exact ground-truth
+    intrinsic dimension, exact invariants, and CEGAR hard negatives (including
+    1-loop RG invariants evaluated on 2-loop gauge & coupled gauge-Yukawa flows).
+    """
+
+    def __init__(
+        self,
+        *,
+        families: Sequence[SystemFamily] = (
+            "duffing_2d",
+            "euler_rigid_3d",
+            "sm_rg_1loop_3d",
+            "sm_rg_2loop_3d",
+            "osc_incomm_4d",
+            "henon_heiles_4d",
+            "iso_anharm_6d",
+            "coupled_sm_rg_1loop_7d",
+            "coupled_sm_rg_2loop_7d",
+        ),
+        n_points: int = 96,
+        noise_log_range: tuple[float, float] = (-4.5, -1.8),
+        seed: int = 42,
+        device: Optional[torch.device] = None,
+    ) -> None:
+        super().__init__(
+            model_family="jet_sindy_poincare",
+            producer_modules=("jet_sindy", "rg_generator"),
+            seed=seed,
+        )
+        self.families = tuple(families)
+        self.n_points = n_points
+        self.noise_log_range = noise_log_range
+        self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.rng = np.random.default_rng(seed)
+
+    def generate_family_sample(
+        self,
+        family: SystemFamily,
+        *,
+        noise_level: Optional[float] = None,
+    ) -> SINDyTrajectorySample:
+        rng = self.rng
+        n_pts = self.n_points
+        if noise_level is None:
+            nl = 10.0 ** float(rng.uniform(*self.noise_log_range))
+        else:
+            nl = float(noise_level)
+
+        inv_items: list[CandidateInvariantTrainingItem] = []
+        term_items: tuple[SINDyTermTrainingItem, ...] = ()
+
+        if family == "duffing_2d":
+            eps_d = float(rng.uniform(0.15, 0.8))
+            q0 = float(rng.uniform(0.6, 1.4))
+            p0 = float(rng.uniform(-0.8, 0.8))
+            rhs = lambda x: np.array([x[1], -x[0] - eps_d * (x[0] ** 3)], dtype=np.float64)
+            t, X, dX = _rk4_integrate(rhs, np.array([q0, p0]), (0.0, 14.0), n_pts)
+            syms = ("q", "p")
+            d_int = 1
+            X_n, dX_n = self._add_noise(t, X, dX, nl)
+            # Exact Duffing Hamiltonian
+            inv_items.append(_eval_invariant_item(
+                "H_duffing", True, "exact_hamiltonian",
+                lambda A: 0.5 * A[:, 1] ** 2 + 0.5 * A[:, 0] ** 2 + 0.25 * eps_d * A[:, 0] ** 4,
+                lambda A: np.column_stack([A[:, 0] + eps_d * A[:, 0] ** 3, A[:, 1]]),
+                X_n, dX_n, t, complexity_nodes=12,
+            ))
+            # CEGAR hard negative: harmonic truncation H_harm (missing quartic term)
+            inv_items.append(_eval_invariant_item(
+                "H_harm_approx", False, "cegar_harmonic_approx",
+                lambda A: 0.5 * A[:, 1] ** 2 + 0.5 * A[:, 0] ** 2,
+                lambda A: np.column_stack([A[:, 0], A[:, 1]]),
+                X_n, dX_n, t, complexity_nodes=7,
+            ))
+
+        elif family == "euler_rigid_3d":
+            I1, I2, I3 = 1.0, 2.0, 3.5
+            invI = np.array([1.0 / I1, 1.0 / I2, 1.0 / I3], dtype=np.float64)
+            x0 = rng.uniform(0.4, 1.3, size=3) * rng.choice([-1.0, 1.0], size=3)
+            rhs = lambda x: np.cross(x, invI * x)
+            t, X, dX = _rk4_integrate(rhs, x0, (0.0, 18.0), n_pts)
+            syms = ("L1", "L2", "L3")
+            d_int = 1
+            X_n, dX_n = self._add_noise(t, X, dX, nl)
+            # Exact Casimir & energy
+            inv_items.append(_eval_invariant_item(
+                "C_casimir", True, "exact_casimir",
+                lambda A: np.sum(A * A, axis=-1),
+                lambda A: 2.0 * A,
+                X_n, dX_n, t, complexity_nodes=8,
+            ))
+            inv_items.append(_eval_invariant_item(
+                "H_euler", True, "exact_hamiltonian",
+                lambda A: 0.5 * np.sum(invI * A * A, axis=-1),
+                lambda A: invI * A,
+                X_n, dX_n, t, complexity_nodes=10,
+            ))
+            # CEGAR negative: misweighted inertia quadratic (non-conserved)
+            bad_w = np.array([1.0 / I1, 1.15 / I2, 0.90 / I3], dtype=np.float64)
+            inv_items.append(_eval_invariant_item(
+                "H_perturbed_inertia", False, "cegar_perturbed_metric",
+                lambda A: 0.5 * np.sum(bad_w * A * A, axis=-1),
+                lambda A: bad_w * A,
+                X_n, dX_n, t, complexity_nodes=10,
+            ))
+            # True SINDy degree-2 terms: L1'=c*L2*L3 (lib idx 8), L2'=c*L1*L3 (idx 6), L3'=c*L1*L2 (idx 5)
+            # Lib for D=3: 0:1, 1:L1, 2:L2, 3:L3, 4:L1^2, 5:L1L2, 6:L1L3, 7:L2^2, 8:L2L3, 9:L3^2
+            term_items = build_sindy_term_items(X_n, dX_n, [(0, 8), (1, 6), (2, 5)], rng=rng)
+
+        elif family in ("sm_rg_1loop_3d", "sm_rg_2loop_3d"):
+            is_2l = (family == "sm_rg_2loop_3d")
+            x0 = np.array([
+                rng.uniform(0.0012, 0.0022),
+                rng.uniform(0.0020, 0.0036),
+                rng.uniform(0.0030, 0.0075),
+            ], dtype=np.float64)
+            if not is_2l:
+                rhs = lambda x: 2.0 * _SM_B1 * (x * x)
+            else:
+                rhs = lambda x: 2.0 * (x * x) * (_SM_B1 + _SM_B2 @ x)
+            # Integrate across 10 decades in mu (t = ln(mu))
+            t, X, dX = _rk4_integrate(rhs, x0, (math.log(1e3), math.log(1e15)), n_pts)
+            syms = ("a_1", "a_2", "a_3")
+            d_int = 1
+            X_n, dX_n = self._add_noise(t, X, dX, nl, relative=True)
+
+            # 1-loop Laurent invariants: EXACT on 1-loop flow, CEGAR HARD NEGATIVES on 2-loop flow!
+            r32 = _SM_B1[2] / _SM_B1[1]  # 42 / 19
+            r31 = _SM_B1[2] / _SM_B1[0]  # -70 / 41
+            tag = "cegar_1loop_on_2loop" if is_2l else "exact_laurent_1loop"
+            inv_items.append(_eval_invariant_item(
+                "rg_inv_32", (not is_2l), tag,
+                lambda A: (1.0 / A[:, 2]) - r32 * (1.0 / A[:, 1]),
+                lambda A: np.column_stack([np.zeros(len(A)), r32 / (A[:, 1] ** 2), -1.0 / (A[:, 2] ** 2)]),
+                X_n, dX_n, t, complexity_nodes=7, is_laurent=True,
+            ))
+            inv_items.append(_eval_invariant_item(
+                "rg_inv_31", (not is_2l), tag,
+                lambda A: (1.0 / A[:, 2]) - r31 * (1.0 / A[:, 0]),
+                lambda A: np.column_stack([r31 / (A[:, 0] ** 2), np.zeros(len(A)), -1.0 / (A[:, 2] ** 2)]),
+                X_n, dX_n, t, complexity_nodes=7, is_laurent=True,
+            ))
+            if not is_2l:
+                # Spurious linear combination negative on 1-loop
+                inv_items.append(_eval_invariant_item(
+                    "rg_spurious_sum", False, "cegar_spurious_rg",
+                    lambda A: (1.0 / A[:, 2]) + (1.0 / A[:, 1]),
+                    lambda A: np.column_stack([np.zeros(len(A)), -1.0 / (A[:, 1] ** 2), -1.0 / (A[:, 2] ** 2)]),
+                    X_n, dX_n, t, complexity_nodes=7, is_laurent=True,
+                ))
+                # Lib for D=3: a1^2=4, a2^2=7, a3^2=9
+                term_items = build_sindy_term_items(X_n, dX_n, [(0, 4), (1, 7), (2, 9)], rng=rng)
+
+        elif family == "osc_incomm_4d":
+            w1, w2 = 1.0, math.sqrt(2.0)
+            x0 = rng.uniform(0.5, 1.3, size=4) * rng.choice([-1.0, 1.0], size=4)
+            rhs = lambda x: np.array([x[2], x[3], -(w1 ** 2) * x[0], -(w2 ** 2) * x[1]], dtype=np.float64)
+            t, X, dX = _rk4_integrate(rhs, x0, (0.0, 35.0), n_pts)
+            syms = ("q1", "q2", "p1", "p2")
+            d_int = 2
+            X_n, dX_n = self._add_noise(t, X, dX, nl)
+            inv_items.append(_eval_invariant_item(
+                "H1_osc", True, "exact_hamiltonian",
+                lambda A: 0.5 * (A[:, 2] ** 2 + (w1 ** 2) * A[:, 0] ** 2),
+                lambda A: np.column_stack([(w1 ** 2) * A[:, 0], np.zeros(len(A)), A[:, 2], np.zeros(len(A))]),
+                X_n, dX_n, t, complexity_nodes=8,
+            ))
+            inv_items.append(_eval_invariant_item(
+                "H2_osc", True, "exact_hamiltonian",
+                lambda A: 0.5 * (A[:, 3] ** 2 + (w2 ** 2) * A[:, 1] ** 2),
+                lambda A: np.column_stack([np.zeros(len(A)), (w2 ** 2) * A[:, 1], np.zeros(len(A)), A[:, 3]]),
+                X_n, dX_n, t, complexity_nodes=8,
+            ))
+            # Negative: cross-axis angular momentum is NOT conserved when w1 != w2
+            inv_items.append(_eval_invariant_item(
+                "J_broken_aniso", False, "cegar_broken_symmetry",
+                lambda A: A[:, 0] * A[:, 3] - A[:, 1] * A[:, 2],
+                lambda A: np.column_stack([A[:, 3], -A[:, 2], -A[:, 1], A[:, 0]]),
+                X_n, dX_n, t, complexity_nodes=7,
+            ))
+
+        elif family == "henon_heiles_4d":
+            # Bounded chaotic/ergodic regime E ~ 0.11..0.135 < 1/6 => true d_int = 3 (only H conserved)
+            q1 = float(rng.uniform(-0.28, 0.28))
+            q2 = float(rng.uniform(-0.22, 0.28))
+            V = 0.5 * (q1 * q1 + q2 * q2) + q1 * q1 * q2 - (q2 ** 3) / 3.0
+            E_tgt = float(rng.uniform(max(V + 0.04, 0.105), 0.138))
+            p_mag = math.sqrt(max(2.0 * (E_tgt - V), 1e-4))
+            ang = float(rng.uniform(0.0, 2.0 * math.pi))
+            x0 = np.array([q1, q2, p_mag * math.cos(ang), p_mag * math.sin(ang)], dtype=np.float64)
+            rhs = lambda x: np.array([
+                x[2],
+                x[3],
+                -x[0] - 2.0 * x[0] * x[1],
+                -x[1] - x[0] * x[0] + x[1] * x[1],
+            ], dtype=np.float64)
+            t, X, dX = _rk4_integrate(rhs, x0, (0.0, 60.0), n_pts, substeps=12)
+            syms = ("q1", "q2", "p1", "p2")
+            d_int = 3
+            X_n, dX_n = self._add_noise(t, X, dX, nl)
+            inv_items.append(_eval_invariant_item(
+                "H_henon_heiles", True, "exact_hamiltonian",
+                lambda A: 0.5 * (A[:, 2] ** 2 + A[:, 3] ** 2 + A[:, 0] ** 2 + A[:, 1] ** 2)
+                          + A[:, 0] ** 2 * A[:, 1] - (A[:, 1] ** 3) / 3.0,
+                lambda A: np.column_stack([
+                    A[:, 0] + 2.0 * A[:, 0] * A[:, 1],
+                    A[:, 1] + A[:, 0] ** 2 - A[:, 1] ** 2,
+                    A[:, 2],
+                    A[:, 3],
+                ]),
+                X_n, dX_n, t, complexity_nodes=18,
+            ))
+            # CEGAR hard negative: uncoupled H_1 (nearly conserved at small amplitude!)
+            inv_items.append(_eval_invariant_item(
+                "H1_adiabatic_hh", False, "cegar_adiabatic_hh",
+                lambda A: 0.5 * (A[:, 2] ** 2 + A[:, 0] ** 2),
+                lambda A: np.column_stack([A[:, 0], np.zeros(len(A)), A[:, 2], np.zeros(len(A))]),
+                X_n, dX_n, t, complexity_nodes=7,
+            ))
+
+        elif family == "iso_anharm_6d":
+            # 6D isotropic anharmonic oscillator: H, J1, J2, J3 conserved => true d_int = 2
+            x0 = rng.uniform(0.4, 1.0, size=6) * rng.choice([-1.0, 1.0], size=6)
+            rhs = lambda x: np.concatenate([x[3:], -(1.0 + float(np.dot(x[:3], x[:3]))) * x[:3]])
+            t, X, dX = _rk4_integrate(rhs, x0, (0.0, 28.0), n_pts)
+            syms = ("q1", "q2", "q3", "p1", "p2", "p3")
+            d_int = 2
+            X_n, dX_n = self._add_noise(t, X, dX, nl)
+            inv_items.append(_eval_invariant_item(
+                "J1_so3", True, "exact_so3_angular_momentum",
+                lambda A: A[:, 1] * A[:, 5] - A[:, 2] * A[:, 4],
+                lambda A: np.column_stack([np.zeros(len(A)), A[:, 5], -A[:, 4], np.zeros(len(A)), -A[:, 2], A[:, 1]]),
+                X_n, dX_n, t, complexity_nodes=7,
+            ))
+            inv_items.append(_eval_invariant_item(
+                "H_iso_quartic", True, "exact_hamiltonian",
+                lambda A: 0.5 * np.sum(A[:, 3:] ** 2, axis=-1)
+                          + 0.5 * np.sum(A[:, :3] ** 2, axis=-1)
+                          + 0.25 * (np.sum(A[:, :3] ** 2, axis=-1) ** 2),
+                lambda A: np.column_stack([
+                    (1.0 + np.sum(A[:, :3] ** 2, axis=-1))[:, None] * A[:, :3],
+                    A[:, 3:],
+                ]),
+                X_n, dX_n, t, complexity_nodes=24,
+            ))
+            inv_items.append(_eval_invariant_item(
+                "H_iso_harmonic_approx", False, "cegar_harmonic_approx",
+                lambda A: 0.5 * np.sum(A * A, axis=-1),
+                lambda A: A,
+                X_n, dX_n, t, complexity_nodes=12,
+            ))
+
+        else:  # coupled_sm_rg_1loop_7d or coupled_sm_rg_2loop_7d
+            loop_ord: Literal[1, 2] = 2 if family == "coupled_sm_rg_2loop_7d" else 1
+            x0 = np.array([
+                rng.uniform(0.0012, 0.0018),  # a_1
+                rng.uniform(0.0022, 0.0032),  # a_2
+                rng.uniform(0.0040, 0.0075),  # a_3
+                rng.uniform(0.0004, 0.0010),  # a_lam
+                rng.uniform(0.0025, 0.0050),  # a_t
+                rng.uniform(0.0001, 0.0006),  # a_b
+                rng.uniform(0.0001, 0.0005),  # a_tau
+            ], dtype=np.float64)
+            rhs = lambda x: _coupled_sm_7d_rhs(x, loop_order=loop_ord)
+            t, X, dX = _rk4_integrate(rhs, x0, (math.log(1e3), math.log(1e12)), n_pts)
+            syms = ("a_1", "a_2", "a_3", "a_lam", "a_t", "a_b", "a_tau")
+            d_int = 1
+            X_n, dX_n = self._add_noise(t, X, dX, nl, relative=True)
+
+            r32 = _SM_B1[2] / _SM_B1[1]
+            r31 = _SM_B1[2] / _SM_B1[0]
+            is_2l = (loop_ord == 2)
+            tag = "cegar_1loop_on_2loop_coupled" if is_2l else "exact_laurent_1loop_coupled"
+            inv_items.append(_eval_invariant_item(
+                "coupled_rg_inv_32", (not is_2l), tag,
+                lambda A: (1.0 / A[:, 2]) - r32 * (1.0 / A[:, 1]),
+                lambda A: np.column_stack([
+                    np.zeros(len(A)), r32 / (A[:, 1] ** 2), -1.0 / (A[:, 2] ** 2),
+                    np.zeros((len(A), 4)),
+                ]),
+                X_n, dX_n, t, complexity_nodes=7, is_laurent=True,
+            ))
+            inv_items.append(_eval_invariant_item(
+                "coupled_rg_inv_31", (not is_2l), tag,
+                lambda A: (1.0 / A[:, 2]) - r31 * (1.0 / A[:, 0]),
+                lambda A: np.column_stack([
+                    r31 / (A[:, 0] ** 2), np.zeros(len(A)), -1.0 / (A[:, 2] ** 2),
+                    np.zeros((len(A), 4)),
+                ]),
+                X_n, dX_n, t, complexity_nodes=7, is_laurent=True,
+            ))
+
+        return SINDyTrajectorySample(
+            system_family=family,
+            ambient_dim=len(syms),
+            true_intrinsic_dim=d_int,
+            symbol_names=syms,
+            t_grid=t,
+            X_clean=X,
+            dX_clean=dX,
+            X_noisy=X_n,
+            dX_noisy=dX_n,
+            noise_level=nl,
+            invariant_items=tuple(inv_items),
+            term_items=term_items,
+        )
+
+    def _add_noise(
+        self,
+        t: np.ndarray,
+        X: np.ndarray,
+        dX: np.ndarray,
+        noise_level: float,
+        *,
+        relative: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if noise_level <= 0.0:
+            return X.copy(), dX.copy()
+        if relative:
+            # Multiplicative heteroscedastic noise for strictly positive RG couplings
+            scale_x = np.abs(X)
+            X_n = np.maximum(X + noise_level * scale_x * self.rng.normal(size=X.shape), 1e-12)
+            # Small additive perturbation on analytical jets (reflecting finite-precision RG)
+            dX_n = dX + noise_level * np.abs(dX) * self.rng.normal(size=dX.shape)
+        else:
+            col_std = np.maximum(np.std(X, axis=0, keepdims=True), 1e-6)
+            X_n = X + noise_level * col_std * self.rng.normal(size=X.shape)
+            df_std = np.maximum(np.std(dX, axis=0, keepdims=True), 1e-6)
+            dX_n = dX + noise_level * df_std * self.rng.normal(size=dX.shape)
+        return X_n, dX_n
+
+    def sample_synthetic(
+        self, batch_size: int, *, difficulty: Optional[float] = None
+    ) -> list[SINDyTrajectorySample]:
+        diff = self.curriculum.difficulty if difficulty is None else float(difficulty)
+        lo_log, hi_log = self.noise_log_range
+        # Ramp noise range upward with curriculum difficulty
+        eff_hi = lo_log + (hi_log - lo_log) * (0.4 + 0.6 * diff)
+        out: list[SINDyTrajectorySample] = []
+
+        for idx in range(batch_size):
+            fam = self.families[(idx + int(self.rng.integers(0, len(self.families)))) % len(self.families)]
+            nl = 10.0 ** float(self.rng.uniform(lo_log, eff_hi))
+            out.append(self.generate_family_sample(fam, noise_level=nl))
+        return out
+
+    def ingest_verified_blobs(self, blob_store: LocalArtifactStore, *, limit: int = 32) -> int:
+        """Load stored JET_TRAJECTORY_ENSEMBLE Parquet/NPZ blobs into positive replay."""
+        ingested = 0
+        for h in blob_store.list_blob_hashes():
+            if ingested >= limit:
+                break
+            rec = blob_store.get_record(h)
+            if rec.blob_kind != "JET_TRAJECTORY_ENSEMBLE":
+                continue
+            trajs = blob_store.load_jet_trajectories(h, verify_hash=False)
+            if not trajs or len(trajs[0]) < 12:
+                continue
+            traj = trajs[0]
+            syms = sorted(traj[0].jets.keys())[:MAX_AMBIENT_DIM]
+            t = np.array([s.scale_log_mu for s in traj], dtype=np.float64)
+            X = np.array([[s.jets[k][0] for k in syms] for s in traj], dtype=np.float64)
+            dX = np.array(
+                [[s.jets[k][1] if len(s.jets[k]) > 1 else 0.0 for k in syms] for s in traj],
+                dtype=np.float64,
+            )
+            if not (np.all(np.isfinite(X)) and np.all(np.isfinite(dX))):
+                continue
+            self.replay.add_positive(
+                sample_id=f"jet_blob:{h}",
+                payload={
+                    "system_family": "blob_rg_replay",
+                    "symbol_names": syms,
+                    "true_intrinsic_dim": 1,
+                    "t_grid": t.tolist(),
+                    "X": X.tolist(),
+                    "dX": dX.tolist(),
+                },
+                priority=1.5,
+            )
+            ingested += 1
+        return ingested
+
+    def format_counterexample(self, row: CounterexampleRow) -> Optional[dict[str, Any]]:
+        """
+        Translate PostgreSQL counterexample_feedback witnesses (INVARIANT_DRIFT_EXCEEDED,
+        LEAN4_PROOF_REJECTED, JACOBI_IDENTITY_FAILED) into concrete CEGAR hard negatives.
+        """
+        if row.violation_code not in {
+            "INVARIANT_DRIFT_EXCEEDED",
+            "LEAN4_PROOF_REJECTED",
+            "JACOBI_IDENTITY_FAILED",
+            "SINDY_SPURIOUS_TERM",
+        }:
+            return None
+
+        # If caller attached explicit precomputed invariant features, preserve them verbatim
+        if "invariant_features" in row.witness:
+            return {
+                "violation_code": row.violation_code,
+                "invariant_features": row.witness["invariant_features"],
+                "cegar_tag": f"pg_{row.violation_code.lower()}",
+            }
+
+        # Otherwise synthesize the canonical CEGAR hard negative matching the violation family
+        fam: SystemFamily = (
+            "coupled_sm_rg_2loop_7d"
+            if row.violation_code in {"LEAN4_PROOF_REJECTED", "INVARIANT_DRIFT_EXCEEDED"}
+            else "iso_anharm_6d"
+        )
+        s = self.generate_family_sample(fam, noise_level=1e-4)
+        neg_item = next((it for it in s.invariant_items if not it.is_exact), s.invariant_items[0])
+        return {
+            "violation_code": row.violation_code,
+            "invariant_features": neg_item.features.tolist(),
+            "cegar_tag": f"pg_{row.violation_code.lower()}",
+        }
+
+    def decode_positive_replay(self, sample: ReplaySample) -> SINDyTrajectorySample:
+        p = sample.payload
+        t = np.asarray(p["t_grid"], dtype=np.float64)
+        X = np.asarray(p["X"], dtype=np.float64)
+        dX = np.asarray(p["dX"], dtype=np.float64)
+        return SINDyTrajectorySample(
+            system_family=str(p["system_family"]),
+            ambient_dim=X.shape[1],
+            true_intrinsic_dim=int(p.get("true_intrinsic_dim", 1)),
+            symbol_names=tuple(p["symbol_names"]),
+            t_grid=t,
+            X_clean=X,
+            dX_clean=dX,
+            X_noisy=X,
+            dX_noisy=dX,
+            noise_level=0.0,
+            invariant_items=(),
+            term_items=(),
+        )
+
+# =============================================================================
+# 4. Amortized AI Poincare Score & Intrinsic-Dimension Estimator
+# =============================================================================
+
+LOCAL_PCA_SCALES = (6, 12, 24)
+# Global PCA (MAX_AMBIENT_DIM) + 3 local kNN PCA spectra (3 * MAX_AMBIENT_DIM) + ambient_dim_norm (1)
+TRAJ_GEOM_FEATURE_DIM = (1 + len(LOCAL_PCA_SCALES)) * MAX_AMBIENT_DIM + 1
+
+def standardize_and_pad_trajectory(
+    X: np.ndarray, *, max_dim: int = MAX_AMBIENT_DIM
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Standardize each active coordinate of X (T, D) to zero mean & unit std,
+    and zero-pad to (T, max_dim). Returns (X_pad, mask, mean, std).
+    """
+    T, D = X.shape
+    if D > max_dim:
+        raise ValueError(f"Ambient dim {D} exceeds MAX_AMBIENT_DIM={max_dim}.")
+    mean = np.mean(X, axis=0)
+    std = np.maximum(np.std(X, axis=0), 1e-8)
+    X_std = (X - mean) / std
+
+    X_pad = np.zeros((T, max_dim), dtype=np.float64)
+    X_pad[:, :D] = X_std
+    mask = np.zeros(max_dim, dtype=np.float64)
+    mask[:D] = 1.0
+    return X_pad, mask, mean, std
+
+def compute_multiscale_pca_spectrum(
+    X: np.ndarray, *, max_dim: int = MAX_AMBIENT_DIM
+) -> np.ndarray:
+    """
+    Coordinate-rotation-invariant multi-scale local-PCA singular-value spectrum
+    used to condition AmortizedAIPoincareEstimator across unseen systems.
+    """
+    X_pad, _, _, _ = standardize_and_pad_trajectory(X, max_dim=max_dim)
+    T, D = X.shape
+    X_std = X_pad[:, :D]
+
+    def _explained_ratios(pts: np.ndarray) -> np.ndarray:
+        c = pts - np.mean(pts, axis=0, keepdims=True)
+        s = np.linalg.svd(c, compute_uv=False)
+        ev = s * s
+        tot = float(np.sum(ev)) + 1e-18
+        out = np.zeros(max_dim, dtype=np.float64)
+        out[: len(ev)] = ev / tot
+        return out
+
+    # 1. Global explained-variance spectrum
+    feats = [_explained_ratios(X_std)]
+
+    # 2. Local k-NN tangent-space spectra across 3 neighborhood scales (averaged over anchors)
+    # Pairwise squared distances
+    sq = np.sum(X_std * X_std, axis=-1, keepdims=True)
+    d2 = np.maximum(sq + sq.T - 2.0 * (X_std @ X_std.T), 0.0)
+    n_anchors = min(24, T)
+    anchor_idxs = np.linspace(0, T - 1, n_anchors, dtype=int)
+
+    for k_req in LOCAL_PCA_SCALES:
+        k = min(max(3, k_req), T)
+        acc = np.zeros(max_dim, dtype=np.float64)
+        for a in anchor_idxs:
+            nbrs = np.argpartition(d2[a], k - 1)[:k]
+            acc += _explained_ratios(X_std[nbrs])
+        feats.append(acc / n_anchors)
+
+    feats.append(np.array([D / float(max_dim)], dtype=np.float64))
+    return np.concatenate(feats, axis=0)  # (TRAJ_GEOM_FEATURE_DIM,)
+
+class AmortizedAIPoincareEstimator(nn.Module):
+    """
+    Amortized AI Poincare architecture combining:
+      1. Geometric trajectory encoder (`geom_encoder`) mapping multi-scale local-PCA
+         spectra into a latent manifold context c_traj.
+      2. Conditional multi-scale denoising score network (`denoiser`):
+           x_hat = x_tilde + mask * net([x_tilde, mask, log_sigma, c_traj])
+         trained across log-spaced noise scales sigma in [1e-3, 0.35].
+      3. Direct intrinsic-dimension estimator (`dim_head`) predicting d_int in [1, D].
+    """
+
+    def __init__(
+        self,
+        max_dim: int = MAX_AMBIENT_DIM,
+        geom_dim: int = TRAJ_GEOM_FEATURE_DIM,
+        ctx_dim: int = 32,
+        hidden_dim: int = 96,
+    ) -> None:
+        super().__init__()
+        self.max_dim = max_dim
+        self.geom_dim = geom_dim
+        self.ctx_dim = ctx_dim
+        self.hidden_dim = hidden_dim
+
+        self.geom_encoder = nn.Sequential(
+            nn.Linear(geom_dim, hidden_dim, dtype=torch.float64),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, ctx_dim, dtype=torch.float64),
+            nn.SiLU(),
+        )
+        self.dim_head = nn.Sequential(
+            nn.Linear(ctx_dim + geom_dim, hidden_dim, dtype=torch.float64),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 1, dtype=torch.float64),
+        )
+        self.denoiser = nn.Sequential(
+            nn.Linear(2 * max_dim + 1 + ctx_dim, hidden_dim, dtype=torch.float64),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim, dtype=torch.float64),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, max_dim, dtype=torch.float64),
+        )
+
+    def encode_context(self, geom_feats: torch.Tensor) -> torch.Tensor:
+        return self.geom_encoder(geom_feats)
+
+    def predict_intrinsic_dim(
+        self, geom_feats: torch.Tensor, ambient_dim: torch.Tensor
+    ) -> torch.Tensor:
+        """Predict continuous intrinsic dimension clamped smoothly to [1, ambient_dim]."""
+        ctx = self.encode_context(geom_feats)
+        raw = self.dim_head(torch.cat([ctx, geom_feats], dim=-1)).squeeze(-1)
+        # Map via softplus into [1, ambient_dim]
+        return 1.0 + (ambient_dim - 1.0) * torch.sigmoid(raw)
+
+    def denoise(
+        self,
+        x_tilde: torch.Tensor,
+        mask: torch.Tensor,
+        log_sigma: torch.Tensor,
+        ctx: torch.Tensor,
+    ) -> torch.Tensor:
+        """Predict clean manifold projection x_hat for points x_tilde (..., max_dim)."""
+        inp = torch.cat([x_tilde, mask, log_sigma, ctx], dim=-1)
+        delta = self.denoiser(inp) * mask
+        return (x_tilde + delta) * mask
+
+    @torch.no_grad()
+    def estimate_trajectory_manifold(
+        self, X: np.ndarray, *, device: Optional[torch.device] = None
+    ) -> dict[str, Any]:
+        """Single-pass amortized intrinsic-dimension & invariant-count gap estimate."""
+        dev = device or next(self.parameters()).device
+        D = X.shape[1]
+        X_pad, mask_np, _, _ = standardize_and_pad_trajectory(X, max_dim=self.max_dim)
+        geom_np = compute_multiscale_pca_spectrum(X, max_dim=self.max_dim)
+
+        geom_t = torch.tensor(geom_np, dtype=torch.float64, device=dev).unsqueeze(0)
+        amb_t = torch.tensor([float(D)], dtype=torch.float64, device=dev)
+        ctx = self.encode_context(geom_t)
+        d_est = float(self.predict_intrinsic_dim(geom_t, amb_t)[0].item())
+
+        # Also audit score-denoising pullback quality at probe sigma = 0.08
+        x_t = torch.tensor(X_pad, dtype=torch.float64, device=dev)
+        m_t = torch.tensor(mask_np, dtype=torch.float64, device=dev).unsqueeze(0).expand_as(x_t)
+        sigma = 0.08
+        gen = torch.Generator(device=dev).manual_seed(0)
+        eps_n = torch.randn(x_t.shape, dtype=torch.float64, device=dev, generator=gen) * m_t
+        x_noisy = x_t + sigma * eps_n
+        ls_t = torch.full((x_t.shape[0], 1), math.log(sigma), dtype=torch.float64, device=dev)
+        x_hat = self.denoise(x_noisy, m_t, ls_t, ctx.expand(x_t.shape[0], -1))
+        mse_noisy = float(torch.mean((x_noisy - x_t) ** 2).item())
+        mse_denoised = float(torch.mean((x_hat - x_t) ** 2).item())
+
+        d_round = max(1, min(D, int(round(d_est))))
+        return {
+            "ambient_dim": D,
+            "intrinsic_dim_est": d_est,
+            "intrinsic_dim_rounded": d_round,
+            "invariant_count_gap": max(0, D - d_round),
+            "denoise_mse_ratio": mse_denoised / max(mse_noisy, 1e-18),
+        }
+
+# =============================================================================
+# 5. Dual-Head SINDy Invariant & Term Pruner (CEGAR Exact vs. Approximate)
+# =============================================================================
+
+class SINDyPrunerNet(nn.Module):
+    """
+    Dual-head FP64 pruner trained with CEGAR hard negatives:
+      - `score_invariant(feats_16d)`: probability that a candidate invariant h(x)
+        is an exact algebraic invariant (passes Lean 4) vs. an approximate/spurious drift.
+      - `score_term(feats_8d)`: probability that a candidate SINDy library term belongs
+        in the sparse symbolic vector field F(x).
+    """
+
+    def __init__(
+        self,
+        inv_in_dim: int = INVARIANT_FEATURE_DIM,
+        term_in_dim: int = TERM_FEATURE_DIM,
+        hidden_dim: int = 64,
+    ) -> None:
+        super().__init__()
+        self.inv_in_dim = inv_in_dim
+        self.term_in_dim = term_in_dim
+        self.hidden_dim = hidden_dim
+
+        self.inv_head = nn.Sequential(
+            nn.Linear(inv_in_dim, hidden_dim, dtype=torch.float64),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim, dtype=torch.float64),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 1, dtype=torch.float64),
+        )
+        self.term_head = nn.Sequential(
+            nn.Linear(term_in_dim, hidden_dim // 2, dtype=torch.float64),
+            nn.SiLU(),
+            nn.Linear(hidden_dim // 2, 1, dtype=torch.float64),
+        )
+
+    def invariant_logits(self, feats: torch.Tensor) -> torch.Tensor:
+        return self.inv_head(feats).squeeze(-1)
+
+    def term_logits(self, feats: torch.Tensor) -> torch.Tensor:
+        return self.term_head(feats).squeeze(-1)
+
+    @torch.no_grad()
+    def predict_invariant_exact_prob(self, feats: np.ndarray | torch.Tensor) -> np.ndarray:
+        dev = next(self.parameters()).device
+        t = (
+            feats.to(device=dev, dtype=torch.float64)
+            if isinstance(feats, torch.Tensor)
+            else torch.tensor(feats, dtype=torch.float64, device=dev)
+        )
+        if t.ndim == 1:
+            t = t.unsqueeze(0)
+        return torch.sigmoid(self.invariant_logits(t)).cpu().numpy()
+
+    @torch.no_grad()
+    def predict_term_keep_prob(self, feats: np.ndarray | torch.Tensor) -> np.ndarray:
+        dev = next(self.parameters()).device
+        t = (
+            feats.to(device=dev, dtype=torch.float64)
+            if isinstance(feats, torch.Tensor)
+            else torch.tensor(feats, dtype=torch.float64, device=dev)
+        )
+        if t.ndim == 1:
+            t = t.unsqueeze(0)
+        return torch.sigmoid(self.term_logits(t)).cpu().numpy()
+
+# =============================================================================
+# 6. Joint Training Loop (Amortized AI Poincare + CEGAR SINDy Pruner)
+# =============================================================================
+
+def train_sindy_and_amortized_poincare(
+    generator: SINDyTrajectoryGenerator,
+    *,
+    poincare_net: Optional[AmortizedAIPoincareEstimator] = None,
+    pruner_net: Optional[SINDyPrunerNet] = None,
+    steps: int = 80,
+    batch_size: int = 10,
+    lr_poincare: float = 5e-3,
+    lr_pruner: float = 8e-3,
+    cegar_neg_weight: float = 2.0,
+    checkpoint_store: Optional[ContentAddressedCheckpointStore] = None,
+) -> tuple[AmortizedAIPoincareEstimator, SINDyPrunerNet, dict[str, Any]]:
+    """
+    Jointly train:
+      1. AmortizedAIPoincareEstimator via multi-scale denoising score matching +
+         exact intrinsic-dimension supervision across D in {2..7}, d_int in {1..3}.
+      2. SINDyPrunerNet via CEGAR-weighted BCE distinguishing exact invariants from
+         1-loop-on-2-loop RG and adiabatic hard negatives, plus sparse term pruning.
+    """
+    dev = generator.device
+    p_net = (poincare_net or AmortizedAIPoincareEstimator()).to(dev)
+    s_net = (pruner_net or SINDyPrunerNet()).to(dev)
+
+    opt_p = torch.optim.AdamW(p_net.parameters(), lr=lr_poincare, weight_decay=1e-4)
+    opt_s = torch.optim.AdamW(s_net.parameters(), lr=lr_pruner, weight_decay=1e-4)
+    t_gen = torch.Generator(device=dev).manual_seed(generator.seed + 303)
+
+    dim_mae_hist: list[float] = []
+    denoise_hist: list[float] = []
+    inv_acc_hist: list[float] = []
+    term_acc_hist: list[float] = []
+
+    for step in range(1, steps + 1):
+        mb = generator.mix_batch(batch_size, negative_replay_ratio=0.30, positive_replay_ratio=0.15)
+        trajs = list(mb.synthetic) + list(mb.verified_positives)
+
+        # --- Step A: Amortized AI Poincare (Denoising Score + Intrinsic Dim) ---
+        geom_list = []
+        amb_list = []
+        d_true_list = []
+        x_clean_list = []
+        mask_list = []
+
+        for tr in trajs:
+            X_pad, mask_np, _, _ = standardize_and_pad_trajectory(tr.X_noisy, max_dim=p_net.max_dim)
+            geom_list.append(compute_multiscale_pca_spectrum(tr.X_noisy, max_dim=p_net.max_dim))
+            amb_list.append(float(tr.ambient_dim))
+            d_true_list.append(float(tr.true_intrinsic_dim))
+            # Subsample 32 points per trajectory for fast multi-scale score matching
+            pick = np.linspace(0, len(X_pad) - 1, min(32, len(X_pad)), dtype=int)
+            x_clean_list.append(X_pad[pick])
+            mask_list.append(mask_np)
+
+        geom_t = torch.tensor(np.stack(geom_list, axis=0), dtype=torch.float64, device=dev)      # (B, G)
+        amb_t = torch.tensor(amb_list, dtype=torch.float64, device=dev)                          # (B,)
+        d_true_t = torch.tensor(d_true_list, dtype=torch.float64, device=dev)                    # (B,)
+
+        opt_p.zero_grad(set_to_none=True)
+        ctx = p_net.encode_context(geom_t)                                                       # (B, C)
+        d_pred_t = p_net.predict_intrinsic_dim(geom_t, amb_t)
+        loss_dim = F_nn.smooth_l1_loss(d_pred_t, d_true_t, beta=0.25)
+
+        # Multi-scale denoising loss across log-uniform sigma in [0.005, 0.30]
+        loss_denoise = torch.tensor(0.0, dtype=torch.float64, device=dev)
+        for b_idx in range(len(trajs)):
+            x_c = torch.tensor(x_clean_list[b_idx], dtype=torch.float64, device=dev)             # (P, max_dim)
+            m_b = torch.tensor(mask_list[b_idx], dtype=torch.float64, device=dev).unsqueeze(0).expand_as(x_c)
+            P = x_c.shape[0]
+            log_sig = (
+                math.log(0.005)
+                + (math.log(0.30) - math.log(0.005))
+                * torch.rand((P, 1), dtype=torch.float64, device=dev, generator=t_gen)
+            )
+            sig = torch.exp(log_sig)
+            eps_n = torch.randn(x_c.shape, dtype=torch.float64, device=dev, generator=t_gen) * m_b
+            x_tilde = x_c + sig * eps_n
+            x_hat = p_net.denoise(x_tilde, m_b, log_sig, ctx[b_idx : b_idx + 1].expand(P, -1))
+            # Scale-normalized denoising score objective: E[ ||(x_hat - x_c)/sigma||^2 ]
+            denom = torch.clamp(m_b.sum(dim=-1), min=1.0)
+            per_pt = torch.sum(((x_hat - x_c) / sig) ** 2, dim=-1) / denom
+            loss_denoise = loss_denoise + torch.mean(per_pt)
+        loss_denoise = loss_denoise / max(1, len(trajs))
+
+        loss_p = loss_dim + 0.5 * loss_denoise
+        loss_p.backward()
+        torch.nn.utils.clip_grad_norm_(p_net.parameters(), max_norm=5.0)
+        opt_p.step()
+
+        dim_mae = float(torch.mean(torch.abs(d_pred_t - d_true_t)).item())
+        dim_mae_hist.append(dim_mae)
+        denoise_hist.append(float(loss_denoise.item()))
+
+        # --- Step B: SINDy Invariant & Term Pruner (CEGAR Hard-Negative Weighted) ---
+        inv_feats: list[np.ndarray] = []
+        inv_labels: list[float] = []
+        inv_weights: list[float] = []
+        term_feats: list[np.ndarray] = []
+        term_labels: list[float] = []
+
+        for tr in trajs:
+            for item in tr.invariant_items:
+                inv_feats.append(item.features)
+                inv_labels.append(1.0 if item.is_exact else 0.0)
+                w = cegar_neg_weight if (not item.is_exact and "2loop" in item.cegar_tag) else 1.0
+                inv_weights.append(w)
+            for t_it in tr.term_items:
+                term_feats.append(t_it.features)
+                term_labels.append(1.0 if t_it.is_true_term else 0.0)
+
+        # Inject PostgreSQL / offline CEGAR counterexamples directly as weighted negatives
+        for neg in mb.counterexamples:
+            if "invariant_features" in neg.payload:
+                inv_feats.append(np.asarray(neg.payload["invariant_features"], dtype=np.float64))
+                inv_labels.append(0.0)
+                inv_weights.append(cegar_neg_weight)
+
+        opt_s.zero_grad(set_to_none=True)
+        loss_s = torch.tensor(0.0, dtype=torch.float64, device=dev)
+        inv_acc = 0.0
+        term_acc = 0.0
+
+        if inv_feats:
+            f_i = torch.tensor(np.stack(inv_feats, axis=0), dtype=torch.float64, device=dev)
+            y_i = torch.tensor(inv_labels, dtype=torch.float64, device=dev)
+            w_i = torch.tensor(inv_weights, dtype=torch.float64, device=dev)
+            logits_i = s_net.invariant_logits(f_i)
+            bce_i = F_nn.binary_cross_entropy_with_logits(logits_i, y_i, reduction="none")
+            loss_s = loss_s + torch.mean(w_i * bce_i)
+            inv_acc = float(((torch.sigmoid(logits_i) > 0.5).to(torch.float64) == y_i).float().mean().item())
+            inv_acc_hist.append(inv_acc)
+
+        if term_feats:
+            f_t = torch.tensor(np.stack(term_feats, axis=0), dtype=torch.float64, device=dev)
+            y_t = torch.tensor(term_labels, dtype=torch.float64, device=dev)
+            logits_t = s_net.term_logits(f_t)
+            loss_s = loss_s + 0.5 * F_nn.binary_cross_entropy_with_logits(logits_t, y_t)
+            term_acc = float(((torch.sigmoid(logits_t) > 0.5).to(torch.float64) == y_t).float().mean().item())
+            term_acc_hist.append(term_acc)
+
+        if inv_feats or term_feats:
+            loss_s.backward()
+            torch.nn.utils.clip_grad_norm_(s_net.parameters(), max_norm=5.0)
+            opt_s.step()
+
+        generator.curriculum.update(
+            loss=dim_mae + float(loss_s.item()),
+            pass_rate=0.5 * (inv_acc + (1.0 if dim_mae < 0.25 else 0.0)),
+        )
+
+    manifests: dict[str, CheckpointManifest] = {}
+    if checkpoint_store is not None:
+        manifests["amortized_poincare"] = checkpoint_store.save(
+            p_net,
+            model_family="amortized_ai_poincare",
+            producer_module="jet_sindy",
+            step=steps,
+            metrics={
+                "final_dim_mae": float(np.mean(dim_mae_hist[-10:])),
+                "final_denoise_loss": float(np.mean(denoise_hist[-10:])),
+            },
+            curriculum=generator.curriculum,
+            arch_config={
+                "max_dim": p_net.max_dim,
+                "geom_dim": p_net.geom_dim,
+                "ctx_dim": p_net.ctx_dim,
+                "hidden_dim": p_net.hidden_dim,
+            },
+        )
+        manifests["sindy_pruner"] = checkpoint_store.save(
+            s_net,
+            model_family="sindy_cegar_pruner",
+            producer_module="jet_sindy",
+            step=steps,
+            metrics={
+                "final_inv_acc": float(np.mean(inv_acc_hist[-10:])) if inv_acc_hist else 0.0,
+                "final_term_acc": float(np.mean(term_acc_hist[-10:])) if term_acc_hist else 0.0,
+            },
+            curriculum=generator.curriculum,
+            arch_config={
+                "inv_in_dim": s_net.inv_in_dim,
+                "term_in_dim": s_net.term_in_dim,
+                "hidden_dim": s_net.hidden_dim,
+            },
+        )
+
+    return p_net, s_net, {
+        "initial_dim_mae": dim_mae_hist[0],
+        "final_dim_mae": float(np.mean(dim_mae_hist[-10:])),
+        "final_denoise_loss": float(np.mean(denoise_hist[-10:])),
+        "final_inv_acc": float(np.mean(inv_acc_hist[-10:])) if inv_acc_hist else 0.0,
+        "final_term_acc": float(np.mean(term_acc_hist[-10:])) if term_acc_hist else 0.0,
+        "manifests": manifests,
+    }
+
+# =============================================================================
+# 7. Self-Test: Multi-System Training, CEGAR 1L-on-2L Discrimination & Checkpoints
+# =============================================================================
+
+if __name__ == "__main__":
+    import tempfile
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    with tempfile.TemporaryDirectory(prefix="sindy_train_gen_test_") as tmpdir:
+        ckpt_store = ContentAddressedCheckpointStore(tmpdir)
+        blob_store = LocalArtifactStore(tmpdir)
+
+        gen = SINDyTrajectoryGenerator(n_points=80, seed=42, device=dev)
+
+        # 1. Populate LocalArtifactStore with a JET_TRAJECTORY_ENSEMBLE & inject CEGAR feedback
+        s_blob = gen.generate_family_sample("coupled_sm_rg_2loop_7d", noise_level=1e-4)
+        blob_store.put_jet_trajectories(s_blob.to_jet_samples(noisy=False))
+        ing = gen.ingest_feedback(
+            counterexamples=[
+                CounterexampleRow(
+                    feedback_id=1,
+                    target_hash="f" * 64,
+                    target_producer="jet_sindy",
+                    violation_code="LEAN4_PROOF_REJECTED",
+                    witness={},
+                ),
+                CounterexampleRow(
+                    feedback_id=2,
+                    target_hash="1" * 64,
+                    target_producer="jet_sindy",
+                    violation_code="INVARIANT_DRIFT_EXCEEDED",
+                    witness={},
+                ),
+            ],
+            blob_store=blob_store,
+        )
+        assert ing["negatives_ingested"] == 2 and ing["positives_ingested"] == 1
+
+        # 2. Train AmortizedAIPoincareEstimator & SINDyPrunerNet jointly
+        p_net, s_net, stats = train_sindy_and_amortized_poincare(
+            gen, steps=70, batch_size=9, checkpoint_store=ckpt_store
+        )
+        assert stats["final_dim_mae"] < 0.25, stats
+        assert stats["final_inv_acc"] >= 0.90, stats
+        assert stats["final_term_acc"] >= 0.85, stats
+
+        # 3. Verify SHA-256 checkpoint reload
+        man_p = stats["manifests"]["amortized_poincare"]
+        man_s = stats["manifests"]["sindy_pruner"]
+        p_reloaded = AmortizedAIPoincareEstimator()
+        s_reloaded = SINDyPrunerNet()
+        ckpt_store.load_into(p_reloaded, man_p.checkpoint_hash, device=dev, verify_hash=True)
+        ckpt_store.load_into(s_reloaded, man_s.checkpoint_hash, device=dev, verify_hash=True)
+
+        # 4. Held-out amortized intrinsic-dimension evaluation across d_int in {1, 2, 3}
+        eval_gen = SINDyTrajectoryGenerator(n_points=80, seed=999, device=dev)
+        print("[PASS] Held-out Amortized AI Poincare intrinsic-dimension audit:")
+        for fam, expected_d in [
+            ("euler_rigid_3d", 1),
+            ("sm_rg_1loop_3d", 1),
+            ("iso_anharm_6d", 2),
+            ("henon_heiles_4d", 3),
+            ("coupled_sm_rg_2loop_7d", 1),
+        ]:
+            tr = eval_gen.generate_family_sample(fam, noise_level=1e-3)  # type: ignore[arg-type]
+            est = p_reloaded.estimate_trajectory_manifold(tr.X_noisy, device=dev)
+            assert est["intrinsic_dim_rounded"] == expected_d, (fam, expected_d, est)
+            assert est["denoise_mse_ratio"] < 0.95, (fam, est)
+            print(
+                f"       {fam:23s} | D={tr.ambient_dim} | true d_int={expected_d} | "
+                f"pred={est['intrinsic_dim_est']:.2f} (gap={est['invariant_count_gap']}) | "
+                f"denoise_ratio={est['denoise_mse_ratio']:.3f}"
+            )
+
+        # 5. Sharp CEGAR test: 1-loop RG invariant on 1-loop (EXACT) vs 2-loop (APPROXIMATE)
+        tr_1l = eval_gen.generate_family_sample("sm_rg_1loop_3d", noise_level=3e-4)
+        tr_2l = eval_gen.generate_family_sample("sm_rg_2loop_3d", noise_level=1e-4)
+        p_exact = float(s_reloaded.predict_invariant_exact_prob(tr_1l.invariant_items[0].features)[0])
+        p_cegar = float(s_reloaded.predict_invariant_exact_prob(tr_2l.invariant_items[0].features)[0])
+        assert p_exact > 0.75 and p_cegar < 0.25, (p_exact, p_cegar)
+
+        print(
+            f"[PASS] CEGAR SINDy Pruner separated exact 1L RG invariant (p={p_exact:.3f}) "
+            f"from 1L-on-2L approximate invariant (p={p_cegar:.3f}); "
+            f"ckpts={man_p.model_version_tag}, {man_s.model_version_tag}"
+        )
+

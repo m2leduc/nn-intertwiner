@@ -1,0 +1,85 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-blackboard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-blackboard_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-physics_blackboard}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./src/intertwiner/sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-blackboard} -d ${POSTGRES_DB:-physics_blackboard}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  worker:
+    build:
+      context: .
+      args:
+        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - worker
+      - --dsn
+      - postgresql://${POSTGRES_USER:-blackboard}:${POSTGRES_PASSWORD:-blackboard_dev}@postgres:5432/${POSTGRES_DB:-physics_blackboard}
+    restart: unless-stopped
+
+  controller:
+    build:
+      context: .
+      args:
+        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      worker:
+        condition: service_started
+    volumes:
+      - ./blackboard_blobs:/data/blobs
+    command:
+      - search
+      - --dsn
+      - postgresql://${POSTGRES_USER:-blackboard}:${POSTGRES_PASSWORD:-blackboard_dev}@postgres:5432/${POSTGRES_DB:-physics_blackboard}
+      - --blob-dir
+      - /data/blobs
+      - --shooting-rounds
+      - "2"
+      - --rounds
+      - "0"
+      - --sleep
+      - "2.0"
+    restart: unless-stopped
+    # Uncomment on a CUDA workstation (with TORCH_INDEX_URL=https://download.pytorch.org/whl/cu128):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+  dashboard:
+    build:
+      context: .
+    profiles: ["tools"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./blackboard_blobs:/data/blobs:ro
+    command:
+      - dashboard
+      - --dsn
+      - postgresql://${POSTGRES_USER:-blackboard}:${POSTGRES_PASSWORD:-blackboard_dev}@postgres:5432/${POSTGRES_DB:-physics_blackboard}
+      - --top
+      - "10"
+
+volumes:
+  pg_data:
+
