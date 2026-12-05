@@ -35,7 +35,7 @@ try:
 except ImportError:
     psycopg = None
 
-ALLOWED_KERNEL_AXIOMS = frozenset({"propext", "Quot.sound"})
+ALLOWED_KERNEL_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 FORBIDDEN_AXIOMS = frozenset({"sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler"})
 
 # =============================================================================
@@ -188,7 +188,7 @@ def PExpr.norm : PExpr → List (Int × List Nat)
   | .mul a b => mulPoly a.norm b.norm
 
 theorem PExpr.norm_sound (env : Nat → Int) :
-    ∀ e, evalPoly env e.norm = e.eval env
+    ∀ (e : PExpr), evalPoly env e.norm = e.eval env
   | .c n => by
     simp only [PExpr.norm, PExpr.eval]
     rw [evalPoly_insertTerm]

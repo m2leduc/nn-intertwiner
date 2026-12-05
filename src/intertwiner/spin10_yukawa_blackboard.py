@@ -5,6 +5,7 @@ import asyncio
 import dataclasses
 import hashlib
 import itertools
+import json
 import math
 import tempfile
 from dataclasses import dataclass
@@ -461,15 +462,16 @@ class YukawaProposalAddon:
         self._u1_y_45: Optional[list[Fraction]] = None
         self._last_flow_version_tag: Optional[str] = None
 
-        # Full 16-configuration NO/IO sweep grid
-        self._grid: list[ConfigGridKey] = list(
-            itertools.product(
-                ("M1_10_126", "M3_10_126_120_scpv"),
-                ("NO", "IO"),
+        # Full 16-configuration NO/IO sweep grid (interleave NO and IO from the first pulls)
+        self._grid: list[ConfigGridKey] = [
+            (mode, ordering, use_t2, w_cp)
+            for use_t2, w_cp, mode, ordering in itertools.product(
                 (False, True),
                 (0.0, 1.0),
+                ("M1_10_126", "M3_10_126_120_scpv"),
+                ("NO", "IO"),
             )
-        )
+        ]
         self._cursor = 0
 
         # Per-configuration refined GUT targets persisted across shooting iterations
@@ -508,10 +510,13 @@ class YukawaProposalAddon:
         """Select next 16-grid configuration or apply deterministic counterexample repair."""
         if repair is not None:
             prev_cfg = self.config_by_hash.get(repair.failed_hash)
-            mode: TextureMode = prev_cfg.mode if prev_cfg is not None else "M1_10_126"
-            ordering: NeutrinoOrdering = prev_cfg.ordering if prev_cfg is not None else "NO"
-            use_t2 = prev_cfg.include_type_ii if prev_cfg is not None else False
-            w_cp = prev_cfg.weight_pmns_J if prev_cfg is not None else 0.0
+            fallback_mode, fallback_ord, fallback_t2, fallback_wcp = self._grid[
+                self._cursor % len(self._grid)
+            ]
+            mode: TextureMode = prev_cfg.mode if prev_cfg is not None else fallback_mode
+            ordering: NeutrinoOrdering = prev_cfg.ordering if prev_cfg is not None else fallback_ord
+            use_t2 = prev_cfg.include_type_ii if prev_cfg is not None else fallback_t2
+            w_cp = prev_cfg.weight_pmns_J if prev_cfg is not None else fallback_wcp
             code = repair.violation_code
 
             if code in {"NON_PERTURBATIVE_YUKAWA", "RG_LANDAU_POLE_HIT"}:

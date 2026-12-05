@@ -1,23 +1,24 @@
 {
   "mode": "postgres",
   "source_label": "127.0.0.1:5432/physics_blackboard",
-  "generated_at_utc": "2026-12-05T19:39:22Z",
+  "generated_at_utc": "2026-12-05T20:36:14Z",
   "artifact_matrix": {
     "ALGEBRAIC_SPEC": {
       "CONJECTURED": 1
     },
     "DISCRETE_COMPLEX": {
-      "REFUTED": 11
+      "FORMALLY_PROVEN": 2,
+      "REFUTED": 1
     },
     "DYNAMICAL_INVARIANT": {
-      "NUMERICAL_PASS": 11
+      "NUMERICAL_PASS": 3
     },
     "BRIDGE_MORPHISM": {
-      "REFUTED": 44
+      "REFUTED": 12
     }
   },
   "job_queue_counts": {
-    "DONE": 78
+    "DONE": 22
   },
   "unconsumed_feedback_by_code": {},
   "no_fits": [],
@@ -56,8 +57,32 @@
   },
   "recent_certificates": [
     {
-      "cert_id": 78,
-      "target_hash": "e7a27947ac04c28e7c02bc6a850becbbef0dc8035c46471f47ddf22749cf97cf",
+      "cert_id": 21,
+      "target_hash": "c2dcbdb36664c2cf136145f4e4c1ccc75f902f76ac742fd0bec23f068f588d28",
+      "artifact_kind": "DISCRETE_COMPLEX",
+      "ood_regime_tag": "su2_L6_dt0.25",
+      "engine": "LEAN4",
+      "verdict": "PASS",
+      "granted_state": "FORMALLY_PROVEN",
+      "axiom_count": 1,
+      "elapsed_ms": 1681,
+      "created_at": "2026-12-05 20:04:25.960629+00"
+    },
+    {
+      "cert_id": 4,
+      "target_hash": "9af66beaab3be3a0fce4d78faecfdb8ed817fdbc91378fa886286006b5987cb7",
+      "artifact_kind": "DISCRETE_COMPLEX",
+      "ood_regime_tag": "su2_L6_dt0.25",
+      "engine": "LEAN4",
+      "verdict": "PASS",
+      "granted_state": "FORMALLY_PROVEN",
+      "axiom_count": 1,
+      "elapsed_ms": 2168,
+      "created_at": "2026-12-05 19:55:09.762604+00"
+    },
+    {
+      "cert_id": 22,
+      "target_hash": "e16dc0ee40e5a9a943e5e93884ce667e12bc86b83cffe93fa2dd434848be1f80",
       "artifact_kind": "DYNAMICAL_INVARIANT",
       "ood_regime_tag": "su2_L6_dt0.25",
       "engine": "FP64_INTEGRATOR",
@@ -65,11 +90,11 @@
       "granted_state": "NUMERICAL_PASS",
       "axiom_count": 2,
       "elapsed_ms": 0,
-      "created_at": "2026-12-05 19:35:38.246476+00"
+      "created_at": "2026-12-05 20:04:25.971686+00"
     },
     {
-      "cert_id": 76,
-      "target_hash": "0cdc2ac0bba90b656b5858607d9e8de10929d402fddf56ca825b6f5ba5992868",
+      "cert_id": 20,
+      "target_hash": "c2dcbdb36664c2cf136145f4e4c1ccc75f902f76ac742fd0bec23f068f588d28",
       "artifact_kind": "DISCRETE_COMPLEX",
       "ood_regime_tag": "su2_L6_dt0.25",
       "engine": "CHAIN_COMPLEX",
@@ -77,11 +102,11 @@
       "granted_state": "SYMBOLIC_PASS",
       "axiom_count": 3,
       "elapsed_ms": 0,
-      "created_at": "2026-12-05 19:35:36.454198+00"
+      "created_at": "2026-12-05 20:04:24.267781+00"
     },
     {
-      "cert_id": 75,
-      "target_hash": "9eae5f4549079646f4729ae89f1c80563023a42cb4df8ef56dee9a3b03fbcb99",
+      "cert_id": 15,
+      "target_hash": "cffe2a688caaed92636d13ef0c51c03d414f85b8dd306d936383fd0c3ebd78c7",
       "artifact_kind": "DYNAMICAL_INVARIANT",
       "ood_regime_tag": "su2_L8_dt0.25",
       "engine": "FP64_INTEGRATOR",
@@ -89,59 +114,11 @@
       "granted_state": "NUMERICAL_PASS",
       "axiom_count": 2,
       "elapsed_ms": 0,
-      "created_at": "2026-12-05 19:35:35.961306+00"
+      "created_at": "2026-12-05 19:59:23.021596+00"
     },
     {
-      "cert_id": 73,
-      "target_hash": "0744b51d8d68f88ea3c90e1b97db95a64c90deaa7d3023f83b23a134966d2c6c",
-      "artifact_kind": "DISCRETE_COMPLEX",
-      "ood_regime_tag": "su2_L8_dt0.25",
-      "engine": "CHAIN_COMPLEX",
-      "verdict": "PASS",
-      "granted_state": "SYMBOLIC_PASS",
-      "axiom_count": 3,
-      "elapsed_ms": 1,
-      "created_at": "2026-12-05 19:35:33.34099+00"
-    },
-    {
-      "cert_id": 72,
-      "target_hash": "cef0e2932df9e461a901a4fefc46b42f485ec5ea27bcb1425d9f74ff0933757a",
-      "artifact_kind": "DYNAMICAL_INVARIANT",
-      "ood_regime_tag": "su2_L6_dt0.25",
-      "engine": "FP64_INTEGRATOR",
-      "verdict": "PASS",
-      "granted_state": "NUMERICAL_PASS",
-      "axiom_count": 2,
-      "elapsed_ms": 0,
-      "created_at": "2026-12-05 19:35:32.102757+00"
-    },
-    {
-      "cert_id": 70,
-      "target_hash": "eb45d829e6e4e587ae77833cb44f02208631f31b8c59af9ef0f11b3258a960e0",
-      "artifact_kind": "DISCRETE_COMPLEX",
-      "ood_regime_tag": "su2_L6_dt0.25",
-      "engine": "CHAIN_COMPLEX",
-      "verdict": "PASS",
-      "granted_state": "SYMBOLIC_PASS",
-      "axiom_count": 3,
-      "elapsed_ms": 0,
-      "created_at": "2026-12-05 19:35:30.307631+00"
-    },
-    {
-      "cert_id": 69,
-      "target_hash": "a1b0e9f3dcf31a32222f46d7539a264c4b5de3ba8863dbf29005156cfe2f8b67",
-      "artifact_kind": "DYNAMICAL_INVARIANT",
-      "ood_regime_tag": "su2_L8_dt0.25",
-      "engine": "FP64_INTEGRATOR",
-      "verdict": "PASS",
-      "granted_state": "NUMERICAL_PASS",
-      "axiom_count": 2,
-      "elapsed_ms": 0,
-      "created_at": "2026-12-05 19:35:29.893518+00"
-    },
-    {
-      "cert_id": 67,
-      "target_hash": "6b3f7b91bd90be93d405a6ec409ec908c892a600d3ac333fd617f5f236c85f7e",
+      "cert_id": 13,
+      "target_hash": "9452bd1820e6957bb9b7ad670cd9d5705657d8c246a9e70cbdefe9ff1763da19",
       "artifact_kind": "DISCRETE_COMPLEX",
       "ood_regime_tag": "su2_L8_dt0.25",
       "engine": "CHAIN_COMPLEX",
@@ -149,11 +126,11 @@
       "granted_state": "SYMBOLIC_PASS",
       "axiom_count": 3,
       "elapsed_ms": 1,
-      "created_at": "2026-12-05 19:35:27.27908+00"
+      "created_at": "2026-12-05 19:59:20.43117+00"
     },
     {
-      "cert_id": 66,
-      "target_hash": "e2ed2625270eea5c35779bf7bb67ff622e7fec49bc1b72dc94c33abfdb1814f8",
+      "cert_id": 6,
+      "target_hash": "181c3e5c61d49311c5b9df8454573dffc2bf7adf2bb2e3c5826b6ea7188b9c48",
       "artifact_kind": "DYNAMICAL_INVARIANT",
       "ood_regime_tag": "su2_L6_dt0.25",
       "engine": "FP64_INTEGRATOR",
@@ -161,11 +138,11 @@
       "granted_state": "NUMERICAL_PASS",
       "axiom_count": 2,
       "elapsed_ms": 0,
-      "created_at": "2026-12-05 19:35:25.961919+00"
+      "created_at": "2026-12-05 19:55:09.784733+00"
     },
     {
-      "cert_id": 64,
-      "target_hash": "5847d7e5c24c843a2c2861964c77a27214b738e15dd3054e07e39979b0e92910",
+      "cert_id": 3,
+      "target_hash": "9af66beaab3be3a0fce4d78faecfdb8ed817fdbc91378fa886286006b5987cb7",
       "artifact_kind": "DISCRETE_COMPLEX",
       "ood_regime_tag": "su2_L6_dt0.25",
       "engine": "CHAIN_COMPLEX",
@@ -173,31 +150,55 @@
       "granted_state": "SYMBOLIC_PASS",
       "axiom_count": 3,
       "elapsed_ms": 0,
-      "created_at": "2026-12-05 19:35:24.196691+00"
+      "created_at": "2026-12-05 19:55:07.582885+00"
     },
     {
-      "cert_id": 63,
-      "target_hash": "0a2e2b51b637980a13b74710cedfc23031427be3fdd32ab1fde22078376c2833",
-      "artifact_kind": "DYNAMICAL_INVARIANT",
-      "ood_regime_tag": "su2_L8_dt0.25",
-      "engine": "FP64_INTEGRATOR",
-      "verdict": "PASS",
-      "granted_state": "NUMERICAL_PASS",
-      "axiom_count": 2,
-      "elapsed_ms": 0,
-      "created_at": "2026-12-05 19:35:23.829794+00"
-    },
-    {
-      "cert_id": 61,
-      "target_hash": "805c6f56ccbaab5bde659ac53826fc28276355526a08476335ad7856df3af0a6",
-      "artifact_kind": "DISCRETE_COMPLEX",
-      "ood_regime_tag": "su2_L8_dt0.25",
-      "engine": "CHAIN_COMPLEX",
-      "verdict": "PASS",
-      "granted_state": "SYMBOLIC_PASS",
+      "cert_id": 19,
+      "target_hash": "8e6b62e02629f4a8a02399236f8003740400931f15fa9231941ef18188e7f0e1",
+      "artifact_kind": "BRIDGE_MORPHISM",
+      "ood_regime_tag": "repair_rg_mz_chi2_too_high_yukawa_M1_10_126_NO_TypeI+II_delta_pred_shoot4_mz",
+      "engine": "SYMPY",
+      "verdict": "FAIL",
+      "granted_state": "-",
       "axiom_count": 3,
-      "elapsed_ms": 1,
-      "created_at": "2026-12-05 19:35:21.161285+00"
+      "elapsed_ms": 0,
+      "created_at": "2026-12-05 20:04:21.193458+00"
+    },
+    {
+      "cert_id": 18,
+      "target_hash": "752176d75b6a8abe21c21b4057f15a54d422fd77edde1607d32ce0edc421539d",
+      "artifact_kind": "BRIDGE_MORPHISM",
+      "ood_regime_tag": "repair_rg_mz_chi2_too_high_yukawa_M1_10_126_NO_TypeI+II_delta_pred_shoot4",
+      "engine": "PYTORCH_SPINOR",
+      "verdict": "FAIL",
+      "granted_state": "-",
+      "axiom_count": 4,
+      "elapsed_ms": 2,
+      "created_at": "2026-12-05 20:04:21.160808+00"
+    },
+    {
+      "cert_id": 17,
+      "target_hash": "a7fb27bafc28db555d035fa2876dbb6cc896e70c7eb12ff4426f1cf6b0005eae",
+      "artifact_kind": "BRIDGE_MORPHISM",
+      "ood_regime_tag": "repair_high_chi2_fit_yukawa_M3_10_126_120_scpv_NO_TypeI+II_delta_pred_shoot4_mz",
+      "engine": "SYMPY",
+      "verdict": "FAIL",
+      "granted_state": "-",
+      "axiom_count": 3,
+      "elapsed_ms": 0,
+      "created_at": "2026-12-05 20:01:42.000839+00"
+    },
+    {
+      "cert_id": 16,
+      "target_hash": "8fbfab2e6d0164264891a966b7c981282d76a29f6612831daf97c59e7845645b",
+      "artifact_kind": "BRIDGE_MORPHISM",
+      "ood_regime_tag": "repair_high_chi2_fit_yukawa_M3_10_126_120_scpv_NO_TypeI+II_delta_pred_shoot4",
+      "engine": "PYTORCH_SPINOR",
+      "verdict": "FAIL",
+      "granted_state": "-",
+      "axiom_count": 4,
+      "elapsed_ms": 2,
+      "created_at": "2026-12-05 20:01:41.969667+00"
     }
   ],
   "cross_model_matches": [],
@@ -205,19 +206,19 @@
     "available": true,
     "by_kind": {
       "GUT_YUKAWA_BOUNDARY (npz)": {
-        "count": 21,
-        "bytes": 48515
+        "count": 5,
+        "bytes": 11521
       },
       "COUPLED_RG_RESULT (npz)": {
-        "count": 21,
-        "bytes": 808788
+        "count": 5,
+        "bytes": 193715
       },
       "JET_TRAJECTORY_ENSEMBLE (parquet)": {
-        "count": 21,
-        "bytes": 405139
+        "count": 5,
+        "bytes": 97122
       }
     },
-    "total_bytes": 1262442,
+    "total_bytes": 302358,
     "unlinked_blobs": 0
   }
 }

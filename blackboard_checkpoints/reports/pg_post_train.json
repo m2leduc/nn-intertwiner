@@ -1,21 +1,15 @@
 [
   {
     "producer": "equivariant_gnn",
-    "code": "MISSING_PROOF_OBLIGATION",
-    "consumed": true,
-    "count": 2
-  },
-  {
-    "producer": "equivariant_gnn",
     "code": "UNTRUSTED_AXIOM_DETECTED",
     "consumed": true,
-    "count": 9
+    "count": 1
   },
   {
     "producer": "rg_generator",
     "code": "RG_MZ_CHI2_TOO_HIGH",
     "consumed": true,
-    "count": 21
+    "count": 5
   },
   {
     "producer": "bridge_opt",
@@ -27,12 +21,6 @@
     "producer": "bridge_opt",
     "code": "HIGH_CHI2_FIT",
     "consumed": true,
-    "count": 18
-  },
-  {
-    "producer": "bridge_opt",
-    "code": "NON_PERTURBATIVE_YUKAWA",
-    "consumed": true,
-    "count": 3
+    "count": 5
   }
 ]

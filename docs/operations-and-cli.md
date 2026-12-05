@@ -45,30 +45,74 @@ TORCH_INDEX_URL=https://download.pytorch.org/whl/cu128 docker compose build
 
 ### Local GPU + Docker PostgreSQL Runbook
 
-With PostgreSQL running via `docker compose up -d postgres` (using the default `docker-compose.yml` DSN `postgresql://blackboard:blackboard_dev@127.0.0.1:5432/physics_blackboard`), launch the four processes in separate terminals:
+With PostgreSQL running via `sudo docker compose up -d postgres` (using the default `docker-compose.yml` DSN `postgresql://blackboard:blackboard_dev@127.0.0.1:5432/physics_blackboard`), activate Lean 4 once if installed via `elan`:
 
 ```bash
-export BB_DSN="postgresql://blackboard:blackboard_dev@127.0.0.1:5432/physics_blackboard"
+elan default leanprover/lean4:v4.35.0
+lean --version
+```
 
-# Terminal 1: Verification worker (SymPy + GAP/SLA + Spinor/Yukawa + Lean 4)
-.venv/bin/intertwiner worker --dsn "$BB_DSN"
+Then launch the four processes in separate terminals:
 
-# Terminal 2: 4-arm NO/IO shooting search controller
-.venv/bin/intertwiner search \
-  --dsn "$BB_DSN" \
-  --blob-dir ./blackboard_blobs \
-  --shooting-rounds 3 --rounds 0 --sleep 2.0
+```bash
+source .venv/bin/activate
+export DSN="postgresql://blackboard:blackboard_dev@127.0.0.1:5432/physics_blackboard"
 
-# Terminal 3: Background replay trainer (resumes latest checkpoints every 60s)
-.venv/bin/intertwiner train all \
-  --dsn "$BB_DSN" \
+# Terminal 1: Verification worker (SymPy + GAP/SLA + Spinor/Yukawa + Lean 4) with log capture
+mkdir -p blackboard_checkpoints/reports
+intertwiner worker --dsn "$DSN" 2>&1 | tee blackboard_checkpoints/reports/worker_smoke.log
+
+# Terminal 2: 4-arm NO/IO shooting search controller (loads latest flow/GNN/SINDy checkpoints)
+intertwiner search \
+  --dsn "$DSN" \
   --blob-dir ./blackboard_blobs \
   --ckpt-dir ./blackboard_checkpoints \
+  --shooting-rounds 2 --rounds 0 --sleep 2.0
+
+# Terminal 3: Background replay trainer (resumes latest checkpoints every 60s)
+intertwiner train all \
+  --dsn "$DSN" \
+  --blob-dir ./blackboard_blobs \
+  --ckpt-dir ./blackboard_checkpoints \
+  --qec-iters 12 \
   --resume --loop-interval 60
 
 # Terminal 4: Live CLI dashboard
-.venv/bin/intertwiner dashboard --dsn "$BB_DSN" --watch 5
+intertwiner dashboard --dsn "$DSN" --watch 5
 ```
+
+### Bounded Live Smoke Test & JSON Snapshot Export
+
+For a bounded closed-loop verification pass (e.g., 12 search rounds $\to$ queue drain $\to$ one-shot `--resume` training $\to$ JSON export):
+
+```bash
+source .venv/bin/activate
+export DSN="postgresql://blackboard:blackboard_dev@127.0.0.1:5432/physics_blackboard"
+
+# 1. Bounded search (with Terminal 1 worker running)
+intertwiner search \
+  --dsn "$DSN" \
+  --blob-dir ./blackboard_blobs \
+  --ckpt-dir ./blackboard_checkpoints \
+  --shooting-rounds 2 --rounds 12 --sleep 0.5
+
+# 2. One-shot live feedback-consuming training pass
+intertwiner train all \
+  --dsn "$DSN" \
+  --blob-dir ./blackboard_blobs \
+  --ckpt-dir ./blackboard_checkpoints \
+  --qec-iters 12 \
+  --resume --json > blackboard_checkpoints/reports/train_live_1.json
+
+# 3. Export live PostgreSQL + blob-verified dashboard snapshot
+intertwiner dashboard \
+  --dsn "$DSN" \
+  --blob-dir ./blackboard_blobs \
+  --verify-blobs --json > blackboard_checkpoints/reports/dashboard_live_1.json
+```
+
+> [!NOTE]
+> Because `blackboard_artifacts` is content-addressed and `REFUTED` is a terminal epistemic state, wiping the PostgreSQL volume (`sudo docker compose down -v && sudo docker compose up -d postgres`) is recommended after fixing a verifier bug; your trained neural weights in `./blackboard_checkpoints/` remain intact.
 
 ### Stopping & Managing Docker Containers
 

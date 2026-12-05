@@ -130,6 +130,10 @@ class SearchMemory:
     sindy_threshold: float = 1e-3
     # Priority queue of deterministic repairs compiled from counterexample_feedback
     repair_queue: deque[RepairTicket] = field(default_factory=deque)
+    # Non-destructive cursor so search repair does not steal consumed_by_training from neural trainers
+    last_seen_feedback_id: int = 0
+    seen_feedback_ids: set[int] = field(default_factory=set)
+    consecutive_repairs: int = 0
 
     @property
     def total_pulls(self) -> int:
@@ -151,7 +155,12 @@ class BlackboardStore(Protocol):
     async def fetch_cross_model_matches(self, limit: int = 50) -> list[CrossModelMatchRow]: ...
 
     async def claim_counterexamples(
-        self, *, producers: Optional[Sequence[ProducerName]] = None, limit: int = 32
+        self,
+        *,
+        producers: Optional[Sequence[ProducerName]] = None,
+        limit: int = 32,
+        mark_consumed: bool = True,
+        after_id: int = 0,
     ) -> list[CounterexampleRow]: ...
 
     async def submit(
@@ -246,9 +255,46 @@ class PostgresBlackboardStore:
         ]
 
     async def claim_counterexamples(
-        self, *, producers: Optional[Sequence[ProducerName]] = None, limit: int = 32
+        self,
+        *,
+        producers: Optional[Sequence[ProducerName]] = None,
+        limit: int = 32,
+        mark_consumed: bool = True,
+        after_id: int = 0,
     ) -> list[CounterexampleRow]:
         filter_sql = "AND target_producer = ANY(%s::producer_module_enum[])" if producers else ""
+        if not mark_consumed:
+            params_ro: list[Any] = [after_id]
+            if producers:
+                params_ro.append(list(producers))
+            params_ro.append(limit)
+            async with await psycopg.AsyncConnection.connect(self.dsn) as conn:
+                async with conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        f"""
+                        SELECT feedback_id, target_hash, target_producer,
+                               violation_code, witness
+                          FROM counterexample_feedback
+                         WHERE NOT consumed_by_training
+                           AND feedback_id > %s
+                           {filter_sql}
+                         ORDER BY feedback_id ASC
+                         LIMIT %s
+                        """,
+                        tuple(params_ro),
+                    )
+                    rows = await cur.fetchall()
+            return [
+                CounterexampleRow(
+                    feedback_id=int(r["feedback_id"]),
+                    target_hash=r["target_hash"].strip(),
+                    target_producer=r["target_producer"],
+                    violation_code=r["violation_code"],
+                    witness=r["witness"],
+                )
+                for r in rows
+            ]
+
         params: list[Any] = [list(producers), limit] if producers else [limit]
 
         async with await psycopg.AsyncConnection.connect(self.dsn) as conn:
@@ -365,15 +411,23 @@ class InMemoryBlackboardStore:
         return matches[:limit]
 
     async def claim_counterexamples(
-        self, *, producers: Optional[Sequence[ProducerName]] = None, limit: int = 32
+        self,
+        *,
+        producers: Optional[Sequence[ProducerName]] = None,
+        limit: int = 32,
+        mark_consumed: bool = True,
+        after_id: int = 0,
     ) -> list[CounterexampleRow]:
         claimed: list[CounterexampleRow] = []
         for idx, (row, consumed) in enumerate(self.feedback_rows):
             if consumed:
                 continue
+            if row.feedback_id <= after_id:
+                continue
             if producers and row.target_producer not in producers:
                 continue
-            self.feedback_rows[idx] = (row, True)
+            if mark_consumed:
+                self.feedback_rows[idx] = (row, True)
             claimed.append(row)
             if len(claimed) >= limit:
                 break
@@ -946,16 +1000,28 @@ class OuterSearchController:
                 if arm_name is not None:
                     self.memory.arms[arm_name].reward_sum += 2.5
 
-        # 3. Claim unconsumed counterexample_feedback rows & compile repair tickets
-        feedback_batch = await self.store.claim_counterexamples(limit=32)
+        # 3. Read new counterexample_feedback rows without marking consumed_by_training=TRUE
+        #    (so `intertwiner train` still ingests them for neural replay)
+        feedback_batch = await self.store.claim_counterexamples(
+            limit=32,
+            mark_consumed=False,
+            after_id=self.memory.last_seen_feedback_id,
+        )
+        new_fb_count = 0
         for fb in feedback_batch:
+            if fb.feedback_id in self.memory.seen_feedback_ids:
+                continue
+            self.memory.seen_feedback_ids.add(fb.feedback_id)
+            if fb.feedback_id > self.memory.last_seen_feedback_id:
+                self.memory.last_seen_feedback_id = fb.feedback_id
+            new_fb_count += 1
             self.memory.refuted_hashes.add(fb.target_hash)
             failed_row = by_hash.get(fb.target_hash)
             ticket = self._compile_repair_ticket(fb, failed_row)
             if ticket is not None:
                 self.memory.repair_queue.append(ticket)
 
-        return verified, len(feedback_batch), len(matches)
+        return verified, new_fb_count, len(matches)
 
     def _compile_repair_ticket(
         self, fb: CounterexampleRow, failed_row: Optional[BlackboardArtifactRow]
@@ -1003,10 +1069,12 @@ class OuterSearchController:
         return None
 
     def _select_arm(self) -> tuple[ArmName, Optional[RepairTicket]]:
-        if self.memory.repair_queue:
+        if self.memory.repair_queue and self.memory.consecutive_repairs < 2:
             ticket = self.memory.repair_queue.popleft()
+            self.memory.consecutive_repairs += 1
             return ticket.target_arm, ticket
 
+        self.memory.consecutive_repairs = 0
         total = self.memory.total_pulls
         best_arm = max(
             self.memory.arms.keys(),
