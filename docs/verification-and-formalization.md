@@ -1,0 +1,91 @@
+# Verification & Formalization Stack
+
+Every conjecture published to the blackboard starts in `CONJECTURED` and must pass progressively stronger verification gates: numerical/structural checks (`NUMERICAL_PASS`), exact computer-algebra verification in SymPy and GAP/SLA (`SYMBOLIC_PASS`), and kernel-checked formal proof in Lean 4 (`FORMALLY_PROVEN`).
+
+**Key source files:**
+- `src/intertwiner/gap_lie_verifier.py` — GAP subprocess verifier for Lie structure constants, Jacobi identities, Killing inertia, and Levi/Cartan classification.
+- `src/intertwiner/gap_sla_branching.py` — GAP `SLA` branching rules and exact 5-channel 4D anomaly engine.
+- `src/intertwiner/gap_sla_chain.py` — Multi-step GUT symmetry-breaking chain composition ($G_0 \supset G_1 \supset \dots \supset G_m$).
+- `src/intertwiner/lean4_verifier_plugin.py` — Zero-Mathlib Lean 4 compiler & `#print axioms` auditor.
+- `src/intertwiner/lean4_sindy_conservation.py` — Universal Lean 4 conservation ($\mathcal{L}_F(h) = 0$) and symmetry commutator ($[L_a, F] = 0$) proof compiler.
+- `src/intertwiner/blackboard_worker.py` & `src/intertwiner/unified_blackboard_worker.py` — `BlackboardGateway`, `UnifiedGateDispatcher`, and `UnifiedAsyncBlackboardWorker`.
+
+---
+
+## 1. GAP Lie-Algebra Verifier (`gap_lie_verifier.py`)
+
+Consumes `DynamicalInvariantSpec.structure_constants` ($f^c_{ab}$), checks antisymmetry, Jacobi identities, Killing-form signature, and Levi–Malcev / Cartan classification against an `AlgebraicSpec`, and returns a `VerificationCertificate` with exact counterexample witnesses on failure.
+
+### Key Design Constraints
+1. **Construct Always Over `Rationals`:** GAP's `SemiSimpleType` invokes `DenominatorRat` on structure constants and constructs the Cartan splitting field automatically—including for non-split compact real forms ($\mathfrak{so}(3)$, $\mathfrak{su}(3)$) whose adjoint eigenvalues are purely imaginary.
+2. **Exact Rational Sylvester Inertia for Real Forms:** `SemiSimpleType` classifies the *complexified* Levi factor $\mathfrak{g}_\mathbb{C}$ (so $\mathfrak{su}(2)$ and $\mathfrak{sl}(2, \mathbb{R})$ both return `"A1"`, while $\mathfrak{so}(4)$ and $\mathfrak{so}(3, 1)$ both return `"A1 A1"`). Exact $\mathbb{Q}$-congruence diagonalization on GAP's rational `KillingMatrix` computes Sylvester inertia $(n_+, n_-, n_0)$ with zero floating-point drift—separating compact $(0, 6, 0)$, Lorentzian $(3, 3, 0)$, and reductive Standard Model $(0, 11, 1)$ algebras while rejecting non-reductive solvable impostors (Heisenberg, Borel).
+3. **File-Backed GAP I/O:** Invokes GAP with `-q -b --quitonbreak` and writes JSON to a temp file via `OutputTextFile` with `SetPrintFormattingStatus(stream, false)` to prevent package banners, interactive `brk>` hangs, and column-80 line wraps from corrupting output.
+4. **Targeted Counterexample Witnesses:** On `JACOBI_IDENTITY_FAILED`, `counterexample_witness["jacobiator_nonzero_components"]` identifies the exact failing generator triple $(T_i, T_j, T_k)$ and residual vector for targeted penalty feedback.
+
+---
+
+## 2. GAP `SLA` Branching & 5-Channel Anomaly Engine (`gap_sla_branching.py`)
+
+Uses GAP's `SLA` package (`ProjectionMatrix`, `Branching`, `DynkinIndex`, `CartanType`, `LieAlgebraAndSubalgebras`) to verify `AlgebraicSpec.branching_rules` and exact 4D anomaly cancellation for coset embeddings $G \supset H$ (including reductive embeddings with $U(1)$ factors such as $E_6 \to SO(10) \times U(1)_\psi$ and $SU(5) \to SU(3)_C \times SU(2)_L \times U(1)_Y$).
+
+### Key Design Constraints
+- **Bourbaki Root-Order Normalization:** GAP's `SimpleLieAlgebra` does not always enumerate simple roots in Bourbaki order (e.g., $F_4$). The wrapper queries `CartanType(CartanMatrix(RootSystem(...))).enumeration` on both $L$ and $K$, permutes input highest weights into GAP order, and reindexes `ProjectionMatrix` and `Branching` outputs back to canonical Bourbaki order.
+- **Automatic $U(1)$ Centralizer Extraction:** Extracts toral elements `cc` via `Intersection(CartanSubalgebra(L), LieCentralizer(L, K))` for SLA's 4-argument `Branching(L, K, cc, hw)` and appends the corresponding $U(1)$ projection rows.
+- **Regular & Non-Regular Embeddings:**
+  - `mode="regular_levi"` with `omit_bourbaki_roots` handles $U(1)$-spawning embeddings ($A_4$ omitting `[3]` $\to$ SM; $D_5$ omitting `[5]` $\to SU(5) \times U(1)_X$; $E_6$ omitting `[6]` $\to SO(10) \times U(1)_\psi$).
+  - `mode="sla_database"` pulls equal-rank maximal or special S-subalgebras ($E_8 \supset E_6 \times SU(3)$, $SO(10) \supset SU(4) \times SU(2)_L \times SU(2)_R$, $E_6 \supset F_4$) directly from SLA's Cartan-aligned database.
+- **Exact Rational 5-Channel Anomaly Engine:** Evaluates all local and global 4D anomaly channels in exact `Fraction` arithmetic:
+  1. Non-abelian cubic $[G_a]^3$ (via $O(N)$ Okubo / Banks–Georgi closed form for $A_n, n \ge 2$).
+  2. Mixed $[G_a]^2 U(1)_\alpha$ (via normalized Bourbaki Dynkin index $T(\lambda)$).
+  3. Pure and mixed $U(1)^3$.
+  4. Mixed gravitational $[\text{Grav}]^2 U(1)_\alpha$.
+  5. Witten $\mathbb{Z}_2$ global parity for every $A_1 \cong SU(2)$ and $C_n \cong Sp(2n)$ factor.
+
+---
+
+## 3. Multi-Step GUT Breaking Chains (`gap_sla_chain.py`)
+
+Verifies arbitrary multi-step symmetry-breaking chains and branching trees $G_0 \supset G_1 \supset \dots \supset G_m$ (such as $E_6 \to SO(10) \times U(1)_\psi \to SU(5) \times U(1)_\psi \times U(1)_\chi \to G_{\text{SM}} \times U(1)^2$, or parallel trees like $E_8 \to E_6 \times SU(3)_F$).
+
+### Algebraic Invariants Enforced at Every Stage $s$
+1. **Composed Weight & Coroot Maps:** Each step lifts its local Bourbaki-canonical `ProjectionMatrix` into a block-diagonal operator $\widehat{P}_s$ (leaving spectator simple factors and earlier $U(1)$ charges untouched) and composes $P_{\text{total}, s} = \widehat{P}_s P_{\text{total}, s-1}$.
+2. **Exact UV Killing-Form Orthogonality & GUT Normalizations:** Using GAP's normalized simple-root bilinear form $\tilde{B}$ of $G_0$ (long roots squared length $2$), the exact UV coroot metric is $(G_{\text{coroot}})_{ij} = \frac{4}{\tilde{B}_{ii}\tilde{B}_{jj}}\tilde{B}_{ij} = G_{\text{weight}}^{-1}$. The verifier computes the exact rational Gram matrix:
+
+$$
+M_{U(1)} = P_{\text{total}}^{(U1)}\, G_{\text{coroot}}\, \big(P_{\text{total}}^{(U1)}\big)^T
+$$
+
+   asserting zero off-diagonal entries (zero tree-level kinetic mixing), zero cross-terms against surviving simple coroots ($P_{\text{total}}^{(K)} G_{\text{coroot}} (P_{\text{total}}^{(U1)})^T = 0$), and exact GUT normalization constants $k_\alpha = 2 (M_{U(1)})_{\alpha\alpha}$ (recovering $k_\psi = 24$, $k_\chi = 40$, and $k_Y = \frac{5}{3}$ on the canonical $E_6 \to \text{SM}$ chain).
+3. **Equal-Rank Orientation Safety & Rational Gram–Schmidt:** Checks SLA's `ProjectionMatrix(L, K)` directly against `Coefficients(h_basis_L, cg_K[3])` to prevent transpose ambiguity on square equal-rank embeddings, and applies exact rational Gram–Schmidt over $G_{\text{coroot}}$ when a step spawns $\Delta t_s \ge 2$ abelian factors.
+
+---
+
+## 4. Lean 4 Formalization Plugins (`lean4_verifier_plugin.py` & `lean4_sindy_conservation.py`)
+
+Artifacts promoted to `SYMBOLIC_PASS` can be upgraded to the terminal `FORMALLY_PROVEN` state by compiling standalone `.lean` proof files and checking them inside the Lean 4 kernel.
+
+### Minimal Trusted Computing Base (TCB)
+1. **Zero-Mathlib Constructive Core Prelude:** Every emitted `.lean` file embeds a pure Lean 4 `Init`-only prelude (~90 lines) containing:
+   - A formally proved reflective multivariate polynomial normalizer (`PExpr.norm_sound` / `peq_of_norm`).
+   - An exact sparse CSR product verifier (`csrProductIsZero`) for $\partial_1 \partial_2 = 0$ over $\mathbb{Z}$ and $\mathbb{F}_2$.
+   - Exact Lie antisymmetry and Jacobi checkers.
+2. **SymPy Outside the TCB:** `ExprAST` trees have rational denominators cleared *structurally* without calling `sp.expand`, so Lean 4 performs every algebraic expansion and equivalence proof itself.
+3. **Fail-Closed `#print axioms` Audit:** After `lean` exits with status `0`, the plugin parses `#print axioms` for every obligation and rejects any theorem depending on `sorryAx`, `Lean.ofReduceBool` (`native_decide`), `Lean.trustCompiler`, or undeclared axioms—allowing only pure kernel reduction ($\emptyset$ or `{propext, Quot.sound}`).
+4. **Optional Mathlib Lake Project:** Pass `--lake-dir /path/to/lake_project` to invoke `lake env lean` against a precompiled Mathlib `.olean` cache when formalizing transcendental or manifold theorems.
+
+### Universal SINDy Conservation & Symmetry Proofs (`lean4_sindy_conservation.py`)
+When Jet-Space SINDy discovers a polynomial vector field $F(x)$ and candidate invariants $h(x)$ (plus optional polynomial symmetry generators $L_a$), the plugin generates universal Lean 4 theorems:
+- **In-Kernel Formal Differentiation (`PExpr.deriv`):** Partial derivatives and the Lie derivative $\mathcal{L}_F(h) = \sum_i \frac{\partial h}{\partial x_i} F_i$ are evaluated inside Lean 4.
+- **Polynomial + Laurent Quotient Conservation:** Pure polynomial invariants ($J_k, H$) reduce via `conservation_of_norm` ($\mathcal{L}_F(h) = 0$). Laurent invariants with negative powers (such as 1-loop RG invariants $b_2 a_1^{-1} - b_1 a_2^{-1}$) are structurally split into $h = P / M$ and proved universally via `quot_conservation_of_norm` ($M \cdot \mathcal{L}_F(P) = P \cdot \mathcal{L}_F(M)$) with zero division.
+- **Symmetry Commutators:** Emits componentwise universal theorems proving $\mathcal{L}_{L_a}(F_j) = \mathcal{L}_F(L_{a,j})$ alongside Lie antisymmetry and Jacobi identities.
+- **Rejecting Approximate Invariants:** An approximate 1-loop invariant evaluated on a 2-loop flow ($\dot{h} = \mathcal{O}(a^3) \neq 0$) cleanly fails `by decide`, preserving `NUMERICAL_PASS` without ever mislabeling it `FORMALLY_PROVEN`.
+
+---
+
+## 5. Unified Verification Worker (`unified_blackboard_worker.py`)
+
+`UnifiedGateDispatcher` merges `Lean4ConservationDispatcher` and `YukawaAwareGateDispatcher` via cooperative MRO (`Lean4ConservationDispatcher -> Lean4EnabledGateDispatcher -> YukawaAwareGateDispatcher -> VerificationGateDispatcher`) across all artifact kinds.
+
+`UnifiedAsyncBlackboardWorker` runs as a lightweight `psycopg` v3 daemon:
+- **True Event-Driven Wakeup:** Uses `listen_conn.notifies(timeout=...)` so jobs execute immediately on insert with zero busy-polling, claiming rows via `FOR UPDATE SKIP LOCKED` and running CPU/subprocess verifiers off the event loop with `asyncio.to_thread`.
+- **Two-Stage Auto-Promotion:** Forwards both `requested_gate` and `current_epistemic_state` to `UnifiedGateDispatcher.evaluate(...)`. By default (unless `--no-auto-lean4` is set), whenever an `AUTO` gate grants `SYMBOLIC_PASS`, the worker automatically enqueues a priority-90 `LEAN4` promotion job.

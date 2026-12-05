@@ -1,0 +1,205 @@
+# Operations, CLI Reference & Testing
+
+This guide covers local installation, Docker Compose deployment (PostgreSQL 16 + GAP/SLA + Lean 4), the `intertwiner` CLI, the CLI inspection dashboard, and the `pytest` / CI verification workflow.
+
+---
+
+## 1. Installation & Environment Setup
+
+`intertwiner` targets **Python 3.11+** and uses `hatchling` (`pyproject.toml`) with optional extras:
+
+| Extra | Packages Included | Purpose |
+| --- | --- | --- |
+| *(core)* | `numpy`, `scipy`, `sympy`, `pydantic`, `torch` | Full offline physics stack, training generators, and CLI. |
+| `[postgres]` | `psycopg[binary]>=3.2` | Live PostgreSQL 16 blackboard, worker, and counterexample claiming. |
+| `[parquet]` | `pyarrow>=16.0` | ZSTD-compressed columnar Parquet for `JetSpaceSample` blobs. |
+| `[dev]` | `pytest`, `pytest-asyncio`, `ruff`, `mypy` | Testing, linting, and static type checking. |
+| `[all]` | All of the above | Recommended for local workstation development. |
+
+### Local Editable Install
+```bash
+# With local CUDA PyTorch already installed:
+pip install -e ".[all]"
+
+# Or CPU-only (matches CI):
+pip install --extra-index-url https://download.pytorch.org/whl/cpu -e ".[all]"
+```
+
+---
+
+## 2. Docker Compose Stack (PostgreSQL 16 + GAP/SLA + Lean 4)
+
+The repository bundles a reproducible `Dockerfile` (Python 3.12 + GAP with official `sla` in `/usr/share/gap/pkg/sla` + `elan`/Lean 4 in `/opt/elan`) and `docker-compose.yml` that auto-applies `src/intertwiner/sql/01_blackboard_schema.sql` and `02_artifact_blobs_migration.sql` on first PostgreSQL boot.
+
+```bash
+# Run the full containerized stack (Postgres + Worker + Controller):
+docker compose up -d
+
+# Recommended local GPU workflow: run only PostgreSQL in Docker,
+# and run intertwiner worker / search / train natively on your GPU:
+docker compose up -d postgres
+
+# Build GPU-enabled containers if desired:
+TORCH_INDEX_URL=https://download.pytorch.org/whl/cu128 docker compose build
+```
+
+---
+
+## 3. CLI Reference (`intertwiner`)
+
+Installed via `pyproject.toml` (`intertwiner = "intertwiner.cli:main"`), the CLI exposes five subcommands:
+
+### `intertwiner init-db`
+Applies `01_blackboard_schema.sql` and `02_artifact_blobs_migration.sql` to a PostgreSQL database.
+```bash
+intertwiner init-db --dsn "postgresql://localhost/physics_blackboard"
+```
+
+### `intertwiner worker`
+Runs `UnifiedAsyncBlackboardWorker` (SymPy + GAP/SLA + Spinor/Yukawa + auto-queued Lean 4 formalization).
+```bash
+intertwiner worker \
+  --dsn "postgresql://localhost/physics_blackboard" \
+  --gap-bin gap \
+  --lean-bin lean
+# Optional: --lake-dir /path/to/lake_project  --no-auto-lean4
+```
+
+### `intertwiner search`
+Runs the 4-arm NO/IO shooting `YukawaOuterSearchController`. Omit `--dsn` to run a zero-database in-memory smoke test.
+```bash
+# Zero-database closed-loop smoke test:
+intertwiner search --rounds 6
+
+# Production loop against PostgreSQL + LocalArtifactStore:
+intertwiner search \
+  --dsn "postgresql://localhost/physics_blackboard" \
+  --blob-dir "./blackboard_blobs" \
+  --shooting-rounds 3 \
+  --max-chi2 25.0 \
+  --max-mz-chi2 35.0 \
+  --rounds 0 --sleep 2.0
+```
+
+### `intertwiner dashboard`
+Inspects PostgreSQL (`blackboard_artifacts`, `verification_certificates`, `verification_jobs`, `counterexample_feedback`, `artifact_blobs`, `v_cross_module_invariant_matches`) or runs offline against `LocalArtifactStore`. Surfaces the NO vs. IO leaderboard ($\Delta\chi^2$, $\log_{10} M_I$, $\log_{10} M_{\text{GUT}}$, $\log_{10}\tau_p$, $\eta_B$, $\sum m_\nu$, $m_{\beta\beta}$) and aggregate phenomenological gate rollups.
+```bash
+# Built-in offline demo (populates temporary store, scrubs SHA-256, renders):
+intertwiner dashboard
+
+# Live PostgreSQL dashboard with 5-second refresh:
+intertwiner dashboard \
+  --dsn "postgresql://localhost/physics_blackboard" \
+  --top 10 --watch 5
+
+# Offline LocalArtifactStore inspection + SHA-256 integrity scrub:
+intertwiner dashboard --blob-dir "./blackboard_blobs" --verify-blobs --top 15
+
+# Machine-readable JSON snapshot for plotting or LaTeX export:
+intertwiner dashboard --dsn "postgresql://localhost/physics_blackboard" --json > snapshot.json
+```
+
+### `intertwiner train`
+Runs one-shot or background amortized training for any model family (`clifford`, `yukawa`, `su2_gnn`, `qec_bp`, `sindy`, or `all`).
+```bash
+# One-shot full suite against local blobs & checkpoints:
+intertwiner train all \
+  --blob-dir "./blackboard_blobs" \
+  --ckpt-dir "./blackboard_checkpoints"
+
+# Background replay trainer polling PostgreSQL counterexample_feedback every 60s:
+intertwiner train all \
+  --dsn "postgresql://localhost/physics_blackboard" \
+  --blob-dir "./blackboard_blobs" \
+  --ckpt-dir "./blackboard_checkpoints" \
+  --resume --loop-interval 60
+
+# Train a specific Yukawa texture mode with Type-II seesaw on CUDA:
+intertwiner train yukawa --mode M3_10_126_120_scpv --type-ii --device cuda --json
+```
+
+---
+
+## 4. Testing & CI Workflow
+
+`tests/conftest.py` auto-gates external runtime markers so `pytest` runs cleanly offline by default:
+
+| Marker | External Requirement |
+| --- | --- |
+| *(unmarked)* | Offline Python only (covers all core modules, SQL DDLs, training generators, and CLI). |
+| `@pytest.mark.gap` | Live `gap` binary with `SLA` package on `PATH`. |
+| `@pytest.mark.lean4` | Live `lean` (Lean 4) binary on `PATH`. |
+| `@pytest.mark.postgres` | `BLACKBOARD_TEST_DSN` env var + `psycopg` v3. |
+
+### Running Tests Locally
+```bash
+# Full offline suite (core stack + training generators + CLI):
+pytest -v
+
+# Training generators only:
+pytest -v tests/test_training_generators.py
+
+# Include live GAP, Lean 4, and PostgreSQL integration tests:
+createdb physics_blackboard_test
+intertwiner init-db --dsn "postgresql://localhost/physics_blackboard_test"
+BLACKBOARD_TEST_DSN="postgresql://localhost/physics_blackboard_test" \
+  pytest -v --run-live
+
+# Static checks (matching CI):
+ruff check src tests
+```
+
+### GitHub Actions CI (`.github/workflows/ci.yml`)
+- **Offline Matrix (every PR/push):** Runs `ruff check src tests` and offline `pytest` across Python 3.11 and 3.12 with CPU PyTorch.
+- **Live Verification Job (`main`, manual dispatch, or PRs labeled `run-live`):** Spins up a PostgreSQL 16 service container with GAP/SLA and Lean 4 to verify the live end-to-end promotion pipeline.
+
+---
+
+## 5. Repository Layout
+
+```text
+.
+├── .github/workflows/ci.yml           # Offline matrix + live GAP/Lean4/Postgres CI
+├── Dockerfile                         # Python 3.12 + GAP/SLA + Lean 4
+├── docker-compose.yml                 # PostgreSQL 16 + worker + controller
+├── pyproject.toml                     # Hatchling package config & optional extras
+├── docs/                              # Project documentation
+├── src/intertwiner/
+│   ├── __init__.py
+│   ├── cli.py                         # `intertwiner` CLI (init-db, worker, search, dashboard, train)
+│   ├── blackboard_ast.py              # ExprAST canonicalizer, SHA-256 hashing, SymPy/GAP/Sage adapters
+│   ├── blackboard_worker.py           # BlackboardGateway, VerificationGateDispatcher, base async worker
+│   ├── unified_blackboard_worker.py   # UnifiedGateDispatcher & event-driven UnifiedAsyncBlackboardWorker
+│   ├── blackboard_controller.py       # UCB1 + MAP-Elites outer search controller & repair compiler
+│   ├── blackboard_dashboard.py        # Live Postgres & offline blob CLI leaderboard
+│   ├── off_blackboard_store.py        # SHA-256 content-addressed NPZ/Parquet LocalArtifactStore
+│   ├── gap_lie_verifier.py            # GAP Lie algebra, Jacobi, Killing inertia & Cartan verifier
+│   ├── gap_sla_branching.py           # GAP SLA branching & exact 5-channel 4D anomaly engine
+│   ├── gap_sla_chain.py               # Multi-step GUT breaking chain composer & U(1) Gram verifier
+│   ├── lean4_verifier_plugin.py       # Zero-Mathlib Lean 4 reflective prover & axiom auditor
+│   ├── lean4_sindy_conservation.py    # Universal Lean 4 conservation & symmetry commutator prover
+│   ├── clifford_bridge_proposer.py    # Grade-resolved Cl(p,q) bivector embeddings & Casimirs
+│   ├── clifford_spinor_bridge.py      # Brauer-Weyl Dirac/Weyl spinors & Schur commutant analyzer
+│   ├── clifford_yukawa_higgs.py       # Cl(10,0) charge conjugation C, 10/120/126bar basis & little groups
+│   ├── spin10_yukawa_observables.py   # Autograd-safe Cl(10,0) mass/seesaw & NO/IO NuFIT 6.0 chi2
+│   ├── spin10_yukawa_optimizer.py     # Batched AdamW + elitist reseed + L-BFGS + basin-hopping sweep
+│   ├── spin10_yukawa_blackboard.py    # 16-config NO/IO shooting controller & dual-bridge provenance
+│   ├── rg_beta_generator.py           # Exact 1/2-loop gauge beta ExprAST & Leibniz jet prolongation
+│   ├── rg_gauge_yukawa.py             # Coupled 1/2-loop SM+nuSM RG with sequential Takagi RHN decoupling
+│   ├── rg_gauge_yukawa_blackboard.py  # Basis-invariant chain-rule jets & UV-IR M_Z round-trip gate
+│   ├── spin10_unification_proton.py   # Two-stage PS/LR 2-loop unification & Super-K/Hyper-K d=6 proton decay
+│   ├── spin10_leptogenesis_cosmo.py   # Flavored thermal leptogenesis eta_B, DESI sum(m_nu), 0nu2beta gates
+│   ├── equivariant_simplicial_gnn.py  # SU(2) quaternion L-Exp simplicial GNN & Z2 Tanner Neural BP
+│   ├── jet_sindy_poincare.py          # FP64 AI Poincare, variance-normalized SINDy & symmetry nullspace
+│   ├── training_generators_base.py    # BaseTrainingGenerator, CounterexampleReplayBuffer, CheckpointStore
+│   ├── clifford_yukawa_generator.py   # Clifford real-form & conditional RealNVP Yukawa flow trainer
+│   ├── gnn_training_generator.py      # SU(2) 2-loop RG matching & multi-code CSS/qLDPC BP trainer
+│   ├── sindy_training_generator.py    # 7-family dynamical curriculum & CEGAR SINDy pruner trainer
+│   └── sql/
+│       ├── 01_blackboard_schema.sql
+│       └── 02_artifact_blobs_migration.sql
+└── tests/
+    ├── conftest.py
+    ├── test_full_stack_integration.py
+    └── test_training_generators.py
+```
