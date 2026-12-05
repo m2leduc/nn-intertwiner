@@ -89,8 +89,9 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
         *,
         lattice_sizes: Sequence[int] = (4, 6),
         beta_range: tuple[float, float] = (2.0, 4.2),
-        configs_per_sample: int = 8,
-        mc_sweeps: int = 45,
+        configs_per_sample: int = 16,
+        mc_sweeps: int = 40,
+        pool_refresh_every: int = 6,
         n_f_dirac: int = 0,
         seed: int = 42,
         device: Optional[torch.device] = None,
@@ -107,10 +108,15 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
         self.beta_range = beta_range
         self.configs_per_sample = configs_per_sample
         self.mc_sweeps = mc_sweeps
+        self.pool_refresh_every = max(1, int(pool_refresh_every))
         self.n_f_dirac = n_f_dirac
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.rng = np.random.default_rng(seed)
         self._complex_cache: dict[int, TorusCellComplex2D] = {}
+        # Rolling cache of thermalized ensembles amortized across `pool_refresh_every` steps
+        self._ensemble_pool: list[SU2LatticeBatchSample] = []
+        self._pool_age: int = 0
+        self._pool_stage: int = -1
 
     def get_complex(self, L: int) -> TorusCellComplex2D:
         if L not in self._complex_cache:
@@ -157,15 +163,29 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
         b_lo, b_hi = self.beta_range
         # Curriculum ramps from weaker coupling (easier smooth flow) down toward stronger coupling
         eff_lo = b_hi - (b_hi - b_lo) * (0.35 + 0.65 * diff)
-        out: list[SU2LatticeBatchSample] = []
 
-        for _ in range(batch_size):
-            # Introduce larger training lattices as curriculum stage increases
-            max_idx = 1 if diff < 0.25 else len(self.lattice_sizes)
-            L = self.lattice_sizes[int(self.rng.integers(0, max_idx))]
-            beta = float(self.rng.uniform(eff_lo, b_hi))
-            out.append(self._build_sample(L, beta))
-        return out
+        # Refresh cached thermalized ensemble pool periodically or on curriculum stage change
+        need_refresh = (
+            not self._ensemble_pool
+            or len(self._ensemble_pool) < batch_size
+            or self._pool_age >= self.pool_refresh_every
+            or self._pool_stage != self.curriculum.stage
+        )
+        if need_refresh:
+            pool_size = max(batch_size * 2, 6)
+            new_pool: list[SU2LatticeBatchSample] = []
+            for _ in range(pool_size):
+                max_idx = 1 if diff < 0.25 else len(self.lattice_sizes)
+                L = self.lattice_sizes[int(self.rng.integers(0, max_idx))]
+                beta = float(self.rng.uniform(eff_lo, b_hi))
+                new_pool.append(self._build_sample(L, beta))
+            self._ensemble_pool = new_pool
+            self._pool_age = 0
+            self._pool_stage = self.curriculum.stage
+
+        self._pool_age += 1
+        idxs = self.rng.choice(len(self._ensemble_pool), size=batch_size, replace=False)
+        return [self._ensemble_pool[int(i)] for i in idxs]
 
     def ingest_verified_blobs(self, blob_store: LocalArtifactStore, *, limit: int = 32) -> int:
         """Load verified SU(2) JetSpaceSample blobs to anchor positive (L, beta) replay targets."""
@@ -238,7 +258,7 @@ def train_gauge_equivariant_simplicial_rg(
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.1)
 
-    def _eval_sample_loss(s: SU2LatticeBatchSample) -> tuple[torch.Tensor, float]:
+    def _eval_sample_loss(s: SU2LatticeBatchSample) -> tuple[torch.Tensor, float, float]:
         fine = generator.get_complex(s.L)
         U_cur = s.U_fine
         for _ in range(n_smear_steps):
@@ -251,14 +271,23 @@ def train_gauge_equivariant_simplicial_rg(
         mean_r_c = w21_c.mean()
         a_c = torch.clamp((1.0 - mean_p_c) / (6.0 * (math.pi ** 2)), min=1e-8)
 
+        # Measure irreducible Monte Carlo standard error across configs in the batch
+        with torch.no_grad():
+            p_per_cfg = p_c.mean(dim=-1)
+            a_per_cfg = torch.clamp((1.0 - p_per_cfg) / (6.0 * (math.pi ** 2)), min=1e-8)
+            n_cfg = max(1, int(a_per_cfg.numel()))
+            mc_se = float(a_per_cfg.std(unbiased=False).item()) / math.sqrt(n_cfg)
+            mc_floor_rel = mc_se / max(s.a_target_coarse_2loop, 1e-6)
+
         # Relative 2-loop RG coupling error + Wilson area-law rectangle consistency
         rel_rg = (a_c - s.a_target_coarse_2loop) / max(s.a_target_coarse_2loop, 1e-6)
         loss_rg = rel_rg ** 2
         loss_rect = (mean_r_c - mean_p_c * mean_p_c) ** 2 + (mean_r_c - s.target_rect_coarse) ** 2
-        return loss_rg + rect_loss_weight * loss_rect, float(torch.abs(rel_rg).item())
+        return loss_rg + rect_loss_weight * loss_rect, float(torch.abs(rel_rg).item()), mc_floor_rel
 
     loss_hist: list[float] = []
     last_rel_err = 1.0
+    mc_floors: list[float] = []
 
     for step in range(1, steps + 1):
         mb = generator.mix_batch(batch_size, negative_replay_ratio=0.33, positive_replay_ratio=0.20)
@@ -272,10 +301,12 @@ def train_gauge_equivariant_simplicial_rg(
         opt.zero_grad(set_to_none=True)
         total_loss = torch.tensor(0.0, dtype=torch.float64, device=dev)
         rel_errs: list[float] = []
+        step_floors: list[float] = []
         for s in samples:
-            l_s, r_e = _eval_sample_loss(s)
+            l_s, r_e, mc_f = _eval_sample_loss(s)
             total_loss = total_loss + l_s
             rel_errs.append(r_e)
+            step_floors.append(mc_f)
 
         mean_loss = total_loss / max(1, len(samples))
         mean_loss.backward()
@@ -289,14 +320,19 @@ def train_gauge_equivariant_simplicial_rg(
 
         l_val = float(mean_loss.item())
         last_rel_err = float(np.mean(rel_errs))
+        step_mc_floor = float(np.mean(step_floors)) if step_floors else 0.05
+        mc_floors.append(step_mc_floor)
         loss_hist.append(l_val)
-        generator.curriculum.update(loss=l_val, pass_rate=1.0 if last_rel_err < 0.10 else 0.0)
+        # Smooth pass-rate calibrated against the irreducible Metropolis MC noise floor
+        excess_err = max(0.0, last_rel_err - max(0.08, 1.5 * step_mc_floor))
+        smooth_pass = float(np.clip(1.0 - excess_err / 0.25, 0.0, 1.0))
+        generator.curriculum.update(loss=l_val, pass_rate=smooth_pass)
 
     # Exact post-training SU(2) gauge-equivariance audit & zero-shot OOD lattice transfer
     with torch.no_grad():
         cplx_ood = generator.get_complex(ood_eval_L)
-        ood_sample = generator._build_sample(ood_eval_L, beta=3.0, n_cfgs=6)
-        _, ood_rel_err = _eval_sample_loss(ood_sample)
+        ood_sample = generator._build_sample(ood_eval_L, beta=3.0, n_cfgs=12)
+        _, ood_rel_err, ood_mc_floor = _eval_sample_loss(ood_sample)
 
         gen = torch.Generator(device=dev).manual_seed(generator.seed + 99)
         U_t = random_su2((2, cplx_ood.n1), dev, gen)
@@ -305,6 +341,7 @@ def train_gauge_equivariant_simplicial_rg(
         rhs = gauge_transform_links(cplx_ood, model(cplx_ood, U_t, dt=smear_dt), om)
         eq_err = float(torch.max(torch.abs(lhs - rhs)).item())
 
+    mean_mc_floor = float(np.mean(mc_floors)) if mc_floors else ood_mc_floor
     manifest: Optional[CheckpointManifest] = None
     if checkpoint_store is not None:
         manifest = checkpoint_store.save(
@@ -317,6 +354,7 @@ def train_gauge_equivariant_simplicial_rg(
                 "final_loss": loss_hist[-1],
                 "train_rel_rg_err": last_rel_err,
                 "ood_rel_rg_err": ood_rel_err,
+                "mc_noise_floor_rel": mean_mc_floor,
                 "gauge_equivariance_err": eq_err,
             },
             curriculum=generator.curriculum,
@@ -329,6 +367,7 @@ def train_gauge_equivariant_simplicial_rg(
         "train_rel_rg_err": last_rel_err,
         "ood_eval_L": ood_eval_L,
         "ood_rel_rg_err": ood_rel_err,
+        "mc_noise_floor_rel": mean_mc_floor,
         "gauge_equivariance_err": eq_err,
         "manifest": manifest,
     }
@@ -841,9 +880,9 @@ def compute_tanner_coset_loss(
     true_error: torch.Tensor,
     importance_weights: torch.Tensor,
     *,
-    w_bce: float = 0.6,
-    w_syndrome: float = 1.0,
-    w_coset: float = 1.0,
+    w_bce: float = 0.5,
+    w_syndrome: float = 0.8,
+    w_coset: float = 1.8,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """
     Differentiable degeneracy-aware QEC loss:
@@ -914,10 +953,13 @@ def evaluate_tanner_decoder_metrics(
     pred = (post < 0.0).astype(np.int64)
     res = errs ^ pred
     unsat = np.any(((res @ code.hz_dense.T) % 2) != 0, axis=1)
-    log_fail = unsat | np.any(((res @ code.logical_z_ops.T) % 2) != 0, axis=1)
+    log_parity_err = np.any(((res @ code.logical_z_ops.T) % 2) != 0, axis=1)
+    silent_log = (~unsat) & log_parity_err
+    log_fail = unsat | log_parity_err
     return {
         "syndrome_clear_rate": float(1.0 - np.mean(unsat)),
         "logical_error_rate": float(np.mean(log_fail)),
+        "silent_logical_error_rate": float(np.mean(silent_log)),
         "p_phys": p_phys,
     }
 
@@ -928,7 +970,7 @@ def train_equivariant_tanner_bp(
     n_iters: int = 8,
     steps: int = 60,
     codes_per_step: int = 3,
-    lr: float = 3e-2,
+    lr: float = 1.5e-2,
     mine_every: int = 15,
     ood_eval_codes: Optional[Sequence[CSSCodeBundle]] = None,
     checkpoint_store: Optional[ContentAddressedCheckpointStore] = None,
@@ -941,7 +983,7 @@ def train_equivariant_tanner_bp(
     dev = generator.device
     bp = (decoder or EquivariantTannerNeuralBP(n_iters=n_iters)).to(dev)
     opt = torch.optim.AdamW(bp.parameters(), lr=lr, weight_decay=0.0)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.1)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.02)
 
     loss_hist: list[float] = []
     mined_total = 0
@@ -976,11 +1018,20 @@ def train_equivariant_tanner_bp(
         with torch.no_grad():
             bp.alpha_c2v.clamp_(0.10, 1.50)
             bp.beta_v2c.clamp_(0.10, 1.50)
+            bp.logit_damp.clamp_(-3.0, 3.0)
             bp.gamma_out.clamp_(0.15, 2.00)
 
         l_val = float(mean_loss.item())
         loss_hist.append(l_val)
         generator.curriculum.update(loss=l_val, pass_rate=1.0 - float(np.mean(syn_vals)))
+
+    # Plain undamped BP baseline (alpha=1, beta=1, gamma=1, damp=sigmoid(20)~1.0)
+    plain_bp = EquivariantTannerNeuralBP(n_iters=bp.n_iters).to(dev)
+    with torch.no_grad():
+        plain_bp.alpha_c2v.fill_(1.0)
+        plain_bp.beta_v2c.fill_(1.0)
+        plain_bp.logit_damp.fill_(20.0)
+        plain_bp.gamma_out.fill_(1.0)
 
     # Zero-shot OOD evaluation on larger unseen toric, surface & qLDPC codes
     if ood_eval_codes is None:
@@ -994,21 +1045,39 @@ def train_equivariant_tanner_bp(
         eval_list = list(ood_eval_codes)
 
     ood_metrics: dict[str, dict[str, float]] = {}
+    plain_bp_ood_metrics: dict[str, dict[str, float]] = {}
     for ood_code in eval_list:
         ood_metrics[ood_code.name] = evaluate_tanner_decoder_metrics(
             bp, ood_code, p_phys=0.04, n_shots=256, seed=generator.seed + 55
         )
+        plain_bp_ood_metrics[ood_code.name] = evaluate_tanner_decoder_metrics(
+            plain_bp, ood_code, p_phys=0.04, n_shots=256, seed=generator.seed + 55
+        )
+        # Also evaluate hgp_58_16_3 at p_phys=0.01 to separate decoder gain from d=3 ML floor
+        if ood_code.name == "hgp_58_16_3":
+            ood_metrics["hgp_58_16_3_p01"] = evaluate_tanner_decoder_metrics(
+                bp, ood_code, p_phys=0.01, n_shots=512, seed=generator.seed + 77
+            )
+            plain_bp_ood_metrics["hgp_58_16_3_p01"] = evaluate_tanner_decoder_metrics(
+                plain_bp, ood_code, p_phys=0.01, n_shots=512, seed=generator.seed + 77
+            )
 
+    mean_damp = float(torch.sigmoid(bp.logit_damp).mean().item())
     manifest: Optional[CheckpointManifest] = None
     if checkpoint_store is not None:
         flat_metrics = {
             "initial_loss": loss_hist[0],
             "final_loss": loss_hist[-1],
             "mined_stalled_syndromes": float(mined_total),
+            "mean_damp_alpha": mean_damp,
         }
         for cname, m in ood_metrics.items():
             flat_metrics[f"ood_{cname}_ler"] = m["logical_error_rate"]
             flat_metrics[f"ood_{cname}_syn_clear"] = m["syndrome_clear_rate"]
+            flat_metrics[f"ood_{cname}_silent_ler"] = m["silent_logical_error_rate"]
+            if cname in plain_bp_ood_metrics:
+                flat_metrics[f"plain_bp_{cname}_ler"] = plain_bp_ood_metrics[cname]["logical_error_rate"]
+                flat_metrics[f"plain_bp_{cname}_syn_clear"] = plain_bp_ood_metrics[cname]["syndrome_clear_rate"]
         manifest = checkpoint_store.save(
             bp,
             model_family=generator.model_family,
@@ -1016,14 +1085,20 @@ def train_equivariant_tanner_bp(
             step=steps,
             metrics=flat_metrics,
             curriculum=generator.curriculum,
-            arch_config={"n_iters": bp.n_iters, "train_codes": list(generator.code_names)},
+            arch_config={
+                "n_iters": bp.n_iters,
+                "has_logit_damp": True,
+                "train_codes": list(generator.code_names),
+            },
         )
 
     return bp, {
         "initial_loss": loss_hist[0],
         "final_loss": loss_hist[-1],
         "mined_stalled_syndromes": mined_total,
+        "mean_damp_alpha": mean_damp,
         "ood_metrics": ood_metrics,
+        "plain_bp_ood_metrics": plain_bp_ood_metrics,
         "manifest": manifest,
     }
 

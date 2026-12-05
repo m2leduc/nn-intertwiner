@@ -76,7 +76,10 @@ def _cmd_search(args: argparse.Namespace) -> None:
         max_mz_chi2_accept=args.max_mz_chi2,
     )
     ctrl = YukawaOuterSearchController(
-        store, blob_root_dir=args.blob_dir, yukawa_hyperparams=hp
+        store,
+        blob_root_dir=args.blob_dir,
+        ckpt_root_dir=args.ckpt_dir,
+        yukawa_hyperparams=hp,
     )
     max_r = None if args.rounds <= 0 else args.rounds
     asyncio.run(ctrl.run(max_rounds=max_r, sleep_sec=args.sleep))
@@ -113,6 +116,7 @@ async def run_training_targets(
     include_type_ii: bool = False,
     feedback_limit: int = 64,
     resume: bool = False,
+    qec_iters: int = 8,
 ) -> dict[str, Any]:
     """
     Execute one training + checkpointing pass for a single model family or `all`.
@@ -139,16 +143,33 @@ async def run_training_targets(
         t0 = time.perf_counter()
 
         if fam == "clifford":
+            from intertwiner.clifford_bridge_proposer import SpinEquivariantBivectorLayer
             from intertwiner.clifford_yukawa_generator import (
                 CliffordRealFormGenerator,
+                RealFormFeasibilityNet,
                 train_clifford_bivector_and_feasibility,
             )
 
             gen = CliffordRealFormGenerator(seed=fam_seed, device=device)
             ing = await _ingest_replay_sources(gen, dsn=dsn, blob_store=blob_store, limit=feedback_limit)
+            feas_net = None
+            biv_layer = None
+            if resume:
+                if (h_f := ckpt_store.get_latest_hash("clifford_feasibility")) is not None:
+                    feas_net = RealFormFeasibilityNet()
+                    man_f = ckpt_store.load_into(feas_net, h_f, device=device, verify_hash=True)
+                    gen.curriculum.restore_from_dict(man_f.curriculum)
+                if (h_b := ckpt_store.get_latest_hash("clifford_biv_2_1_sl2r")) is not None:
+                    alg21 = gen.get_algebra((2, 1))
+                    biv_layer = SpinEquivariantBivectorLayer(alg21, c_in=3, c_out=3)
+                    man_b = ckpt_store.load_into(biv_layer, h_b, device=device, verify_hash=True)
+                    gen.curriculum.restore_from_dict(man_b.curriculum)
+
             out = await asyncio.to_thread(
                 train_clifford_bivector_and_feasibility,
                 gen,
+                feas_net=feas_net,
+                biv_layer=biv_layer,
                 steps=steps or 120,
                 batch_size=batch_size or 32,
                 checkpoint_store=ckpt_store,
@@ -158,6 +179,11 @@ async def run_training_targets(
                 "metrics": {
                     "feasibility_acc": out["feasibility_acc"],
                     "bivector_loss": out["bivector_loss"],
+                    **(
+                        {"spin21_rotor_equivariance_err": out["spin21_rotor_equivariance_err"]}
+                        if "spin21_rotor_equivariance_err" in out
+                        else {}
+                    ),
                 },
                 "manifests": {k: asdict(v) for k, v in out["manifests"].items()},
                 "elapsed_sec": round(time.perf_counter() - t0, 3),
@@ -166,6 +192,8 @@ async def run_training_targets(
         elif fam == "yukawa":
             from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis
             from intertwiner.clifford_yukawa_generator import (
+                CONDITION_DIM,
+                ConditionalYukawaFlowPrior,
                 Spin10YukawaForwardGenerator,
                 train_yukawa_flow_prior,
             )
@@ -174,24 +202,46 @@ async def run_training_targets(
             basis = Spin10YukawaBasis(device=device)
             extractor = DifferentiableSpin10MassExtractor(basis).to(device)
             gen = Spin10YukawaForwardGenerator(
-                extractor, mode=yukawa_mode, include_type_ii=include_type_ii, seed=fam_seed
+                extractor,
+                mode=yukawa_mode,
+                include_type_ii=include_type_ii,
+                max_replay_chi2=250.0,
+                seed=fam_seed,
             )
             ing = await _ingest_replay_sources(gen, dsn=dsn, blob_store=blob_store, limit=feedback_limit)
+            flow = None
+            if resume and (h_y := ckpt_store.get_latest_hash(gen.model_family)) is not None:
+                meta_y = json.loads(ckpt_store._meta_path(h_y).read_text(encoding="utf-8"))
+                arch_y = meta_y.get("arch_config", {})
+                flow = ConditionalYukawaFlowPrior(
+                    theta_dim=int(arch_y.get("theta_dim", gen.codec.dim)),
+                    cond_dim=int(arch_y.get("cond_dim", CONDITION_DIM)),
+                    hidden_dim=int(arch_y.get("hidden_dim", 96)),
+                    n_layers=int(arch_y.get("n_layers", 6)),
+                )
+                man_y = ckpt_store.load_into(flow, h_y, device=device, verify_hash=True)
+                gen.curriculum.restore_from_dict(man_y.curriculum)
+
             _, stats = await asyncio.to_thread(
                 train_yukawa_flow_prior,
                 gen,
+                flow=flow,
                 steps=steps or 120,
                 batch_size=batch_size or 64,
                 checkpoint_store=ckpt_store,
             )
             man = stats["manifest"]
+            yk_metrics: dict[str, Any] = {
+                "initial_nll": stats["initial_nll"],
+                "final_nll": stats["final_nll"],
+                "neg_margin_loss": stats["neg_margin_loss"],
+            }
+            for extra_k in ("skipped_mode_blobs", "skipped_high_chi2_blobs", "warm_start_validation"):
+                if extra_k in stats:
+                    yk_metrics[extra_k] = stats[extra_k]
             results["yukawa"] = {
                 "ingested": ing,
-                "metrics": {
-                    "initial_nll": stats["initial_nll"],
-                    "final_nll": stats["final_nll"],
-                    "neg_margin_loss": stats["neg_margin_loss"],
-                },
+                "metrics": yk_metrics,
                 "manifests": {"yukawa_flow": asdict(man)} if man is not None else {},
                 "elapsed_sec": round(time.perf_counter() - t0, 3),
             }
@@ -208,7 +258,8 @@ async def run_training_targets(
             layer = None
             if resume and (latest_h := ckpt_store.get_latest_hash(gen.model_family)) is not None:
                 layer = GaugeEquivariantSimplicialLayer(hidden_dim=16)
-                ckpt_store.load_into(layer, latest_h, device=device, verify_hash=True)
+                man_g = ckpt_store.load_into(layer, latest_h, device=device, verify_hash=True)
+                gen.curriculum.restore_from_dict(man_g.curriculum)
 
             _, stats = await asyncio.to_thread(
                 train_gauge_equivariant_simplicial_rg,
@@ -227,6 +278,11 @@ async def run_training_targets(
                     "train_rel_rg_err": stats["train_rel_rg_err"],
                     "ood_rel_rg_err": stats["ood_rel_rg_err"],
                     "gauge_equivariance_err": stats["gauge_equivariance_err"],
+                    **(
+                        {"mc_noise_floor_rel": stats["mc_noise_floor_rel"]}
+                        if "mc_noise_floor_rel" in stats
+                        else {}
+                    ),
                 },
                 "manifests": {"su2_simplicial_rg": asdict(man)} if man is not None else {},
                 "elapsed_sec": round(time.perf_counter() - t0, 3),
@@ -242,10 +298,19 @@ async def run_training_targets(
             gen = QECTannerTrainingGenerator(seed=fam_seed, device=device)
             ing = await _ingest_replay_sources(gen, dsn=dsn, blob_store=blob_store, limit=feedback_limit)
             decoder = None
-            n_iters = 8
+            n_iters = qec_iters
             if resume and (latest_h := ckpt_store.get_latest_hash(gen.model_family)) is not None:
-                decoder = EquivariantTannerNeuralBP(n_iters=n_iters)
-                ckpt_store.load_into(decoder, latest_h, device=device, verify_hash=True)
+                meta_q = json.loads(ckpt_store._meta_path(latest_h).read_text(encoding="utf-8"))
+                saved_iters = int(meta_q.get("arch_config", {}).get("n_iters", n_iters))
+                if saved_iters == n_iters:
+                    try:
+                        cand_dec = EquivariantTannerNeuralBP(n_iters=n_iters)
+                        man_q = ckpt_store.load_into(cand_dec, latest_h, device=device, verify_hash=True)
+                        decoder = cand_dec
+                        gen.curriculum.restore_from_dict(man_q.curriculum)
+                    except RuntimeError:
+                        # Gracefully re-initialize if checkpoint predates learnable `logit_damp`
+                        decoder = None
 
             _, stats = await asyncio.to_thread(
                 train_equivariant_tanner_bp,
@@ -263,7 +328,18 @@ async def run_training_targets(
                     "initial_loss": stats["initial_loss"],
                     "final_loss": stats["final_loss"],
                     "mined_stalled_syndromes": stats["mined_stalled_syndromes"],
+                    "n_iters": n_iters,
+                    **(
+                        {"mean_damp_alpha": stats["mean_damp_alpha"]}
+                        if "mean_damp_alpha" in stats
+                        else {}
+                    ),
                     "ood_metrics": stats["ood_metrics"],
+                    **(
+                        {"plain_bp_ood_metrics": stats["plain_bp_ood_metrics"]}
+                        if "plain_bp_ood_metrics" in stats
+                        else {}
+                    ),
                 },
                 "manifests": {"qec_tanner_neural_bp": asdict(man)} if man is not None else {},
                 "elapsed_sec": round(time.perf_counter() - t0, 3),
@@ -284,10 +360,12 @@ async def run_training_targets(
             if resume:
                 if (h_p := ckpt_store.get_latest_hash("amortized_ai_poincare")) is not None:
                     p_net = AmortizedAIPoincareEstimator()
-                    ckpt_store.load_into(p_net, h_p, device=device, verify_hash=True)
+                    man_p = ckpt_store.load_into(p_net, h_p, device=device, verify_hash=True)
+                    gen.curriculum.restore_from_dict(man_p.curriculum)
                 if (h_s := ckpt_store.get_latest_hash("sindy_cegar_pruner")) is not None:
                     s_net = SINDyPrunerNet()
-                    ckpt_store.load_into(s_net, h_s, device=device, verify_hash=True)
+                    man_s = ckpt_store.load_into(s_net, h_s, device=device, verify_hash=True)
+                    gen.curriculum.restore_from_dict(man_s.curriculum)
 
             _, _, stats = await asyncio.to_thread(
                 train_sindy_and_amortized_poincare,
@@ -298,15 +376,19 @@ async def run_training_targets(
                 batch_size=batch_size or 10,
                 checkpoint_store=ckpt_store,
             )
+            sindy_metrics: dict[str, Any] = {
+                "initial_dim_mae": stats["initial_dim_mae"],
+                "final_dim_mae": stats["final_dim_mae"],
+                "final_denoise_loss": stats["final_denoise_loss"],
+                "final_inv_acc": stats["final_inv_acc"],
+                "final_term_acc": stats["final_term_acc"],
+            }
+            for extra_k in ("cegar_2loop_fp_rate", "term_precision", "term_recall"):
+                if extra_k in stats:
+                    sindy_metrics[extra_k] = stats[extra_k]
             results["sindy"] = {
                 "ingested": ing,
-                "metrics": {
-                    "initial_dim_mae": stats["initial_dim_mae"],
-                    "final_dim_mae": stats["final_dim_mae"],
-                    "final_denoise_loss": stats["final_denoise_loss"],
-                    "final_inv_acc": stats["final_inv_acc"],
-                    "final_term_acc": stats["final_term_acc"],
-                },
+                "metrics": sindy_metrics,
                 "manifests": {k: asdict(v) for k, v in stats["manifests"].items()},
                 "elapsed_sec": round(time.perf_counter() - t0, 3),
             }
@@ -361,6 +443,7 @@ async def _cmd_train_async(args: argparse.Namespace) -> None:
             include_type_ii=args.type_ii,
             feedback_limit=args.feedback_limit,
             resume=(args.resume or cycle > 1),
+            qec_iters=args.qec_iters,
         )
         if args.json:
             print(json.dumps(report, indent=2, default=str))
@@ -392,6 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_search = sub.add_parser("search", help="Run 4-arm NO/IO shooting outer controller")
     p_search.add_argument("--dsn", default=None, help="PostgreSQL DSN (omit for in-memory test)")
     p_search.add_argument("--blob-dir", default="./blackboard_blobs")
+    p_search.add_argument("--ckpt-dir", default="./blackboard_checkpoints")
     p_search.add_argument("--rounds", type=int, default=0, help="0 = infinite in PG mode")
     p_search.add_argument("--sleep", type=float, default=2.0)
     p_search.add_argument("--batch-size", type=int, default=64)
@@ -435,6 +519,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Spin(10) Yukawa texture mode (for target=yukawa|all)",
     )
     p_train.add_argument("--type-ii", action="store_true", help="Include Type-II seesaw in Yukawa flow prior")
+    p_train.add_argument("--qec-iters", type=int, default=8, help="BP iterations for QEC Tanner Neural BP")
     p_train.add_argument("--feedback-limit", type=int, default=64, help="Max counterexample rows claimed per cycle")
     p_train.add_argument("--resume", action="store_true", help="Resume from latest checkpoint when available")
     p_train.add_argument("--loop-interval", type=float, default=0.0, help="Background trainer sleep seconds (0 = one-shot)")

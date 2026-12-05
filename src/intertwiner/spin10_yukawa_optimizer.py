@@ -418,6 +418,7 @@ def optimize_spin10_yukawa_texture(
     config: OptimizerConfig,
     *,
     base_target: Optional[GUTTargetBenchmarks] = None,
+    flow_prior: Optional[Any] = None,
 ) -> YukawaFitResult:
     """
     Fit one Spin(10) Yukawa configuration in 3 stages on GPU/CPU:
@@ -435,15 +436,61 @@ def optimize_spin10_yukawa_texture(
     target = dataclasses.replace(base, weight_pmns_J=config.weight_pmns_J)
     gen = torch.Generator(device=dev).manual_seed(config.seed + 1009)
 
-    # --- Stage 1: Batched Multi-Start AdamW ---
-    batched = BatchedSpin10YukawaTexture(
-        extractor,
-        batch_size=config.batch_size,
-        mode=config.mode,
-        include_type_ii=config.include_type_ii,
-        v_ew_gev=target.v_ew_gev,
-        seed=config.seed,
-    ).to(dev)
+    # --- Stage 1: Batched Multi-Start AdamW (Hybrid Top-B when flow_prior provided) ---
+    if flow_prior is not None:
+        from intertwiner.clifford_yukawa_generator import TextureParameterCodec, warm_start_batched_texture
+
+        m_flow = warm_start_batched_texture(
+            flow_prior,
+            extractor,
+            target,
+            batch_size=config.batch_size,
+            mode=config.mode,
+            include_type_ii=config.include_type_ii,
+            flow_fraction=1.0,
+            seed=config.seed,
+        )
+        m_rand = BatchedSpin10YukawaTexture(
+            extractor,
+            batch_size=config.batch_size,
+            mode=config.mode,
+            include_type_ii=config.include_type_ii,
+            v_ew_gev=target.v_ew_gev,
+            seed=config.seed + 313,
+        ).to(dev)
+        with torch.no_grad():
+            d_f = m_flow.build_yukawas_and_vevs()
+            c_f, _ = compute_gut_chi2_loss(
+                compute_flavor_observables(m_flow(), ordering=target.ordering),
+                target,
+                yukawas=d_f,
+                reg_weight=0.0,
+            )
+            d_r = m_rand.build_yukawas_and_vevs()
+            c_r, _ = compute_gut_chi2_loss(
+                compute_flavor_observables(m_rand(), ordering=target.ordering),
+                target,
+                yukawas=d_r,
+                reg_weight=0.0,
+            )
+            codec = TextureParameterCodec(
+                extractor, mode=config.mode, include_type_ii=config.include_type_ii
+            )
+            all_theta = torch.cat([codec.pack(m_flow), codec.pack(m_rand)], dim=0)
+            all_chi2 = torch.cat([c_f, c_r], dim=0)
+            all_chi2 = torch.where(torch.isfinite(all_chi2), all_chi2, torch.full_like(all_chi2, 1e30))
+            _, top_idx = torch.topk(all_chi2, k=config.batch_size, largest=False)
+            codec.unpack_into(m_flow, all_theta[top_idx])
+        batched = m_flow
+    else:
+        batched = BatchedSpin10YukawaTexture(
+            extractor,
+            batch_size=config.batch_size,
+            mode=config.mode,
+            include_type_ii=config.include_type_ii,
+            v_ew_gev=target.v_ew_gev,
+            seed=config.seed,
+        ).to(dev)
 
     active_params = [p for p in batched.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(active_params, lr=config.adam_lr, weight_decay=0.0)

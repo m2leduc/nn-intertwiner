@@ -558,10 +558,10 @@ def ast_to_sage(node: ExprAST) -> str:
 _TOKEN_RE = re.compile(
     r"""
     \s*(?:
-        (?P\d+\.\d+(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)
-      | (?P\d+)
-      | (?P[A-Za-z_][A-Za-z0-9_]*)
-      | (?P\*\*|==|<=|[+\-*/^=(),])
+        (?P<FLOAT>\d+\.\d+(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)
+      | (?P<INT>\d+)
+      | (?P<IDENT>[A-Za-z_][A-Za-z0-9_]*)
+      | (?P<OP>\*\*|==|<=|[+\-*/^=(),])
     )
     """,
     re.VERBOSE,

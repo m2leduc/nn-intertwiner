@@ -262,8 +262,8 @@ class TorusCellComplex2D:
         lz_1 = np.zeros(self.n1, dtype=np.int64)
         lz_2 = np.zeros(self.n1, dtype=np.int64)
         for k in range(L):
-            lz_1[eh(0, k)] = 1  # Detects horizontal X-string wrapping in x
-            lz_2[ev(k, 0)] = 1  # Detects vertical X-string wrapping in y
+            lz_1[eh(k, 0)] = 1  # Primal horizontal 1-cycle at y=0 (commutes with H_X = d1 mod 2)
+            lz_2[ev(0, k)] = 1  # Primal vertical 1-cycle at x=0 (commutes with H_X = d1 mod 2)
         self.logical_z_ops = np.stack([lz_1, lz_2], axis=0)  # (2, n1)
 
         # Verify logical operators commute with all H_X stabilizers (mod 2)
@@ -527,9 +527,10 @@ class EquivariantTannerNeuralBP(nn.Module):
     def __init__(self, n_iters: int = 8) -> None:
         super().__init__()
         self.n_iters = n_iters
-        # Shared per-iteration check/variable damping & scaling parameters
+        # Shared per-iteration check/variable scaling & learnable damping parameters
         self.alpha_c2v = nn.Parameter(torch.ones(n_iters, dtype=torch.float64) * 0.9)
         self.beta_v2c = nn.Parameter(torch.ones(n_iters, dtype=torch.float64) * 0.85)
+        self.logit_damp = nn.Parameter(torch.zeros(n_iters, dtype=torch.float64))
         self.gamma_out = nn.Parameter(torch.tensor(1.0, dtype=torch.float64))
 
     @staticmethod
@@ -587,13 +588,15 @@ class EquivariantTannerNeuralBP(nn.Module):
             excl_mag = torch.exp(torch.clamp(sum_log[:, chk_idx] - log_abs, max=0.0))
             prod_excl = torch.clamp(excl_sign * excl_mag, min=-1.0 + 1e-12, max=1.0 - 1e-12)
 
+            damp = torch.sigmoid(self.logit_damp[it])
             m_c2v_new = self.alpha_c2v[it] * (2.0 * torch.atanh(prod_excl))
-            m_c2v = 0.5 * m_c2v + 0.5 * m_c2v_new
+            m_c2v = (1.0 - damp) * m_c2v + damp * m_c2v_new
 
             # --- Variable-to-Check step (sum incoming checks excluding self) ---
             sum_c2v = torch.zeros((B, n_vars), dtype=torch.float64, device=dev)
             sum_c2v.index_add_(1, var_idx, m_c2v)
-            m_v2c = channel_llr[:, var_idx] + self.beta_v2c[it] * (sum_c2v[:, var_idx] - m_c2v)
+            m_v2c_new = channel_llr[:, var_idx] + self.beta_v2c[it] * (sum_c2v[:, var_idx] - m_c2v)
+            m_v2c = (1.0 - damp) * m_v2c + damp * m_v2c_new
 
         total_c2v = torch.zeros((B, n_vars), dtype=torch.float64, device=dev)
         total_c2v.index_add_(1, var_idx, m_c2v)

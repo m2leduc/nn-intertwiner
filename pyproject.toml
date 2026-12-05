@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "intertwiner"
 version = "0.1.0"
 description = "Certificate-gated neuro-symbolic physics blackboard for Spin(10) unification, RG/SINDy discovery, and Lean 4 formalization."
-readme = "README.md"
+readme = { file = "README", content-type = "text/markdown" }
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [

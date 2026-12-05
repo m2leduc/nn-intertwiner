@@ -1,0 +1,75 @@
+{
+  "target": "sindy",
+  "device": "cuda",
+  "ckpt_dir": "/home/leduc/projects/nn-intertwiner/src/blackboard_checkpoints",
+  "blob_dir": "/home/leduc/projects/nn-intertwiner/src/blackboard_blobs",
+  "total_elapsed_sec": 83.128,
+  "results": {
+    "sindy": {
+      "ingested": {
+        "negatives_ingested": 0,
+        "positives_ingested": 19
+      },
+      "metrics": {
+        "initial_dim_mae": 0.035954342023846425,
+        "final_dim_mae": 0.023954136847919794,
+        "final_denoise_loss": 0.8844113315596204,
+        "final_inv_acc": 0.9393410444259643,
+        "final_term_acc": 0.8009259402751923,
+        "cegar_2loop_fp_rate": 0.0,
+        "term_precision": 0.7229617604617604,
+        "term_recall": 0.6416666666666667
+      },
+      "manifests": {
+        "amortized_poincare": {
+          "checkpoint_hash": "d718d5550859d37784f4ff2ca93fa5bac2648b04862a69adbe6864a4393220f1",
+          "model_family": "amortized_ai_poincare",
+          "producer_module": "jet_sindy",
+          "model_version_tag": "amortized_ai_poincare@d718d555",
+          "step": 350,
+          "metrics": {
+            "final_dim_mae": 0.023954136847919794,
+            "final_denoise_loss": 0.8844113315596204
+          },
+          "curriculum": {
+            "stage": 4,
+            "max_stage": 4,
+            "difficulty": 1.0,
+            "steps_completed": 730,
+            "ema_loss": 0.45632617605838005,
+            "ema_pass_rate": 0.9735594254807529
+          },
+          "rel_path": "checkpoints/d7/18/d718d5550859d37784f4ff2ca93fa5bac2648b04862a69adbe6864a4393220f1.pt",
+          "byte_size": 226169,
+          "already_existed": false
+        },
+        "sindy_pruner": {
+          "checkpoint_hash": "2c10b5d923986b26b5fbb0d714a610abb488e3226effed19940a5436c42d4bfd",
+          "model_family": "sindy_cegar_pruner",
+          "producer_module": "jet_sindy",
+          "model_version_tag": "sindy_cegar_pruner@2c10b5d9",
+          "step": 350,
+          "metrics": {
+            "final_inv_acc": 0.9393410444259643,
+            "final_term_acc": 0.8009259402751923,
+            "term_precision": 0.7229617604617604,
+            "term_recall": 0.6416666666666667,
+            "cegar_2loop_fp_rate": 0.0
+          },
+          "curriculum": {
+            "stage": 4,
+            "max_stage": 4,
+            "difficulty": 1.0,
+            "steps_completed": 730,
+            "ema_loss": 0.45632617605838005,
+            "ema_pass_rate": 0.9735594254807529
+          },
+          "rel_path": "checkpoints/2c/10/2c10b5d923986b26b5fbb0d714a610abb488e3226effed19940a5436c42d4bfd.pt",
+          "byte_size": 48645,
+          "already_existed": false
+        }
+      },
+      "elapsed_sec": 83.128
+    }
+  }
+}

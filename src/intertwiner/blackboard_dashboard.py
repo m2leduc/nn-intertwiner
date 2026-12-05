@@ -122,9 +122,16 @@ def _classify_proton_tag(log10_tau_yr: Optional[float]) -> str:
         return "HK20"
     return ">HK20"
 
-def _classify_desi_tag(sum_mnu_mev: Optional[float]) -> str:
+def _classify_desi_tag(
+    sum_mnu_mev: Optional[float],
+    ordering: Optional[str] = None,
+) -> str:
     if sum_mnu_mev is None or not math.isfinite(sum_mnu_mev):
         return "-"
+    # Enforce physical oscillation minimum floor (NO >= 57.0 meV, IO >= 97.0 meV)
+    phys_floor_mev = 97.0 if (ordering == "IO") else 57.0
+    if sum_mnu_mev < phys_floor_mev:
+        return "UNDER_FLOOR"
     s_ev = sum_mnu_mev * 1e-3
     if s_ev <= DESI_DR2_LCDM_SUM_MNU_EV:
         return "DESI"
@@ -409,7 +416,7 @@ async def collect_postgres_snapshot(
                     proton_status=_classify_proton_tag(log10_taup),
                     eta_b_x1e10=eta_b_10,
                     lepto_regime=int(round(reg_f)) if reg_f is not None else None,
-                    desi_status=_classify_desi_tag(sum_mnu_mev),
+                    desi_status=_classify_desi_tag(sum_mnu_mev, ordering=ordering),
                     mbb_status=_classify_mbb_tag(m_bb_mev),
                 )
                 (io_fits if ordering == "IO" else no_fits).append(fit_row)
@@ -702,7 +709,7 @@ def collect_offline_blob_snapshot(
                     proton_status=_classify_proton_tag(log10_taup),
                     eta_b_x1e10=eta_b_10,
                     lepto_regime=lepto_reg,
-                    desi_status=_classify_desi_tag(sum_mnu_mev),
+                    desi_status=_classify_desi_tag(sum_mnu_mev, ordering=ordering),
                     mbb_status=_classify_mbb_tag(m_bb_mev),
                 )
                 (io_fits if ordering == "IO" else no_fits).append(row)
@@ -760,7 +767,7 @@ def collect_offline_blob_snapshot(
                     proton_status=_classify_proton_tag(log10_taup_rg),
                     eta_b_x1e10=eta_b_10_rg,
                     lepto_regime=lepto_reg_rg,
-                    desi_status=_classify_desi_tag(sum_mnu_mev),
+                    desi_status=_classify_desi_tag(sum_mnu_mev, ordering=ordering_rg),
                     mbb_status=_classify_mbb_tag(m_bb_mev),
                 )
                 (io_fits if ordering_rg == "IO" else no_fits).append(row)

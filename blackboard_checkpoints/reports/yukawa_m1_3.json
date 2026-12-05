@@ -1,0 +1,84 @@
+{
+  "target": "yukawa",
+  "device": "cuda",
+  "ckpt_dir": "/home/leduc/projects/nn-intertwiner/src/blackboard_checkpoints",
+  "blob_dir": "/home/leduc/projects/nn-intertwiner/src/blackboard_blobs",
+  "total_elapsed_sec": 19.965,
+  "results": {
+    "yukawa": {
+      "ingested": {
+        "negatives_ingested": 0,
+        "positives_ingested": 0
+      },
+      "metrics": {
+        "initial_nll": 21533333.61891737,
+        "final_nll": -54.82337723350154,
+        "neg_margin_loss": 0.0,
+        "skipped_mode_blobs": 6,
+        "skipped_high_chi2_blobs": 12,
+        "warm_start_validation": {
+          "NO": {
+            "median_chi2_gut": 907867.2911948386,
+            "best_chi2_gut": 129590.38636129009,
+            "hybrid_median_chi2_gut": 341471.20017448446,
+            "hybrid_best_chi2_gut": 129590.38636129009,
+            "random_median_chi2_gut": 384887.59738814057,
+            "random_best_chi2_gut": 193727.797409006,
+            "perturbative_frac": 1.0,
+            "sample_pairwise_l2_std": 1.1676148656715077
+          },
+          "IO": {
+            "median_chi2_gut": 3871262.8401209586,
+            "best_chi2_gut": 743153.7082124873,
+            "hybrid_median_chi2_gut": 3114186.1139761154,
+            "hybrid_best_chi2_gut": 533140.4988378354,
+            "random_median_chi2_gut": 3351855.098061824,
+            "random_best_chi2_gut": 533140.4988378354,
+            "perturbative_frac": 1.0,
+            "sample_pairwise_l2_std": 1.0543651895009063
+          }
+        }
+      },
+      "manifests": {
+        "yukawa_flow": {
+          "checkpoint_hash": "b9d41a069074433d9d036cd134983781b7e49160ff89f42bec718fab0f61d95c",
+          "model_family": "yukawa_flow_M1_10_126_t1",
+          "producer_module": "bridge_opt",
+          "model_version_tag": "yukawa_flow_M1_10_126_t1@b9d41a06",
+          "step": 450,
+          "metrics": {
+            "initial_nll": 21533333.61891737,
+            "final_nll": -54.82337723350154,
+            "neg_margin_loss": 0.0,
+            "skipped_mode_blobs": 6.0,
+            "skipped_high_chi2_blobs": 12.0,
+            "val_NO_best_chi2": 129590.38636129009,
+            "val_NO_median_chi2": 907867.2911948386,
+            "val_NO_hybrid_best_chi2": 129590.38636129009,
+            "val_NO_hybrid_median_chi2": 341471.20017448446,
+            "val_NO_pert_frac": 1.0,
+            "val_NO_l2_std": 1.1676148656715077,
+            "val_IO_best_chi2": 743153.7082124873,
+            "val_IO_median_chi2": 3871262.8401209586,
+            "val_IO_hybrid_best_chi2": 533140.4988378354,
+            "val_IO_hybrid_median_chi2": 3114186.1139761154,
+            "val_IO_pert_frac": 1.0,
+            "val_IO_l2_std": 1.0543651895009063
+          },
+          "curriculum": {
+            "stage": 4,
+            "max_stage": 4,
+            "difficulty": 1.0,
+            "steps_completed": 450,
+            "ema_loss": -54.53771042426392,
+            "ema_pass_rate": 0.9999999999999997
+          },
+          "rel_path": "checkpoints/b9/d4/b9d41a069074433d9d036cd134983781b7e49160ff89f42bec718fab0f61d95c.pt",
+          "byte_size": 851161,
+          "already_existed": false
+        }
+      },
+      "elapsed_sec": 19.965
+    }
+  }
+}

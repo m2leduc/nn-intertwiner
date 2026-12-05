@@ -447,16 +447,19 @@ class YukawaProposalAddon:
         self,
         *,
         hyperparams: Optional[YukawaAdaptiveHyperparams] = None,
+        ckpt_root_dir: Optional[str | Path] = None,
         seed: int = 42,
         device: Optional[torch.device] = None,
     ) -> None:
         self.hp = hyperparams or YukawaAdaptiveHyperparams()
+        self.ckpt_root_dir = Path(ckpt_root_dir) if ckpt_root_dir is not None else None
         self.seed = seed
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
         self._basis: Optional[Spin10YukawaBasis] = None
         self._extractor: Optional[DifferentiableSpin10MassExtractor] = None
         self._u1_y_45: Optional[list[Fraction]] = None
+        self._last_flow_version_tag: Optional[str] = None
 
         # Full 16-configuration NO/IO sweep grid
         self._grid: list[ConfigGridKey] = list(
@@ -613,9 +616,45 @@ class YukawaProposalAddon:
         best_score = (9, float("inf"))
         chi2_mz_hist: list[float] = []
 
+        # Optionally load latest trained ConditionalYukawaFlowPrior for warm-starting
+        flow_prior = None
+        self._last_flow_version_tag = None
+        if self.ckpt_root_dir is not None and self.ckpt_root_dir.exists():
+            try:
+                from intertwiner.clifford_yukawa_generator import (
+                    CONDITION_DIM,
+                    ConditionalYukawaFlowPrior,
+                    TextureParameterCodec,
+                )
+                from intertwiner.training_generators_base import ContentAddressedCheckpointStore
+
+                t_tag = "t2" if cfg.include_type_ii else "t1"
+                fam_name = f"yukawa_flow_{cfg.mode}_{t_tag}"
+                cstore = ContentAddressedCheckpointStore(self.ckpt_root_dir)
+                latest_h = cstore.get_latest_hash(fam_name)
+                if latest_h is not None:
+                    codec = TextureParameterCodec(
+                        extractor, mode=cfg.mode, include_type_ii=cfg.include_type_ii
+                    )
+                    meta = json.loads(cstore._meta_path(latest_h).read_text(encoding="utf-8"))
+                    arch = meta.get("arch_config", {})
+                    flow_prior = ConditionalYukawaFlowPrior(
+                        theta_dim=int(arch.get("theta_dim", codec.dim)),
+                        cond_dim=int(arch.get("cond_dim", CONDITION_DIM)),
+                        hidden_dim=int(arch.get("hidden_dim", 96)),
+                        n_layers=int(arch.get("n_layers", 6)),
+                    )
+                    man = cstore.load_into(flow_prior, latest_h, device=self.device, verify_hash=True)
+                    self._last_flow_version_tag = man.model_version_tag
+            except Exception:
+                flow_prior = None
+                self._last_flow_version_tag = None
+
         for s_idx in range(n_shoot):
             iter_cfg = dataclasses.replace(cfg, seed=cfg.seed + 13 * s_idx)
-            fit = optimize_spin10_yukawa_texture(extractor, iter_cfg, base_target=cur_target)
+            fit = optimize_spin10_yukawa_texture(
+                extractor, iter_cfg, base_target=cur_target, flow_prior=flow_prior
+            )
             pkg = package_yukawa_fit_as_bridge(
                 extractor,
                 fit,
@@ -720,6 +759,7 @@ class YukawaOuterSearchController(OuterSearchController):
         *,
         blob_store: Optional["LocalArtifactStore"] = None,
         blob_root_dir: Optional[str | Path] = None,
+        ckpt_root_dir: Optional[str | Path] = None,
         pg_dsn: Optional[str] = None,
         yukawa_hyperparams: Optional[YukawaAdaptiveHyperparams] = None,
         exploration_c: float = 1.35,
@@ -728,8 +768,12 @@ class YukawaOuterSearchController(OuterSearchController):
     ) -> None:
         super().__init__(store, exploration_c=exploration_c, seed=seed, device=device)
         self.memory.arms["yukawa_fit"] = ArmStats()  # type: ignore[index]
+        self.ckpt_root_dir = Path(ckpt_root_dir) if ckpt_root_dir is not None else None
         self.yukawa_addon = YukawaProposalAddon(
-            hyperparams=yukawa_hyperparams, seed=seed, device=device
+            hyperparams=yukawa_hyperparams,
+            ckpt_root_dir=self.ckpt_root_dir,
+            seed=seed,
+            device=device,
         )
 
         # Auto-resolve PostgreSQL DSN from PostgresBlackboardStore when not passed explicitly
@@ -838,11 +882,25 @@ class YukawaOuterSearchController(OuterSearchController):
                 if niche not in self.memory.discovered_niches:
                     self.memory.discovered_niches.add(niche)
                     self.memory.arms["rg_sindy"].reward_sum += 0.5
+                # Resolve latest checkpoint tags for GNN / SINDy provenance when ckpt_root_dir is active
+                gnn_ver = "simplicial_gnn_v1"
+                sindy_ver = "jet_sindy_poincare_v1"
+                if self.ckpt_root_dir is not None and self.ckpt_root_dir.exists():
+                    try:
+                        from intertwiner.training_generators_base import ContentAddressedCheckpointStore
+
+                        cstore = ContentAddressedCheckpointStore(self.ckpt_root_dir)
+                        if (h_g := cstore.get_latest_hash("su2_simplicial_rg")) is not None:
+                            gnn_ver = f"su2_simplicial_rg@{h_g[:8]}"
+                        if (h_s := cstore.get_latest_hash("amortized_ai_poincare")) is not None:
+                            sindy_ver = f"amortized_ai_poincare@{h_s[:8]}"
+                    except Exception:
+                        pass
                 h_cplx = await self.store.submit(
                     artifact_kind="DISCRETE_COMPLEX",
                     payload=cplx_payload,
                     producer_module="equivariant_gnn",
-                    model_version="simplicial_gnn_v1",
+                    model_version=gnn_ver,
                     precision_mode="fp64",
                     ood_regime_tag=tag,
                     invariance_class="STRICT_INVARIANT",
@@ -853,7 +911,7 @@ class YukawaOuterSearchController(OuterSearchController):
                     artifact_kind="DYNAMICAL_INVARIANT",
                     payload=dyn_payload,
                     producer_module="jet_sindy",
-                    model_version="jet_sindy_poincare_v1",
+                    model_version=sindy_ver,
                     precision_mode="fp64",
                     ood_regime_tag=tag,
                     invariance_class="STRICT_INVARIANT",
@@ -892,11 +950,15 @@ class YukawaOuterSearchController(OuterSearchController):
             self.memory.arms["yukawa_fit"].reward_sum += 0.5  # type: ignore[index]
 
         # 1. Submit UV Spin(10) Yukawa BridgeMorphism
+        uv_model_ver = (
+            self.yukawa_addon._last_flow_version_tag
+            or f"spin10_yukawa_{fit.config.mode}_{fit.config.ordering}"
+        )
         h_uv = await self.store.submit(
             artifact_kind="BRIDGE_MORPHISM",
             payload=pkg.bridge.model_dump(mode="json"),
             producer_module="bridge_opt",
-            model_version=f"spin10_yukawa_{fit.config.mode}_{fit.config.ordering}",
+            model_version=uv_model_ver,
             precision_mode="fp64",
             ood_regime_tag=shot.ood_regime_tag,
             invariance_class="STRICT_INVARIANT",

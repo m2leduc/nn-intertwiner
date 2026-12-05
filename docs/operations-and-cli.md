@@ -43,6 +43,48 @@ docker compose up -d postgres
 TORCH_INDEX_URL=https://download.pytorch.org/whl/cu128 docker compose build
 ```
 
+### Local GPU + Docker PostgreSQL Runbook
+
+With PostgreSQL running via `docker compose up -d postgres` (using the default `docker-compose.yml` DSN `postgresql://blackboard:blackboard_dev@127.0.0.1:5432/physics_blackboard`), launch the four processes in separate terminals:
+
+```bash
+export BB_DSN="postgresql://blackboard:blackboard_dev@127.0.0.1:5432/physics_blackboard"
+
+# Terminal 1: Verification worker (SymPy + GAP/SLA + Spinor/Yukawa + Lean 4)
+.venv/bin/intertwiner worker --dsn "$BB_DSN"
+
+# Terminal 2: 4-arm NO/IO shooting search controller
+.venv/bin/intertwiner search \
+  --dsn "$BB_DSN" \
+  --blob-dir ./blackboard_blobs \
+  --shooting-rounds 3 --rounds 0 --sleep 2.0
+
+# Terminal 3: Background replay trainer (resumes latest checkpoints every 60s)
+.venv/bin/intertwiner train all \
+  --dsn "$BB_DSN" \
+  --blob-dir ./blackboard_blobs \
+  --ckpt-dir ./blackboard_checkpoints \
+  --resume --loop-interval 60
+
+# Terminal 4: Live CLI dashboard
+.venv/bin/intertwiner dashboard --dsn "$BB_DSN" --watch 5
+```
+
+### Stopping & Managing Docker Containers
+
+```bash
+# 1. Stop the four local CLI processes first with Ctrl-C in each terminal.
+
+# 2. Stop PostgreSQL without removing the container (fast restart later):
+sudo docker compose stop postgres
+
+# 3. Stop and remove containers + network, KEEPING the pg_data volume (recommended):
+sudo docker compose down
+
+# 4. Full reset — stop, remove containers, AND WIPE the PostgreSQL database volume:
+sudo docker compose down -v
+```
+
 ---
 
 ## 3. CLI Reference (`intertwiner`)

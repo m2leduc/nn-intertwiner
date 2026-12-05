@@ -71,7 +71,7 @@ class VerificationCertificate(BaseModel):
 # =============================================================================
 
 # Accepts keys like "1,2->3", "0,1->2", "T1,T2->T3", "(1,2,3)", or "f^3_{1,2}"
-_ARROW_KEY_RE = re.compile(r"^\s*([^,\s]+)\s*,\s*([^,\s->]+)\s*->\s*([^\s]+)\s*$")
+_ARROW_KEY_RE = re.compile(r"^\s*([^,\s]+)\s*,\s*([^,\s>-]+)\s*->\s*([^\s]+)\s*$")
 _TUPLE_KEY_RE = re.compile(r"^\s*\(?\s*([^,\s()]+)\s*,\s*([^,\s()]+)\s*,\s*([^,\s()]+)\s*\)?\s*$")
 _LATEX_KEY_RE = re.compile(r"^\s*f\^\{?([^\s{}]+)\}?\s*_\{\s*([^,\s{}]+)\s*,?\s*([^,\s{}]+)\s*\}\s*$")
 

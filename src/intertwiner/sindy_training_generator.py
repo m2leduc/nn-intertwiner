@@ -298,6 +298,12 @@ def extract_invariant_pruner_features(
         slope = 0.0
 
     h_over_grad = h_scale / (float(np.mean(gn)) + 1e-12)
+    # Monotonic secular-drift SNR: |h(T) - h(0)| / (std(dh) * dt_span / sqrt(T))
+    # Separates smooth O(a^3) 2-loop drift (>> 10) from zero-mean numerical jitter (O(1))
+    dh_std = float(np.std(dh))
+    secular_drift_snr = abs(float(h[-1] - h[0])) / (
+        dh_std * dt_span / math.sqrt(max(1, len(dh))) + eps
+    )
 
     def _sl10(val: float) -> float:
         return float(np.clip(math.log10(max(val, 1e-16)), -16.0, 6.0))
@@ -318,7 +324,7 @@ def extract_invariant_pruner_features(
             _sl10(h_over_grad) / 6.0,
             math.log10(max(1, complexity_nodes)),
             1.0 if is_laurent else 0.0,
-            _sl10(dt_span) / 4.0,
+            _sl10(secular_drift_snr) / 4.0,
             float(np.clip(roughness, 0.0, 4.0)),
         ],
         dtype=np.float64,
@@ -797,8 +803,14 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
         eff_hi = lo_log + (hi_log - lo_log) * (0.4 + 0.6 * diff)
         out: list[SINDyTrajectorySample] = []
 
+        # Ensure >= 22% of each batch samples 2-loop CEGAR hard-negative RG flows
+        two_loop_fams = [f for f in self.families if "2loop" in f]
+        n_two_loop = max(1, int(round(0.22 * batch_size))) if two_loop_fams else 0
         for idx in range(batch_size):
-            fam = self.families[(idx + int(self.rng.integers(0, len(self.families)))) % len(self.families)]
+            if idx < n_two_loop:
+                fam = two_loop_fams[idx % len(two_loop_fams)]
+            else:
+                fam = self.families[(idx + int(self.rng.integers(0, len(self.families)))) % len(self.families)]
             nl = 10.0 ** float(self.rng.uniform(lo_log, eff_hi))
             out.append(self.generate_family_sample(fam, noise_level=nl))
         return out
@@ -1028,7 +1040,8 @@ class AmortizedAIPoincareEstimator(nn.Module):
     ) -> torch.Tensor:
         """Predict clean manifold projection x_hat for points x_tilde (..., max_dim)."""
         inp = torch.cat([x_tilde, mask, log_sigma, ctx], dim=-1)
-        delta = self.denoiser(inp) * mask
+        sigma = torch.exp(log_sigma)
+        delta = sigma * self.denoiser(inp) * mask
         return (x_tilde + delta) * mask
 
     @torch.no_grad()
@@ -1147,7 +1160,8 @@ def train_sindy_and_amortized_poincare(
     batch_size: int = 10,
     lr_poincare: float = 5e-3,
     lr_pruner: float = 8e-3,
-    cegar_neg_weight: float = 2.0,
+    cegar_neg_weight: float = 4.0,
+    term_loss_weight: float = 1.5,
     checkpoint_store: Optional[ContentAddressedCheckpointStore] = None,
 ) -> tuple[AmortizedAIPoincareEstimator, SINDyPrunerNet, dict[str, Any]]:
     """
@@ -1163,12 +1177,17 @@ def train_sindy_and_amortized_poincare(
 
     opt_p = torch.optim.AdamW(p_net.parameters(), lr=lr_poincare, weight_decay=1e-4)
     opt_s = torch.optim.AdamW(s_net.parameters(), lr=lr_pruner, weight_decay=1e-4)
+    sched_p = torch.optim.lr_scheduler.CosineAnnealingLR(opt_p, T_max=max(1, steps), eta_min=lr_poincare * 0.05)
+    sched_s = torch.optim.lr_scheduler.CosineAnnealingLR(opt_s, T_max=max(1, steps), eta_min=lr_pruner * 0.05)
     t_gen = torch.Generator(device=dev).manual_seed(generator.seed + 303)
 
     dim_mae_hist: list[float] = []
     denoise_hist: list[float] = []
     inv_acc_hist: list[float] = []
     term_acc_hist: list[float] = []
+    term_prec_hist: list[float] = []
+    term_rec_hist: list[float] = []
+    cegar_2l_fp_hist: list[float] = []
 
     for step in range(1, steps + 1):
         mb = generator.mix_batch(batch_size, negative_replay_ratio=0.30, positive_replay_ratio=0.15)
@@ -1225,6 +1244,7 @@ def train_sindy_and_amortized_poincare(
         loss_p.backward()
         torch.nn.utils.clip_grad_norm_(p_net.parameters(), max_norm=5.0)
         opt_p.step()
+        sched_p.step()
 
         dim_mae = float(torch.mean(torch.abs(d_pred_t - d_true_t)).item())
         dim_mae_hist.append(dim_mae)
@@ -1234,6 +1254,7 @@ def train_sindy_and_amortized_poincare(
         inv_feats: list[np.ndarray] = []
         inv_labels: list[float] = []
         inv_weights: list[float] = []
+        inv_is_2loop_cegar: list[bool] = []
         term_feats: list[np.ndarray] = []
         term_labels: list[float] = []
 
@@ -1241,8 +1262,9 @@ def train_sindy_and_amortized_poincare(
             for item in tr.invariant_items:
                 inv_feats.append(item.features)
                 inv_labels.append(1.0 if item.is_exact else 0.0)
-                w = cegar_neg_weight if (not item.is_exact and "2loop" in item.cegar_tag) else 1.0
-                inv_weights.append(w)
+                is_2l_neg = (not item.is_exact) and ("2loop" in item.cegar_tag)
+                inv_is_2loop_cegar.append(is_2l_neg)
+                inv_weights.append(cegar_neg_weight if is_2l_neg else 1.0)
             for t_it in tr.term_items:
                 term_feats.append(t_it.features)
                 term_labels.append(1.0 if t_it.is_true_term else 0.0)
@@ -1252,6 +1274,7 @@ def train_sindy_and_amortized_poincare(
             if "invariant_features" in neg.payload:
                 inv_feats.append(np.asarray(neg.payload["invariant_features"], dtype=np.float64))
                 inv_labels.append(0.0)
+                inv_is_2loop_cegar.append(False)
                 inv_weights.append(cegar_neg_weight)
 
         opt_s.zero_grad(set_to_none=True)
@@ -1266,26 +1289,45 @@ def train_sindy_and_amortized_poincare(
             logits_i = s_net.invariant_logits(f_i)
             bce_i = F_nn.binary_cross_entropy_with_logits(logits_i, y_i, reduction="none")
             loss_s = loss_s + torch.mean(w_i * bce_i)
-            inv_acc = float(((torch.sigmoid(logits_i) > 0.5).to(torch.float64) == y_i).float().mean().item())
+            preds_i = (torch.sigmoid(logits_i) > 0.5).to(torch.float64)
+            inv_acc = float((preds_i == y_i).float().mean().item())
             inv_acc_hist.append(inv_acc)
+            mask_2l = torch.tensor(inv_is_2loop_cegar, dtype=torch.bool, device=dev)
+            if mask_2l.any():
+                cegar_2l_fp_hist.append(float((preds_i[mask_2l] > 0.5).float().mean().item()))
 
         if term_feats:
             f_t = torch.tensor(np.stack(term_feats, axis=0), dtype=torch.float64, device=dev)
             y_t = torch.tensor(term_labels, dtype=torch.float64, device=dev)
             logits_t = s_net.term_logits(f_t)
-            loss_s = loss_s + 0.5 * F_nn.binary_cross_entropy_with_logits(logits_t, y_t)
-            term_acc = float(((torch.sigmoid(logits_t) > 0.5).to(torch.float64) == y_t).float().mean().item())
+            loss_s = loss_s + term_loss_weight * F_nn.binary_cross_entropy_with_logits(logits_t, y_t)
+            preds_t = (torch.sigmoid(logits_t) > 0.5).to(torch.float64)
+            term_acc = float((preds_t == y_t).float().mean().item())
+            tp = float(((preds_t == 1.0) & (y_t == 1.0)).sum().item())
+            fp = float(((preds_t == 1.0) & (y_t == 0.0)).sum().item())
+            fn = float(((preds_t == 0.0) & (y_t == 1.0)).sum().item())
             term_acc_hist.append(term_acc)
+            term_prec_hist.append(tp / max(1.0, tp + fp))
+            term_rec_hist.append(tp / max(1.0, tp + fn))
 
         if inv_feats or term_feats:
             loss_s.backward()
             torch.nn.utils.clip_grad_norm_(s_net.parameters(), max_norm=5.0)
             opt_s.step()
+            sched_s.step()
 
         generator.curriculum.update(
             loss=dim_mae + float(loss_s.item()),
             pass_rate=0.5 * (inv_acc + (1.0 if dim_mae < 0.25 else 0.0)),
         )
+
+    final_dim_mae = float(np.mean(dim_mae_hist[-10:]))
+    final_denoise_loss = float(np.mean(denoise_hist[-10:]))
+    final_inv_acc = float(np.mean(inv_acc_hist[-10:])) if inv_acc_hist else 0.0
+    final_term_acc = float(np.mean(term_acc_hist[-10:])) if term_acc_hist else 0.0
+    term_precision = float(np.mean(term_prec_hist[-10:])) if term_prec_hist else 0.0
+    term_recall = float(np.mean(term_rec_hist[-10:])) if term_rec_hist else 0.0
+    cegar_2loop_fp_rate = float(np.mean(cegar_2l_fp_hist[-10:])) if cegar_2l_fp_hist else 0.0
 
     manifests: dict[str, CheckpointManifest] = {}
     if checkpoint_store is not None:
@@ -1295,8 +1337,8 @@ def train_sindy_and_amortized_poincare(
             producer_module="jet_sindy",
             step=steps,
             metrics={
-                "final_dim_mae": float(np.mean(dim_mae_hist[-10:])),
-                "final_denoise_loss": float(np.mean(denoise_hist[-10:])),
+                "final_dim_mae": final_dim_mae,
+                "final_denoise_loss": final_denoise_loss,
             },
             curriculum=generator.curriculum,
             arch_config={
@@ -1312,8 +1354,11 @@ def train_sindy_and_amortized_poincare(
             producer_module="jet_sindy",
             step=steps,
             metrics={
-                "final_inv_acc": float(np.mean(inv_acc_hist[-10:])) if inv_acc_hist else 0.0,
-                "final_term_acc": float(np.mean(term_acc_hist[-10:])) if term_acc_hist else 0.0,
+                "final_inv_acc": final_inv_acc,
+                "final_term_acc": final_term_acc,
+                "term_precision": term_precision,
+                "term_recall": term_recall,
+                "cegar_2loop_fp_rate": cegar_2loop_fp_rate,
             },
             curriculum=generator.curriculum,
             arch_config={
@@ -1325,10 +1370,13 @@ def train_sindy_and_amortized_poincare(
 
     return p_net, s_net, {
         "initial_dim_mae": dim_mae_hist[0],
-        "final_dim_mae": float(np.mean(dim_mae_hist[-10:])),
-        "final_denoise_loss": float(np.mean(denoise_hist[-10:])),
-        "final_inv_acc": float(np.mean(inv_acc_hist[-10:])) if inv_acc_hist else 0.0,
-        "final_term_acc": float(np.mean(term_acc_hist[-10:])) if term_acc_hist else 0.0,
+        "final_dim_mae": final_dim_mae,
+        "final_denoise_loss": final_denoise_loss,
+        "final_inv_acc": final_inv_acc,
+        "final_term_acc": final_term_acc,
+        "term_precision": term_precision,
+        "term_recall": term_recall,
+        "cegar_2loop_fp_rate": cegar_2loop_fp_rate,
         "manifests": manifests,
     }
 

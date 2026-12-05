@@ -83,6 +83,18 @@ class CurriculumState:
             self.difficulty = min(1.0, self.stage / max(1, self.max_stage))
         return promoted
 
+    def restore_from_dict(self, data: Optional[dict[str, Any]]) -> None:
+        """Restore curriculum state from a CheckpointManifest.curriculum dictionary."""
+        if not data:
+            return
+        self.stage = int(data.get("stage", self.stage))
+        self.max_stage = int(data.get("max_stage", self.max_stage))
+        self.difficulty = float(data.get("difficulty", self.stage / max(1, self.max_stage)))
+        self.steps_completed = int(data.get("steps_completed", self.steps_completed))
+        ema_loss = data.get("ema_loss")
+        self.ema_loss = None if ema_loss is None else float(ema_loss)
+        self.ema_pass_rate = float(data.get("ema_pass_rate", self.ema_pass_rate))
+
 @dataclass(frozen=True)
 class MixedBatch(Generic[SampleT]):
     synthetic: list[SampleT]

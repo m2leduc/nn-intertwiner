@@ -1,0 +1,104 @@
+{
+  "tables_and_views": [
+    "artifact_blob_links",
+    "artifact_blobs",
+    "artifact_provenance",
+    "blackboard_artifacts",
+    "counterexample_feedback",
+    "expr_ast_index",
+    "v_cross_module_invariant_matches",
+    "verification_certificates",
+    "verification_jobs"
+  ],
+  "verification_jobs": {
+    "DONE": 78
+  },
+  "artifacts": [
+    {
+      "kind": "ALGEBRAIC_SPEC",
+      "state": "CONJECTURED",
+      "producer": "clifford_gatr",
+      "count": 1
+    },
+    {
+      "kind": "DISCRETE_COMPLEX",
+      "state": "REFUTED",
+      "producer": "equivariant_gnn",
+      "count": 11
+    },
+    {
+      "kind": "DYNAMICAL_INVARIANT",
+      "state": "NUMERICAL_PASS",
+      "producer": "jet_sindy",
+      "count": 11
+    },
+    {
+      "kind": "BRIDGE_MORPHISM",
+      "state": "REFUTED",
+      "producer": "rg_generator",
+      "count": 21
+    },
+    {
+      "kind": "BRIDGE_MORPHISM",
+      "state": "REFUTED",
+      "producer": "bridge_opt",
+      "count": 23
+    }
+  ],
+  "model_versions": {
+    "coupled_rg_loop2_NO": 21,
+    "spin10_yukawa_M1_10_126_NO": 15,
+    "su2_simplicial_rg@157b2eb1": 10,
+    "amortized_ai_poincare@d718d555": 10,
+    "spin10_yukawa_M3_10_126_120_scpv_NO": 6,
+    "spin10_yukawa_v3": 2,
+    "outer_ctrl_v3": 1,
+    "simplicial_gnn_v1": 1,
+    "jet_sindy_poincare_v1": 1
+  },
+  "counterexample_feedback": [
+    {
+      "producer": "equivariant_gnn",
+      "code": "MISSING_PROOF_OBLIGATION",
+      "consumed": true,
+      "count": 2
+    },
+    {
+      "producer": "equivariant_gnn",
+      "code": "UNTRUSTED_AXIOM_DETECTED",
+      "consumed": false,
+      "count": 1
+    },
+    {
+      "producer": "equivariant_gnn",
+      "code": "UNTRUSTED_AXIOM_DETECTED",
+      "consumed": true,
+      "count": 8
+    },
+    {
+      "producer": "rg_generator",
+      "code": "RG_MZ_CHI2_TOO_HIGH",
+      "consumed": true,
+      "count": 21
+    },
+    {
+      "producer": "bridge_opt",
+      "code": "COMMUTING_DIAGRAM_DISCREPANCY",
+      "consumed": true,
+      "count": 2
+    },
+    {
+      "producer": "bridge_opt",
+      "code": "HIGH_CHI2_FIT",
+      "consumed": true,
+      "count": 18
+    },
+    {
+      "producer": "bridge_opt",
+      "code": "NON_PERTURBATIVE_YUKAWA",
+      "consumed": true,
+      "count": 3
+    }
+  ],
+  "cross_module_invariant_matches": 0
+}
