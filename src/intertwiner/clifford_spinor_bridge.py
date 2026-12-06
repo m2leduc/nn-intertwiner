@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any, Literal, Optional, Sequence
+from typing import Literal
 
 import numpy as np
 import torch
@@ -11,21 +12,18 @@ import torch.nn as nn
 
 from intertwiner.blackboard_ast import (
     ExactRational,
-    ExprAST,
     Rat,
-    ast_to_gap,
 )
 from intertwiner.clifford_bridge_proposer import (
     BridgeMorphism,
     BridgeProposalReport,
     CliffordBivectorAlgebra,
-    CliffordEmbeddingResult,
     CommutingCheck,
     hash_bridge_morphism,
     propose_clifford_bridge_morphism,
 )
 from intertwiner.gap_lie_verifier import normalize_structure_constants
-from intertwiner.jet_sindy_poincare import DynamicalInvariantSpec, hash_dynamical_spec
+from intertwiner.jet_sindy_poincare import DynamicalInvariantSpec
 
 SpinorSector = Literal["S+", "S-", "Dirac"]
 IrrepReality = Literal["complex_chiral", "real", "pseudoreal"]
@@ -107,8 +105,8 @@ class CliffordSpinorRepresentation:
 
         # 3. Exact diagonal chirality matrix Gamma_chi & Weyl slices (even n only)
         if self.is_even_dim:
-            self.gamma_chi_np: Optional[np.ndarray] = _kron_list([s3] * self.r)
-            self.gamma_chi_t: Optional[torch.Tensor] = torch.tensor(
+            self.gamma_chi_np: np.ndarray | None = _kron_list([s3] * self.r)
+            self.gamma_chi_t: torch.Tensor | None = torch.tensor(
                 self.gamma_chi_np, dtype=torch.complex128, device=self.device
             )
             self.s_plus_idx = np.array(
@@ -128,16 +126,13 @@ class CliffordSpinorRepresentation:
             self.sigmas_minus_t = self.sigmas_t
 
         # 4. Exact Dirac adjoint intertwiner A satisfying Sigma_alpha^H A = -A Sigma_alpha
+        #    Phase (-i)^(q(q+1)/2) guarantees exact Hermiticity A^H = A for all q >= 0.
         A_np = np.eye(self.dirac_dim, dtype=np.complex128)
         for k, eta_k in enumerate(alg.eta):
             if eta_k == -1:
                 A_np = A_np @ self.gammas_np[k]
-        # Phase-adjust so A is Hermitian (A^H = A)
         phase_pow = (self.q * (self.q + 1)) // 2
         A_np = ((-1.0j) ** phase_pow) * A_np
-        # Ensure exact Hermiticity up to sign
-        if np.max(np.abs(A_np - A_np.conj().T)) > 1e-12:
-            A_np = 1.0j * A_np
         self.dirac_A_np = A_np
         self.dirac_A_t = torch.tensor(A_np, dtype=torch.complex128, device=self.device)
         # Note: A preserves Weyl sectors iff q is even
@@ -158,7 +153,7 @@ class CliffordSpinorRepresentation:
         Satisfies R * (X^a Sigma_a) * R^{-1} == (Ad_R X)^a Sigma_a identically.
         """
         sig = self.sector_sigmas(sector)
-        gen = torch.einsum("a,aij->ij", theta.to(dtype=torch.complex128), sig)
+        gen = torch.einsum("a,aij->ij", theta.to(device=self.device, dtype=torch.complex128), sig)
         return torch.linalg.matrix_exp(gen)
 
     def lift_bivectors(
@@ -193,24 +188,33 @@ class CliffordSpinorRepresentation:
         rhs = torch.einsum("abc,cij->abij", self.alg.S_t.to(torch.complex128), self.sigmas_t)
         max_spin = float(torch.max(torch.abs(comm - rhs)).item())
 
-        # 3. Sigma_a^H A + A Sigma_a = 0
+        # 3. Sigma_a^H A + A Sigma_a = 0 and A^H = A
         adj_res = (
             self.sigmas_t.conj().transpose(-1, -2) @ self.dirac_A_t
             + self.dirac_A_t @ self.sigmas_t
         )
         max_dirac_A = float(torch.max(torch.abs(adj_res)).item())
+        max_A_herm = float(torch.max(torch.abs(self.dirac_A_t - self.dirac_A_t.conj().T)).item())
 
-        # 4. [Gamma_chi, Sigma_a] = 0 (even n)
+        # 4. [Gamma_chi, Sigma_a] = 0, Gamma_chi^2 = I, {Gamma_chi, Gamma_j} = 0 (even n)
         max_chi = 0.0
+        max_chi_sq = 0.0
+        max_chi_anti = 0.0
         if self.gamma_chi_t is not None:
             chi_comm = self.gamma_chi_t @ self.sigmas_t - self.sigmas_t @ self.gamma_chi_t
             max_chi = float(torch.max(torch.abs(chi_comm)).item())
+            max_chi_sq = float(torch.max(torch.abs(self.gamma_chi_t @ self.gamma_chi_t - I_D)).item())
+            chi_anti = self.gamma_chi_t @ self.gammas_t + self.gammas_t @ self.gamma_chi_t
+            max_chi_anti = float(torch.max(torch.abs(chi_anti)).item())
 
         return {
             "clifford_anticommutator_err": max_cl,
             "spin_bracket_err": max_spin,
             "dirac_adjoint_err": max_dirac_A,
+            "dirac_A_hermiticity_err": max_A_herm,
             "weyl_chirality_err": max_chi,
+            "gamma_chi_involution_err": max_chi_sq,
+            "gamma_chi_anticommutator_err": max_chi_anti,
         }
 
 # =============================================================================
@@ -265,6 +269,8 @@ class SpinEquivariantSpinorBilinearLayer(nn.Module):
     def spinor_to_bivector(self, psi_1: torch.Tensor, psi_2: torch.Tensor) -> torch.Tensor:
         """
         Covariant Spin(p, q) bilinear: B^alpha = grade0_diag[alpha] * (psi_1^H A Sigma_alpha psi_2).
+        Note: A * Sigma_alpha is anti-Hermitian, so diagonal bilinears (psi_1 == psi_2) are purely imaginary
+        (multiply by -i to obtain real-valued bivector expectation values).
         For even q, supports sector='S+'/'S-' directly; for odd q, use sector='Dirac'.
         """
         if self.sector != "Dirac" and not self.rep.weyl_A_preserves_chirality:
@@ -300,7 +306,7 @@ class SpinorIrrepComponent:
     is_schur_irreducible: bool
     central_u1_charges: dict[str, ExactRational]
     quadratic_trace_norm: float
-    conjugate_partner_index: Optional[int]  # Another component V_j ~= V_i^* if present
+    conjugate_partner_index: int | None  # Another component V_j ~= V_i^* if present
 
 @dataclass(frozen=True)
 class SpinorEmbeddingReport:
@@ -317,6 +323,22 @@ class SpinorEmbeddingReport:
     anomaly_cubic_max: float
     is_anomaly_free: bool
     checks: tuple[CommutingCheck, ...]
+    witten_su2_parity: int = 0
+
+@dataclass(frozen=True)
+class SpinorDecompositionResult:
+    is_unitary_compact: bool
+    irrep_components: tuple[SpinorIrrepComponent, ...]
+    irrep_dims_sorted: tuple[int, ...]
+    is_net_chiral: bool
+    anomaly_grav_max: float
+    anomaly_cubic_max: float
+    witten_su2_parity: int
+    is_anomaly_free: bool
+    grav_tol: float
+    cubic_tol: float
+    schur_completeness_ok: bool
+    schur_invariance_err: float
 
 def _snap_rational_clean(val: float, tol: float = 1e-5, max_den: int = 120) -> ExactRational:
     if abs(val) < 1e-9:
@@ -387,58 +409,148 @@ def _classify_irrep_reality(rho_sub: np.ndarray) -> IrrepReality:
     c_real = float(np.real(np.trace(JJstar)) / rho_sub.shape[1])
     return "real" if c_real > 0 else "pseudoreal"
 
-def analyze_spinor_embedding(
-    spinor_rep: CliffordSpinorRepresentation,
+def _compute_witten_su2_parity(
+    rho_np: np.ndarray,
+    f_np: np.ndarray,
+    is_unitary: bool,
+) -> int:
+    """
+    Detect non-perturbative Witten SU(2) global anomaly (pi_4(SU(2)) = Z_2):
+    returns 1 if any compact SU(2) simple ideal of the gauge algebra has an odd
+    number of chiral Weyl fermion irreps with dim == 2 (mod 4) (i.e. j = 1/2, 5/2, ...),
+    and 0 otherwise.
+    """
+    d = f_np.shape[0]
+    if not is_unitary or d < 3:
+        return 0
+
+    # Killing form K_{ab} = Tr(ad(e_a) ad(e_b)) = sum_{c,e} f^c_{ae} f^e_{bc}
+    K_mat = np.einsum("aec,bce->ab", f_np, f_np)
+    K_mat = 0.5 * (K_mat + K_mat.T)
+    k_evals, k_evecs = np.linalg.eigh(K_mat)
+    k_scale = max(float(np.max(np.abs(k_evals))), 1.0)
+    # Compact semisimple part has strictly negative Killing eigenvalues
+    neg_idx = np.flatnonzero(k_evals < -1e-7 * k_scale)
+    d_ss = len(neg_idx)
+    if d_ss < 3:
+        return 0
+
+    # Transform to Killing-orthonormal basis of the compact semisimple ideal: g_{ab} = -K_{ab} = delta_{ab}
+    # Columns of B_ss express orthonormal semisimple generators in terms of original generators
+    B_ss = k_evecs[:, neg_idx] / np.sqrt(-k_evals[neg_idx])[None, :]  # (d, d_ss)
+    # Inverse projection from original basis to orthonormal semisimple basis: P_ss = (-K_ss)^{1/2} V^T
+    P_ss = np.sqrt(-k_evals[neg_idx])[:, None] * k_evecs[:, neg_idx].T  # (d_ss, d)
+
+    # Structure constants in orthonormal semisimple basis: f_ss[p, q, r]
+    f_ss = np.einsum("ap,bq,abc,rc->pqr", B_ss, B_ss, f_np, P_ss)
+    # Adjoint representation ad_ss[p, r, q] = f_ss[p, q, r]
+    ad_ss = np.transpose(f_ss, (0, 2, 1)).astype(np.complex128)  # (d_ss, d_ss, d_ss)
+
+    # Decompose adjoint representation into simple ideals via commutant
+    comm_ad = _commutant_nullspace(ad_ss, eig_tol=1e-9)
+    rng_w = np.random.default_rng(7)
+    if comm_ad.shape[0] <= 1:
+        ideals = [np.eye(d_ss, dtype=np.float64)]
+    else:
+        w = rng_w.normal(size=comm_ad.shape[0])
+        X = np.tensordot(w, comm_ad.real, axes=(0, 0))
+        H_ad = 0.5 * (X + X.T)
+        e_ad, v_ad = np.linalg.eigh(H_ad)
+        sp_ad = max(float(e_ad[-1] - e_ad[0]), 1.0)
+        ideals = []
+        s = 0
+        while s < d_ss:
+            e = s
+            while e + 1 < d_ss and abs(e_ad[e + 1] - e_ad[s]) < 1e-6 * sp_ad:
+                e += 1
+            ideals.append(v_ad[:, s : e + 1])
+            s = e + 1
+
+    # Lift original spinor generators into Killing-orthonormal semisimple generators
+    rho_ss = np.einsum("ap,aij->pij", B_ss, rho_np)  # (d_ss, D_s, D_s)
+
+    for Q_ideal in ideals:
+        if Q_ideal.shape[1] != 3:
+            continue
+        # 3D compact simple ideal => su(2). Normalize [e1, e2] = +/- e3.
+        e1, e2 = Q_ideal[:, 0], Q_ideal[:, 1]
+        br12 = np.einsum("p,q,pqr->r", e1, e2, f_ss)
+        alpha = float(np.linalg.norm(br12))
+        if alpha < 1e-9:
+            continue
+        # Rescaled generators E_k = Q_ideal[:, k] / alpha satisfy [E_1, E_2] = +/- E_3
+        rho_su2 = np.einsum("pk,pij->kij", Q_ideal / alpha, rho_ss)  # (3, D_s, D_s)
+        # Casimir C_2 = -sum_k rho(E_k)^2 has eigenvalues j(j+1) with multiplicity 2j+1
+        C2 = -sum(rho_su2[k] @ rho_su2[k] for k in range(3))
+        C2 = 0.5 * (C2 + C2.conj().T)
+        c_evals = np.linalg.eigvalsh(C2)
+
+        doublet_parity = 0
+        idx = 0
+        n_ev = len(c_evals)
+        while idx < n_ev:
+            end = idx
+            while end + 1 < n_ev and abs(c_evals[end + 1] - c_evals[idx]) < 1e-4:
+                end += 1
+            lam = max(float(np.mean(c_evals[idx : end + 1])), 0.0)
+            mult = end - idx + 1
+            dim_j = round(math.sqrt(1.0 + 4.0 * lam))
+            if dim_j >= 2 and (dim_j % 4 == 2):
+                n_copies = round(mult / dim_j)
+                doublet_parity = (doublet_parity + n_copies) % 2
+            idx = end + 1
+
+        if doublet_parity % 2 == 1:
+            return 1
+    return 0
+
+
+def decompose_and_analyze_spinor_rep(
+    rho_sec_t: torch.Tensor,
     generator_names: Sequence[str],
-    W_bivectors: torch.Tensor | np.ndarray | Sequence[Sequence[Fraction]],
-    tensor_1based: dict[tuple[int, int, int], Fraction],
+    f_np: np.ndarray,
     *,
-    sector: SpinorSector = "S+",
     tol: float = 1e-7,
     seed: int = 123,
-) -> SpinorEmbeddingReport:
+) -> SpinorDecompositionResult:
     """
-    Lift a bivector embedding W: g_IR -> Lambda^2 Cl(p, q) onto a Dirac or Weyl
-    spinor sector and verify:
-      1. Exact spinor representation homomorphism & Weyl chirality commutativity.
-      2. Basis-free Schur-commutant decomposition into irreducible submodules.
-      3. Per-irrep reality (complex_chiral / real / pseudoreal), central U(1)
-         charges, and net-chirality (absence of complete conjugate pairing).
-      4. Vectorized 4D gravitational Tr(T_a) and cubic Tr(T_a {T_b, T_c}) anomalies.
+    Shared Schur-commutant irrep decomposition, central U(1) extraction,
+    basis-invariant Casimir trace norm, and local + Witten SU(2) global anomaly
+    analyzer for a spinor representation rho: g -> End(S).
     """
     rng = np.random.default_rng(seed)
     d = len(generator_names)
-
-    # 1. Lift generators onto target spinor sector (and Dirac for Weyl check)
-    rho_sec_t = spinor_rep.lift_bivectors(W_bivectors, sector=sector)  # (d, D_s, D_s)
     D_s = int(rho_sec_t.shape[1])
-
-    # Check exact spinor homomorphism: [rho(La), rho(Lb)] = sum_c f^c_{ab} rho(Lc)
-    f_np = np.zeros((d, d, d), dtype=np.float64)
-    for (a1, b1, c1), val in tensor_1based.items():
-        f_np[a1 - 1, b1 - 1, c1 - 1] = float(val)
-    f_t = torch.tensor(f_np, dtype=torch.complex128, device=spinor_rep.device)
-
-    comm_lhs = torch.einsum("aik,bkj->abij", rho_sec_t, rho_sec_t) - torch.einsum(
-        "bik,akj->abij", rho_sec_t, rho_sec_t
-    )
-    comm_rhs = torch.einsum("abc,cij->abij", f_t, rho_sec_t)
-    hom_err = float(torch.max(torch.abs(comm_lhs - comm_rhs)).item()) if d > 1 else 0.0
-
-    # Check Weyl chirality commutativity on full Dirac space (even n)
-    weyl_err = 0.0
-    if spinor_rep.gamma_chi_t is not None:
-        rho_dirac_t = spinor_rep.lift_bivectors(W_bivectors, sector="Dirac")
-        chi_c = spinor_rep.gamma_chi_t @ rho_dirac_t - rho_dirac_t @ spinor_rep.gamma_chi_t
-        weyl_err = float(torch.max(torch.abs(chi_c)).item())
-
-    # Check whether lifted representation is anti-Hermitian (compact unitary real form)
     rho_np = rho_sec_t.detach().cpu().numpy()
+
+    if d == 0:
+        empty_comps = tuple(
+            SpinorIrrepComponent(i, 1, "real", True, {}, 0.0, None) for i in range(D_s)
+        )
+        return SpinorDecompositionResult(
+            is_unitary_compact=True,
+            irrep_components=empty_comps,
+            irrep_dims_sorted=tuple(1 for _ in range(D_s)),
+            is_net_chiral=False,
+            anomaly_grav_max=0.0,
+            anomaly_cubic_max=0.0,
+            witten_su2_parity=0,
+            is_anomaly_free=True,
+            grav_tol=tol,
+            cubic_tol=tol,
+            schur_completeness_ok=True,
+            schur_invariance_err=0.0,
+        )
+
     unitary_err = float(np.max(np.abs(rho_np + rho_np.conj().transpose(0, 2, 1))))
     is_unitary = unitary_err < 1e-8
 
-    # 2. Vectorized 4D anomaly traces on Hermitian T_a = -i * rho(L_a)
+    # 1. Vectorized 4D local anomaly traces on Hermitian T_a = -i * rho(L_a)
     T_t = -1.0j * rho_sec_t  # (d, D_s, D_s)
+    t_norm = max(float(torch.max(torch.linalg.norm(T_t, ord="fro", dim=(-2, -1))).item()), 1.0)
+    grav_tol = tol * t_norm
+    cubic_tol = tol * (t_norm**3)
+
     grav_traces = torch.einsum("aii->a", T_t)
     anom_grav_max = float(torch.max(torch.abs(grav_traces)).item())
 
@@ -446,14 +558,44 @@ def analyze_spinor_embedding(
     D_raw = torch.einsum("abik,cki->abc", AB, T_t)
     D_sym = D_raw + D_raw.transpose(1, 2)
     anom_cubic_max = float(torch.max(torch.abs(D_sym)).item())
-    is_anom_free = (anom_grav_max < tol) and (anom_cubic_max < tol)
 
-    # 3. Identify central / abelian U(1) generator indices (zero bracket with all others)
-    central_indices = [
-        a for a in range(d) if np.max(np.abs(f_np[a])) < 1e-12
-    ]
+    witten_parity = _compute_witten_su2_parity(rho_np, f_np, is_unitary)
+    is_anom_free = (anom_grav_max < grav_tol) and (anom_cubic_max < cubic_tol) and (witten_parity == 0)
 
-    # 4. Decompose S_chi into irreducible submodules via Schur commutant
+    # 2. Basis-independent center detection: solve sum_b f^c_{a b} c_b = 0 for all a, c
+    basis_central_indices = [a for a in range(d) if float(np.max(np.abs(f_np[a]))) < 1e-12]
+    central_ops: list[tuple[str, np.ndarray]] = []
+    for a in basis_central_indices:
+        vec = np.zeros(d, dtype=np.float64)
+        vec[a] = 1.0
+        central_ops.append((generator_names[a], vec))
+
+    M_center = np.transpose(f_np, (0, 2, 1)).reshape(d * d, d)  # (d^2, d)
+    _, s_c, Vt_c = np.linalg.svd(M_center, full_matrices=True)
+    s_c_ref = max(float(s_c[0]), 1.0) if s_c.size > 0 else 1.0
+    rank_c = int(np.sum(s_c > 1e-10 * s_c_ref))
+    center_basis = Vt_c[rank_c:]  # (dim_center, d)
+    if center_basis.shape[0] > len(basis_central_indices):
+        # Project out already-captured basis-aligned central vectors
+        rem_vecs: list[np.ndarray] = []
+        existing = np.stack([v for _, v in central_ops], axis=0) if central_ops else np.zeros((0, d))
+        for row in center_basis:
+            v = row.copy()
+            if existing.shape[0] > 0:
+                v = v - existing.T @ (existing @ v)
+            nrm = float(np.linalg.norm(v))
+            if nrm > 1e-9:
+                v = v / nrm
+                rem_vecs.append(v)
+                existing = np.vstack([existing, v[None, :]]) if existing.shape[0] > 0 else v[None, :]
+        for idx_u, v in enumerate(rem_vecs):
+            central_ops.append((f"U1_center_{idx_u}", v))
+
+    # Precompute basis-invariant representation Gram pseudoinverse G_{ab} = Tr(rho_a^H rho_b)
+    G_rep = np.einsum("aij,bij->ab", rho_np.conj(), rho_np)
+    G_rep_pinv = np.linalg.pinv(G_rep, rcond=1e-10)
+
+    # 3. Decompose S_chi into irreducible submodules via Schur commutant
     comm_basis = _commutant_nullspace(rho_np, eig_tol=1e-10)
     subspaces: list[np.ndarray] = []  # Orthonormal columns P_i of shape (D_s, dim_i)
 
@@ -461,12 +603,10 @@ def analyze_spinor_embedding(
         subspaces = [np.eye(D_s, dtype=np.complex128)]
     else:
         if is_unitary:
-            # Build a generic Hermitian element in End_g(S_chi)
             weights = rng.normal(size=comm_basis.shape[0]) + 1.0j * rng.normal(size=comm_basis.shape[0])
             X_rand = np.tensordot(weights, comm_basis, axes=(0, 0))
             H_comm = 0.5 * (X_rand + X_rand.conj().T)
             evals, evecs = np.linalg.eigh(H_comm)
-            # Group identical eigenvalues (tolerance scaled to spectrum spread)
             spread = max(float(evals[-1] - evals[0]), 1.0)
             cluster_tol = 1e-7 * spread
             start = 0
@@ -477,7 +617,6 @@ def analyze_spinor_embedding(
                 subspaces.append(evecs[:, start : end + 1])
                 start = end + 1
         else:
-            # Non-unitary (e.g., Lorentz): use general eigendecomposition on random commutant element
             weights = rng.normal(size=comm_basis.shape[0]) + 1.0j * rng.normal(size=comm_basis.shape[0])
             C_rand = np.tensordot(weights, comm_basis, axes=(0, 0))
             evals, evecs = np.linalg.eig(C_rand)
@@ -492,34 +631,53 @@ def analyze_spinor_embedding(
                 Q, _ = np.linalg.qr(evecs[:, grp])
                 subspaces.append(Q)
 
-    # Sort subspaces by descending dimension, then canonical U(1) charges
+    # Verify Schur decomposition completeness (sum d_i == D_s) and subspace invariance
+    total_dim = sum(int(P_i.shape[1]) for P_i in subspaces)
+    rho_scale = max(float(np.max(np.abs(rho_np))), 1.0)
+    max_inv_err = 0.0
+    for P_i in subspaces:
+        proj = P_i @ P_i.conj().T
+        I_full = np.eye(D_s, dtype=np.complex128)
+        leak = np.einsum("ij,ajk,kl->ail", I_full - proj, rho_np, P_i)
+        max_inv_err = max(max_inv_err, float(np.max(np.abs(leak))))
+    schur_complete = (total_dim == D_s) and (max_inv_err < 1e-6 * rho_scale)
+    if not schur_complete:
+        # Fall back to unsplit space if non-unitary eigendecomposition was defective
+        subspaces = [np.eye(D_s, dtype=np.complex128)]
+        max_inv_err = 0.0
+
+    # 4. Characterize each irreducible submodule
     sub_reps: list[np.ndarray] = []
     raw_meta: list[tuple[int, IrrepReality, bool, dict[str, ExactRational], float]] = []
+    central_names = [name for name, _ in central_ops]
 
     for P_i in subspaces:
-        d_i = P_i.shape[1]
+        d_i = int(P_i.shape[1])
         rho_i = np.einsum("ji,ajk,kl->ail", P_i.conj(), rho_np, P_i)
         sub_comm = _commutant_nullspace(rho_i, eig_tol=1e-9)
-        is_irred = (sub_comm.shape[0] == 1)
+        is_irred = (sub_comm.shape[0] == 1) and schur_complete
         reality = _classify_irrep_reality(rho_i)
 
-        # Extract scalar eigenvalues of central U(1) generators (T_a = -i rho_i(L_a))
+        # Extract scalar eigenvalues of all central U(1) generators (T_z = -i sum_a c_a rho_i(L_a))
         u1_charges: dict[str, ExactRational] = {}
-        for a in central_indices:
-            T_sub = -1.0j * rho_i[a]
+        for z_name, c_vec in central_ops:
+            rho_z = np.tensordot(c_vec, rho_i, axes=(0, 0))
+            T_sub = -1.0j * rho_z
             q_val = float(np.real(np.trace(T_sub)) / d_i)
-            u1_charges[generator_names[a]] = _snap_rational_clean(q_val)
+            u1_charges[z_name] = _snap_rational_clean(q_val)
 
-        q_trace = float(np.sum(np.abs(rho_i) ** 2))
+        # Basis-invariant quadratic Casimir trace norm: Tr(G_rep^+ G_sub)
+        G_sub = np.einsum("aij,bij->ab", rho_i.conj(), rho_i)
+        q_trace = float(np.real(np.sum(G_rep_pinv * G_sub.T)))
         sub_reps.append(rho_i)
         raw_meta.append((d_i, reality, is_irred, u1_charges, q_trace))
 
-    # Stable canonical ordering of irreps: dim DESC, then sorted U(1) charges
+    # Stable canonical ordering of irreps: dim DESC, then sorted U(1) charges, then Casimir DESC
     order = sorted(
         range(len(sub_reps)),
         key=lambda idx: (
             -raw_meta[idx][0],
-            tuple(raw_meta[idx][3][generator_names[a]].to_fraction() for a in central_indices),
+            tuple(raw_meta[idx][3][z_name].to_fraction() for z_name in central_names),
             -round(raw_meta[idx][4], 6),
         ),
     )
@@ -528,7 +686,7 @@ def analyze_spinor_embedding(
 
     # 5. Pair mutually conjugate complex irreps to determine net chirality
     n_comp = len(sub_reps)
-    partner: list[Optional[int]] = [None] * n_comp
+    partner: list[int | None] = [None] * n_comp
     for i in range(n_comp):
         if raw_meta[i][1] != "complex_chiral" or partner[i] is not None:
             continue
@@ -561,10 +719,76 @@ def analyze_spinor_embedding(
         for c in components
     )
 
+    return SpinorDecompositionResult(
+        is_unitary_compact=is_unitary,
+        irrep_components=components,
+        irrep_dims_sorted=tuple(c.dim for c in components),
+        is_net_chiral=is_net_chiral,
+        anomaly_grav_max=anom_grav_max,
+        anomaly_cubic_max=anom_cubic_max,
+        witten_su2_parity=witten_parity,
+        is_anomaly_free=is_anom_free,
+        grav_tol=grav_tol,
+        cubic_tol=cubic_tol,
+        schur_completeness_ok=schur_complete,
+        schur_invariance_err=max_inv_err,
+    )
+
+
+def analyze_spinor_embedding(
+    spinor_rep: CliffordSpinorRepresentation,
+    generator_names: Sequence[str],
+    W_bivectors: torch.Tensor | np.ndarray | Sequence[Sequence[Fraction]],
+    tensor_1based: dict[tuple[int, int, int], Fraction],
+    *,
+    sector: SpinorSector = "S+",
+    tol: float = 1e-7,
+    seed: int = 123,
+) -> SpinorEmbeddingReport:
+    """
+    Lift a bivector embedding W: g_IR -> Lambda^2 Cl(p, q) onto a Dirac or Weyl
+    spinor sector and verify:
+      1. Exact spinor representation homomorphism & Weyl chirality commutativity.
+      2. Basis-free Schur-commutant decomposition into irreducible submodules.
+      3. Per-irrep reality (complex_chiral / real / pseudoreal), central U(1)
+         charges, and net-chirality (absence of complete conjugate pairing).
+      4. Vectorized 4D gravitational Tr(T_a), cubic Tr(T_a {T_b, T_c}), and
+         non-perturbative Witten SU(2) global anomalies.
+    """
+    d = len(generator_names)
+
+    # 1. Lift generators onto target spinor sector (and Dirac for Weyl check)
+    rho_sec_t = spinor_rep.lift_bivectors(W_bivectors, sector=sector)  # (d, D_s, D_s)
+    D_s = int(rho_sec_t.shape[1])
+
+    # Check exact spinor homomorphism: [rho(La), rho(Lb)] = sum_c f^c_{ab} rho(Lc)
+    f_np = np.zeros((d, d, d), dtype=np.float64)
+    for (a1, b1, c1), val in tensor_1based.items():
+        f_np[a1 - 1, b1 - 1, c1 - 1] = float(val)
+    f_t = torch.tensor(f_np, dtype=torch.complex128, device=spinor_rep.device)
+
+    comm_lhs = torch.einsum("aik,bkj->abij", rho_sec_t, rho_sec_t) - torch.einsum(
+        "bik,akj->abij", rho_sec_t, rho_sec_t
+    )
+    comm_rhs = torch.einsum("abc,cij->abij", f_t, rho_sec_t)
+    hom_err = float(torch.max(torch.abs(comm_lhs - comm_rhs)).item()) if d > 1 else 0.0
+
+    # Check Weyl chirality commutativity on full Dirac space (even n)
+    weyl_err = 0.0
+    if spinor_rep.gamma_chi_t is not None:
+        rho_dirac_t = spinor_rep.lift_bivectors(W_bivectors, sector="Dirac")
+        chi_c = spinor_rep.gamma_chi_t @ rho_dirac_t - rho_dirac_t @ spinor_rep.gamma_chi_t
+        weyl_err = float(torch.max(torch.abs(chi_c)).item())
+
+    # 2. Run shared Schur decomposition & local + global anomaly checks
+    decomp = decompose_and_analyze_spinor_rep(
+        rho_sec_t, generator_names, f_np, tol=tol, seed=seed
+    )
+
     checks = (
         CommutingCheck(
             source_op=f"spinor_{sector}_homomorphism",
-            target_op=f"[rho(La), rho(Lb)] = f^c_ab rho(Lc)",
+            target_op="[rho(La), rho(Lb)] = f^c_ab rho(Lc)",
             discrepancy_norm=0.0 if hom_err < tol else hom_err,
             exact_symbolic_match=(hom_err < tol),
         ),
@@ -577,14 +801,20 @@ def analyze_spinor_embedding(
         CommutingCheck(
             source_op=f"spinor_{sector}_grav_anomaly",
             target_op="Tr(T_a) = 0",
-            discrepancy_norm=0.0 if anom_grav_max < tol else anom_grav_max,
-            exact_symbolic_match=(anom_grav_max < tol),
+            discrepancy_norm=0.0 if decomp.anomaly_grav_max < decomp.grav_tol else decomp.anomaly_grav_max,
+            exact_symbolic_match=(decomp.anomaly_grav_max < decomp.grav_tol),
         ),
         CommutingCheck(
             source_op=f"spinor_{sector}_cubic_anomaly",
             target_op="Tr(T_a {T_b, T_c}) = 0",
-            discrepancy_norm=0.0 if anom_cubic_max < tol else anom_cubic_max,
-            exact_symbolic_match=(anom_cubic_max < tol),
+            discrepancy_norm=0.0 if decomp.anomaly_cubic_max < decomp.cubic_tol else decomp.anomaly_cubic_max,
+            exact_symbolic_match=(decomp.anomaly_cubic_max < decomp.cubic_tol),
+        ),
+        CommutingCheck(
+            source_op=f"spinor_{sector}_witten_su2_anomaly",
+            target_op="pi_4(SU(2)) doublet parity = 0 (mod 2)",
+            discrepancy_norm=float(decomp.witten_su2_parity),
+            exact_symbolic_match=(decomp.witten_su2_parity == 0),
         ),
     )
 
@@ -594,14 +824,15 @@ def analyze_spinor_embedding(
         sector_dim=D_s,
         homomorphism_err=hom_err,
         weyl_commutator_err=weyl_err,
-        is_unitary_compact=is_unitary,
-        irrep_components=components,
-        irrep_dims_sorted=tuple(c.dim for c in components),
-        is_net_chiral=is_net_chiral,
-        anomaly_grav_max=anom_grav_max,
-        anomaly_cubic_max=anom_cubic_max,
-        is_anomaly_free=is_anom_free,
+        is_unitary_compact=decomp.is_unitary_compact,
+        irrep_components=decomp.irrep_components,
+        irrep_dims_sorted=decomp.irrep_dims_sorted,
+        is_net_chiral=decomp.is_net_chiral,
+        anomaly_grav_max=decomp.anomaly_grav_max,
+        anomaly_cubic_max=decomp.anomaly_cubic_max,
+        is_anomaly_free=decomp.is_anomaly_free,
         checks=checks,
+        witten_su2_parity=decomp.witten_su2_parity,
     )
 
 # =============================================================================
@@ -623,11 +854,11 @@ def propose_chiral_clifford_bridge(
     sector: SpinorSector = "S+",
     require_net_chiral: bool = False,
     require_anomaly_free: bool = True,
-    source_hash: Optional[str] = None,
-    target_algebraic_hash: Optional[str] = None,
+    source_hash: str | None = None,
+    target_algebraic_hash: str | None = None,
     num_restarts: int = 12,
     seed: int = 42,
-    device: Optional[torch.device] = None,
+    device: torch.device | None = None,
 ) -> ChiralBridgeProposalReport:
     """
     End-to-end chiral BridgeMorphism proposer:
@@ -678,9 +909,13 @@ def propose_chiral_clifford_bridge(
         validity_constraints=list(biv_rep.bridge.validity_constraints),
     )
 
+    structural_ops = {f"spinor_{sector}_homomorphism", f"weyl_chirality_commutator_{sector}"}
+    structural_ok = all(
+        c.exact_symbolic_match for c in spinor_report.checks if c.source_op in structural_ops
+    )
     accepted = (
         biv_rep.accepted
-        and all(c.exact_symbolic_match for c in spinor_report.checks[:2])
+        and structural_ok
         and (not require_anomaly_free or spinor_report.is_anomaly_free)
         and (not require_net_chiral or spinor_report.is_net_chiral)
     )
@@ -763,7 +998,7 @@ def build_spin10_u5_or_sm_bivectors(
             W_rat.append(_biv({(2 * a, 2 * a + 1): F(1, 2), (2 * a + 2, 2 * a + 3): F(-1, 2)}))
         names.append("U1_X")
         W_rat.append(_biv({(2 * a, 2 * a + 1): F(-2, 1) for a in range(5)}))
-    else:
+    elif mode == "sm_u1x":
         # SU(3)_C on complex planes {0, 1, 2}
         for a, b in [(0, 1), (0, 2), (1, 2)]:
             _add_pair_ops(a, b, "SU3")
@@ -781,6 +1016,8 @@ def build_spin10_u5_or_sm_bivectors(
         )
         names.append("U1_X")
         W_rat.append(_biv({(2 * a, 2 * a + 1): F(-2, 1) for a in range(5)}))
+    else:
+        raise ValueError(f"Unknown mode {mode!r}; expected 'su5_u1x' or 'sm_u1x'.")
 
     tensor = _extract_exact_subalgebra_tensor(alg, W_rat)
     return alg, names, W_rat, tensor
@@ -874,7 +1111,9 @@ if __name__ == "__main__":
             "Y,Y->Y": ExactRational(p=0, q=1),
         },
     )
-    chiral_prop = propose_chiral_clifford_bridge(
+    # In Cl(4,0), spin(4) = su(2)_L (+) su(2)_R with S+ = (2,1) and S- = (1,2).
+    # Whichever chiral factor the SU(2) embeds into has a single Weyl doublet => Witten anomaly (parity=1).
+    chiral_prop_splus = propose_chiral_clifford_bridge(
         ew_spec,
         (4, 0, 0),
         sector="S+",
@@ -882,11 +1121,52 @@ if __name__ == "__main__":
         num_restarts=10,
         seed=5,
     )
-    assert chiral_prop.accepted, chiral_prop.bridge.commuting_checks
+    chiral_prop_sminus = propose_chiral_clifford_bridge(
+        ew_spec,
+        (4, 0, 0),
+        sector="S-",
+        require_anomaly_free=True,
+        num_restarts=10,
+        seed=5,
+    )
+    doublet_sector = (
+        chiral_prop_splus
+        if chiral_prop_splus.spinor_report.irrep_dims_sorted == (2,)
+        else chiral_prop_sminus
+    )
+    assert doublet_sector.spinor_report.irrep_dims_sorted == (2,)
+    assert doublet_sector.spinor_report.witten_su2_parity == 1
+    assert not doublet_sector.spinor_report.is_anomaly_free
+    assert not doublet_sector.accepted
+
+    # Pure SU(2) in Cl(5,0) Dirac 4 = 2 + 2 has 2 SU(2) doublets -> Witten anomaly-free
+    su2_spec = DynamicalInvariantSpec(
+        source_complex_hash="ir_su2_attractor",
+        phase_symbols=[SymbolDecl(name="x")],
+        jet_order=1,
+        ambient_dim=1,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=0,
+        noise_scale_plateau=(0.01, 0.1),
+        structure_constants={
+            "T1,T2->T3": ExactRational(p=1, q=1),
+            "T2,T3->T1": ExactRational(p=1, q=1),
+            "T3,T1->T2": ExactRational(p=1, q=1),
+        },
+    )
+    chiral_prop = propose_chiral_clifford_bridge(
+        su2_spec,
+        (5, 0, 0),
+        sector="Dirac",
+        require_anomaly_free=True,
+        num_restarts=10,
+        seed=5,
+    )
+    assert chiral_prop.accepted and chiral_prop.spinor_report.witten_su2_parity == 0
     print(
-        f"\n[PASS] End-to-end BridgeMorphism into Cl(4,0) S+ accepted: "
-        f"irrep_dims={chiral_prop.spinor_report.irrep_dims_sorted}, "
-        f"checks={len(chiral_prop.bridge.commuting_checks)}, "
-        f"hash={chiral_prop.bridge_hash[:12]}..."
+        f"\n[PASS] End-to-end BridgeMorphism verified: "
+        f"Cl(4,0) single doublet caught by Witten SU(2) anomaly (parity=1); "
+        f"Cl(5,0) Dirac accepted (irrep_dims={chiral_prop.spinor_report.irrep_dims_sorted}, "
+        f"hash={chiral_prop.bridge_hash[:12]}...)"
     )
 

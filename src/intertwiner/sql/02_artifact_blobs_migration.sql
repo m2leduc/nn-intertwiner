@@ -7,18 +7,31 @@ BEGIN;
 CREATE TYPE blob_kind_enum AS ENUM (
     'GUT_YUKAWA_BOUNDARY',
     'COUPLED_RG_RESULT',
-    'JET_TRAJECTORY_ENSEMBLE'
+    'JET_TRAJECTORY_ENSEMBLE',
+    'NEURAL_CHECKPOINT'
 );
 
 CREATE TABLE artifact_blobs (
     blob_hash      CHAR(64)       PRIMARY KEY CHECK (blob_hash ~ '^[0-9a-f]{64}$'),
     blob_kind      blob_kind_enum NOT NULL,
     storage_format TEXT           NOT NULL CHECK (storage_format IN ('npz', 'parquet')),
-    rel_path       TEXT           NOT NULL UNIQUE,
+    rel_path       TEXT           NOT NULL UNIQUE CHECK (rel_path !~ '(^/|\.\.)'),
     byte_size      BIGINT         NOT NULL CHECK (byte_size >= 0),
     metadata       JSONB          NOT NULL DEFAULT '{}'::JSONB,
     created_at     TIMESTAMPTZ    NOT NULL DEFAULT now()
 );
+
+-- Enforce immutability of content-addressed blob registry records
+CREATE OR REPLACE FUNCTION trg_forbid_blob_update()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'artifact_blobs records are strictly immutable (UPDATE forbidden).';
+END;
+$$;
+
+CREATE TRIGGER t_forbid_blob_update
+    BEFORE UPDATE ON artifact_blobs
+    FOR EACH ROW EXECUTE FUNCTION trg_forbid_blob_update();
 
 -- Many-to-many link table so one immutable blob (e.g. a JetSpaceSample ensemble)
 -- can be referenced by both DISCRETE_COMPLEX and DYNAMICAL_INVARIANT artifacts.

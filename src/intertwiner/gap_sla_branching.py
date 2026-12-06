@@ -7,17 +7,19 @@ import shutil
 import subprocess
 import tempfile
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Literal, Optional, Sequence
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from intertwiner.gap_lie_verifier import (
     ExactRational,
     VerificationCertificate,
     canonicalize_cartan_spec,
+    validate_and_escape_gap_path,
 )
 
 # =============================================================================
@@ -32,13 +34,13 @@ class CosetEmbeddingSpec(BaseModel):
         (e.g., E6 omit [6] -> D5 x U(1); A4 omit [3] -> A2 x A1 x U(1)).
       - mode="sla_database": Look up K in SLA's LieAlgebraAndSubalgebras(G)
         database by subgroup_cartan (and optional sla_subalg_index or
-        embedding_index), covering equal-rank maximal and special S-subalgebras
-        (e.g., E8 -> E6 x A2, D5 -> A3 x A1 x A1, E6 -> F4).
+        expected_embedding_indices), covering equal-rank maximal and special
+        S-subalgebras (e.g., E8 -> E6 x A2, D5 -> A3 x A1 x A1, E6 -> F4).
     """
     mode: Literal["regular_levi", "sla_database"] = "regular_levi"
     omit_bourbaki_roots: list[int] = Field(default_factory=list)
-    sla_subalg_index: Optional[int] = None
-    expected_embedding_indices: Optional[list[ExactRational]] = None
+    sla_subalg_index: int | None = None
+    expected_embedding_indices: list[ExactRational] | None = None
 
 class ReductiveIrrep(BaseModel):
     """Canonical Bourbaki Dynkin labels for K plus exact rational u(1)^t charges."""
@@ -50,10 +52,32 @@ class ReductiveBranchingRule(BaseModel):
     parent_irrep: list[int]  # Bourbaki Dynkin labels of G
     children: list[tuple[ReductiveIrrep, int]]  # (child_irrep, multiplicity)
 
+    @field_validator("children")
+    @classmethod
+    def _validate_positive_multiplicities(
+        cls, value: list[tuple[ReductiveIrrep, int]]
+    ) -> list[tuple[ReductiveIrrep, int]]:
+        for idx, (_child, mult) in enumerate(value):
+            if mult <= 0:
+                raise ValueError(
+                    f"Branching rule child at index {idx} has non-positive multiplicity {mult}; "
+                    "expected a positive integer."
+                )
+        return value
+
 class ChiralMultiplet(BaseModel):
     """Left-handed Weyl fermion multiplet in parent G to test for H-anomalies."""
     parent_irrep: list[int]
     multiplicity: int = 1
+
+    @field_validator("multiplicity")
+    @classmethod
+    def _validate_positive_multiplicity(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError(
+                f"ChiralMultiplet multiplicity must be positive, got {value}."
+            )
+        return value
 
 class CosetAlgebraicSpec(BaseModel):
     """AlgebraicSpec slice verified by GAP SLA branching + anomaly gates."""
@@ -72,25 +96,54 @@ class CosetAlgebraicSpec(BaseModel):
 # =============================================================================
 
 _SIMPLE_TYPE_RE = re.compile(r"^\s*([A-Ga-g])\s*(\d+)\s*$")
+_VALID_SIMPLE_FAMILIES = frozenset({"A", "B", "C", "D", "E", "F", "G"})
+
+def validate_simple_cartan(family: str, rank: int) -> tuple[str, int]:
+    """Validate simple Cartan family in {A..G} and its mathematical rank domain."""
+    if not isinstance(family, str):
+        raise ValueError(f"Cartan family must be a string, got {type(family).__name__}.")
+    fam = family.strip().upper()
+    if fam not in _VALID_SIMPLE_FAMILIES:
+        raise ValueError(
+            f"Invalid simple Cartan family {family!r}; expected one of A, B, C, D, E, F, G."
+        )
+    if not isinstance(rank, int) or isinstance(rank, bool):
+        raise ValueError(f"Cartan rank must be an integer, got {rank!r}.")
+    if fam == "A" and rank < 1:
+        raise ValueError(f"Invalid rank for A{rank}: expected rank >= 1.")
+    if fam == "B" and rank < 1:
+        raise ValueError(f"Invalid rank for B{rank}: expected rank >= 1.")
+    if fam == "C" and rank < 1:
+        raise ValueError(f"Invalid rank for C{rank}: expected rank >= 1.")
+    if fam == "D" and rank < 3:
+        raise ValueError(
+            f"Invalid simple Cartan type D{rank}: D1 is abelian and D2 = A1 + A1 is not simple; "
+            "expected rank >= 3."
+        )
+    if fam == "E" and rank not in {6, 7, 8}:
+        raise ValueError(f"Invalid rank for E{rank}: expected 6, 7, or 8.")
+    if fam == "F" and rank != 4:
+        raise ValueError(f"Invalid rank for F{rank}: expected F4.")
+    if fam == "G" and rank != 2:
+        raise ValueError(f"Invalid rank for G{rank}: expected G2.")
+    return fam, rank
 
 def parse_simple_cartan(cartan_str: str) -> tuple[str, int]:
     m = _SIMPLE_TYPE_RE.match(cartan_str)
     if not m:
         raise ValueError(f"Expected simple Cartan type (e.g. 'E6', 'A4'), got {cartan_str!r}.")
-    return m.group(1).upper(), int(m.group(2))
+    return validate_simple_cartan(m.group(1), int(m.group(2)))
 
 def simple_algebra_dim(family: str, rank: int) -> int:
-    fam = family.upper()
+    fam, rk = validate_simple_cartan(family, rank)
     if fam == "A":
-        return rank * (rank + 2)
+        return rk * (rk + 2)
     if fam in {"B", "C"}:
-        return rank * (2 * rank + 1)
+        return rk * (2 * rk + 1)
     if fam == "D":
-        return rank * (2 * rank - 1)
+        return rk * (2 * rk - 1)
     exceptional = {("E", 6): 78, ("E", 7): 133, ("E", 8): 248, ("F", 4): 52, ("G", 2): 14}
-    if (fam, rank) in exceptional:
-        return exceptional[(fam, rank)]
-    raise ValueError(f"Unsupported simple Lie algebra type {family}{rank}.")
+    return exceptional[(fam, rk)]
 
 def invert_rational_matrix(mat: Sequence[Sequence[Fraction]]) -> list[list[Fraction]]:
     """Exact Gauss-Jordan inverse over Q."""
@@ -206,11 +259,11 @@ class BranchingTerm:
 
 @dataclass(frozen=True)
 class AnomalyReport:
-    cubic_nonabelian: dict[str, Fraction]         # [G_a]^3
+    cubic_nonabelian: dict[str, Fraction]         # [G_a]^3 (A_{n>=2}, D_3 = A_3)
     mixed_gauge_u1: dict[str, Fraction]           # [G_a]^2 U(1)_alpha
     cubic_u1: dict[str, Fraction]                 # U(1)_a U(1)_b U(1)_c
     mixed_grav_u1: dict[str, Fraction]            # [Grav]^2 U(1)_alpha
-    witten_z2_by_factor: dict[str, int]           # mod 2 parity for A1 / C_n factors
+    witten_z2_by_factor: dict[str, int]           # mod 2 parity for A1 / B1 / B2 / C_n factors
     all_local_vanish: bool
     all_global_vanish: bool
 
@@ -223,6 +276,17 @@ class AnomalyReport:
             "witten_z2_by_factor": {k: v for k, v in self.witten_z2_by_factor.items() if v != 0},
         }
 
+def _has_cubic_nonabelian_anomaly(fam: str, rk: int) -> bool:
+    """Only A_n (n >= 2) and D_3 (= A_3 = SU(4)) have a non-trivial 4D cubic gauge anomaly."""
+    return (fam == "A" and rk >= 2) or (fam == "D" and rk == 3)
+
+def _has_witten_z2_anomaly(fam: str, rk: int) -> bool:
+    """
+    4D Witten Z2 global anomaly (pi_4(G) = Z2) occurs for Sp(2n):
+      A1 = SU(2) = Sp(2), B1 = SU(2), B2 = Spin(5) = Sp(4), and C_n = Sp(2n).
+    """
+    return (fam == "A" and rk == 1) or (fam == "B" and rk in {1, 2}) or fam == "C"
+
 def compute_reductive_anomalies(
     simple_factors: Sequence[tuple[str, int]],
     factor_weight_grams: Sequence[Sequence[Sequence[Fraction]]],
@@ -230,7 +294,6 @@ def compute_reductive_anomalies(
     spectrum_terms: Sequence[BranchingTerm],
 ) -> AnomalyReport:
     """Evaluate all 5 exact 4D anomaly channels on a branched chiral spectrum."""
-    m = len(simple_factors)
     factor_labels = [f"{fam}{rk}_{idx}" for idx, (fam, rk) in enumerate(simple_factors)]
 
     cubic_na: dict[str, Fraction] = {}
@@ -241,11 +304,11 @@ def compute_reductive_anomalies(
 
     for a, (fam, rk) in enumerate(simple_factors):
         lbl = factor_labels[a]
-        if fam == "A" and rk >= 2:
+        if _has_cubic_nonabelian_anomaly(fam, rk):
             cubic_na[f"[{lbl}]^3"] = Fraction(0)
         for u in range(n_u1):
             mixed_gu1[f"[{lbl}]^2 U1_{u}"] = Fraction(0)
-        if (fam == "A" and rk == 1) or fam == "C":
+        if _has_witten_z2_anomaly(fam, rk):
             witten_raw[lbl] = 0
 
     for u in range(n_u1):
@@ -265,17 +328,21 @@ def compute_reductive_anomalies(
             dim_a = term.factor_dims[a]
             other_dim = tot_dim // dim_a
 
-            # 1. Pure non-abelian cubic [G_a]^3 (only A_n, n >= 2)
+            # 1. Pure non-abelian cubic [G_a]^3 (A_{n>=2} and D_3 = A_3)
             if fam == "A" and rk >= 2:
                 a3 = exact_cubic_anomaly_su_n(w_a, dim_a)
                 cubic_na[f"[{lbl}]^3"] += mult * other_dim * a3
+            elif fam == "D" and rk == 3:
+                # Bourbaki D_3 -> A_3 isomorphism: (w1_vec, w2_spin, w3_cospin) -> (w2, w1, w3)
+                a3 = exact_cubic_anomaly_su_n((w_a[1], w_a[0], w_a[2]), dim_a)
+                cubic_na[f"[{lbl}]^3"] += mult * other_dim * a3
 
-            # 2. Mixed [G_a]^2 U(1)_u and 5. Witten Z2 parity (A1 / C_n)
+            # 2. Mixed [G_a]^2 U(1)_u and 5. Witten Z2 parity (A1 / B1 / B2 / C_n)
             t_idx = exact_dynkin_index(fam, rk, w_a, dim_a, factor_weight_grams[a])
             for u in range(n_u1):
                 mixed_gu1[f"[{lbl}]^2 U1_{u}"] += mult * other_dim * t_idx * term.u1_charges[u]
 
-            if (fam == "A" and rk == 1) or fam == "C":
+            if _has_witten_z2_anomaly(fam, rk):
                 two_t = 2 * t_idx
                 if two_t.denominator != 1:
                     raise ValueError(f"Expected integer 2*T(R) for {fam}{rk}, got {two_t}")
@@ -310,8 +377,24 @@ def compute_reductive_anomalies(
     )
 
 # =============================================================================
-# 3. GAP SLA Script Generator & Subprocess Driver
+# 3. Unified GAP SLA Script Generator & Subprocess Driver (Shared with Chain)
 # =============================================================================
+
+@dataclass(frozen=True)
+class StepGapResult:
+    """Canonical Bourbaki-ordered GAP SLA output for a single symmetry-breaking step."""
+    parent_type: str
+    parent_bilinear_mat: list[list[Fraction]]
+    parent_dims_by_hw: dict[tuple[int, ...], int]
+    subgroup_semisimple_type_raw: str
+    child_simple_factors: tuple[tuple[str, int], ...]
+    child_u1_dim: int
+    dynkin_embedding_indices: tuple[Fraction, ...]
+    local_projection_matrix: list[list[Fraction]]  # (rank(K) + dt) x rank(L)
+    child_bilinear_mats: tuple[list[list[Fraction]], ...]
+    branching_by_parent_hw: dict[tuple[int, ...], list[BranchingTerm]]
+    raw_json: str
+    gap_script: str
 
 @dataclass(frozen=True)
 class SlaBranchingAnalysis:
@@ -326,7 +409,72 @@ class SlaBranchingAnalysis:
     raw_json: str
     gap_script: str
 
-def build_gap_sla_branching_script(
+def _canonicalize_step_factor_order(
+    child_factors: tuple[tuple[str, int], ...],
+    dynkin_indices: tuple[Fraction, ...],
+    proj_mat: list[list[Fraction]],
+    child_b_mats: tuple[list[list[Fraction]], ...],
+    branching_map: dict[tuple[int, ...], list[BranchingTerm]],
+) -> tuple[
+    tuple[tuple[str, int], ...],
+    tuple[Fraction, ...],
+    list[list[Fraction]],
+    tuple[list[list[Fraction]], ...],
+    dict[tuple[int, ...], list[BranchingTerm]],
+]:
+    """
+    Sort child simple factors deterministically by (-rank, family) (larger rank
+    first, e.g. A2 before A1, A3 before A1, E6 before A2), permuting Dynkin
+    embedding indices, projection rows, bilinear blocks, and branching terms
+    consistently.
+    """
+    n_factors = len(child_factors)
+    if n_factors <= 1:
+        return child_factors, dynkin_indices, proj_mat, child_b_mats, branching_map
+
+    perm = sorted(
+        range(n_factors),
+        key=lambda i: (-child_factors[i][1], child_factors[i][0], i),
+    )
+    if perm == list(range(n_factors)):
+        return child_factors, dynkin_indices, proj_mat, child_b_mats, branching_map
+
+    # Compute row slices of proj_mat for each semisimple factor
+    offsets: list[tuple[int, int]] = []
+    cur = 0
+    for _fam, rk in child_factors:
+        offsets.append((cur, cur + rk))
+        cur += rk
+    rk_total = cur
+
+    new_factors = tuple(child_factors[i] for i in perm)
+    new_d_idx = (
+        tuple(dynkin_indices[i] for i in perm)
+        if len(dynkin_indices) == n_factors
+        else dynkin_indices
+    )
+    new_b_mats = tuple(child_b_mats[i] for i in perm)
+    new_proj: list[list[Fraction]] = []
+    for i in perm:
+        lo, hi = offsets[i]
+        new_proj.extend(proj_mat[lo:hi])
+    new_proj.extend(proj_mat[rk_total:])  # Preserve U(1) rows at the bottom
+
+    new_branching: dict[tuple[int, ...], list[BranchingTerm]] = {}
+    for p_hw, terms in branching_map.items():
+        new_branching[p_hw] = [
+            BranchingTerm(
+                factor_weights=tuple(t.factor_weights[i] for i in perm),
+                factor_dims=tuple(t.factor_dims[i] for i in perm),
+                u1_charges=t.u1_charges,
+                multiplicity=t.multiplicity,
+            )
+            for t in terms
+        ]
+
+    return new_factors, new_d_idx, new_proj, new_b_mats, new_branching
+
+def build_gap_sla_step_script(
     parent_family: str,
     parent_rank: int,
     embedding: CosetEmbeddingSpec,
@@ -335,12 +483,38 @@ def build_gap_sla_branching_script(
     out_json_path: str,
 ) -> str:
     """
-    Emit a batch GAP script using SLA's ProjectionMatrix, Branching,
-    CartanType, DynkinIndex, and LieAlgebraAndSubalgebras.
-    All inputs/outputs are canonically reindexed into Bourbaki root ordering.
+    Build a batch GAP SLA script for one symmetry-breaking step.
+    Validates and sanitizes all interpolated arguments to prevent GAP script
+    injection, enforces Cartan alignment via SetCartanSubalgebra(K, H_K) in
+    regular_levi mode, disambiguates sla_database matches by Dynkin embedding
+    indices, resolves ProjectionMatrix(L, K) orientation via coroots P_coroot
+    (handling equal-rank embeddings), and canonically orders D_n (n >= 4)
+    spinor fork nodes.
     """
-    parent_code = f"{parent_family}{parent_rank}"
-    escaped_path = out_json_path.replace("\\", "\\\\").replace('"', '\\"')
+    fam, rk = validate_simple_cartan(parent_family, parent_rank)
+    parent_code = f"{fam}{rk}"
+    escaped_path = validate_and_escape_gap_path(out_json_path)
+
+    # Validate target_semisimple_factors tokens strictly
+    validated_targets: list[str] = []
+    for tok in target_semisimple_factors:
+        tfam, trk = parse_simple_cartan(tok)
+        validated_targets.append(f"{tfam}{trk}")
+
+    # Validate parent highest weights strictly (no silent truncation)
+    unique_hws: list[tuple[int, ...]] = []
+    seen_hws: set[tuple[int, ...]] = set()
+    for hw in parent_hws_bourbaki:
+        if len(hw) != rk:
+            raise ValueError(
+                f"Parent highest weight {list(hw)} has length {len(hw)}, "
+                f"expected rank {rk} for {parent_code}."
+            )
+        hw_tup = tuple(int(x) for x in hw)
+        if hw_tup not in seen_hws:
+            seen_hws.add(hw_tup)
+            unique_hws.append(hw_tup)
+    unique_hws.sort()
 
     lines: list[str] = [
         'if LoadPackage("sla") <> true then',
@@ -353,23 +527,36 @@ def build_gap_sla_branching_script(
         "end;;",
     ]
 
-    # Construct L and K while ensuring CartanSubalgebra(K) <= CartanSubalgebra(L)
     if embedding.mode == "regular_levi":
-        omit_list = ", ".join(str(int(i)) for i in embedding.omit_bourbaki_roots)
+        omit_ints: list[int] = []
+        for r_idx in embedding.omit_bourbaki_roots:
+            ri = int(r_idx)
+            if not (1 <= ri <= rk):
+                raise ValueError(
+                    f"omit_bourbaki_roots entry {ri} out of range 1..{rk} for {parent_code}."
+                )
+            omit_ints.append(ri)
+        if len(set(omit_ints)) >= rk:
+            raise ValueError(
+                f"Cannot omit all {rk} simple roots of {parent_code} in regular_levi mode."
+            )
+        omit_list = ", ".join(str(i) for i in omit_ints)
         lines.extend([
-            f'L := SimpleLieAlgebra("{parent_family}", {parent_rank}, Rationals);;',
+            f'L := SimpleLieAlgebra("{fam}", {rk}, Rationals);;',
             "R_L := RootSystem(L);;",
             "ct_L := CartanType(CartanMatrix(R_L));;",
             "enum_L := Concatenation(ct_L.enumeration);;",
             "cg_L := CanonicalGenerators(R_L);;",
+            "H_L := CartanSubalgebra(L);;",
             f"omit_b := [{omit_list}];;",
-            f"keep_b := Filtered([1..{parent_rank}], i -> not (i in omit_b));;",
+            f"keep_b := Filtered([1..{rk}], i -> not (i in omit_b));;",
             "keep_gap := List(keep_b, b -> enum_L[b]);;",
             "gens_K := Concatenation(List(keep_gap, i -> cg_L[1][i]), List(keep_gap, i -> cg_L[2][i]));;",
             "K := Subalgebra(L, gens_K);;",
+            "H_K := Subalgebra(K, List(keep_gap, i -> cg_L[3][i]));;",
+            "SetCartanSubalgebra(K, H_K);;",
         ])
     else:
-        # Lookup K inside SLA's precomputed database (already Cartan-aligned)
         lines.extend([
             f'db := LieAlgebraAndSubalgebras("{parent_code}");;',
             "L := db.liealg;;",
@@ -377,20 +564,22 @@ def build_gap_sla_branching_script(
             "ct_L := CartanType(CartanMatrix(R_L));;",
             "enum_L := Concatenation(ct_L.enumeration);;",
             "cg_L := CanonicalGenerators(R_L);;",
+            "H_L := CartanSubalgebra(L);;",
         ])
         if embedding.sla_subalg_index is not None:
             idx = int(embedding.sla_subalg_index)
+            if idx < 1:
+                raise ValueError(f"sla_subalg_index must be >= 1, got {idx}.")
             lines.append(f"K := db.subalgs[{idx}];;")
         else:
-            # Match canonicalized semisimple factor multiset inside GAP
-            target_tokens = ", ".join(f'"{t}"' for t in target_semisimple_factors)
+            target_tokens = ", ".join(f'"{t}"' for t in validated_targets)
             lines.extend([
                 "CanonFactor := function(t)",
                 '  if t[1] = "B" and t[2] = 1 then return "A1"; fi;',
                 '  if t[1] = "C" and t[2] = 1 then return "A1"; fi;',
                 '  if t[1] = "C" and t[2] = 2 then return "B2"; fi;',
                 '  if t[1] = "D" and t[2] = 3 then return "A3"; fi;',
-                '  return Concatenation(t[1], String(t[2]));',
+                "  return Concatenation(t[1], String(t[2]));",
                 "end;;",
                 f"want_factors := [{target_tokens}];;",
                 "Sort(want_factors);;",
@@ -411,47 +600,98 @@ def build_gap_sla_branching_script(
                 '  AppendTo(out, "{\\"ok\\":false,\\"error\\":\\"SUBALGEBRA_NOT_FOUND_IN_SLA_DB\\"}");',
                 "  CloseStream(out);; QUIT;",
                 "fi;;",
-                "K := matches[1];;",
             ])
+            if embedding.expected_embedding_indices is not None:
+                want_d = ", ".join(
+                    f"{x.p}/{x.q}" for x in embedding.expected_embedding_indices
+                )
+                lines.extend([
+                    f"want_d_idx := SortedList([{want_d}]);;",
+                    "idx_matches := Filtered(matches, cand -> SortedList(DynkinIndex(cand, L)) = want_d_idx);;",
+                    "if Length(idx_matches) = 0 then",
+                    '  AppendTo(out, "{\\"ok\\":false,\\"error\\":\\"SUBALGEBRA_DYNKIN_INDEX_NOT_FOUND_IN_SLA_DB\\"}");',
+                    "  CloseStream(out);; QUIT;",
+                    "fi;;",
+                    "matches := idx_matches;;",
+                ])
+            lines.append("K := matches[1];;")
 
-    # Extract K's CartanType, BilinearFormMat, centralizing u(1)^t torus cc, and ProjectionMatrix
+    # Extract K's CartanType, BilinearFormMat, centralizing u(1)^t torus cc,
+    # resolve ProjectionMatrix orientation unambiguously via coroots, and
+    # canonically orient D_n (n >= 4) spinor fork nodes.
     lines.extend([
-        "H_L := CartanSubalgebra(L);;",
+        "h_basis_L := Basis(H_L, cg_L[3]);;",
+        "B_L := BilinearFormMat(R_L);;",
         "Z_K := Intersection(H_L, LieCentralizer(L, K));;",
         "cc := BasisVectors(Basis(Z_K));;",
         "n_u1 := Length(cc);;",
         "R_K := RootSystem(K);;",
         "ct_K := CartanType(CartanMatrix(R_K));;",
-        "enum_K_flat := Concatenation(ct_K.enumeration);;",
-        "rk_K := Length(enum_K_flat);;",
+        "enum_K_blocks := List(ct_K.enumeration, ShallowCopy);;",
+        "rk_K := Length(Concatenation(enum_K_blocks));;",
+        "cg_K := CanonicalGenerators(R_K);;",
         "B_K := BilinearFormMat(R_K);;",
         "ss_type_K := SemiSimpleType(K);;",
         "d_idx := DynkinIndex(K, L);;",
-        "P_raw := ProjectionMatrix(L, K);;",
-        "if Length(P_raw) <> rk_K and Length(P_raw[1]) = rk_K then",
-        "  P_raw := TransposedMat(P_raw);;",
+        "P_sla := ProjectionMatrix(L, K);;",
+        "P_coroot := List(cg_K[3], hk -> Coefficients(h_basis_L, hk));;",
+        "if ForAll(P_coroot, row -> row <> fail) then",
+        "  if P_sla = P_coroot then",
+        "    P_raw := P_sla;;",
+        "  elif TransposedMat(P_sla) = P_coroot then",
+        "    P_raw := TransposedMat(P_sla);;",
+        "  elif Length(P_sla) <> rk_K and Length(P_sla[1]) = rk_K then",
+        "    P_raw := TransposedMat(P_sla);;",
+        "  else",
+        "    P_raw := P_coroot;;",
+        "  fi;;",
+        "elif Length(P_sla) <> rk_K and Length(P_sla[1]) = rk_K then",
+        "  P_raw := TransposedMat(P_sla);;",
+        "else",
+        "  P_raw := P_sla;;",
         "fi;;",
-        "# Reindex P_raw into canonical Bourbaki order and append u(1)^t rows",
+        "# Canonicalize D_n (n >= 4) spinor fork pair {n-1, n} using parent Bourbaki projection order",
+        "for a in [1..Length(ct_K.types)] do",
+        '  if ct_K.types[a][1] = "D" and ct_K.types[a][2] >= 4 then',
+        "    rk_a := ct_K.types[a][2];;",
+        "    en_a := enum_K_blocks[a];;",
+        "    row_1 := List(enum_L, c_idx -> P_raw[en_a[rk_a - 1]][c_idx]);;",
+        "    row_2 := List(enum_L, c_idx -> P_raw[en_a[rk_a]][c_idx]);;",
+        "    if row_1 < row_2 then",
+        "      tmp_node := en_a[rk_a - 1];;",
+        "      en_a[rk_a - 1] := en_a[rk_a];;",
+        "      en_a[rk_a] := tmp_node;;",
+        "    fi;;",
+        "  fi;;",
+        "od;;",
+        "enum_K_flat := Concatenation(enum_K_blocks);;",
         "P_bourb := List(enum_K_flat, r_idx -> List(enum_L, c_idx -> P_raw[r_idx][c_idx]));;",
-        "h_basis_L := Basis(H_L, cg_L[3]);;",
         "for c_elem in cc do",
         "  coords_gap := Coefficients(h_basis_L, c_elem);;",
         "  Add(P_bourb, List(enum_L, c_idx -> coords_gap[c_idx]));;",
         "od;;",
     ])
 
-    # Deduplicate requested parent highest weights (in Bourbaki order)
-    unique_hws = sorted({tuple(int(x) for x in hw) for hw in parent_hws_bourbaki})
-    hw_literals = ", ".join(
-        "[" + ", ".join(str(x) for x in hw) + "]" for hw in unique_hws
-    )
+    hw_literals = ", ".join("[" + ", ".join(str(x) for x in hw) + "]" for hw in unique_hws)
     lines.extend([
         f"req_hws_bourb := [{hw_literals}];;",
         'AppendTo(out, "{\\"ok\\":true");',
         f'AppendTo(out, ",\\"parent_type\\":\\"{parent_code}\\"");',
         'AppendTo(out, ",\\"subgroup_semisimple_type\\":\\"", ss_type_K, "\\"");',
         'AppendTo(out, ",\\"u1_dim\\":", n_u1);',
-        # Emit simple factors
+        # Emit parent Bourbaki BilinearFormMat
+        'AppendTo(out, ",\\"parent_bilinear_mat\\":[");',
+        "for r in [1..Length(enum_L)] do",
+        '  if r > 1 then AppendTo(out, ","); fi;',
+        '  AppendTo(out, "[");',
+        "  for c in [1..Length(enum_L)] do",
+        '    if c > 1 then AppendTo(out, ","); fi;',
+        "    WriteRat(out, B_L[enum_L[r]][enum_L[c]]);",
+        "  od;",
+        '  AppendTo(out, "]");',
+        "od;",
+        'AppendTo(out, "]");',
+        # Emit child simple factors
         'AppendTo(out, ",\\"simple_factors\\":[");',
         "for a in [1..Length(ct_K.types)] do",
         '  if a > 1 then AppendTo(out, ","); fi;',
@@ -479,9 +719,9 @@ def build_gap_sla_branching_script(
         'AppendTo(out, "]");',
         # Emit per-factor Bourbaki simple-root BilinearFormMat blocks
         'AppendTo(out, ",\\"factor_bilinear_mats\\":[");',
-        "for a in [1..Length(ct_K.enumeration)] do",
+        "for a in [1..Length(enum_K_blocks)] do",
         '  if a > 1 then AppendTo(out, ","); fi;',
-        "  en := ct_K.enumeration[a];;",
+        "  en := enum_K_blocks[a];;",
         '  AppendTo(out, "[");',
         "  for r in [1..Length(en)] do",
         '    if r > 1 then AppendTo(out, ","); fi;',
@@ -495,13 +735,14 @@ def build_gap_sla_branching_script(
         '  AppendTo(out, "]");',
         "od;",
         'AppendTo(out, "]");',
-        # Execute SLA Branching for each requested parent highest weight
+        # Execute SLA Branching + exact parent module dimension for each requested HW
         'AppendTo(out, ",\\"branchings\\":[");',
         "for h_idx in [1..Length(req_hws_bourb)] do",
         '  if h_idx > 1 then AppendTo(out, ","); fi;',
         "  hw_b := req_hws_bourb[h_idx];;",
-        f"  hw_gap := List([1..{parent_rank}], i -> 0);;",
-        f"  for b in [1..{parent_rank}] do hw_gap[enum_L[b]] := hw_b[b]; od;;",
+        f"  hw_gap := List([1..{rk}], i -> 0);;",
+        f"  for b in [1..{rk}] do hw_gap[enum_L[b]] := hw_b[b]; od;;",
+        "  p_dim := DimensionOfHighestWeightModule(L, hw_gap);;",
         "  if n_u1 = 0 then",
         "    br := Branching(L, K, hw_gap);;",
         "  else",
@@ -512,15 +753,15 @@ def build_gap_sla_branching_script(
         '    if j > 1 then AppendTo(out, ","); fi;',
         "    AppendTo(out, hw_b[j]);",
         "  od;",
-        '  AppendTo(out, "],\\"terms\\":[");',
+        '  AppendTo(out, "],\\"parent_dim\\":", p_dim, ",\\"terms\\":[");',
         "  for t_idx in [1..Length(br[1])] do",
         '    if t_idx > 1 then AppendTo(out, ","); fi;',
         "    w_raw := br[1][t_idx];;",
         "    mult := br[2][t_idx];;",
         '    AppendTo(out, "{\\"mult\\":", mult, ",\\"factor_weights\\":[");',
-        "    for a in [1..Length(ct_K.enumeration)] do",
+        "    for a in [1..Length(enum_K_blocks)] do",
         '      if a > 1 then AppendTo(out, ","); fi;',
-        "      en := ct_K.enumeration[a];;",
+        "      en := enum_K_blocks[a];;",
         '      AppendTo(out, "[");',
         "      for j in [1..Length(en)] do",
         '        if j > 1 then AppendTo(out, ","); fi;',
@@ -529,9 +770,9 @@ def build_gap_sla_branching_script(
         '      AppendTo(out, "]");',
         "    od;",
         '    AppendTo(out, "],\\"factor_dims\\":[");',
-        "    for a in [1..Length(ct_K.enumeration)] do",
+        "    for a in [1..Length(enum_K_blocks)] do",
         '      if a > 1 then AppendTo(out, ","); fi;',
-        "      en := ct_K.enumeration[a];;",
+        "      en := enum_K_blocks[a];;",
         "      w_mask := List([1..rk_K], i -> 0);;",
         "      for idx_k in en do w_mask[idx_k] := w_raw[idx_k]; od;;",
         "      AppendTo(out, DimensionOfHighestWeightModule(K, w_mask));",
@@ -551,19 +792,39 @@ def build_gap_sla_branching_script(
     ])
     return "\n".join(lines) + "\n"
 
+def build_gap_sla_branching_script(
+    parent_family: str,
+    parent_rank: int,
+    embedding: CosetEmbeddingSpec,
+    target_semisimple_factors: tuple[str, ...],
+    parent_hws_bourbaki: Sequence[Sequence[int]],
+    out_json_path: str,
+) -> str:
+    """Alias for unified ``build_gap_sla_step_script``."""
+    return build_gap_sla_step_script(
+        parent_family,
+        parent_rank,
+        embedding,
+        target_semisimple_factors,
+        parent_hws_bourbaki,
+        out_json_path,
+    )
+
 def _pair_to_frac(pair: Sequence[int]) -> Fraction:
     return Fraction(int(pair[0]), int(pair[1]))
 
-def run_gap_sla_branching(
-    parent_cartan_type: str,
+def run_gap_sla_step(
+    parent_family: str,
+    parent_rank: int,
     subgroup_cartan_type: str,
     embedding: CosetEmbeddingSpec,
     parent_hws_bourbaki: Sequence[Sequence[int]],
     *,
     gap_binary: str = "gap",
     timeout_sec: float = 60.0,
-) -> SlaBranchingAnalysis:
-    """Run GAP SLA in batch mode and parse Bourbaki-canonical branching & projection data."""
+) -> StepGapResult:
+    """Run GAP SLA in batch mode for one breaking step and return canonical Bourbaki data."""
+    fam, rk = validate_simple_cartan(parent_family, parent_rank)
     resolved_bin = shutil.which(gap_binary)
     if resolved_bin is None:
         raise FileNotFoundError(
@@ -571,15 +832,14 @@ def run_gap_sla_branching(
             "Install GAP with the SLA package."
         )
 
-    parent_fam, parent_rk = parse_simple_cartan(parent_cartan_type)
     target_simple, _ = canonicalize_cartan_spec(subgroup_cartan_type)
 
-    with tempfile.TemporaryDirectory(prefix="gap_sla_branch_") as tmpdir:
-        out_path = Path(tmpdir) / "sla_result.json"
-        script_path = Path(tmpdir) / "sla_branch.g"
-        script_text = build_gap_sla_branching_script(
-            parent_fam,
-            parent_rk,
+    with tempfile.TemporaryDirectory(prefix="gap_sla_step_") as tmpdir:
+        out_path = Path(tmpdir) / "step_result.json"
+        script_path = Path(tmpdir) / "step.g"
+        script_text = build_gap_sla_step_script(
+            fam,
+            rk,
             embedding,
             target_simple,
             parent_hws_bourbaki,
@@ -595,6 +855,11 @@ def run_gap_sla_branching(
             check=False,
         )
         if proc.returncode != 0 or not out_path.exists():
+            combined_out = f"{proc.stdout.strip()}\n{proc.stderr.strip()}".strip()
+            if "SLA package" in combined_out:
+                raise RuntimeError(
+                    "GAP SLA package is not installed or failed to load.\n" + combined_out
+                )
             raise RuntimeError(
                 f"GAP SLA exited with code {proc.returncode}.\n"
                 f"STDOUT: {proc.stdout.strip()}\nSTDERR: {proc.stderr.strip()}"
@@ -605,18 +870,21 @@ def run_gap_sla_branching(
     if not data.get("ok", False):
         raise RuntimeError(f"GAP SLA script reported error: {data.get('error')}")
 
-    simple_factors = tuple((str(f[0]), int(f[1])) for f in data["simple_factors"])
+    parent_b_mat = [[_pair_to_frac(c) for c in row] for row in data["parent_bilinear_mat"]]
+    child_factors = tuple((str(f[0]), int(f[1])) for f in data["simple_factors"])
     dynkin_indices = tuple(_pair_to_frac(p) for p in data["dynkin_indices"])
-    proj_mat = [[_pair_to_frac(cell) for cell in row] for row in data["projection_matrix"]]
-    bilinear_mats = tuple(
-        [[_pair_to_frac(cell) for cell in row] for row in mat]
+    proj_mat = [[_pair_to_frac(c) for c in row] for row in data["projection_matrix"]]
+    child_b_mats = tuple(
+        [[_pair_to_frac(c) for c in row] for row in mat]
         for mat in data["factor_bilinear_mats"]
     )
 
     branching_map: dict[tuple[int, ...], list[BranchingTerm]] = {}
+    parent_dims: dict[tuple[int, ...], int] = {}
     for entry in data["branchings"]:
         p_hw = tuple(int(x) for x in entry["parent_hw"])
-        terms = [
+        parent_dims[p_hw] = int(entry["parent_dim"])
+        branching_map[p_hw] = [
             BranchingTerm(
                 factor_weights=tuple(tuple(int(x) for x in fw) for fw in t["factor_weights"]),
                 factor_dims=tuple(int(d) for d in t["factor_dims"]),
@@ -625,99 +893,370 @@ def run_gap_sla_branching(
             )
             for t in entry["terms"]
         ]
-        branching_map[p_hw] = terms
 
-    return SlaBranchingAnalysis(
+    (
+        child_factors,
+        dynkin_indices,
+        proj_mat,
+        child_b_mats,
+        branching_map,
+    ) = _canonicalize_step_factor_order(
+        child_factors, dynkin_indices, proj_mat, child_b_mats, branching_map
+    )
+
+    return StepGapResult(
         parent_type=str(data["parent_type"]),
+        parent_bilinear_mat=parent_b_mat,
+        parent_dims_by_hw=parent_dims,
         subgroup_semisimple_type_raw=str(data["subgroup_semisimple_type"]),
-        simple_factors=simple_factors,
-        u1_dim=int(data["u1_dim"]),
+        child_simple_factors=child_factors,
+        child_u1_dim=int(data["u1_dim"]),
         dynkin_embedding_indices=dynkin_indices,
-        projection_matrix_bourbaki=proj_mat,
-        factor_bilinear_mats=bilinear_mats,
+        local_projection_matrix=proj_mat,
+        child_bilinear_mats=child_b_mats,
         branching_by_parent_hw=branching_map,
         raw_json=raw_json,
         gap_script=script_text,
     )
 
+def run_gap_sla_branching(
+    parent_cartan_type: str,
+    subgroup_cartan_type: str,
+    embedding: CosetEmbeddingSpec,
+    parent_hws_bourbaki: Sequence[Sequence[int]],
+    *,
+    gap_binary: str = "gap",
+    timeout_sec: float = 60.0,
+) -> SlaBranchingAnalysis:
+    """Run GAP SLA in batch mode and parse Bourbaki-canonical branching & projection data."""
+    parent_fam, parent_rk = parse_simple_cartan(parent_cartan_type)
+    step = run_gap_sla_step(
+        parent_fam,
+        parent_rk,
+        subgroup_cartan_type,
+        embedding,
+        parent_hws_bourbaki,
+        gap_binary=gap_binary,
+        timeout_sec=timeout_sec,
+    )
+    return SlaBranchingAnalysis(
+        parent_type=step.parent_type,
+        subgroup_semisimple_type_raw=step.subgroup_semisimple_type_raw,
+        simple_factors=step.child_simple_factors,
+        u1_dim=step.child_u1_dim,
+        dynkin_embedding_indices=step.dynkin_embedding_indices,
+        projection_matrix_bourbaki=step.local_projection_matrix,
+        factor_bilinear_mats=step.child_bilinear_mats,
+        branching_by_parent_hw=step.branching_by_parent_hw,
+        raw_json=step.raw_json,
+        gap_script=step.gap_script,
+    )
+
 # =============================================================================
-# 4. Branching-Rule Comparator (with Optional 1D U(1) Normalization Alignment)
+# 4. Global Stage-Wide Branching-Rule Comparator (Single U(1) Scale per Stage)
 # =============================================================================
+
+def _apply_d_spinor_swap(
+    flat_dynkin: tuple[int, ...],
+    simple_factors: Sequence[tuple[str, int]],
+    swap_mask: int,
+) -> tuple[int, ...]:
+    """Swap spinor fork nodes (rk-2, rk-1) for selected D_{n>=4} factors."""
+    if swap_mask == 0 or not simple_factors:
+        return flat_dynkin
+    out = list(flat_dynkin)
+    off = 0
+    d_bit = 0
+    for fam, rk in simple_factors:
+        if fam == "D" and rk >= 4:
+            if (swap_mask >> d_bit) & 1:
+                out[off + rk - 2], out[off + rk - 1] = out[off + rk - 1], out[off + rk - 2]
+            d_bit += 1
+        off += rk
+    return tuple(out)
+
+def _solve_global_u1_scales(
+    rule_pairs: Sequence[
+        tuple[
+            ReductiveBranchingRule,
+            Counter[tuple[tuple[int, ...], tuple[Fraction, ...]]],
+            Sequence[tuple[tuple[int, ...], tuple[Fraction, ...], int]],
+        ]
+    ],
+    n_u1: int,
+) -> tuple[tuple[Fraction, ...] | None, dict[str, Any] | None]:
+    """
+    Solve for a SINGLE global nonzero diagonal scale vector (s_0, ..., s_{t-1})
+    in (Q^x)^t that matches EVERY branching rule in the stage simultaneously.
+    Uses coordinate-wise intersection + incremental prefix pruning to avoid
+    O(2^t) blowup.
+    """
+    if n_u1 == 0:
+        return (), None
+
+    # Step 1: For each U(1) coordinate u, intersect valid scales across ALL rules
+    per_coord_valid: list[list[Fraction]] = []
+    for u in range(n_u1):
+        global_valid: set[Fraction] | None = None
+        any_constrained = False
+
+        for expected_rule, exp_counter, act_items in rule_pairs:
+            exp_marg: Counter[tuple[tuple[int, ...], Fraction]] = Counter()
+            exp_by_dynk: dict[tuple[int, ...], set[Fraction]] = {}
+            exp_has_nz = False
+            for (dynk, q_tup), mult in exp_counter.items():
+                qu = q_tup[u] if u < len(q_tup) else Fraction(0)
+                exp_marg[(dynk, qu)] += mult
+                if qu != 0:
+                    exp_has_nz = True
+                    exp_by_dynk.setdefault(dynk, set()).add(qu)
+
+            act_has_nz = any(q_act[u] != 0 for _, q_act, _ in act_items)
+            if not exp_has_nz and not act_has_nz:
+                # Rule has identically zero U(1)_u charge: check Dynkin marginal only
+                act_zero: Counter[tuple[tuple[int, ...], Fraction]] = Counter()
+                for dynk, _q_act, mult in act_items:
+                    act_zero[(dynk, Fraction(0))] += mult
+                if act_zero != exp_marg:
+                    return None, {
+                        "violation": "BRANCHING_RULE_MISMATCH",
+                        "parent_irrep": expected_rule.parent_irrep,
+                        "failing_u1_index": u,
+                    }
+                continue
+
+            if exp_has_nz != act_has_nz:
+                return None, {
+                    "violation": "BRANCHING_GLOBAL_U1_SCALE_MISMATCH",
+                    "parent_irrep": expected_rule.parent_irrep,
+                    "failing_u1_index": u,
+                }
+
+            any_constrained = True
+            raw_cands: set[Fraction] = set()
+            for dynk, q_act, _mult in act_items:
+                qa = q_act[u]
+                if qa != 0 and dynk in exp_by_dynk:
+                    for qe in exp_by_dynk[dynk]:
+                        raw_cands.add(qe / qa)
+
+            rule_valid: set[Fraction] = set()
+            for s in raw_cands:
+                if s == 0:
+                    continue
+                act_marg: Counter[tuple[tuple[int, ...], Fraction]] = Counter()
+                for dynk, q_act, mult in act_items:
+                    act_marg[(dynk, q_act[u] * s)] += mult
+                if act_marg == exp_marg:
+                    rule_valid.add(s)
+
+            if global_valid is None:
+                global_valid = rule_valid
+            else:
+                global_valid &= rule_valid
+
+            if not global_valid:
+                return None, {
+                    "violation": "BRANCHING_GLOBAL_U1_SCALE_MISMATCH",
+                    "parent_irrep": expected_rule.parent_irrep,
+                    "failing_u1_index": u,
+                    "detail": (
+                        f"No single nonzero global U(1) scale for coordinate {u} satisfies "
+                        "all branching rules simultaneously."
+                    ),
+                }
+
+        per_coord_valid.append(sorted(global_valid) if any_constrained and global_valid else [Fraction(1)])
+
+    # Step 2: Incremental prefix-pruned backtracking across coordinates 0..n_u1-1
+    def _backtrack(u: int, prefix: tuple[Fraction, ...]) -> tuple[Fraction, ...] | None:
+        if u == n_u1:
+            return prefix
+        for s in per_coord_valid[u]:
+            cand = (*prefix, s)
+            # Verify prefix marginal (dynk, q_0*s_0, ..., q_u*s_u) on EVERY rule
+            ok = True
+            for _rule, exp_counter, act_items in rule_pairs:
+                exp_pref: Counter[tuple[tuple[int, ...], tuple[Fraction, ...]]] = Counter()
+                for (dynk, q_tup), mult in exp_counter.items():
+                    exp_pref[(dynk, q_tup[: u + 1])] += mult
+                act_pref: Counter[tuple[tuple[int, ...], tuple[Fraction, ...]]] = Counter()
+                for dynk, q_act, mult in act_items:
+                    q_sc = tuple(q_act[j] * cand[j] for j in range(u + 1))
+                    act_pref[(dynk, q_sc)] += mult
+                if act_pref != exp_pref:
+                    ok = False
+                    break
+            if ok:
+                res = _backtrack(u + 1, cand)
+                if res is not None:
+                    return res
+        return None
+
+    solved = _backtrack(0, ())
+    if solved is not None:
+        return solved, None
+    return None, {
+        "violation": "BRANCHING_GLOBAL_U1_SCALE_MISMATCH",
+        "detail": "Marginal per-coordinate U(1) scales do not jointly satisfy all branching rules.",
+    }
+
+def compare_branching_rules_global(
+    expected_rules: Sequence[ReductiveBranchingRule],
+    actual_by_parent_hw: dict[tuple[int, ...], list[BranchingTerm]],
+    *,
+    u1_matching: Literal["exact", "up_to_nonzero_scale", "up_to_diagonal_scale", "ignore_u1"] = "up_to_nonzero_scale",
+    simple_factors: Sequence[tuple[str, int]] = (),
+    allow_d_spinor_automorphism: bool = True,
+) -> list[dict[str, Any]]:
+    """
+    Compare ALL expected branching rules in a stage simultaneously against GAP SLA
+    ground truth, enforcing:
+      1. A SINGLE global U(1) scale vector across all rules in the stage.
+      2. A SINGLE global D_n (n >= 4) spinor outer-automorphism parity per D_n
+         factor across all rules in the stage (when allow_d_spinor_automorphism=True).
+    Returns an empty list on exact match, or a list of counterexample diff dicts.
+    """
+    if not expected_rules:
+        return []
+
+    # Determine expected U(1) dimensionality from actual terms
+    n_u1 = 0
+    if u1_matching != "ignore_u1":
+        for rule in expected_rules:
+            terms = actual_by_parent_hw.get(tuple(rule.parent_irrep), [])
+            if terms:
+                n_u1 = len(terms[0].u1_charges)
+                break
+
+    # Pre-validate expected rules (multiplicities and U(1) charge vector length)
+    exp_counters: list[tuple[ReductiveBranchingRule, Counter[tuple[tuple[int, ...], tuple[Fraction, ...]]]]] = []
+    for rule in expected_rules:
+        p_hw = tuple(rule.parent_irrep)
+        if p_hw not in actual_by_parent_hw:
+            return [{
+                "violation": "MISSING_PARENT_IRREP_BRANCHING",
+                "parent_irrep": rule.parent_irrep,
+            }]
+        c: Counter[tuple[tuple[int, ...], tuple[Fraction, ...]]] = Counter()
+        for child, mult in rule.children:
+            if mult <= 0:
+                return [{
+                    "violation": "NON_POSITIVE_MULTIPLICITY",
+                    "parent_irrep": rule.parent_irrep,
+                    "multiplicity": mult,
+                }]
+            if u1_matching == "ignore_u1":
+                q_tup: tuple[Fraction, ...] = ()
+            else:
+                if len(child.u1_charges) != n_u1:
+                    return [{
+                        "violation": "U1_CHARGE_DIM_MISMATCH",
+                        "parent_irrep": rule.parent_irrep,
+                        "expected_u1_dim": n_u1,
+                        "got_u1_dim": len(child.u1_charges),
+                    }]
+                q_tup = tuple(q.to_fraction() for q in child.u1_charges)
+            c[(tuple(child.dynkin_labels), q_tup)] += mult
+        exp_counters.append((rule, c))
+
+    n_d_spinor_factors = (
+        sum(1 for fam, rk in simple_factors if fam == "D" and rk >= 4)
+        if allow_d_spinor_automorphism
+        else 0
+    )
+    swap_masks = range(1 << n_d_spinor_factors) if n_d_spinor_factors > 0 else range(1)
+
+    best_failures: list[dict[str, Any]] | None = None
+    for mask in swap_masks:
+        rule_pairs: list[
+            tuple[
+                ReductiveBranchingRule,
+                Counter[tuple[tuple[int, ...], tuple[Fraction, ...]]],
+                list[tuple[tuple[int, ...], tuple[Fraction, ...], int]],
+            ]
+        ] = []
+        for rule, exp_c in exp_counters:
+            act_terms = actual_by_parent_hw[tuple(rule.parent_irrep)]
+            act_items = [
+                (
+                    _apply_d_spinor_swap(t.flat_dynkin, simple_factors, mask),
+                    () if u1_matching == "ignore_u1" else t.u1_charges,
+                    t.multiplicity,
+                )
+                for t in act_terms
+            ]
+            rule_pairs.append((rule, exp_c, act_items))
+
+        if u1_matching in {"up_to_nonzero_scale", "up_to_diagonal_scale"} and n_u1 > 0:
+            scales, scale_err = _solve_global_u1_scales(rule_pairs, n_u1)
+            if scales is None:
+                cand_failures = [scale_err] if scale_err is not None else []
+            else:
+                cand_failures = []
+                for rule, exp_c, act_items in rule_pairs:
+                    act_c: Counter[tuple[tuple[int, ...], tuple[Fraction, ...]]] = Counter()
+                    for dynk, q_act, mult in act_items:
+                        q_sc = tuple(q_act[u] * scales[u] for u in range(n_u1))
+                        act_c[(dynk, q_sc)] += mult
+                    if act_c != exp_c:
+                        cand_failures.append({
+                            "violation": "BRANCHING_RULE_MISMATCH",
+                            "parent_irrep": rule.parent_irrep,
+                            "tested_u1_scales": [str(s) for s in scales],
+                            "expected_not_in_gap": {
+                                f"{list(k[0])}|{[str(q) for q in k[1]]}": v
+                                for k, v in (exp_c - act_c).items()
+                            },
+                            "gap_not_in_expected": {
+                                f"{list(k[0])}|{[str(q) for q in k[1]]}": v
+                                for k, v in (act_c - exp_c).items()
+                            },
+                        })
+        else:
+            cand_failures = []
+            for rule, exp_c, act_items in rule_pairs:
+                act_c = Counter()
+                for dynk, q_act, mult in act_items:
+                    act_c[(dynk, q_act)] += mult
+                if act_c != exp_c:
+                    cand_failures.append({
+                        "violation": "BRANCHING_RULE_MISMATCH",
+                        "parent_irrep": rule.parent_irrep,
+                        "expected_not_in_gap": {
+                            f"{list(k[0])}|{[str(q) for q in k[1]]}": v
+                            for k, v in (exp_c - act_c).items()
+                        },
+                        "gap_not_in_expected": {
+                            f"{list(k[0])}|{[str(q) for q in k[1]]}": v
+                            for k, v in (act_c - exp_c).items()
+                        },
+                    })
+
+        if not cand_failures:
+            return []
+        if best_failures is None or len(cand_failures) < len(best_failures):
+            best_failures = cand_failures
+
+    return best_failures or []
 
 def _compare_branching_rule(
     expected_rule: ReductiveBranchingRule,
     actual_terms: Sequence[BranchingTerm],
     *,
     u1_matching: Literal["exact", "up_to_nonzero_scale", "ignore_u1"] = "up_to_nonzero_scale",
-) -> Optional[dict[str, Any]]:
-    """
-    Compare a proposed AlgebraicSpec branching rule against GAP SLA ground truth.
-    Returns None on exact match, or a minimal counterexample diff dict on mismatch.
-    """
-    exp_counter: Counter[tuple[tuple[int, ...], tuple[Fraction, ...]]] = Counter()
-    for child, mult in expected_rule.children:
-        q_tup = (
-            ()
-            if u1_matching == "ignore_u1"
-            else tuple(q.to_fraction() for q in child.u1_charges)
-        )
-        exp_counter[(tuple(child.dynkin_labels), q_tup)] += mult
-
-    # If u1_matching == "up_to_nonzero_scale" and t == 1, align GAP's arbitrary
-    # rational U(1) basis vector to the proposal's normalization using a single
-    # consistent nonzero scale factor s in Q^\times.
-    scale_candidates: list[Optional[Fraction]] = [Fraction(1, 1)]
-    if u1_matching == "up_to_nonzero_scale" and actual_terms and len(actual_terms[0].u1_charges) == 1:
-        exp_by_dynkin: dict[tuple[int, ...], list[Fraction]] = {}
-        for (dynk, q_tup), _ in exp_counter.items():
-            if q_tup and q_tup[0] != 0:
-                exp_by_dynkin.setdefault(dynk, []).append(q_tup[0])
-
-        found_scales: set[Fraction] = set()
-        for t in actual_terms:
-            q_act = t.u1_charges[0]
-            if q_act != 0 and t.flat_dynkin in exp_by_dynkin:
-                for q_exp in exp_by_dynkin[t.flat_dynkin]:
-                    found_scales.add(q_exp / q_act)
-        if found_scales:
-            scale_candidates = sorted(found_scales)
-
-    best_diff: Optional[dict[str, Any]] = None
-    for scale in scale_candidates:
-        act_counter: Counter[tuple[tuple[int, ...], tuple[Fraction, ...]]] = Counter()
-        for t in actual_terms:
-            if u1_matching == "ignore_u1":
-                q_tup: tuple[Fraction, ...] = ()
-            elif scale is not None and len(t.u1_charges) == 1:
-                q_tup = (t.u1_charges[0] * scale,)
-            else:
-                q_tup = t.u1_charges
-            act_counter[(t.flat_dynkin, q_tup)] += t.multiplicity
-
-        if act_counter == exp_counter:
-            return None
-
-        missing = {
-            f"{list(k[0])}|{[str(q) for q in k[1]]}": v
-            for k, v in (exp_counter - act_counter).items()
-        }
-        extra = {
-            f"{list(k[0])}|{[str(q) for q in k[1]]}": v
-            for k, v in (act_counter - exp_counter).items()
-        }
-        diff = {
-            "violation": "BRANCHING_RULE_MISMATCH",
-            "parent_irrep": expected_rule.parent_irrep,
-            "tested_u1_scale": str(scale),
-            "expected_not_in_gap": missing,
-            "gap_not_in_expected": extra,
-        }
-        if best_diff is None or (len(missing) + len(extra)) < (
-            len(best_diff["expected_not_in_gap"]) + len(best_diff["gap_not_in_expected"])
-        ):
-            best_diff = diff
-
-    return best_diff
+    simple_factors: Sequence[tuple[str, int]] = (),
+    allow_d_spinor_automorphism: bool = True,
+) -> dict[str, Any] | None:
+    """Single-rule convenience wrapper around ``compare_branching_rules_global``."""
+    diffs = compare_branching_rules_global(
+        [expected_rule],
+        {tuple(expected_rule.parent_irrep): list(actual_terms)},
+        u1_matching=u1_matching,
+        simple_factors=simple_factors,
+        allow_d_spinor_automorphism=allow_d_spinor_automorphism,
+    )
+    return diffs[0] if diffs else None
 
 # =============================================================================
 # 5. Blackboard Verification Gate: Coset Branching + Anomaly Cancellation
@@ -730,22 +1269,27 @@ def verify_coset_branching_and_anomalies(
     require_anomaly_free: bool = True,
     gap_binary: str = "gap",
     timeout_sec: float = 60.0,
-) -> tuple[VerificationCertificate, Optional[SlaBranchingAnalysis], Optional[AnomalyReport]]:
+) -> tuple[VerificationCertificate, SlaBranchingAnalysis | None, AnomalyReport | None]:
     """
     Verify an AlgebraicSpec coset embedding G -> H = K (+) u(1)^t using GAP SLA:
       1. Subalgebra Cartan classification & U(1) centralizer rank match.
       2. Optional Dynkin embedding index verification.
-      3. Exact Branching(L, K, [cc,] hw) match against spec.branching_rules.
-      4. Exact 5-channel 4D gauge/gravitational/Witten anomaly cancellation on
-         the branched chiral_spectrum.
+      3. Exact Branching(L, K, [cc,] hw) match against spec.branching_rules
+         under a single global U(1) scale across all rules.
+      4. Exact 5-channel 4D gauge/gravitational/Witten anomaly cancellation and
+         declared-anomaly consistency on the branched chiral_spectrum (only
+         claimed in checked_axioms when chiral_spectrum is non-empty).
     """
     checked_axioms = [
         "SLA_SUBALGEBRA_CARTAN_MATCH",
         "SLA_PROJECTION_AND_BRANCHING",
-        "GAUGE_CUBIC_ANOMALY_FREE",
-        "MIXED_GRAV_U1_ANOMALY_FREE",
-        "WITTEN_Z2_GLOBAL_ANOMALY_FREE",
     ]
+    if spec.chiral_spectrum:
+        checked_axioms.extend([
+            "GAUGE_CUBIC_ANOMALY_FREE",
+            "MIXED_GRAV_U1_ANOMALY_FREE",
+            "WITTEN_Z2_GLOBAL_ANOMALY_FREE",
+        ])
 
     all_hws = [r.parent_irrep for r in spec.branching_rules] + [
         m.parent_irrep for m in spec.chiral_spectrum
@@ -767,9 +1311,33 @@ def verify_coset_branching_and_anomalies(
                 verdict="TIMEOUT",
                 checked_axioms=checked_axioms,
                 proof_or_log_hash=hashlib.sha256(
-                    f"sla_timeout:{spec.canonical_hash}:{timeout_sec}".encode("utf-8")
+                    f"sla_timeout:{spec.canonical_hash}:{timeout_sec}".encode()
                 ).hexdigest(),
                 counterexample_witness={"violation": "GAP_SLA_TIMEOUT", "timeout_sec": timeout_sec},
+            ),
+            None,
+            None,
+        )
+    except (FileNotFoundError, RuntimeError, json.JSONDecodeError) as exc:
+        err_msg = str(exc)
+        violation = (
+            "GAP_SLA_PACKAGE_MISSING"
+            if "SLA package" in err_msg
+            else "GAP_SLA_EXECUTION_ERROR"
+        )
+        return (
+            VerificationCertificate(
+                target_hash=spec.canonical_hash,
+                verdict="UNDECIDED",
+                checked_axioms=[],
+                proof_or_log_hash=hashlib.sha256(
+                    f"sla_error:{spec.canonical_hash}:{err_msg}".encode()
+                ).hexdigest(),
+                counterexample_witness={
+                    "violation": violation,
+                    "error_type": type(exc).__name__,
+                    "detail": err_msg,
+                },
             ),
             None,
             None,
@@ -803,15 +1371,17 @@ def verify_coset_branching_and_anomalies(
                 "discovered_indices": [str(x) for x in analysis.dynkin_embedding_indices],
             })
 
-    # 3. Verify every declared branching rule against GAP SLA
-    for rule in spec.branching_rules:
-        actual_terms = analysis.branching_by_parent_hw[tuple(rule.parent_irrep)]
-        diff = _compare_branching_rule(rule, actual_terms, u1_matching=u1_matching)
-        if diff is not None:
-            failures.append(diff)
+    # 3. Verify all declared branching rules globally (single U(1) scale across all rules)
+    branch_failures = compare_branching_rules_global(
+        spec.branching_rules,
+        analysis.branching_by_parent_hw,
+        u1_matching=u1_matching,
+        simple_factors=analysis.simple_factors,
+    )
+    failures.extend(branch_failures)
 
     # 4. Evaluate exact 5-channel anomalies on the branched chiral fermion spectrum
-    anomaly_report: Optional[AnomalyReport] = None
+    anomaly_report: AnomalyReport | None = None
     if spec.chiral_spectrum:
         grams = [
             fundamental_weight_gram_matrix(b_mat) for b_mat in analysis.factor_bilinear_mats
@@ -837,6 +1407,44 @@ def verify_coset_branching_and_anomalies(
             failures.append({
                 "violation": "ANOMALY_CANCELLATION_FAILED",
                 "nonzero_anomalies": anomaly_report.to_witness_dict(),
+            })
+
+        # Cross-check declared scalar anomaly fields on CosetAlgebraicSpec
+        declared_cubic = spec.anomaly_cubic_gauge.to_fraction()
+        local_gauge_nonzero = (
+            any(v != 0 for v in anomaly_report.cubic_nonabelian.values())
+            or any(v != 0 for v in anomaly_report.mixed_gauge_u1.values())
+            or any(v != 0 for v in anomaly_report.cubic_u1.values())
+        )
+        if (declared_cubic == 0 and local_gauge_nonzero) or (
+            declared_cubic != 0 and not local_gauge_nonzero
+        ):
+            failures.append({
+                "violation": "DECLARED_CUBIC_ANOMALY_MISMATCH",
+                "declared_anomaly_cubic_gauge": str(declared_cubic),
+                "nonzero_anomalies": anomaly_report.to_witness_dict(),
+            })
+
+        declared_grav = spec.anomaly_mixed_grav.to_fraction()
+        grav_nonzero = any(v != 0 for v in anomaly_report.mixed_grav_u1.values())
+        if (declared_grav == 0 and grav_nonzero) or (
+            declared_grav != 0 and not grav_nonzero
+        ):
+            failures.append({
+                "violation": "DECLARED_GRAV_ANOMALY_MISMATCH",
+                "declared_anomaly_mixed_grav": str(declared_grav),
+                "nonzero_anomalies": anomaly_report.to_witness_dict(),
+            })
+
+        discovered_witten = (
+            1 if any(v != 0 for v in anomaly_report.witten_z2_by_factor.values()) else 0
+        )
+        if discovered_witten != spec.witten_su2_parity:
+            failures.append({
+                "violation": "DECLARED_WITTEN_PARITY_MISMATCH",
+                "declared_witten_su2_parity": spec.witten_su2_parity,
+                "discovered_witten_su2_parity": discovered_witten,
+                "witten_z2_by_factor": dict(anomaly_report.witten_z2_by_factor),
             })
 
     if failures:
@@ -895,7 +1503,7 @@ if __name__ == "__main__":
     ]
     d5_gram = [fundamental_weight_gram_matrix([[Fraction(x) for x in r] for r in b_d5])]
     e6_27_terms = [
-        BranchingTerm(((0, 0, 0, 0, 1),), (16,), (Fraction(1),), 1),
+        BranchingTerm(((0, 0, 0, 1, 0),), (16,), (Fraction(1),), 1),
         BranchingTerm(((1, 0, 0, 0, 0),), (10,), (Fraction(-2),), 1),
         BranchingTerm(((0, 0, 0, 0, 0),), (1,), (Fraction(4),), 1),
     ]
@@ -941,7 +1549,7 @@ if __name__ == "__main__":
             ReductiveBranchingRule(
                 parent_irrep=[1, 0, 0, 0, 0, 0],  # 27
                 children=[
-                    (ReductiveIrrep(dynkin_labels=[0, 0, 0, 0, 1], u1_charges=[ExactRational(p=1, q=1)]), 1),
+                    (ReductiveIrrep(dynkin_labels=[0, 0, 0, 1, 0], u1_charges=[ExactRational(p=1, q=1)]), 1),
                     (ReductiveIrrep(dynkin_labels=[1, 0, 0, 0, 0], u1_charges=[ExactRational(p=-2, q=1)]), 1),
                     (ReductiveIrrep(dynkin_labels=[0, 0, 0, 0, 0], u1_charges=[ExactRational(p=4, q=1)]), 1),
                 ],
@@ -966,15 +1574,14 @@ if __name__ == "__main__":
             )
         )
     else:
-        cert_sm, an_sm, anom_sm = verify_coset_branching_and_anomalies(su5_to_sm)
-        assert cert_sm.verdict == "PASS", cert_sm.counterexample_witness
+        cert_sm, an_sm, _anom_sm = verify_coset_branching_and_anomalies(su5_to_sm)
+        assert cert_sm.verdict == "PASS" and an_sm is not None, cert_sm.counterexample_witness
         print(f"[PASS] SU(5) -> SM verified via SLA. P_bourbaki={an_sm.projection_matrix_bourbaki}")
 
-        cert_e6, an_e6, anom_e6 = verify_coset_branching_and_anomalies(e6_to_so10)
-        assert cert_e6.verdict == "PASS", cert_e6.counterexample_witness
+        cert_e6, an_e6, _anom_e6 = verify_coset_branching_and_anomalies(e6_to_so10)
+        assert cert_e6.verdict == "PASS" and an_e6 is not None, cert_e6.counterexample_witness
         print(f"[PASS] E6 -> SO(10) x U(1) verified via SLA. DynkinIndex={an_e6.dynkin_embedding_indices}")
 
-        cert_bad, _, _ = verify_coset_branching_and_anomalies(su5_anomalous)
+        cert_bad, _an_bad, _anom_bad = verify_coset_branching_and_anomalies(su5_anomalous)
         assert cert_bad.verdict == "FAIL"
         print(f"[PASS] Anomalous SU(5) 10-only rejected: witness={cert_bad.counterexample_witness}")
-

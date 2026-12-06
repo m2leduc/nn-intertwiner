@@ -6,10 +6,11 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Literal, Optional, Sequence, Union
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -18,6 +19,7 @@ try:
     from intertwiner.blackboard_ast import ExactRational
 except ImportError:
     import math
+
     from pydantic import model_validator
 
     class ExactRational(BaseModel):  # type: ignore[no-redef]
@@ -25,7 +27,7 @@ except ImportError:
         q: int = 1
 
         @model_validator(mode="after")
-        def _normalize(self) -> "ExactRational":
+        def _normalize(self) -> Any:
             if self.q == 0:
                 raise ValueError("Denominator cannot be zero.")
             if self.p == 0:
@@ -50,12 +52,12 @@ class AlgebraicSpecRef(BaseModel):
     canonical_hash: str
     clifford_signature: tuple[int, int, int] = (0, 0, 0)
     cartan_type: str
-    subgroup_cartan: Optional[str] = None
+    subgroup_cartan: str | None = None
 
 class DynamicalSpecRef(BaseModel):
     """Subset of DynamicalInvariantSpec fields required by the GAP Lie verifier."""
     canonical_hash: str
-    generator_names: Optional[list[str]] = None
+    generator_names: list[str] | None = None
     structure_constants: dict[str, ExactRational] = Field(default_factory=dict)
 
 class VerificationCertificate(BaseModel):
@@ -64,23 +66,29 @@ class VerificationCertificate(BaseModel):
     verdict: Literal["PASS", "FAIL", "TIMEOUT", "UNDECIDED"]
     checked_axioms: list[str]
     proof_or_log_hash: str
-    counterexample_witness: Optional[dict[str, Any]] = None
+    counterexample_witness: dict[str, Any] | None = None
 
 # =============================================================================
 # 2. Structure-Constant Parsing & Exact Mathematical Helpers
 # =============================================================================
 
-# Accepts keys like "1,2->3", "0,1->2", "T1,T2->T3", "(1,2,3)", or "f^3_{1,2}"
-_ARROW_KEY_RE = re.compile(r"^\s*([^,\s]+)\s*,\s*([^,\s>-]+)\s*->\s*([^\s]+)\s*$")
+# Accepts keys like "1,2->3", "0,1->2", "T1,T2->T3", "E+,E-->H", "(1,2,3)", or "f^3_{1,2}"
+_ARROW_KEY_RE = re.compile(r"^\s*([^,\s]+)\s*,\s*([^,\s]+?)\s*->\s*([^\s]+)\s*$")
 _TUPLE_KEY_RE = re.compile(r"^\s*\(?\s*([^,\s()]+)\s*,\s*([^,\s()]+)\s*,\s*([^,\s()]+)\s*\)?\s*$")
-_LATEX_KEY_RE = re.compile(r"^\s*f\^\{?([^\s{}]+)\}?\s*_\{\s*([^,\s{}]+)\s*,?\s*([^,\s{}]+)\s*\}\s*$")
+_LATEX_KEY_RE = re.compile(
+    r"^\s*f\^\{?([^\s{}]+)\}?\s*_\{\s*"
+    r"(?:([^,\s{}]+)\s*(?:,|\s+)\s*([^,\s{}]+)|([^\s,{}])([^\s,{}]))"
+    r"\s*\}\s*$"
+)
 
 def _parse_sc_key(key: str) -> tuple[str, str, str]:
     """Parse a structure constant key into (a, b, c) representing f^c_{a,b}."""
     if m := _ARROW_KEY_RE.match(key):
         return m.group(1), m.group(2), m.group(3)
     if m := _LATEX_KEY_RE.match(key):
-        return m.group(2), m.group(3), m.group(1)
+        if m.group(2) is not None and m.group(3) is not None:
+            return m.group(2), m.group(3), m.group(1)
+        return m.group(4), m.group(5), m.group(1)
     if m := _TUPLE_KEY_RE.match(key):
         return m.group(1), m.group(2), m.group(3)
     raise ValueError(
@@ -90,11 +98,17 @@ def _parse_sc_key(key: str) -> tuple[str, str, str]:
 
 def normalize_structure_constants(
     raw_sc: dict[str, ExactRational],
-    generator_names: Optional[Sequence[str]] = None,
-) -> tuple[list[str], dict[tuple[int, int, int], Fraction], Optional[dict[str, Any]]]:
+    generator_names: Sequence[str] | None = None,
+) -> tuple[list[str], dict[tuple[int, int, int], Fraction], dict[str, Any] | None]:
     """
     Convert string-keyed f^c_{a,b} into 1-indexed GAP coordinates and verify
     exact antisymmetry (f^c_{a,a} == 0 and f^c_{a,b} + f^c_{b,a} == 0).
+
+    Note:
+        GAP's ``LieAlgebraByStructureConstants(Rationals, T)`` operates strictly
+        over ``Q``. Structure constants with irrational coefficients (such as
+        standard Gell-Mann ``su(3)`` containing ``sqrt(3)/2``) must be
+        transformed to a rational/Chevalley basis before calling this verifier.
 
     Returns (ordered_generator_names, tensor_dict, antisymmetry_witness_or_None).
     """
@@ -102,15 +116,23 @@ def normalize_structure_constants(
     seen_tokens: list[str] = []
 
     for k, val in raw_sc.items():
-        a, b, c = _parse_sc_key(k)
+        a_tok, b_tok, c_tok = _parse_sc_key(k)
         frac = val.to_fraction() if isinstance(val, ExactRational) else Fraction(val)
-        parsed.append((a, b, c, frac))
-        for tok in (a, b, c):
+        parsed.append((a_tok, b_tok, c_tok, frac))
+        for tok in (a_tok, b_tok, c_tok):
             if tok not in seen_tokens:
                 seen_tokens.append(tok)
 
     if generator_names is not None:
         names = list(generator_names)
+        if len(set(names)) != len(names):
+            seen_gen: set[str] = set()
+            dups: list[str] = []
+            for name in names:
+                if name in seen_gen and name not in dups:
+                    dups.append(name)
+                seen_gen.add(name)
+            raise ValueError(f"Duplicate generator_names are not allowed: {dups}")
         missing = [t for t in seen_tokens if t not in names]
         if missing:
             raise ValueError(f"Structure constants reference undeclared generators: {missing}")
@@ -129,39 +151,39 @@ def normalize_structure_constants(
     # Accumulate explicit entries and verify antisymmetry before passing to GAP
     explicit: dict[tuple[int, int, int], Fraction] = {}
     for a_s, b_s, c_s, frac in parsed:
-        a, b, c = idx_of[a_s], idx_of[b_s], idx_of[c_s]
-        if a == b and frac != 0:
+        ai, bi, ci = idx_of[a_s], idx_of[b_s], idx_of[c_s]
+        if ai == bi and frac != 0:
             return names, {}, {
                 "violation": "ANTISYMMETRY_DIAGONAL",
                 "generator": a_s,
                 "output_generator": c_s,
                 "value": str(frac),
             }
-        if (a, b, c) in explicit and explicit[(a, b, c)] != frac:
+        if (ai, bi, ci) in explicit and explicit[(ai, bi, ci)] != frac:
             return names, {}, {
                 "violation": "DUPLICATE_CONFLICTING_ENTRY",
                 "a": a_s, "b": b_s, "c": c_s,
-                "first": str(explicit[(a, b, c)]),
+                "first": str(explicit[(ai, bi, ci)]),
                 "second": str(frac),
             }
-        explicit[(a, b, c)] = frac
+        explicit[(ai, bi, ci)] = frac
 
     full_tensor: dict[tuple[int, int, int], Fraction] = {}
-    for (a, b, c), frac in explicit.items():
-        if a == b:
+    for (ai, bi, ci), frac in explicit.items():
+        if ai == bi:
             continue
-        if (b, a, c) in explicit:
-            if explicit[(b, a, c)] + frac != 0:
+        if (bi, ai, ci) in explicit:
+            if explicit[(bi, ai, ci)] + frac != 0:
                 return names, {}, {
                     "violation": "ANTISYMMETRY_PAIR",
-                    "a": names[a - 1], "b": names[b - 1], "c": names[c - 1],
+                    "a": names[ai - 1], "b": names[bi - 1], "c": names[ci - 1],
                     "f_ab_c": str(frac),
-                    "f_ba_c": str(explicit[(b, a, c)]),
-                    "sum": str(frac + explicit[(b, a, c)]),
+                    "f_ba_c": str(explicit[(bi, ai, ci)]),
+                    "sum": str(frac + explicit[(bi, ai, ci)]),
                 }
         if frac != 0:
-            full_tensor[(a, b, c)] = frac
-            full_tensor[(b, a, c)] = -frac
+            full_tensor[(ai, bi, ci)] = frac
+            full_tensor[(bi, ai, ci)] = -frac
 
     return names, full_tensor, None
 
@@ -195,7 +217,19 @@ def exact_symmetric_inertia(matrix: Sequence[Sequence[Fraction]]) -> tuple[int, 
     Zero floating-point error; invariant under all GL(n, R) basis changes.
     """
     n = len(matrix)
+    for r, row in enumerate(matrix):
+        if len(row) != n:
+            raise ValueError(
+                f"Expected square {n}x{n} matrix for exact_symmetric_inertia, "
+                f"got row {r} of length {len(row)}."
+            )
     M = [[Fraction(matrix[r][c]) for c in range(n)] for r in range(n)]
+    for r in range(n):
+        for c in range(r + 1, n):
+            if M[r][c] != M[c][r]:
+                raise ValueError(
+                    f"Matrix is not symmetric at ({r}, {c}): {M[r][c]} != {M[c][r]}."
+                )
     n_pos = n_neg = n_zero = 0
 
     for k in range(n):
@@ -204,7 +238,7 @@ def exact_symmetric_inertia(matrix: Sequence[Sequence[Fraction]]) -> tuple[int, 
 
         if piv is None:
             # 2. All trailing diagonals are 0: find any nonzero off-diagonal (i, j)
-            pair: Optional[tuple[int, int]] = None
+            pair: tuple[int, int] | None = None
             for i in range(k, n):
                 for j in range(i + 1, n):
                     if M[i][j] != 0:
@@ -269,49 +303,121 @@ def so_killing_signature(p: int, q: int) -> tuple[int, int, int]:
 # 3. Canonical Cartan Type Normalization (Low-Rank Isomorphisms + U(1) Factors)
 # =============================================================================
 
-_CARTAN_TOKEN_RE = re.compile(r"([A-Za-z]+)\s*\(?(\d+)\)?")
+_CARTAN_TOKEN_RE = re.compile(
+    r"(?P<fam>[A-Za-z]+)\s*(?:\(\s*(?P<rk_p>\d+)\s*\)|(?P<rk>\d+))(?:\s*\^\s*(?P<exp>\d+))?"
+)
+_CARTAN_SEP_RE = re.compile(r"^(?:\s*(?:\(\+\)|\+|,|⊕|×|\*)\s*|\s+[xX]\s+|\s+)$")
 
 def canonicalize_cartan_spec(spec_str: str) -> tuple[tuple[str, ...], int]:
     """
-    Normalize Cartan strings like 'A2 + A1 + U1', 'D3', 'B2 A1', 'D2' into:
+    Normalize Cartan strings like 'A2 + A1 + U1', 'D3', 'B2 A1', 'D2',
+    'U(1)^2', 'A1^3', 'U(2)' into:
       (sorted_simple_factors, abelian_u1_dim)
     Applies exact low-rank Lie-algebra isomorphisms over C:
-      B1 = C1 = A1, D1 = U1, D2 = A1 + A1, C2 = B2, D3 = A3.
+      B1 = C1 = A1, D1 = U1, D2 = A1 + A1, C2 = B2, D3 = A3,
+      U(n) = A_{n-1} + U(1) for n >= 2.
+
+    Raises ValueError on empty, 'fail', malformed, or out-of-domain specs.
     """
+    stripped = spec_str.strip()
+    if not stripped:
+        raise ValueError("Cartan specification cannot be empty.")
+    if stripped.lower() == "fail":
+        raise ValueError("Invalid Cartan specification: 'fail'.")
+
     simple: list[str] = []
     abelian_dim = 0
+    pos = 0
+    n_tokens = 0
 
-    for family_raw, rank_s in _CARTAN_TOKEN_RE.findall(spec_str):
-        fam = family_raw.upper()
+    while pos < len(stripped):
+        m = _CARTAN_TOKEN_RE.match(stripped, pos)
+        if m is None:
+            raise ValueError(
+                f"Unparseable Cartan specification {spec_str!r} near {stripped[pos:]!r}."
+            )
+        n_tokens += 1
+        fam_raw = m.group("fam")
+        fam = fam_raw.upper()
+        rank_s = m.group("rk_p") if m.group("rk_p") is not None else m.group("rk")
         rank = int(rank_s)
+        exp_s = m.group("exp")
+        exp = int(exp_s) if exp_s is not None else 1
+        if exp < 1:
+            raise ValueError(f"Cartan factor exponent must be >= 1 in {spec_str!r}.")
 
-        if fam in {"U", "T"}:
-            # U1 -> 1 abelian dim; T3 -> 3-torus abelian dim
-            abelian_dim += rank
+        if fam == "U":
+            if rank < 1:
+                raise ValueError(f"Invalid U(n) rank {rank} in {spec_str!r}; expected n >= 1.")
+            if rank == 1:
+                abelian_dim += exp
+            else:
+                # u(n) = su(n) (+) u(1) = A_{n-1} (+) u(1)
+                simple.extend([f"A{rank - 1}"] * exp)
+                abelian_dim += exp
+        elif fam == "T":
+            if rank < 1:
+                raise ValueError(f"Invalid torus rank T{rank} in {spec_str!r}; expected rank >= 1.")
+            abelian_dim += rank * exp
         elif fam == "A":
-            simple.append(f"A{rank}")
+            if rank < 1:
+                raise ValueError(f"Invalid Cartan rank A{rank} in {spec_str!r}; expected rank >= 1.")
+            simple.extend([f"A{rank}"] * exp)
         elif fam == "B":
-            simple.append("A1" if rank == 1 else f"B{rank}")
+            if rank < 1:
+                raise ValueError(f"Invalid Cartan rank B{rank} in {spec_str!r}; expected rank >= 1.")
+            simple.extend((["A1"] if rank == 1 else [f"B{rank}"]) * exp)
         elif fam == "C":
+            if rank < 1:
+                raise ValueError(f"Invalid Cartan rank C{rank} in {spec_str!r}; expected rank >= 1.")
             if rank == 1:
-                simple.append("A1")
+                simple.extend(["A1"] * exp)
             elif rank == 2:
-                simple.append("B2")
+                simple.extend(["B2"] * exp)
             else:
-                simple.append(f"C{rank}")
+                simple.extend([f"C{rank}"] * exp)
         elif fam == "D":
+            if rank < 1:
+                raise ValueError(f"Invalid Cartan rank D{rank} in {spec_str!r}; expected rank >= 1.")
             if rank == 1:
-                abelian_dim += 1
+                abelian_dim += exp
             elif rank == 2:
-                simple.extend(["A1", "A1"])
+                simple.extend(["A1", "A1"] * exp)
             elif rank == 3:
-                simple.append("A3")
+                simple.extend(["A3"] * exp)
             else:
-                simple.append(f"D{rank}")
-        elif fam in {"E", "F", "G"}:
-            simple.append(f"{fam}{rank}")
+                simple.extend([f"D{rank}"] * exp)
+        elif fam == "E":
+            if rank not in {6, 7, 8}:
+                raise ValueError(f"Invalid Cartan rank E{rank} in {spec_str!r}; expected 6, 7, or 8.")
+            simple.extend([f"E{rank}"] * exp)
+        elif fam == "F":
+            if rank != 4:
+                raise ValueError(f"Invalid Cartan rank F{rank} in {spec_str!r}; expected F4.")
+            simple.extend(["F4"] * exp)
+        elif fam == "G":
+            if rank != 2:
+                raise ValueError(f"Invalid Cartan rank G{rank} in {spec_str!r}; expected G2.")
+            simple.extend(["G2"] * exp)
         else:
-            raise ValueError(f"Unknown Cartan family token {family_raw}{rank_s!r} in {spec_str!r}")
+            raise ValueError(f"Unknown Cartan family token {fam_raw}{rank_s!r} in {spec_str!r}.")
+
+        pos = m.end()
+        if pos < len(stripped):
+            next_m = _CARTAN_TOKEN_RE.search(stripped, pos)
+            if next_m is None:
+                raise ValueError(
+                    f"Trailing unparseable characters {stripped[pos:]!r} in {spec_str!r}."
+                )
+            sep = stripped[pos : next_m.start()]
+            if not _CARTAN_SEP_RE.match(sep):
+                raise ValueError(
+                    f"Invalid separator {sep!r} between Cartan factors in {spec_str!r}."
+                )
+            pos = next_m.start()
+
+    if n_tokens == 0:
+        raise ValueError(f"No valid Cartan tokens found in {spec_str!r}.")
 
     return (tuple(sorted(simple)), abelian_dim)
 
@@ -319,11 +425,26 @@ def canonicalize_cartan_spec(spec_str: str) -> tuple[tuple[str, ...], int]:
 # 4. GAP Script Generator & Subprocess Driver
 # =============================================================================
 
+def validate_and_escape_gap_path(path: str) -> str:
+    """Reject control characters and quotes, and escape backslashes for GAP string literals."""
+    if not path:
+        raise ValueError("GAP output path cannot be empty.")
+    for ch in path:
+        if ord(ch) < 32 or ord(ch) == 127:
+            raise ValueError(
+                f"GAP path contains forbidden control character {ch!r} (code {ord(ch)})."
+            )
+        if ch in {'"', "'"}:
+            raise ValueError(
+                f"GAP path contains forbidden quote character {ch!r}."
+            )
+    return path.replace("\\", "\\\\")
+
 @dataclass(frozen=True)
 class GapLieAnalysis:
     dim: int
     jacobi_ok: bool
-    jacobi_counterexample: Optional[tuple[int, int, int]]
+    jacobi_counterexample: tuple[int, int, int] | None
     killing_matrix: list[list[Fraction]]
     killing_signature: tuple[int, int, int]
     radical_dim: int
@@ -336,6 +457,7 @@ class GapLieAnalysis:
     canonical_simple_factors: tuple[str, ...]
     raw_json: str
     gap_script: str
+    semisimple_type_failed: bool = False
 
 def build_gap_verification_script(
     dim: int,
@@ -346,6 +468,9 @@ def build_gap_verification_script(
     Generate a side-effect-free GAP script from validated integers/rationals only.
     No raw user strings are interpolated into GAP source code.
     """
+    if dim < 0:
+        raise ValueError(f"Lie algebra dimension must be non-negative, got {dim}.")
+
     # Group upper-triangular pairs (i < j) for SetEntrySCTable
     pair_entries: dict[tuple[int, int], list[tuple[Fraction, int]]] = {}
     for (i, j, k), coeff in sorted(tensor.items()):
@@ -353,13 +478,13 @@ def build_gap_verification_script(
             pair_entries.setdefault((i, j), []).append((coeff, k))
 
     lines: list[str] = [
-        f"T := EmptySCTable({dim}, 0, \"antisymmetric\");;",
+        f"T := EmptySCTable({int(dim)}, 0, \"antisymmetric\");;",
     ]
     for (i, j), terms in sorted(pair_entries.items()):
         flat_args = ", ".join(f"{c.numerator}/{c.denominator}, {k}" for c, k in terms)
         lines.append(f"SetEntrySCTable(T, {i}, {j}, [{flat_args}]);;")
 
-    escaped_path = out_json_path.replace("\\", "\\\\").replace('"', '\\"')
+    escaped_path = validate_and_escape_gap_path(out_json_path)
     lines.extend([
         f'out := OutputTextFile("{escaped_path}", false);;',
         "SetPrintFormattingStatus(out, false);;",
@@ -377,6 +502,7 @@ def build_gap_verification_script(
         "  is_ab := IsLieAbelian(L);;",
         "  is_solv := IsLieSolvable(L);;",
         "  is_red := (rad_dim = ctr_dim);;",
+        "  ss_type_failed := false;;",
         "  if is_solv then",
         "    ss_dim := 0;;",
         '    ss_type := "";;',
@@ -386,6 +512,10 @@ def build_gap_verification_script(
         "    ss_dim := Dimension(S);;",
         "    if ss_dim > 0 then",
         "      ss_type := SemiSimpleType(S);;",
+        "      if ss_type = fail then",
+        "        ss_type_failed := true;;",
+        '        ss_type := "fail";;',
+        "      fi;;",
         "    else",
         '      ss_type := "";;',
         "    fi;;",
@@ -397,6 +527,7 @@ def build_gap_verification_script(
         '  AppendTo(out, ",\\"is_solvable\\":", is_solv);',
         '  AppendTo(out, ",\\"is_reductive\\":", is_red);',
         '  AppendTo(out, ",\\"semisimple_dim\\":", ss_dim);',
+        '  AppendTo(out, ",\\"semisimple_type_failed\\":", ss_type_failed);',
         '  AppendTo(out, ",\\"semisimple_type\\":\\"", ss_type, "\\"");',
         '  AppendTo(out, ",\\"killing_matrix\\":[");',
         "  for r in [1..Length(K)] do",
@@ -422,7 +553,12 @@ def run_gap_lie_analysis(
     gap_binary: str = "gap",
     timeout_sec: float = 30.0,
 ) -> GapLieAnalysis:
-    """Execute GAP in quiet batch mode and parse the exact rational analysis."""
+    """
+    Execute GAP in quiet batch mode and parse the exact rational analysis.
+
+    Requires rational structure constants over ``Q`` (GAP's
+    ``LieAlgebraByStructureConstants(Rationals, T)``).
+    """
     resolved_bin = shutil.which(gap_binary)
     if resolved_bin is None:
         raise FileNotFoundError(
@@ -471,6 +607,7 @@ def run_gap_lie_analysis(
             canonical_simple_factors=(),
             raw_json=raw_json,
             gap_script=script_text,
+            semisimple_type_failed=False,
         )
 
     killing_mat = [
@@ -478,8 +615,18 @@ def run_gap_lie_analysis(
         for row in data["killing_matrix"]
     ]
     signature = exact_symmetric_inertia(killing_mat)
+    ss_dim = int(data["semisimple_dim"])
     ss_raw = str(data["semisimple_type"]).strip()
-    simple_factors, _ = canonicalize_cartan_spec(ss_raw) if ss_raw else ((), 0)
+    ss_failed = bool(data.get("semisimple_type_failed", False)) or (
+        ss_raw.lower() == "fail"
+    ) or (ss_dim > 0 and not ss_raw)
+
+    if ss_failed:
+        simple_factors: tuple[str, ...] = ()
+    elif ss_raw:
+        simple_factors, _ = canonicalize_cartan_spec(ss_raw)
+    else:
+        simple_factors = ()
 
     return GapLieAnalysis(
         dim=int(data["dim"]),
@@ -492,11 +639,12 @@ def run_gap_lie_analysis(
         is_abelian=bool(data["is_abelian"]),
         is_solvable=bool(data["is_solvable"]),
         is_reductive=bool(data["is_reductive"]),
-        semisimple_dim=int(data["semisimple_dim"]),
+        semisimple_dim=ss_dim,
         semisimple_type_raw=ss_raw,
         canonical_simple_factors=simple_factors,
         raw_json=raw_json,
         gap_script=script_text,
+        semisimple_type_failed=ss_failed,
     )
 
 # =============================================================================
@@ -508,28 +656,47 @@ def verify_structure_constants_against_algebraic_spec(
     algebraic_spec: AlgebraicSpecRef,
     *,
     compare_against: Literal["cartan_type", "subgroup_cartan"] = "cartan_type",
-    expected_killing_signature: Optional[tuple[int, int, int]] = None,
+    expected_killing_signature: tuple[int, int, int] | None = None,
     real_form_policy: Literal[
         "compact", "lorentzian_clifford", "semisimple_any", "reductive_any"
     ] = "compact",
     gap_binary: str = "gap",
     timeout_sec: float = 30.0,
-) -> tuple[VerificationCertificate, Optional[GapLieAnalysis]]:
+) -> tuple[VerificationCertificate, GapLieAnalysis | None]:
     """
     Verify DynamicalInvariantSpec.structure_constants against AlgebraicSpec via GAP.
+
+    Note:
+        Structure constants must be exact rationals over ``Q`` (irrational bases
+        such as Gell-Mann ``su(3)`` must be transformed to a rational basis).
 
     Checks:
       1. Exact bracket antisymmetry (f^c_{ab} = -f^c_{ba}, f^c_{aa} = 0).
       2. Exact Jacobi identity via GAP TestJacobi(T).
-      3. Reductivity / semisimplicity & exact Killing form inertia (n_+, n_-, n_0).
+      3. Reductivity / semisimplicity & exact Killing form inertia (n_+, n_-, n_0),
+         when required by ``real_form_policy`` or ``expected_killing_signature``.
       4. Canonicalized Cartan classification match (incl. low-rank isomorphisms and U(1) center).
     """
+    checks_killing = (
+        expected_killing_signature is not None or real_form_policy != "reductive_any"
+    )
     checked_axioms = [
         "LIE_ANTISYMMETRY",
         "JACOBI_IDENTITY",
-        "KILLING_FORM_SIGNATURE",
+        *(["KILLING_FORM_SIGNATURE"] if checks_killing else []),
         "CARTAN_CLASSIFICATION_MATCH",
     ]
+
+    if (
+        expected_killing_signature is None
+        and real_form_policy == "lorentzian_clifford"
+        and compare_against == "subgroup_cartan"
+    ):
+        raise ValueError(
+            "real_form_policy='lorentzian_clifford' compares against the parent "
+            "clifford_signature and cannot be used with compare_against='subgroup_cartan' "
+            "unless expected_killing_signature is explicitly provided."
+        )
 
     target_cartan_str = (
         algebraic_spec.subgroup_cartan
@@ -561,13 +728,16 @@ def verify_structure_constants_against_algebraic_spec(
         ), None
 
     if dim == 0:
-        witness = {"violation": "EMPTY_ALGEBRA", "expected_cartan": target_cartan_str}
+        empty_witness: dict[str, Any] = {
+            "violation": "EMPTY_ALGEBRA",
+            "expected_cartan": target_cartan_str,
+        }
         return VerificationCertificate(
             target_hash=dynamical_spec.canonical_hash,
             verdict="FAIL",
             checked_axioms=["LIE_ANTISYMMETRY"],
             proof_or_log_hash=hashlib.sha256(b"empty").hexdigest(),
-            counterexample_witness=witness,
+            counterexample_witness=empty_witness,
         ), None
 
     # Step 2: Execute GAP subprocess
@@ -581,9 +751,24 @@ def verify_structure_constants_against_algebraic_spec(
             verdict="TIMEOUT",
             checked_axioms=checked_axioms,
             proof_or_log_hash=hashlib.sha256(
-                f"timeout:{dynamical_spec.canonical_hash}:{timeout_sec}".encode("utf-8")
+                f"timeout:{dynamical_spec.canonical_hash}:{timeout_sec}".encode()
             ).hexdigest(),
             counterexample_witness={"violation": "GAP_TIMEOUT", "timeout_sec": timeout_sec},
+        ), None
+    except (FileNotFoundError, RuntimeError, json.JSONDecodeError) as exc:
+        err_witness: dict[str, Any] = {
+            "violation": "GAP_EXECUTION_OR_PARSE_ERROR",
+            "error_type": type(exc).__name__,
+            "detail": str(exc),
+        }
+        return VerificationCertificate(
+            target_hash=dynamical_spec.canonical_hash,
+            verdict="UNDECIDED",
+            checked_axioms=["LIE_ANTISYMMETRY"],
+            proof_or_log_hash=hashlib.sha256(
+                f"gap_error:{dynamical_spec.canonical_hash}:{exc}".encode()
+            ).hexdigest(),
+            counterexample_witness=err_witness,
         ), None
 
     log_hash = hashlib.sha256(
@@ -595,7 +780,7 @@ def verify_structure_constants_against_algebraic_spec(
         assert analysis.jacobi_counterexample is not None
         i, j, k = analysis.jacobi_counterexample
         jac_vec = compute_jacobiator(tensor, dim, i, j, k)
-        witness = {
+        jac_witness: dict[str, Any] = {
             "violation": "JACOBI_IDENTITY_FAILED",
             "failing_triple_1based": [i, j, k],
             "failing_generators": [names[i - 1], names[j - 1], names[k - 1]],
@@ -608,7 +793,27 @@ def verify_structure_constants_against_algebraic_spec(
             verdict="FAIL",
             checked_axioms=["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"],
             proof_or_log_hash=log_hash,
-            counterexample_witness=witness,
+            counterexample_witness=jac_witness,
+        ), analysis
+
+    # Step 3b: Handle GAP SemiSimpleType(S) = fail (e.g. non-split rational real form)
+    if analysis.semisimple_type_failed:
+        undecided_witness: dict[str, Any] = {
+            "violation": "GAP_SEMISIMPLE_TYPE_UNDECIDED",
+            "semisimple_dim": analysis.semisimple_dim,
+            "gap_semisimple_type_raw": analysis.semisimple_type_raw,
+            "discovered_killing_signature": list(analysis.killing_signature),
+            "detail": (
+                "GAP SemiSimpleType(S) returned fail (non-split rational real form); "
+                "cannot certify Cartan classification."
+            ),
+        }
+        return VerificationCertificate(
+            target_hash=dynamical_spec.canonical_hash,
+            verdict="UNDECIDED",
+            checked_axioms=["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"],
+            proof_or_log_hash=log_hash,
+            counterexample_witness=undecided_witness,
         ), analysis
 
     # Step 4: Gate on Cartan classification & reductivity (Levi decomposition)
@@ -710,6 +915,9 @@ if __name__ == "__main__":
     assert canonicalize_cartan_spec("D2") == (("A1", "A1"), 0)
     assert canonicalize_cartan_spec("A2 + A1 + U1") == (("A1", "A2"), 1)
     assert canonicalize_cartan_spec("D3") == (("A3",), 0)
+    assert canonicalize_cartan_spec("U(2)") == (("A1",), 1)
+    assert canonicalize_cartan_spec("U(1)^2") == ((), 2)
+    assert canonicalize_cartan_spec("A1^3") == (("A1", "A1", "A1"), 0)
     print("[PASS] Exact rational inertia and Cartan isomorphism normalizer verified.")
 
     # Test cases for live GAP verification
@@ -733,8 +941,10 @@ if __name__ == "__main__":
 
     if shutil.which("gap") is None:
         print("[INFO] `gap` binary not found on PATH; printing generated GAP script preview:")
-        _, tensor, _ = normalize_structure_constants(su2_sc, ["T1", "T2", "T3"])
-        print(build_gap_verification_script(3, tensor, "/tmp/result.json"))
+        _names_preview, tensor_preview, _antisym_preview = normalize_structure_constants(
+            su2_sc, ["T1", "T2", "T3"]
+        )
+        print(build_gap_verification_script(3, tensor_preview, "/tmp/result.json"))
     else:
         # 1. Compact su(2) == A1 with Killing signature (0, 3, 0) -> PASS
         cert1, an1 = verify_structure_constants_against_algebraic_spec(
@@ -755,7 +965,7 @@ if __name__ == "__main__":
         print(f"[PASS] sl(2,R) rejected under compact policy: witness={cert2.counterexample_witness}")
 
         # 3. Broken Jacobi -> FAIL with exact triple & Jacobiator residual
-        cert3, _ = verify_structure_constants_against_algebraic_spec(
+        cert3, _an3 = verify_structure_constants_against_algebraic_spec(
             DynamicalSpecRef(canonical_hash="dyn_bad", generator_names=["T1", "T2", "T3"], structure_constants=broken_jacobi_sc),
             alg_su2,
         )

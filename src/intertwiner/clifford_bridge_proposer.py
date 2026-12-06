@@ -3,9 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any, Literal, Optional, Sequence
+from typing import Literal
 
 import numpy as np
 import sympy as sp
@@ -25,7 +26,7 @@ from intertwiner.blackboard_ast import (
     hash_expr_ast,
     sympy_to_ast,
 )
-from intertwiner.gap_lie_verifier import normalize_structure_constants
+from intertwiner.gap_lie_verifier import compute_jacobiator, normalize_structure_constants
 from intertwiner.jet_sindy_poincare import DynamicalInvariantSpec, hash_dynamical_spec
 
 # =============================================================================
@@ -46,6 +47,7 @@ class BridgeMorphism(BaseModel):
         "RG_FLOW_LIFT",
         "CONTINUUM_LIMIT",
         "IR_SYMMETRY_ENHANCEMENT",
+        "UV_TO_IR_SYMMETRY_BREAKING",
         "DUALITY_INTERTWINER",
     ]
     symbol_dictionary: dict[str, ExprAST]
@@ -75,11 +77,11 @@ class CliffordBivectorAlgebra:
       - Basis bivectors: B_alpha = e_i * e_j for 0 <= i < j < n = p + q.
       - Metric: e_k^2 = eta_k (+1 for k < p, -1 for p <= k < p + q).
       - Lie bracket: [B_a, B_b]_spin = 1/2 (B_a B_b - B_b B_a) = sum_c S^c_{ab} B_c.
-      - Grade-0 contraction: _0 = -eta_i * eta_j * delta_{ab}.
-      - Grade-4 exterior product: _4 on disjoint index pairs.
+      - Grade-0 contraction: <B_a, B_b>_0 = -eta_i * eta_j * delta_{ab}.
+      - Grade-4 exterior product: <B_a, B_b>_4 on disjoint index pairs.
     """
 
-    def __init__(self, p: int, q: int, device: Optional[torch.device] = None) -> None:
+    def __init__(self, p: int, q: int, device: torch.device | None = None) -> None:
         if p < 0 or q < 0 or (p + q) < 2:
             raise ValueError(f"Invalid Clifford signature Cl({p}, {q}): need p,q >= 0 and p+q >= 2.")
         self.p = p
@@ -109,7 +111,7 @@ class CliffordBivectorAlgebra:
             device=self.device,
         )
 
-        # Grade-0 inner product diagonal: _0 = -eta_i * eta_j
+        # Grade-0 inner product diagonal: <B_a, B_a>_0 = -eta_i * eta_j
         self.grade0_diag_int: tuple[int, ...] = tuple(
             -self.eta[i] * self.eta[j] for i, j in self.bivector_pairs
         )
@@ -135,25 +137,28 @@ class CliffordBivectorAlgebra:
 
         # Exact grade-4 4-blade table (for Pfaffian / Pontryagin invariants when n >= 4)
         self.four_blades: tuple[tuple[int, int, int, int], ...] = tuple(
-            (i, j, k, l)
+            (i, j, k, l_idx)
             for i in range(self.n)
             for j in range(i + 1, self.n)
             for k in range(j + 1, self.n)
-            for l in range(k + 1, self.n)
+            for l_idx in range(k + 1, self.n)
         )
-        self.four_blade_to_idx = {quad: idx for idx, quad in enumerate(self.four_blades)}
+        self.four_blade_to_idx: dict[tuple[int, int, int, int], int] = {
+            quad: idx for idx, quad in enumerate(self.four_blades)
+        }
         self.grade4_sparse: list[tuple[int, int, int, int]] = []  # (a, b, blade4_idx, sign)
         for a, (i1, j1) in enumerate(self.bivector_pairs):
             for b, (i2, j2) in enumerate(self.bivector_pairs):
                 if len({i1, j1, i2, j2}) == 4:
                     raw = (i1, j1, i2, j2)
-                    quad = tuple(sorted(raw))
+                    s_raw = sorted(raw)
+                    quad = (s_raw[0], s_raw[1], s_raw[2], s_raw[3])
                     sgn = _permutation_parity(raw)
                     self.grade4_sparse.append((a, b, self.four_blade_to_idx[quad], sgn))
 
     def _bivector_half_commutator(
         self, i1: int, j1: int, i2: int, j2: int
-    ) -> Optional[tuple[int, int]]:
+    ) -> tuple[int, int] | None:
         """Compute 1/2 (e_{i1}e_{j1} e_{i2}e_{j2} - e_{i2}e_{j2} e_{i1}e_{j1})."""
         shared = {i1, j1}.intersection({i2, j2})
         if len(shared) != 1:
@@ -176,7 +181,7 @@ class CliffordBivectorAlgebra:
         return torch.einsum("...a,...b,abc->...c", u, v, self.S_t)
 
     def grade0_inner(self, u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        """Compute _0 for tensors of shape (..., m)."""
+        """Compute <u, v>_0 for tensors of shape (..., m)."""
         return torch.sum(u * v * self.grade0_diag_t, dim=-1)
 
     def spin_adjoint_matrix(self, theta: torch.Tensor) -> torch.Tensor:
@@ -230,7 +235,7 @@ class SpinEquivariantBivectorLayer(nn.Module):
     """
     Minimal exact Spin(p, q)-equivariant geometric-algebra layer on bivector
     channels X of shape (..., C_in, m):
-      Y = W_lin(X) + Gate_MLP(_0) * W_prod([U(X), V(X)]_spin)
+      Y = W_lin(X) + Gate_MLP(<X, X>_0) * W_prod([U(X), V(X)]_spin)
     Guarantees f(Ad_R X) == Ad_R f(X) to FP64 machine precision for all R in Spin(p, q).
     """
 
@@ -252,7 +257,7 @@ class SpinEquivariantBivectorLayer(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Linear channel mix: equivariant
         y_lin = torch.einsum("oi,...im->...om", self.lin, x)
-        # Grade-0 scalar Gram matrix _0: strictly Spin(p, q)-invariant
+        # Grade-0 scalar Gram matrix <X, X>_0: strictly Spin(p, q)-invariant
         gram = torch.einsum("...im,...jm,m->...ij", x, x, self.alg.grade0_diag_t)
         gates = self.gate_mlp(gram.reshape(*x.shape[:-2], self.c_in * self.c_in)).unsqueeze(-1)
         # Equivariant bilinear Clifford commutator product
@@ -270,7 +275,7 @@ class CliffordEmbeddingResult:
     signature: tuple[int, int, int]
     generator_names: tuple[str, ...]
     W_float: np.ndarray                         # Shape (d, m)
-    W_rational: Optional[list[list[Fraction]]]  # Exact snapped bivector coords
+    W_rational: list[list[Fraction]] | None     # Exact snapped bivector coords
     homomorphism_loss_float: float
     exact_symbolic_verified: bool
     bracket_checks: list[CommutingCheck]
@@ -296,10 +301,10 @@ def find_clifford_bivector_embedding(
          with singular-value non-degeneracy guard.
       2. L-BFGS polish of the best candidate to ~1e-15 precision.
       3. Spin(p, q) adjoint rotor alignment (W' = W @ exp(ad_theta)^T) with L1 sparsity
-         to snap onto canonical rational Clifford blades without disturbing brackets.
-      4. Exact Fraction verification of every commutation relation + centralizer rank.
+         and unregularized boost-scale balancing to snap onto canonical rational Clifford blades.
+      4. Exact Fraction verification of every commutation relation + rank & centralizer check.
     """
-    torch.manual_seed(seed)
+    rng_gen = torch.Generator(device="cpu").manual_seed(seed)
     d = len(generator_names)
     m = alg.m
     dev = alg.device
@@ -330,9 +335,13 @@ def find_clifford_bivector_embedding(
         f_np[a1 - 1, b1 - 1, c1 - 1] = float(val)
     f_t = torch.tensor(f_np, dtype=torch.float64, device=dev)
 
-    # Pairs a < b for loss evaluation
-    pair_a = torch.tensor([a for a in range(d) for b in range(a + 1, d)], device=dev)
-    pair_b = torch.tensor([b for a in range(d) for b in range(a + 1, d)], device=dev)
+    # Pairs a < b for loss evaluation (explicit torch.long avoids float32 IndexError when d == 1)
+    pair_a = torch.tensor(
+        [a for a in range(d) for b in range(a + 1, d)], dtype=torch.long, device=dev
+    )
+    pair_b = torch.tensor(
+        [b for a in range(d) for b in range(a + 1, d)], dtype=torch.long, device=dev
+    )
 
     def _hom_residual(W_batch: torch.Tensor) -> torch.Tensor:
         # W_batch: (..., d, m)
@@ -344,10 +353,13 @@ def find_clifford_bivector_embedding(
         return lhs - rhs
 
     # --- Stage 1: Batched Multi-Start Adam ---
-    W_batch = nn.Parameter(torch.randn(num_restarts, d, m, dtype=torch.float64, device=dev) * 0.8)
+    W_init = torch.randn(
+        (num_restarts, d, m), generator=rng_gen, dtype=torch.float64
+    ).to(dev) * 0.8
+    W_batch = nn.Parameter(W_init)
     opt = torch.optim.Adam([W_batch], lr=0.05)
 
-    for step in range(adam_steps):
+    for _step in range(adam_steps):
         opt.zero_grad(set_to_none=True)
         res = _hom_residual(W_batch)
         hom_per_b = torch.sum(res * res, dim=(-2, -1))
@@ -406,7 +418,7 @@ def find_clifford_bivector_embedding(
             (l1_smooth + boost_reg).backward()
             opt_r.step()
 
-        # Final L-BFGS sharpening of the alignment rotor
+        # L-BFGS sharpening of the alignment rotor (with gentle boost damping)
         lbfgs_r = torch.optim.LBFGS(
             [theta], lr=1.0, max_iter=40, line_search_fn="strong_wolfe"
         )
@@ -422,24 +434,71 @@ def find_clifford_bivector_embedding(
             return loss_r
 
         lbfgs_r.step(_rotor_closure)
+
+        # Smooth boost-only Frobenius balancing to eliminate continuous Cartan/boost scale drift
+        # (e.g. E -> lambda E, F -> lambda^{-1} F in sl(2,R) -> Cl(2,1) where boost_reg pulls lambda != 1).
+        # Compact rotations preserve ||W||_F^2, while hyperbolic boosts minimize ||W||_F^2 smoothly at lambda = 1.
         with torch.no_grad():
-            W_aligned = (W_polished @ alg.spin_adjoint_matrix(theta).T).detach()
+            W_sparse = (W_polished @ alg.spin_adjoint_matrix(theta).T).detach()
+        if alg.q > 0 and alg.p > 0:
+            theta_b = nn.Parameter(torch.zeros(m, dtype=torch.float64, device=dev))
+            lbfgs_bal = torch.optim.LBFGS(
+                [theta_b],
+                lr=1.0,
+                max_iter=50,
+                tolerance_grad=1e-15,
+                tolerance_change=1e-15,
+                line_search_fn="strong_wolfe",
+            )
+
+            def _boost_balance_closure() -> torch.Tensor:
+                lbfgs_bal.zero_grad(set_to_none=True)
+                Ad_b = alg.spin_adjoint_matrix(theta_b * alg.boost_mask_t)
+                W_bal = W_sparse @ Ad_b.T
+                loss_b = torch.sum(W_bal * W_bal)
+                loss_b.backward()
+                return loss_b
+
+            lbfgs_bal.step(_boost_balance_closure)
+            with torch.no_grad():
+                W_bal_cand = (
+                    W_sparse @ alg.spin_adjoint_matrix(theta_b * alg.boost_mask_t).T
+                ).detach()
+                bal_hom = float(torch.sqrt(torch.sum(_hom_residual(W_bal_cand) ** 2)).item())
+                bal_svals = torch.linalg.svdvals(W_bal_cand)
+                if (
+                    bal_hom <= max(hom_tol, 10.0 * hom_loss_val)
+                    and float(bal_svals[-1].item()) > 0.1
+                    and float(bal_svals[0].item()) < 1e3
+                ):
+                    W_sparse = W_bal_cand
+
+        with torch.no_grad():
+            W_aligned = W_sparse
             aligned_hom = float(torch.sqrt(torch.sum(_hom_residual(W_aligned) ** 2)).item())
-            if aligned_hom <= max(hom_tol, 10.0 * hom_loss_val):
+            aligned_svals = torch.linalg.svdvals(W_aligned)
+            aligned_min_sv = float(aligned_svals[-1].item())
+            aligned_max_sv = float(aligned_svals[0].item())
+            if (
+                aligned_hom <= max(hom_tol, 10.0 * hom_loss_val)
+                and aligned_min_sv > 0.1
+                and aligned_max_sv < 1e3
+            ):
                 W_polished = W_aligned
                 hom_loss_val = aligned_hom
+                min_sv = aligned_min_sv
 
     W_np = W_polished.cpu().numpy()
 
     # --- Stage 4: Exact Rational Snapping & Commutation Verification ---
-    W_rat: Optional[list[list[Fraction]]] = None
+    W_rat: list[list[Fraction]] | None = None
     exact_ok = False
     if hom_loss_val < hom_tol and min_sv > 0.1:
         try:
             snapped = [
                 [
                     Fraction(0)
-                    if abs(float(W_np[a, idx])) < 1e-7
+                    if abs(float(W_np[a, idx])) < rat_tol
                     else ExactRational.from_float(
                         float(W_np[a, idx]), tol=rat_tol, max_denominator=120
                     ).to_fraction()
@@ -447,7 +506,11 @@ def find_clifford_bivector_embedding(
                 ]
                 for a in range(d)
             ]
-            W_rat = snapped
+            # Verify full rank of the snapped rational embedding itself
+            W_rat_np = np.array([[float(x) for x in row] for row in snapped], dtype=np.float64)
+            svals_rat = np.linalg.svd(W_rat_np, compute_uv=False)
+            if svals_rat.size == d and float(svals_rat[-1]) > 0.1:
+                W_rat = snapped
         except ValueError:
             W_rat = None
 
@@ -514,9 +577,9 @@ def find_clifford_bivector_embedding(
 class InvariantBridgeSynthesis:
     strict_scalar_indices: tuple[int, ...]
     has_adjoint_multiplet: bool
-    casimir_2_ast: Optional[ExprAST]
-    casimir_2_hash: Optional[str]
-    matched_scalar_invariant_index: Optional[int]
+    casimir_2_ast: ExprAST | None
+    casimir_2_hash: str | None
+    matched_scalar_invariant_index: int | None
     pfaffian_4_asts: dict[str, ExprAST]
     invariant_checks: list[CommutingCheck]
 
@@ -535,11 +598,11 @@ def synthesize_clifford_casimirs(
 ) -> InvariantBridgeSynthesis:
     """
     Analyze DynamicalInvariantSpec.conserved_invariants under symmetry_generators:
-      1. Classify strict G_IR-scalars (L_a(h_k) == 0).
-      2. Solve rho(L_a) U = U ad(L_a) in exact rational arithmetic to align any
-         adjoint-covariant invariant multiplet h~_b(x).
+      1. Classify strict G_IR-scalars (L_a(h_k) == 0) and prune dependent invariants.
+      2. Solve rho(L_a) U = -U ad(L_a)^T in exact rational arithmetic to align any
+         adjoint-covariant invariant multiplet h~_b(x) (so L_a(M) = -[Phi(L_a), M]).
       3. Form Clifford moment bivector M(x) = sum_b h~_b(x) Phi(L_b) and extract
-         exact grade-0 quadratic Casimir _0 and grade-4 Pfaffian _4.
+         exact grade-0 quadratic Casimir <M(x), M(x)>_0 and invariant grade-4 Pfaffian <M(x), M(x)>_4.
       4. Verify L_a(Cl_Casimir_2) == 0 and check hash equality against strict scalars.
     """
     if (
@@ -567,36 +630,58 @@ def synthesize_clifford_casimirs(
         vf = gen_vfs[gen_idx]
         return sp.expand(sum(vf[i] * sp.diff(expr, syms[i]) for i in range(len(syms))))
 
-    # 1. Compute L_a(h_k) and identify strict scalars vs active multiplet space
-    strict_scalars: list[int] = []
+    # 1. Identify strict scalars across all original invariants
+    strict_scalars: list[int] = [
+        k for k in range(n_inv) if all(_lie_deriv(a, inv_exprs[k]) == 0 for a in range(d))
+    ]
+
+    # Build monomial matrix and prune linearly dependent invariants via exact RREF
     inv_dicts = [_poly_to_monomial_dict(e, syms) for e in inv_exprs]
     all_monoms = sorted({m_exp for d_m in inv_dicts for m_exp in d_m})
+    if not all_monoms:
+        return InvariantBridgeSynthesis(tuple(strict_scalars), False, None, None, None, {}, [])
 
-    # Represent each h_k as column in H_mat (n_monoms x n_inv)
-    H_mat = sp.Matrix([
-        [sp.Rational(inv_dicts[k].get(mon, Fraction(0)).numerator, inv_dicts[k].get(mon, Fraction(0)).denominator) for k in range(n_inv)]
+    H_full = sp.Matrix([
+        [
+            sp.Rational(
+                inv_dicts[k].get(mon, Fraction(0)).numerator,
+                inv_dicts[k].get(mon, Fraction(0)).denominator,
+            )
+            for k in range(n_inv)
+        ]
         for mon in all_monoms
     ])
+    _, pivot_cols = H_full.rref()
+    pivot_list = list(pivot_cols)
+    n_indep = len(pivot_list)
+    if n_indep < d:
+        return InvariantBridgeSynthesis(tuple(strict_scalars), False, None, None, None, {}, [])
+
+    indep_exprs = [inv_exprs[idx] for idx in pivot_list]
+    H_mat = H_full[:, pivot_list]  # Full column rank (n_monoms x n_indep)
 
     rho_mats: list[sp.Matrix] = []
     closed_on_invariants = True
 
     for a in range(d):
         cols_a: list[sp.Matrix] = []
-        for k in range(n_inv):
-            lh = _lie_deriv(a, inv_exprs[k])
+        for k in range(n_indep):
+            lh = _lie_deriv(a, indep_exprs[k])
             if lh == 0:
-                cols_a.append(sp.zeros(n_inv, 1))
+                cols_a.append(sp.zeros(n_indep, 1))
                 continue
             lh_dict = _poly_to_monomial_dict(lh, syms)
             if not set(lh_dict.keys()).issubset(set(all_monoms)):
                 closed_on_invariants = False
                 break
             rhs_vec = sp.Matrix([
-                sp.Rational(lh_dict.get(mon, Fraction(0)).numerator, lh_dict.get(mon, Fraction(0)).denominator)
+                sp.Rational(
+                    lh_dict.get(mon, Fraction(0)).numerator,
+                    lh_dict.get(mon, Fraction(0)).denominator,
+                )
                 for mon in all_monoms
             ])
-            # Exact linear solve H_mat * c = rhs_vec
+            # Exact linear solve H_mat * c = rhs_vec (unique since H_mat has full column rank)
             sol_set = sp.linsolve((H_mat, rhs_vec))
             if not sol_set:
                 closed_on_invariants = False
@@ -610,12 +695,11 @@ def synthesize_clifford_casimirs(
             break
         rho_mats.append(sp.Matrix.hstack(*cols_a))
 
-    for k in range(n_inv):
-        if all(_lie_deriv(a, inv_exprs[k]) == 0 for a in range(d)):
-            strict_scalars.append(k)
-
-    # 2. Solve exact intertwining equation: rho(L_a) U - U ad(L_a) = 0 for U (n_inv x d)
-    if not closed_on_invariants or n_inv < d:
+    # 2. Solve exact intertwining equation: rho(L_a) U + U ad(L_a)^T = 0 for U (n_indep x d)
+    #    Because L_a(h~_c) = sum_j (rho_a U)_{j,c} h_j = -sum_b ad(L_a)_{c,b} h~_b,
+    #    the moment bivector M(x) = sum_c h~_c(x) Phi(L_c) satisfies L_a(M) = -[Phi(L_a), M],
+    #    guaranteeing L_a(<M, M>_0) = 0 for both compact and non-compact algebras.
+    if not closed_on_invariants:
         return InvariantBridgeSynthesis(tuple(strict_scalars), False, None, None, None, {}, [])
 
     ad_mats: list[sp.Matrix] = []
@@ -628,30 +712,56 @@ def synthesize_clifford_casimirs(
                     M_ad[c, b] = sp.Rational(val.numerator, val.denominator)
         ad_mats.append(M_ad)
 
-    # Vectorize U (col-major, length n_inv * d): (I_d (x) rho_a - ad_a^T (x) I_{n_inv}) vec(U) = 0
+    # Vectorize U (col-major, length n_indep * d):
+    # vec(rho_a U + U ad_a^T) = (I_d (x) rho_a + ad_a (x) I_{n_indep}) vec(U) = 0
     I_d = sp.eye(d)
-    I_inv = sp.eye(n_inv)
+    I_inv = sp.eye(n_indep)
     eq_blocks = [
-        sp.kronecker_product(I_d, rho_mats[a]) - sp.kronecker_product(ad_mats[a].T, I_inv)
+        sp.kronecker_product(I_d, rho_mats[a]) + sp.kronecker_product(ad_mats[a], I_inv)
         for a in range(d)
     ]
     intertwiner_sys = sp.Matrix.vstack(*eq_blocks)
     null_vecs = intertwiner_sys.nullspace()
 
-    # Pick first intertwiner basis vector U that has full column rank d
-    chosen_U: Optional[sp.Matrix] = None
-    for v in null_vecs:
-        U_cand = sp.Matrix(n_inv, d, lambda r, c: v[c * n_inv + r])
+    def _unvec(vec: sp.Matrix) -> sp.Matrix:
+        return sp.Matrix(n_indep, d, lambda r, c: vec[c * n_indep + r])
+
+    # Search single basis vectors first, then integer linear combinations (for reducible/semisimple algebras)
+    chosen_U: sp.Matrix | None = None
+    basis_Us = [_unvec(v) for v in null_vecs]
+    for U_cand in basis_Us:
         if U_cand.rank() == d:
             chosen_U = U_cand
             break
+
+    if chosen_U is None and len(basis_Us) > 1:
+        k_null = len(basis_Us)
+        candidate_weights: list[list[int]] = [
+            [1] * k_null,
+            [i + 1 for i in range(k_null)],
+            [((-1) ** i) * (i + 1) for i in range(k_null)],
+            [2**i for i in range(k_null)],
+        ]
+        rng_comb = np.random.default_rng(0)
+        for _ in range(8):
+            w_rand = [int(x) for x in rng_comb.integers(-5, 6, size=k_null)]
+            if any(w != 0 for w in w_rand):
+                candidate_weights.append(w_rand)
+        for weights in candidate_weights:
+            U_comb = sp.zeros(n_indep, d)
+            for w_i, U_i in zip(weights, basis_Us, strict=True):
+                if w_i != 0:
+                    U_comb += w_i * U_i
+            if U_comb.rank() == d:
+                chosen_U = U_comb
+                break
 
     if chosen_U is None:
         return InvariantBridgeSynthesis(tuple(strict_scalars), False, None, None, None, {}, [])
 
     # 3. Form aligned adjoint multiplet h~_b(x) = sum_k U_{k,b} h_k(x) and moment bivector M(x)
     h_aligned = [
-        sp.expand(sum(chosen_U[k, b] * inv_exprs[k] for k in range(n_inv)))
+        sp.expand(sum(chosen_U[k, b] * indep_exprs[k] for k in range(n_indep)))
         for b in range(d)
     ]
 
@@ -668,15 +778,15 @@ def synthesize_clifford_casimirs(
         for alpha in range(alg.m)
     ]
 
-    # Exact grade-0 quadratic Casimir: _0 = sum_alpha grade0_diag[alpha] * M_alpha(x)^2
+    # Exact grade-0 quadratic Casimir: <M(x), M(x)>_0 = sum_alpha grade0_diag[alpha] * M_alpha(x)^2
     c2_expr = sp.expand(
         sum(alg.grade0_diag_int[alpha] * (M_components[alpha] ** 2) for alpha in range(alg.m))
     )
 
     checks: list[CommutingCheck] = []
-    c2_ast: Optional[ExprAST] = None
-    c2_hash: Optional[str] = None
-    matched_idx: Optional[int] = None
+    c2_ast: ExprAST | None = None
+    c2_hash: str | None = None
+    matched_idx: int | None = None
 
     if c2_expr != 0:
         c2_ast, c2_hash = hash_expr_ast(sympy_to_ast(c2_expr), make_monic=True)
@@ -704,7 +814,7 @@ def synthesize_clifford_casimirs(
                 )
                 break
 
-    # Exact grade-4 Pfaffian components: _4 (non-trivial for n >= 4)
+    # Exact grade-4 Pfaffian components: <M(x), M(x)>_4 (emit only G_IR-invariant components)
     pfaffian_asts: dict[str, ExprAST] = {}
     if alg.four_blades:
         quad_exprs = [sp.Integer(0) for _ in range(len(alg.four_blades))]
@@ -713,7 +823,7 @@ def synthesize_clifford_casimirs(
                 quad_exprs[q_idx] += sgn * M_components[a_idx] * M_components[b_idx]
         for q_idx, expr_q in enumerate(quad_exprs):
             exp_q = sp.expand(expr_q)
-            if exp_q != 0:
+            if exp_q != 0 and all(_lie_deriv(a, exp_q) == 0 for a in range(d)):
                 quad = alg.four_blades[q_idx]
                 lbl = "Cl_Pf4_" + "".join(str(x + 1) for x in quad)
                 pf_ast, _ = hash_expr_ast(sympy_to_ast(exp_q), make_monic=True)
@@ -745,11 +855,11 @@ def propose_clifford_bridge_morphism(
     dynamical_spec: DynamicalInvariantSpec,
     target_clifford_signature: tuple[int, int, int],
     *,
-    source_hash: Optional[str] = None,
-    target_algebraic_hash: Optional[str] = None,
+    source_hash: str | None = None,
+    target_algebraic_hash: str | None = None,
     num_restarts: int = 12,
     seed: int = 42,
-    device: Optional[torch.device] = None,
+    device: torch.device | None = None,
 ) -> BridgeProposalReport:
     """
     Consume DynamicalInvariantSpec.structure_constants and conserved_invariants
@@ -775,6 +885,18 @@ def propose_clifford_bridge_morphism(
     )
     if antisym_witness is not None:
         raise ValueError(f"Invalid structure_constants (antisymmetry error): {antisym_witness}")
+
+    # Verify exact Jacobi identity before spending optimizer budget
+    d_gen = len(gen_names)
+    for a in range(1, d_gen + 1):
+        for b in range(a + 1, d_gen + 1):
+            for c in range(b + 1, d_gen + 1):
+                jac = compute_jacobiator(tensor_1b, d_gen, a, b, c)
+                if jac:
+                    raise ValueError(
+                        f"Invalid structure_constants (Jacobi identity failed on "
+                        f"({gen_names[a - 1]}, {gen_names[b - 1]}, {gen_names[c - 1]})): {jac}"
+                    )
 
     alg = CliffordBivectorAlgebra(p, q, device=device)
     emb = find_clifford_bivector_embedding(
@@ -819,10 +941,10 @@ def scan_candidate_clifford_signatures(
     dynamical_spec: DynamicalInvariantSpec,
     candidate_signatures: Sequence[tuple[int, int, int]],
     *,
-    source_hash: Optional[str] = None,
+    source_hash: str | None = None,
     num_restarts: int = 12,
     seed: int = 42,
-    device: Optional[torch.device] = None,
+    device: torch.device | None = None,
 ) -> list[BridgeProposalReport]:
     """Screen multiple UV Clifford algebras Cl(p, q) and rank valid BridgeMorphisms first."""
     reports = [
@@ -909,9 +1031,9 @@ if __name__ == "__main__":
             ),
         ],
         structure_constants={
-            "L1,L2->L3": ExactRational(p=-1, q=1),
-            "L2,L3->L1": ExactRational(p=-1, q=1),
-            "L3,L1->L2": ExactRational(p=-1, q=1),
+            "L1,L2->L3": ExactRational(p=1, q=1),
+            "L2,L3->L1": ExactRational(p=1, q=1),
+            "L3,L1->L2": ExactRational(p=1, q=1),
         },
         conserved_invariants=[
             CandidateInvariant(expr=sympy_to_ast(J1), complexity_nodes=7, max_drift_dh_dt=0.0, is_hilbert_weyl_basis=True),
@@ -936,7 +1058,7 @@ if __name__ == "__main__":
         )
         for k in ["L1", "L2", "L3"]:
             print(f"         {k} -> {ast_to_gap(b.symbol_dictionary[k])}")
-        print(f"         Cl_Casimir_2 matched conserved_invariants[3] exactly!")
+        print("         Cl_Casimir_2 matched conserved_invariants[3] exactly!")
 
     # --- Test 3: Real-Form Obstruction (sl(2,R) cannot embed in Cl(3,0), succeeds in Cl(2,1)) ---
     sl2r_spec = DynamicalInvariantSpec(

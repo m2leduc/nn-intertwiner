@@ -1,20 +1,18 @@
 from __future__ import annotations
 
 import itertools
-import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any, Literal, Optional, Sequence
+from typing import Literal
 
 import numpy as np
 import torch
 import torch.nn as nn
 
 from intertwiner.blackboard_ast import (
-    ExactRational,
     ExprAST,
     Rat,
-    canonicalize_ast,
 )
 from intertwiner.clifford_bridge_proposer import (
     BridgeMorphism,
@@ -24,14 +22,10 @@ from intertwiner.clifford_bridge_proposer import (
 )
 from intertwiner.clifford_spinor_bridge import (
     CliffordSpinorRepresentation,
-    IrrepReality,
     SpinorIrrepComponent,
-    SpinorSector,
-    _classify_irrep_reality,
-    _commutant_nullspace,
-    _intertwiner_conjugate_nullspace,
     _snap_rational_clean,
     build_spin10_u5_or_sm_bivectors,
+    decompose_and_analyze_spinor_rep,
 )
 
 # =============================================================================
@@ -104,24 +98,25 @@ class CliffordChargeConjugation:
         }
 
 # =============================================================================
-# 2. Exact Orthonormal Cl(10,0) 16 x 16 Yukawa Basis (10_S + 120_A + 126bar_S)
+# 2. Exact Orthonormal Cl(10,0) 16 x 16 Yukawa Basis (10_S + 120_A + 126_S)
 # =============================================================================
 
 class Spin10YukawaBasis:
     """
-    Complete orthonormal basis of Spin(10) Yukawa bilinears on the 16 Weyl spinor:
-      - E10  : (10,  16, 16) symmetric     (10_S     via C * Gamma_i)
-      - E120 : (120, 16, 16) antisymmetric (120_A    via C * Gamma_{ijk})
-      - E126 : (126, 16, 16) symmetric     (126bar_S via C * Gamma_{0,i2,i3,i4,i5})
+    Complete orthonormal basis of Spin(10) Yukawa bilinears on the 16 Weyl spinor
+    (16 x 16 = 10_S + 120_A + 126_S), coupling to Higgs irreps (10_H, 120_H, 126bar_H):
+      - E10  : (10,  16, 16) symmetric     (10_S  bilinear via C * Gamma_i,          couples to 10_H)
+      - E120 : (120, 16, 16) antisymmetric (120_A bilinear via C * Gamma_{ijk},      couples to 120_H)
+      - E126 : (126, 16, 16) symmetric     (126_S bilinear via C * Gamma_{0,i2..i5}, couples to 126bar_H)
     Satisfies exact Frobenius orthonormality Tr(E_A^H E_B) = delta_{AB} across all 256 elements.
     """
 
     def __init__(
         self,
-        spinor_rep: Optional[CliffordSpinorRepresentation] = None,
+        spinor_rep: CliffordSpinorRepresentation | None = None,
         *,
         sector: Literal["S+", "S-"] = "S+",
-        device: Optional[torch.device] = None,
+        device: torch.device | None = None,
     ) -> None:
         if spinor_rep is None:
             alg = CliffordBivectorAlgebra(10, 0, device=device)
@@ -155,7 +150,7 @@ class Spin10YukawaBasis:
             full = C @ gam[i] @ gam[j] @ gam[k]
             e120_np[a] = norm * full[np.ix_(sl, sl)]
 
-        # 3. 126bar_S: 126 Hodge-independent 5-forms starting with index 0
+        # 3. 126_S bilinear (coupling to 126bar_H): 126 Hodge-independent 5-forms starting with index 0
         self.idx_126: tuple[tuple[int, ...], ...] = tuple(
             (0, *rest) for rest in itertools.combinations(range(1, 10), 4)
         )
@@ -182,12 +177,12 @@ class Spin10YukawaBasis:
 
     def contract_vev(
         self,
-        v10: Optional[torch.Tensor] = None,
-        v120: Optional[torch.Tensor] = None,
-        v126: Optional[torch.Tensor] = None,
+        v10: torch.Tensor | None = None,
+        v120: torch.Tensor | None = None,
+        v126: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
-        Differentiable contraction of Higgs VEVs into a 16x16 fermion mass matrix:
+        Differentiable contraction of Higgs VEVs (in 10_H, 120_H, 126bar_H) into a 16x16 fermion mass matrix:
             M = sum v10_a E10_a + sum v120_b E120_b + sum v126_c E126_c.
         Supports optional leading batch dimensions (...).
         """
@@ -206,7 +201,7 @@ class Spin10YukawaBasis:
         return out
 
     def decompose_matrix(self, M: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Exact Frobenius-orthogonal projection of M (..., 16, 16) onto 10_S, 120_A, 126bar_S."""
+        """Exact Frobenius-orthogonal projection of M (..., 16, 16) onto 10_H, 120_H, 126bar_H coordinates."""
         M_c = M.to(device=self.device, dtype=torch.complex128)
         return {
             "v10": torch.einsum("aij,...ij->...a", self.E10_t.conj(), M_c),
@@ -217,17 +212,18 @@ class Spin10YukawaBasis:
     def multi_generation_mass_matrix(
         self,
         *,
-        Y10: Optional[torch.Tensor] = None,
-        v10: Optional[torch.Tensor] = None,
-        Y120: Optional[torch.Tensor] = None,
-        v120: Optional[torch.Tensor] = None,
-        Y126: Optional[torch.Tensor] = None,
-        v126: Optional[torch.Tensor] = None,
+        Y10: torch.Tensor | None = None,
+        v10: torch.Tensor | None = None,
+        Y120: torch.Tensor | None = None,
+        v120: torch.Tensor | None = None,
+        Y126: torch.Tensor | None = None,
+        v126: torch.Tensor | None = None,
         enforce_flavor_symmetry: bool = True,
     ) -> torch.Tensor:
         """
-        Assemble the full (N_g, N_g, 16, 16) Yukawa mass tensor:
-            M_{fg, ij} = Y10_{fg} M(v10)_{ij} + Y120_{fg} M(v120)_{ij} + Y126_{fg} M(v126)_{ij}
+        Assemble the full (..., N_g, N_g, 16, 16) Yukawa mass tensor:
+            M_{..., fg, ij} = Y10_{..., fg} M(v10)_{..., ij} + Y120_{..., fg} M(v120)_{..., ij} + Y126_{..., fg} M(v126)_{..., ij}
+        Supports optional leading batch dimensions (...) with standard broadcasting.
         Enforces exact SO(10) flavor symmetries: Y10^T = +Y10, Y120^T = -Y120, Y126^T = +Y126.
         """
         terms: list[torch.Tensor] = []
@@ -242,7 +238,7 @@ class Spin10YukawaBasis:
             if enforce_flavor_symmetry:
                 Y_c = 0.5 * (Y_c + sym_sign * Y_c.transpose(-1, -2))
             M_v = self.contract_vev(**{key: v})
-            terms.append(torch.einsum("fg,ij->fgij", Y_c, M_v))
+            terms.append(torch.einsum("...fg,...ij->...fgij", Y_c, M_v))
         if not terms:
             raise ValueError("Provide at least one (Y_R, v_R) pair.")
         out = terms[0]
@@ -256,12 +252,12 @@ class Spin10YukawaBasis:
         R_inv = R.conj().T
         gam = self.rep.gammas_t  # (10, 32, 32)
         rot_gam = torch.einsum("ab,ibc,cd->iad", R_inv, gam, R)
-        # O_{ij} = (1/32) Tr(Gamma_j^H (R^{-1} Gamma_i R))
-        O_c = torch.einsum("jab,iba->ij", gam.conj(), rot_gam) / 32.0
+        # O_{ij} = (1/32) Tr(Gamma_j^H (R^{-1} Gamma_i R)) = (1/32) sum_{a,b} (Gamma_j)_{ab}^* (rot_gam_i)_{ab}
+        O_c = torch.einsum("jab,iab->ij", gam.conj(), rot_gam) / 32.0
         return O_c.real
 
     def verify_orthonormality_and_symmetry(self) -> dict[str, float]:
-        """Verify Gram == I_256 and exact symmetric/antisymmetric parities of 10, 120, 126bar."""
+        """Verify Gram == I_256 and exact symmetric/antisymmetric parities of 10_S, 120_A, 126_S."""
         flat = self.E_all_t.reshape(256, 256)
         gram = flat.conj() @ flat.T
         I_256 = torch.eye(256, dtype=torch.complex128, device=self.device)
@@ -283,10 +279,10 @@ class Spin10YukawaBasis:
 class Spin10YukawaLayer(nn.Module):
     """
     Exact Spin(10)-equivariant Yukawa bilinear & mass-coupling module on S+:
-      - bilinears(psi_1, psi_2): emits covariant (phi_10, phi_120, phi_126) tensors
-        transforming strictly in 10_S, 120_A, and 126bar_S under Spin(10).
+      - bilinears(psi_1, psi_2): emits covariant fermion bilinear tensors (phi_10, phi_120, phi_126)
+        transforming strictly in 10_S, 120_A, and 126_S under Spin(10).
       - forward(psi_1, psi_2): evaluates the Yukawa superpotential psi_1^T M(v) psi_2
-        against learnable Higgs VEV parameters (v10, v120, v126).
+        against learnable Higgs VEV parameters (v10 in 10_H, v120 in 120_H, v126 in 126bar_H).
     """
 
     def __init__(self, basis: Spin10YukawaBasis) -> None:
@@ -321,23 +317,38 @@ class Spin10YukawaLayer(nn.Module):
 
 @dataclass(frozen=True)
 class FermionMassSectorReport:
-    M_u: np.ndarray                   # (N_g, N_g) up-type quark mass matrix
-    M_d: np.ndarray                   # (N_g, N_g) down-type quark mass matrix
-    M_e: np.ndarray                   # (N_g, N_g) charged-lepton mass matrix
-    M_nu_D: np.ndarray                # (N_g, N_g) Dirac neutrino mass matrix
-    M_R: np.ndarray                   # (N_g, N_g) heavy right-handed Majorana mass
-    M_L: np.ndarray                   # (N_g, N_g) Type-II left-handed Majorana mass
-    M_nu_light: Optional[np.ndarray]  # Type-I + Type-II seesaw M_L - M_nu_D M_R^{-1} M_nu_D^T
-    color_universality_err: float     # Verifies SU(3)_C invariance across all 3 colors
-    ratio_nuD_over_u: Optional[complex]
-    ratio_e_over_d: Optional[complex]
+    M_u: np.ndarray                 # (N_g, N_g) up-type quark mass matrix
+    M_d: np.ndarray                 # (N_g, N_g) down-type quark mass matrix
+    M_e: np.ndarray                 # (N_g, N_g) charged-lepton mass matrix
+    M_nu_D: np.ndarray              # (N_g, N_g) Dirac neutrino mass matrix
+    M_R: np.ndarray                 # (N_g, N_g) heavy right-handed Majorana mass
+    M_L: np.ndarray                 # (N_g, N_g) Type-II left-handed Majorana mass
+    M_nu_light: np.ndarray | None   # Type-I + Type-II seesaw M_L - M_nu_D M_R^{-1} M_nu_D^T
+    color_universality_err: float   # Verifies SU(3)_C invariance across all 3 colors
+    ratio_nuD_over_u: complex | None
+    ratio_e_over_d: complex | None
+
+CanonicalHiggsName = Literal[
+    "Hu_10",
+    "Hd_10",
+    "Sigma_u_126",
+    "Sigma_d_126",
+    "Delta_R_126",
+    "Delta_L_126",
+    "Phi_u_1_120",
+    "Phi_u_15_120",
+    "Phi_d_1_120",
+    "Phi_d_15_120",
+]
 
 class Spin10SMMassAnalyzer:
     """
     Maps the 16 computational Weyl basis states of S+ to Standard Model chiral
     fermions (Q_L, u_R^c, d_R^c, L_L, e_R^c, nu_R^c), discovers all
-    SU(3)_C x U(1)_em-neutral Higgs directions in (10_S, 120_A, 126bar_S),
-    and extracts canonicalized fermion mass & seesaw matrices.
+    SU(3)_C x U(1)_em-neutral Higgs VEV directions in (10_H, 120_H, 126bar_H),
+    normalizes all canonical Higgs VEV operators to unit Frobenius norm in the
+    orthonormal SO(10) kinetic basis, and extracts canonicalized fermion mass
+    & seesaw matrices.
     """
 
     def __init__(self, basis: Spin10YukawaBasis) -> None:
@@ -366,7 +377,7 @@ class Spin10SMMassAnalyzer:
         self.nu_Rc_slot = self.slot_of_bits[(0, 0, 0, 0, 0)]
         self.e_Rc_slot = self.slot_of_bits[(0, 0, 0, 1, 1)]
 
-        # Precompute canonical neutral Higgs operators in Cl(10,0)
+        # Precompute canonical neutral Higgs operators in Cl(10,0), all unit Frobenius norm
         g = self.rep.gammas_np
         g01 = g[0] @ g[1]
         g23 = g[2] @ g[3]
@@ -378,38 +389,122 @@ class Spin10SMMassAnalyzer:
         def _pm(k: int, sign: int) -> np.ndarray:
             return 0.5 * (g[2 * k] + (1.0j if sign > 0 else -1.0j) * g[2 * k + 1])
 
-        # 10_S electroweak neutral Higgs VEV matrices (16 x 16)
-        self.M_Hu_10 = self.basis.from_dirac_operator(_pm(3, -1))
-        self.M_Hd_10 = self.basis.from_dirac_operator(_pm(3, +1))
+        def _unit_fro(mat: torch.Tensor) -> torch.Tensor:
+            return mat / torch.linalg.norm(mat)
 
-        # 126bar_S neutral Higgs VEV matrices (16 x 16)
-        self.M_Sigma_u_126 = self.basis.from_dirac_operator(0.5 * (A4 + B4) @ _pm(3, -1))
-        self.M_Sigma_d_126 = self.basis.from_dirac_operator(0.5 * (A4 - B4) @ _pm(3, +1))
-        self.M_Delta_R_126 = self.basis.from_dirac_operator(
-            _pm(0, -1) @ _pm(1, -1) @ _pm(2, -1) @ _pm(3, -1) @ _pm(4, -1)
+        # 10_H electroweak neutral Higgs VEV matrices (16 x 16, ||M||_F == 1)
+        self.M_Hu_10 = _unit_fro(self.basis.from_dirac_operator(_pm(3, -1)))
+        self.M_Hd_10 = _unit_fro(self.basis.from_dirac_operator(_pm(3, +1)))
+
+        # 126bar_H neutral Higgs VEV matrices (16 x 16, ||M||_F == 1)
+        self.M_Sigma_u_126 = _unit_fro(self.basis.from_dirac_operator(0.5 * (A4 + B4) @ _pm(3, -1)))
+        self.M_Sigma_d_126 = _unit_fro(self.basis.from_dirac_operator(0.5 * (A4 - B4) @ _pm(3, +1)))
+        self.M_Delta_R_126 = _unit_fro(
+            self.basis.from_dirac_operator(
+                _pm(0, -1) @ _pm(1, -1) @ _pm(2, -1) @ _pm(3, -1) @ _pm(4, -1)
+            )
         )
-        self.M_Delta_L_126 = self.basis.from_dirac_operator(
-            _pm(0, +1) @ _pm(1, +1) @ _pm(2, +1) @ _pm(3, -1) @ _pm(4, +1)
+        self.M_Delta_L_126 = _unit_fro(
+            self.basis.from_dirac_operator(
+                _pm(0, +1) @ _pm(1, +1) @ _pm(2, +1) @ _pm(3, -1) @ _pm(4, +1)
+            )
         )
 
-        # Record exact Brauer-Weyl reference phases from canonical 10_S & 126bar_S singlets
+        # Record exact unit-modulus Brauer-Weyl reference phases from canonical 10_H & 126bar_H singlets
+        def _unit_phase(z: complex) -> complex:
+            return z / abs(z)
+
         M_hu = self.M_Hu_10.cpu().numpy()
         M_hd = self.M_Hd_10.cpu().numpy()
         M_dr = self.M_Delta_R_126.cpu().numpy()
         M_dl = self.M_Delta_L_126.cpu().numpy()
 
-        self._phase_u = [M_hu[self.u_L_slots[c], self.u_Rc_slots[c]] for c in range(3)]
-        self._phase_d = [M_hd[self.d_L_slots[c], self.d_Rc_slots[c]] for c in range(3)]
-        self._phase_e = M_hd[self.e_L_slot, self.e_Rc_slot]
-        self._phase_nuD = M_hu[self.nu_L_slot, self.nu_Rc_slot]
-        self._phase_nuR = M_dr[self.nu_Rc_slot, self.nu_Rc_slot]
-        self._phase_nuL = M_dl[self.nu_L_slot, self.nu_L_slot]
+        self._phase_u = [_unit_phase(complex(M_hu[self.u_L_slots[c], self.u_Rc_slots[c]])) for c in range(3)]
+        self._phase_d = [_unit_phase(complex(M_hd[self.d_L_slots[c], self.d_Rc_slots[c]])) for c in range(3)]
+        self._phase_e = _unit_phase(complex(M_hd[self.e_L_slot, self.e_Rc_slot]))
+        self._phase_nuD = _unit_phase(complex(M_hu[self.nu_L_slot, self.nu_Rc_slot]))
+        self._phase_nuR = _unit_phase(complex(M_dr[self.nu_Rc_slot, self.nu_Rc_slot]))
+        self._phase_nuL = _unit_phase(complex(M_dl[self.nu_L_slot, self.nu_L_slot]))
+
+        # Canonical 120_H neutral VEV matrices separated by Y = +/- 1/2 and Pati-Salam (1,2,2)/(15,2,2)
+        v120_canon = self.find_su3_u1em_neutral_vev_subspaces()["120_A"]
+        v120_t = torch.tensor(v120_canon, dtype=torch.complex128, device=self.basis.device)
+        M120_canon = self.basis.contract_vev(v120=v120_t)  # (4, 16, 16), each ||M||_F == 1
+        self.M_Phi_u_1_120 = M120_canon[0]
+        self.M_Phi_u_15_120 = M120_canon[1]
+        self.M_Phi_d_1_120 = M120_canon[2]
+        self.M_Phi_d_15_120 = M120_canon[3]
+
+    def _canonicalize_120_neutral_basis(
+        self,
+        V4: np.ndarray,
+        rho_Y: np.ndarray,
+    ) -> np.ndarray:
+        """
+        Project the 4D SU(3)_C x U(1)_em-neutral 120_H subspace into simultaneous
+        eigenstates of hypercharge Y_H in {+1/2, -1/2} and Pati-Salam SU(4)_C = SO(6)
+        Casimir C_2 in {0 [(1,2,2)], 8 [(15,2,2)]}, with deterministic phase locking
+        so the leading quark coupling (u for Y_H=+1/2, d for Y_H=-1/2) is positive real.
+
+        Returns orthonormal (4, 120) rows ordered as:
+          [0] Phi_u_1_120  : Y_H = +1/2, PS (1, 2, 2),  M_nuD/M_u = +1
+          [1] Phi_u_15_120 : Y_H = +1/2, PS (15, 2, 2), M_nuD/M_u = -3
+          [2] Phi_d_1_120  : Y_H = -1/2, PS (1, 2, 2),  M_e/M_d   = +1
+          [3] Phi_d_15_120 : Y_H = -1/2, PS (15, 2, 2), M_e/M_d   = -3
+        """
+        if V4.shape != (4, 120):
+            raise ValueError(f"Expected 4D 120_A neutral subspace of shape (4, 120), got {V4.shape}.")
+
+        so6_W: list[list[float]] = []
+        for i in range(6):
+            for j in range(i + 1, 6):
+                row = [0.0] * self.alg.m
+                row[self.alg.pair_to_idx[(i, j)]] = 1.0
+                so6_W.append(row)
+        rho_so6 = self.rep.lift_bivectors(np.asarray(so6_W, dtype=np.float64), sector="S+").cpu().numpy()  # (15, 16, 16)
+
+        E120_np = self.basis.E120_t.cpu().numpy()
+        M4 = np.einsum("ka,aij->kij", V4, E120_np)  # (4, 16, 16)
+
+        Y4 = np.zeros((4, 4), dtype=np.complex128)
+        C4 = np.zeros((4, 4), dtype=np.complex128)
+        for k in range(4):
+            Mk = M4[k]
+            ym = -1.0j * (rho_Y.T @ Mk + Mk @ rho_Y)
+            cm = np.zeros_like(Mk)
+            for g_mat in rho_so6:
+                ad1 = g_mat.T @ Mk + Mk @ g_mat
+                cm -= g_mat.T @ ad1 + ad1 @ g_mat
+            for j in range(4):
+                Y4[j, k] = np.vdot(M4[j], ym)
+                C4[j, k] = np.vdot(M4[j], cm)
+
+        # Eigenvalues of H = 100 * Y_op + C_2(SO(6)) are strictly non-degenerate: (-50, -42, +50, +58)
+        H_joint = 100.0 * Y4 + C4
+        H_joint = 0.5 * (H_joint + H_joint.conj().T)
+        _, U = np.linalg.eigh(H_joint)
+        V4_canon = (U.T @ V4).astype(np.complex128)
+
+        # Deterministic phase locking: make leading quark matrix element positive real
+        for k in range(4):
+            vec = V4_canon[k]
+            vec = vec / float(np.linalg.norm(vec))
+            Mk = np.einsum("a,aij->ij", vec, E120_np)
+            # k in {0, 1} have Y_op = -1/2 (up-type, Y_H = +1/2); k in {2, 3} have Y_op = +1/2 (down-type, Y_H = -1/2)
+            if k < 2:
+                ref = complex(Mk[self.u_L_slots[0], self.u_Rc_slots[0]] / self._phase_u[0])
+            else:
+                ref = complex(Mk[self.d_L_slots[0], self.d_Rc_slots[0]] / self._phase_d[0])
+            if abs(ref) > 1e-12:
+                vec = vec * np.exp(-1.0j * np.angle(ref))
+            V4_canon[k] = vec
+        return V4_canon
 
     def canonical_vev_coords(
         self,
-        name: Literal["Hu_10", "Hd_10", "Sigma_u_126", "Sigma_d_126", "Delta_R_126", "Delta_L_126"],
+        name: CanonicalHiggsName,
     ) -> dict[str, torch.Tensor]:
-        """Return exact (v10, v120, v126) VEV coordinates for a named canonical neutral Higgs."""
+        """Return exact unit-norm (v10, v120, v126) VEV coordinates for a named canonical neutral Higgs."""
         lookup = {
             "Hu_10": self.M_Hu_10,
             "Hd_10": self.M_Hd_10,
@@ -417,16 +512,20 @@ class Spin10SMMassAnalyzer:
             "Sigma_d_126": self.M_Sigma_d_126,
             "Delta_R_126": self.M_Delta_R_126,
             "Delta_L_126": self.M_Delta_L_126,
+            "Phi_u_1_120": self.M_Phi_u_1_120,
+            "Phi_u_15_120": self.M_Phi_u_15_120,
+            "Phi_d_1_120": self.M_Phi_d_1_120,
+            "Phi_d_15_120": self.M_Phi_d_15_120,
         }
         return self.basis.decompose_matrix(lookup[name])
 
     def find_su3_u1em_neutral_vev_subspaces(self) -> dict[str, np.ndarray]:
         """
-        Solve the exact nullspace of SU(3)_C x U(1)_em on 10_S, 120_A, and 126bar_S
+        Solve the exact nullspace of SU(3)_C x U(1)_em on 10_H, 120_H, and 126bar_H
         to find all electromagnetically neutral, color-singlet Higgs VEV bases.
         Returns orthonormal basis matrices of shape (n_singlets, dim_R):
           - '10_S'     -> (2, 10)   [H_u^0, H_d^0]
-          - '120_A'    -> (4, 120)  [4 antisymmetric EW doublets]
+          - '120_A'    -> (4, 120)  [Phi_u_1, Phi_u_15, Phi_d_1, Phi_d_15] (definite Y = +/-1/2 & PS irreps)
           - '126bar_S' -> (4, 126)  [Delta_R^0, Sigma_u^0, Sigma_d^0, Delta_L^0]
         """
         _, sm_names, sm_W, _ = build_spin10_u5_or_sm_bivectors("sm_u1x")
@@ -438,6 +537,7 @@ class Spin10SMMassAnalyzer:
         ]
         W_unb = su3_rows + [q_em_row]
         rho_unb = self.rep.lift_bivectors(W_unb, sector="S+").cpu().numpy()  # (9, 16, 16)
+        rho_Y = self.rep.lift_bivectors([sm_W[idx_map["U1_Y"]]], sector="S+").cpu().numpy()[0]
 
         results: dict[str, np.ndarray] = {}
         for label, E_t in [
@@ -456,7 +556,11 @@ class Spin10SMMassAnalyzer:
             A_sys = np.vstack(rows)  # (9*256, dim_R)
             _, svals, Vh = np.linalg.svd(A_sys, full_matrices=True)
             s_ref = max(float(svals[0]), 1.0)
-            null_vecs = Vh[np.sum(svals > 1e-9 * s_ref) :]
+            rank = int(np.sum(svals > 1e-9 * s_ref))
+            # Complex SVD A = U S V^H => ker(A) is spanned by columns of V = (Vh^H), i.e., Vh[rank:].conj()
+            null_vecs = Vh[rank:].conj()
+            if label == "120_A" and null_vecs.shape == (4, 120):
+                null_vecs = self._canonicalize_120_neutral_basis(null_vecs, rho_Y)
             results[label] = null_vecs  # (n_singlets, dim_R)
         return results
 
@@ -479,8 +583,8 @@ class Spin10SMMassAnalyzer:
         M_u_cols = [M_np[:, :, self.u_L_slots[c], self.u_Rc_slots[c]] / self._phase_u[c] for c in range(3)]
         M_d_cols = [M_np[:, :, self.d_L_slots[c], self.d_Rc_slots[c]] / self._phase_d[c] for c in range(3)]
 
-        M_u = sum(M_u_cols) / 3.0
-        M_d = sum(M_d_cols) / 3.0
+        M_u: np.ndarray = (M_u_cols[0] + M_u_cols[1] + M_u_cols[2]) / 3.0
+        M_d: np.ndarray = (M_d_cols[0] + M_d_cols[1] + M_d_cols[2]) / 3.0
         color_err = max(
             *(float(np.max(np.abs(mc - M_u))) for mc in M_u_cols),
             *(float(np.max(np.abs(mc - M_d))) for mc in M_d_cols),
@@ -492,16 +596,16 @@ class Spin10SMMassAnalyzer:
         M_L = M_np[:, :, self.nu_L_slot, self.nu_L_slot] / self._phase_nuL
 
         # Type-I + Type-II Seesaw light neutrino mass matrix if M_R is invertible
-        M_nu_light: Optional[np.ndarray] = None
+        M_nu_light: np.ndarray | None = None
         svals_R = np.linalg.svd(M_R, compute_uv=False)
         if svals_R.size > 0 and float(svals_R[-1]) > seesaw_invert_tol:
             M_nu_light = M_L - M_nu_D @ np.linalg.inv(M_R) @ M_nu_D.T
 
-        ratio_nu_u: Optional[complex] = None
+        ratio_nu_u: complex | None = None
         if M_u.shape == (1, 1) and abs(M_u[0, 0]) > 1e-12:
             ratio_nu_u = complex(M_nu_D[0, 0] / M_u[0, 0])
 
-        ratio_e_d: Optional[complex] = None
+        ratio_e_d: complex | None = None
         if M_d.shape == (1, 1) and abs(M_d[0, 0]) > 1e-12:
             ratio_e_d = complex(M_e[0, 0] / M_d[0, 0])
 
@@ -549,18 +653,19 @@ def analyze_higgs_breaking_pattern(
     yukawa_vev_matrices: Sequence[torch.Tensor] = (),
     adjoint_45_vevs: Sequence[torch.Tensor | np.ndarray | Sequence[Fraction]] = (),
     source_hash: str = "uv_spin10_cl10_0",
-    mass_report: Optional[FermionMassSectorReport] = None,
+    mass_report: FermionMassSectorReport | None = None,
     tol: float = 1e-8,
     seed: int = 42,
 ) -> HiggsBreakingReport:
     """
     Compute the exact unbroken gauge subalgebra h <= so(10) stabilizing a collection
-    of Higgs VEVs in (10_S, 120_A, 126bar_S) and/or adjoint 45:
+    of Higgs VEVs in (10_H, 120_H, 126bar_H) and/or adjoint 45:
       1. Solves Re/Im(rho_+(X)^T M_k + M_k rho_+(X)) = 0 and [X, A_l]_spin = 0 over R^45.
       2. Verifies Lie closure [h, h] <= h and extracts Killing form eigenvalues to separate
          compact semisimple rank/dim from central U(1) factors.
-      3. Runs Schur-commutant decomposition of the 16 Weyl spinor under h, checks
-         net chirality & all-channel 4D anomalies, and emits a hashed BridgeMorphism.
+      3. Delegates Schur-commutant decomposition, central U(1) charges, and local + Witten SU(2)
+         global anomaly checks to clifford_spinor_bridge.decompose_and_analyze_spinor_rep, and
+         emits a hashed UV_TO_IR_SYMMETRY_BREAKING BridgeMorphism.
     """
     alg = basis.alg
     rep = basis.rep
@@ -581,9 +686,23 @@ def analyze_higgs_breaking_pattern(
     # 2. Adjoint 45 VEV stabilizer constraints: [X, A_l]_spin = 0
     for A_raw in adjoint_45_vevs:
         if isinstance(A_raw, torch.Tensor):
-            A_vec = A_raw.detach().cpu().numpy().astype(np.float64)
+            A_arr = A_raw.detach().cpu().numpy()
+        elif isinstance(A_raw, np.ndarray):
+            A_arr = A_raw
         else:
-            A_vec = np.array([float(x) for x in A_raw], dtype=np.float64)
+            A_arr = np.array([complex(x) if isinstance(x, complex) else float(x) for x in A_raw])
+        if np.iscomplexobj(A_arr):
+            max_imag = float(np.max(np.abs(A_arr.imag))) if A_arr.size > 0 else 0.0
+            if max_imag > tol:
+                raise ValueError(
+                    f"adjoint_45_vevs must be real bivectors in so(10) = R^45, "
+                    f"got non-negligible imaginary part max|Im|={max_imag:.3e}."
+                )
+            A_vec = A_arr.real.astype(np.float64)
+        else:
+            A_vec = A_arr.astype(np.float64)
+        if A_vec.shape != (alg.m,):
+            raise ValueError(f"Expected adjoint_45_vev of shape ({alg.m},), got {A_vec.shape}.")
         # [B_alpha, A]^gamma = sum_beta S[alpha, beta, gamma] * A[beta]
         comm_mat = np.einsum("abc,b->ca", S_np, A_vec)  # (45, 45) real
         real_constraints.append(comm_mat)
@@ -605,6 +724,7 @@ def analyze_higgs_breaking_pattern(
     # 3. Verify Lie-algebra closure & compute Killing form inertia on unbroken h
     closure_res = 0.0
     u1_center_dim = 0
+    f_unb = np.zeros((d_unb, d_unb, d_unb), dtype=np.float64)
     if d_unb > 0:
         # Compute f_unb[a, b, c] = <[W_a, W_b], W_c> in R^45
         br_all = np.einsum("ai,bj,ijk->abk", W_unb, W_unb, S_np)  # (d, d, 45)
@@ -620,94 +740,19 @@ def analyze_higgs_breaking_pattern(
         u1_center_dim = int(np.sum(np.abs(k_eigs) < 1e-7 * k_scale))
     semisimple_dim = d_unb - u1_center_dim
 
-    # 4. Decompose Weyl 16 under unbroken h & evaluate all-channel 4D anomalies
-    rng = np.random.default_rng(seed)
+    # 4. Decompose Weyl 16 under unbroken h & evaluate all-channel 4D anomalies (shared engine)
     if d_unb == 0:
-        irrep_components: tuple[SpinorIrrepComponent, ...] = tuple(
-            SpinorIrrepComponent(i, 1, "real", True, {}, 0.0, None) for i in range(16)
-        )
-        is_net_chiral = False
-        anom_grav_max = 0.0
-        anom_cubic_max = 0.0
+        rho_t = torch.zeros((0, 16, 16), dtype=torch.complex128, device=basis.device)
     else:
         rho_t = rep.lift_bivectors(W_unb, sector=basis.sector)  # (d_unb, 16, 16)
-        rho_np = rho_t.cpu().numpy()
+    gen_names = [f"h_{a}" for a in range(d_unb)]
+    decomp = decompose_and_analyze_spinor_rep(rho_t, gen_names, f_unb, tol=tol, seed=seed)
 
-        # Vectorized 4D anomalies on Hermitian T_a = -i rho_a
-        T_t = -1.0j * rho_t
-        anom_grav_max = float(torch.max(torch.abs(torch.einsum("aii->a", T_t))).item())
-        AB = torch.einsum("aij,bjk->abik", T_t, T_t)
-        D_raw = torch.einsum("abik,cki->abc", AB, T_t)
-        anom_cubic_max = float(torch.max(torch.abs(D_raw + D_raw.transpose(1, 2))).item())
-
-        # Schur commutant decomposition
-        comm_basis = _commutant_nullspace(rho_np, eig_tol=1e-10)
-        if comm_basis.shape[0] <= 1:
-            subspaces = [np.eye(16, dtype=np.complex128)]
-        else:
-            w_r = rng.normal(size=comm_basis.shape[0]) + 1.0j * rng.normal(size=comm_basis.shape[0])
-            X_r = np.tensordot(w_r, comm_basis, axes=(0, 0))
-            H_c = 0.5 * (X_r + X_r.conj().T)
-            evals, evecs = np.linalg.eigh(H_c)
-            spread = max(float(evals[-1] - evals[0]), 1.0)
-            subspaces = []
-            start = 0
-            while start < 16:
-                end = start
-                while end + 1 < 16 and abs(evals[end + 1] - evals[start]) < 1e-7 * spread:
-                    end += 1
-                subspaces.append(evecs[:, start : end + 1])
-                start = end + 1
-
-        sub_reps: list[np.ndarray] = []
-        meta: list[tuple[int, IrrepReality, bool, float]] = []
-        for P_i in subspaces:
-            d_i = P_i.shape[1]
-            rho_i = np.einsum("ji,ajk,kl->ail", P_i.conj(), rho_np, P_i)
-            is_irred = (_commutant_nullspace(rho_i, eig_tol=1e-9).shape[0] == 1)
-            reality = _classify_irrep_reality(rho_i)
-            q_tr = float(np.sum(np.abs(rho_i) ** 2))
-            sub_reps.append(rho_i)
-            meta.append((d_i, reality, is_irred, q_tr))
-
-        order = sorted(range(len(sub_reps)), key=lambda i: (-meta[i][0], -round(meta[i][3], 6)))
-        sub_reps = [sub_reps[i] for i in order]
-        meta = [meta[i] for i in order]
-
-        n_c = len(sub_reps)
-        partner: list[Optional[int]] = [None] * n_c
-        for i in range(n_c):
-            if meta[i][1] != "complex_chiral" or partner[i] is not None:
-                continue
-            for j in range(i + 1, n_c):
-                if meta[j][1] != "complex_chiral" or partner[j] is not None:
-                    continue
-                if meta[i][0] != meta[j][0]:
-                    continue
-                inter = _intertwiner_conjugate_nullspace(sub_reps[i], sub_reps[j])
-                if inter.shape[0] > 0 and np.linalg.matrix_rank(inter[0]) == meta[i][0]:
-                    partner[i] = j
-                    partner[j] = i
-                    break
-
-        irrep_components = tuple(
-            SpinorIrrepComponent(
-                index=i,
-                dim=meta[i][0],
-                reality=meta[i][1],
-                is_schur_irreducible=meta[i][2],
-                central_u1_charges={},
-                quadratic_trace_norm=meta[i][3],
-                conjugate_partner_index=partner[i],
-            )
-            for i in range(n_c)
-        )
-        is_net_chiral = any(
-            c.reality == "complex_chiral" and c.conjugate_partner_index is None
-            for c in irrep_components
-        )
-
-    is_anom_free = (anom_grav_max < tol) and (anom_cubic_max < tol)
+    irrep_components = decomp.irrep_components
+    is_net_chiral = decomp.is_net_chiral
+    anom_grav_max = decomp.anomaly_grav_max
+    anom_cubic_max = decomp.anomaly_cubic_max
+    is_anom_free = decomp.is_anomaly_free
 
     # 5. Assemble canonical BridgeMorphism
     sym_dict: dict[str, ExprAST] = {
@@ -743,21 +788,27 @@ def analyze_higgs_breaking_pattern(
         CommutingCheck(
             source_op=f"unbroken_grav_anomaly({stage_name})",
             target_op="Tr_16(T_a) = 0",
-            discrepancy_norm=0.0 if anom_grav_max < tol else anom_grav_max,
-            exact_symbolic_match=(anom_grav_max < tol),
+            discrepancy_norm=0.0 if anom_grav_max < decomp.grav_tol else anom_grav_max,
+            exact_symbolic_match=(anom_grav_max < decomp.grav_tol),
         ),
         CommutingCheck(
             source_op=f"unbroken_cubic_anomaly({stage_name})",
             target_op="Tr_16(T_a {T_b, T_c}) = 0",
-            discrepancy_norm=0.0 if anom_cubic_max < tol else anom_cubic_max,
-            exact_symbolic_match=(anom_cubic_max < tol),
+            discrepancy_norm=0.0 if anom_cubic_max < decomp.cubic_tol else anom_cubic_max,
+            exact_symbolic_match=(anom_cubic_max < decomp.cubic_tol),
+        ),
+        CommutingCheck(
+            source_op=f"unbroken_witten_su2_anomaly({stage_name})",
+            target_op="pi_4(SU(2)) doublet parity = 0 (mod 2)",
+            discrepancy_norm=float(decomp.witten_su2_parity),
+            exact_symbolic_match=(decomp.witten_su2_parity == 0),
         ),
     ]
 
     bridge = BridgeMorphism(
         source_hash=source_hash,
         target_hash=f"higgs_broken_{stage_name}_dim{d_unb}",
-        morphism_kind="IR_SYMMETRY_ENHANCEMENT",
+        morphism_kind="UV_TO_IR_SYMMETRY_BREAKING",
         symbol_dictionary=sym_dict,
         commuting_checks=checks,
         validity_constraints=alg.metric_validity_constraints(),
@@ -774,7 +825,7 @@ def analyze_higgs_breaking_pattern(
         stabilizer_residual=stab_res,
         lie_closure_residual=closure_res,
         irrep_components=irrep_components,
-        irrep_dims_sorted=tuple(c.dim for c in irrep_components),
+        irrep_dims_sorted=decomp.irrep_dims_sorted,
         is_net_chiral=is_net_chiral,
         anomaly_grav_max=anom_grav_max,
         anomaly_cubic_max=anom_cubic_max,
@@ -785,7 +836,7 @@ def analyze_higgs_breaking_pattern(
     )
 
 # =============================================================================
-# 6. Self-Test: C Axioms, 10+120+126bar Basis, Georgi-Jarlskog -3, Breaking Ladder
+# 6. Self-Test: C Axioms, 10+120+126_S Basis, Georgi-Jarlskog -3, Breaking Ladder
 # =============================================================================
 
 if __name__ == "__main__":
@@ -808,41 +859,96 @@ if __name__ == "__main__":
     recon_err = float(torch.max(torch.abs(M_rand - M_recon)).item())
     assert recon_err < 1e-13, recon_err
 
-    # Verify exact Spin(10) covariance of phi_10(R psi_1, R psi_2) == O(R) phi_10(psi_1, psi_2)
+    # Verify O(0) == I_10, det(O(theta)) == +1, and exact Spin(10) covariance
+    O_zero = basis.vector_rotation_matrix(torch.zeros(45, dtype=torch.float64, device=dev))
+    assert float(torch.max(torch.abs(O_zero - torch.eye(10, dtype=torch.float64, device=dev))).item()) < 1e-14
     yuk_layer = Spin10YukawaLayer(basis)
     psi1 = torch.randn((4, 16), dtype=torch.complex128, device=dev)
     psi2 = torch.randn((4, 16), dtype=torch.complex128, device=dev)
     theta = torch.randn(45, dtype=torch.float64, device=dev) * 0.25
     R_plus = basis.rep.spin_rotor(theta, sector="S+")
-    O_10 = basis.vector_rotation_matrix(theta).to(torch.complex128)
+    O_10_real = basis.vector_rotation_matrix(theta)
+    assert abs(float(torch.linalg.det(O_10_real).item()) - 1.0) < 1e-13
+    O_10 = O_10_real.to(torch.complex128)
     with torch.no_grad():
         lhs_10 = yuk_layer.bilinears(psi1 @ R_plus.T, psi2 @ R_plus.T)["phi_10"]
         rhs_10 = yuk_layer.bilinears(psi1, psi2)["phi_10"] @ O_10.T
         cov10_err = float(torch.max(torch.abs(lhs_10 - rhs_10)).item())
     assert cov10_err < 1e-12, cov10_err
+
+    # Verify batched multi_generation_mass_matrix
+    Y10_b = torch.randn((2, 3, 3), dtype=torch.complex128, device=dev)
+    v10_b = torch.randn((2, 10), dtype=torch.complex128, device=dev)
+    M_batch = basis.multi_generation_mass_matrix(Y10=Y10_b, v10=v10_b)
+    assert M_batch.shape == (2, 3, 3, 16, 16)
     print(
-        f"[PASS] 16x16 = 10_S + 120_A + 126bar_S orthonormal basis verified: "
+        f"[PASS] 16x16 = 10_S + 120_A + 126_S orthonormal basis verified: "
         f"gram={ortho['gram_orthonormality_err']:.1e}, recon={recon_err:.1e}, Spin(10)_cov={cov10_err:.1e}"
     )
 
-    # --- Test 3: Automatic SM-Neutral Singlet Counts & Exact GUT / Georgi-Jarlskog Mass Relations ---
+    # --- Test 3: Automatic SM-Neutral Singlet Counts, Unit Norms & Exact GUT / GJ Relations ---
     sm_ana = Spin10SMMassAnalyzer(basis)
     singlets = sm_ana.find_su3_u1em_neutral_vev_subspaces()
     assert singlets["10_S"].shape == (2, 10)
     assert singlets["120_A"].shape == (4, 120)
     assert singlets["126bar_S"].shape == (4, 126)
+
+    # Verify exact SU(3)_C x U(1)_em invariance of ALL discovered singlets (incl. complex 126bar_S)
+    _alg_sm, sm_names, sm_W, _sm_sc = build_spin10_u5_or_sm_bivectors("sm_u1x")
+    sm_idx = {n: i for i, n in enumerate(sm_names)}
+    W_em = [sm_W[sm_idx[n]] for n in sm_names if n.startswith("SU3_")] + [
+        [sm_W[sm_idx["SU2_H0"]][k] + sm_W[sm_idx["U1_Y"]][k] for k in range(basis.alg.m)]
+    ]
+    rho_em = basis.rep.lift_bivectors(W_em, sector="S+").cpu().numpy()
+    for lbl, E_t in [("10_S", basis.E10_t), ("120_A", basis.E120_t), ("126bar_S", basis.E126_t)]:
+        M_s = np.einsum("ka,aij->kij", singlets[lbl], E_t.cpu().numpy())
+        inv_err = max(
+            float(np.max(np.abs(np.einsum("ji,kjl->kil", g_m, M_s) + np.einsum("kij,jl->kil", M_s, g_m))))
+            for g_m in rho_em
+        )
+        assert inv_err < 1e-13, f"{lbl} SU(3)xU(1)_em invariance err={inv_err:.3e}"
+
+    # Verify unit Frobenius norm across all 10 canonical neutral Higgs operators
+    canonical_names: tuple[CanonicalHiggsName, ...] = (
+        "Hu_10", "Hd_10", "Sigma_u_126", "Sigma_d_126", "Delta_R_126", "Delta_L_126",
+        "Phi_u_1_120", "Phi_u_15_120", "Phi_d_1_120", "Phi_d_15_120",
+    )
+    for cname in canonical_names:
+        coords = sm_ana.canonical_vev_coords(cname)
+        total_sq = sum(float(torch.sum(torch.abs(v) ** 2).item()) for v in coords.values())
+        assert abs(total_sq - 1.0) < 1e-13, f"{cname} norm^2 = {total_sq}"
+
+    # Verify 120_A Y = +/-1/2 and Pati-Salam (1,2,2)/(15,2,2) separation & SCPV Hermiticity
+    m_120_u1 = sm_ana.extract_fermion_masses(sm_ana.M_Phi_u_1_120)
+    m_120_u15 = sm_ana.extract_fermion_masses(sm_ana.M_Phi_u_15_120)
+    m_120_d1 = sm_ana.extract_fermion_masses(sm_ana.M_Phi_d_1_120)
+    m_120_d15 = sm_ana.extract_fermion_masses(sm_ana.M_Phi_d_15_120)
+    assert m_120_u1.ratio_nuD_over_u is not None and abs(m_120_u1.ratio_nuD_over_u - 1.0) < 1e-12
+    assert m_120_u15.ratio_nuD_over_u is not None and abs(m_120_u15.ratio_nuD_over_u - (-3.0)) < 1e-12
+    assert m_120_d1.ratio_e_over_d is not None and abs(m_120_d1.ratio_e_over_d - 1.0) < 1e-12
+    assert m_120_d15.ratio_e_over_d is not None and abs(m_120_d15.ratio_e_over_d - (-3.0)) < 1e-12
+    # Pure imaginary antisymmetric Y120 + real 120_A VEVs must yield strictly Hermitian M_u, M_d, M_e, M_nu_D
+    A_asym = torch.tensor([[0.0, 0.3, -0.2], [-0.3, 0.0, 0.5], [0.2, -0.5, 0.0]], dtype=torch.float64, device=dev)
+    Y120_scpv = 1.0j * A_asym.to(torch.complex128)
+    w120_real = torch.tensor([0.5, -0.3, 0.4, -0.7], dtype=torch.complex128, device=dev)
+    v120_scpv = torch.einsum("k,ka->a", w120_real, torch.tensor(singlets["120_A"], dtype=torch.complex128, device=dev))
+    m_scpv = sm_ana.extract_fermion_masses(basis.multi_generation_mass_matrix(Y120=Y120_scpv, v120=v120_scpv))
+    for mat_f in (m_scpv.M_u, m_scpv.M_d, m_scpv.M_e, m_scpv.M_nu_D):
+        assert float(np.max(np.abs(mat_f - mat_f.conj().T))) < 1e-14
+
     print(
-        f"[PASS] SU(3)_C x U(1)_em-neutral VEV subspaces discovered: "
-        f"10_S={singlets['10_S'].shape[0]}, 120_A={singlets['120_A'].shape[0]}, "
+        f"[PASS] SU(3)_C x U(1)_em-neutral VEV subspaces discovered & verified (<1e-13): "
+        f"10_S={singlets['10_S'].shape[0]}, 120_A={singlets['120_A'].shape[0]} (Y=+/-1/2, PS 1/15), "
         f"126bar_S={singlets['126bar_S'].shape[0]}"
     )
 
-    # Pure 10_S mass unification: M_nuD / M_u = +1, M_e / M_d = +1
+    # Pure 10_H mass unification: M_nuD / M_u = +1, M_e / M_d = +1
     m_10 = sm_ana.extract_fermion_masses(170.0 * sm_ana.M_Hu_10 + 4.2 * sm_ana.M_Hd_10)
     assert m_10.color_universality_err < 1e-13
-    assert abs(m_10.ratio_nuD_over_u - 1.0) < 1e-12 and abs(m_10.ratio_e_over_d - 1.0) < 1e-12
+    assert m_10.ratio_nuD_over_u is not None and abs(m_10.ratio_nuD_over_u - 1.0) < 1e-12
+    assert m_10.ratio_e_over_d is not None and abs(m_10.ratio_e_over_d - 1.0) < 1e-12
 
-    # Pure 126bar_S Georgi-Jarlskog relation: M_nuD / M_u = -3, M_e / M_d = -3
+    # Pure 126bar_H Georgi-Jarlskog relation: M_nuD / M_u = -3, M_e / M_d = -3
     c_su = sm_ana.canonical_vev_coords("Sigma_u_126")
     assert float(torch.linalg.norm(c_su["v10"]).item()) < 1e-13
     assert float(torch.linalg.norm(c_su["v120"]).item()) < 1e-13
@@ -850,30 +956,31 @@ if __name__ == "__main__":
         10.0 * sm_ana.M_Sigma_u_126 + 2.0 * sm_ana.M_Sigma_d_126 + 1e14 * sm_ana.M_Delta_R_126
     )
     assert m_126.color_universality_err < 1e-13
-    assert abs(m_126.ratio_nuD_over_u - (-3.0)) < 1e-12
-    assert abs(m_126.ratio_e_over_d - (-3.0)) < 1e-12
-    # Type-I seesaw check: M_nu_light = -(M_nu_D)^2 / M_R = -(-30)^2 / 1e14 = -9e-12
-    assert m_126.M_nu_light is not None and abs(m_126.M_nu_light[0, 0] - (-9e-12)) < 1e-22
+    assert m_126.ratio_nuD_over_u is not None and abs(m_126.ratio_nuD_over_u - (-3.0)) < 1e-12
+    assert m_126.ratio_e_over_d is not None and abs(m_126.ratio_e_over_d - (-3.0)) < 1e-12
+    # Type-I seesaw check with unit-Frobenius M_Sigma_u_126 (||M||_F = 1 => M_nuD = -30 / sqrt(24)):
+    expected_mnu = -(((-30.0) / np.sqrt(24.0)) ** 2) / 1e14
+    assert m_126.M_nu_light is not None and abs(m_126.M_nu_light[0, 0] - expected_mnu) < 1e-22
     print(
         f"[PASS] Exact Spin(10) Yukawa relations verified:\n"
-        f"       10_S     : M_nuD/M_u = {m_10.ratio_nuD_over_u.real:+.1f}, M_e/M_d = {m_10.ratio_e_over_d.real:+.1f}\n"
-        f"       126bar_S : M_nuD/M_u = {m_126.ratio_nuD_over_u.real:+.1f}, M_e/M_d = {m_126.ratio_e_over_d.real:+.1f} "
+        f"       10_H     : M_nuD/M_u = {m_10.ratio_nuD_over_u.real:+.1f}, M_e/M_d = {m_10.ratio_e_over_d.real:+.1f}\n"
+        f"       126bar_H : M_nuD/M_u = {m_126.ratio_nuD_over_u.real:+.1f}, M_e/M_d = {m_126.ratio_e_over_d.real:+.1f} "
         f"(Georgi-Jarlskog), Type-I seesaw m_nu = {abs(m_126.M_nu_light[0, 0]):.2e} GeV"
     )
 
     # --- Test 4: Full Spin(10) Higgs Symmetry-Breaking Ladder -> BridgeMorphism ---
-    _, sm_names, sm_W, _ = build_spin10_u5_or_sm_bivectors("sm_u1x")
     u1_y_45 = sm_W[sm_names.index("U1_Y")]
 
-    # Stage A: Real 10_S vector VEV -> SO(9) (dim 36)
+    # Stage A: Real 10_H vector VEV -> SO(9) (dim 36)
     v10_real = torch.zeros(10, dtype=torch.complex128, device=dev)
     v10_real[0] = 1.0
     rep_so9 = analyze_higgs_breaking_pattern(
         basis, stage_name="SO10_to_SO9", yukawa_vev_matrices=[basis.contract_vev(v10=v10_real)]
     )
     assert rep_so9.accepted and rep_so9.unbroken_dim == 36 and rep_so9.irrep_dims_sorted == (16,)
+    assert rep_so9.bridge.morphism_kind == "UV_TO_IR_SYMMETRY_BREAKING"
 
-    # Stage B: Delta_R^0 in 126bar_S -> SU(5) (dim 24)
+    # Stage B: Delta_R^0 in 126bar_H -> SU(5) (dim 24)
     rep_su5 = analyze_higgs_breaking_pattern(
         basis, stage_name="SO10_to_SU5", yukawa_vev_matrices=[sm_ana.M_Delta_R_126]
     )
@@ -885,7 +992,7 @@ if __name__ == "__main__":
         and rep_su5.is_net_chiral
     )
 
-    # Stage C: Delta_R^0 (126bar_S) + 45_Y -> Standard Model (dim 12)
+    # Stage C: Delta_R^0 (126bar_H) + 45_Y -> Standard Model (dim 12)
     rep_sm = analyze_higgs_breaking_pattern(
         basis,
         stage_name="SO10_to_SM",
@@ -898,6 +1005,7 @@ if __name__ == "__main__":
         and rep_sm.u1_center_dim == 1
         and rep_sm.irrep_dims_sorted == (6, 3, 3, 2, 1, 1)
         and rep_sm.is_net_chiral
+        and all(len(c.central_u1_charges) == 1 for c in rep_sm.irrep_components)
     )
 
     # Stage D: Full EW Breaking -> SU(3)_C x U(1)_em (dim 9, vector-like)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Literal, Optional, Sequence
+from typing import Any, Literal
 
 import numpy as np
 
@@ -18,13 +18,23 @@ INV_16PI2_SQ = INV_16PI2 * INV_16PI2
 @dataclass(frozen=True)
 class CoupledRGState:
     """
-    Full SM + n_R right-handed neutrino coupling state at scale mu (GeV):
+    Full SM + n_R right-handed neutrino coupling state at scale mu (GeV) in the
+    2-component Weyl L-R Yukawa convention:
+      -L_Y = Q_L^T Y_u u^c H_tilde + Q_L^T Y_d d^c H + L_L^T Y_e e^c H
+             + L_L^T Y_nu nu^c H_tilde + (1/2) (nu^c)^T M_R nu^c
+             + (1/2) (L_L H_tilde)^T W_nu (L_L H_tilde) + h.c.
+
+    Under U(3)_L x U(3)_R flavor rotations (f_L -> U_L f_L, f^c -> U_R f^c):
+      Y_f -> U_L^T Y_f U_R,  H_f = Y_f Y_f^dag -> U_L^T H_f U_L^*,
+      W_nu -> U_L^T W_nu U_L,  V_CKM = U_u^T U_d^*,  U_PMNS = U_e^T U_tak^*.
+
+    Fields:
       - g1, g2, g3 : GUT-normalized gauge couplings (g1^2 = 5/3 g_Y^2)
       - lam        : Higgs quartic in V(H) = -mu^2 (H^dag H) + lam (H^dag H)^2
       - Y_u, Y_d, Y_e : (3, 3) complex128 Yukawa matrices (row=L, col=R)
       - Y_nu       : (3, n_R) complex128 active neutrino Yukawa (n_R in {0..3})
       - M_R        : (n_R, n_R) complex128 symmetric heavy Majorana matrix (GeV)
-      - W_nu       : (3, 3) complex128 symmetric Weinberg operator Y_nu M_R^-1 Y_nu^T (GeV^-1)
+      - W_nu       : (3, 3) complex128 symmetric Weinberg operator (GeV^-1)
     """
     scale_log_mu: float
     g1: float
@@ -79,7 +89,8 @@ def takagi_factorization(M: np.ndarray, *, deg_tol: float = 1e-10) -> tuple[np.n
     """
     Compute exact Autonne-Takagi factorization of a complex symmetric matrix M:
         M = U_tak @ diag(s) @ U_tak.T,   s[0] <= s[1] <= ... <= s[n-1] (real >= 0).
-    Handles both distinct and degenerate singular values to FP64 machine precision.
+    Handles distinct, degenerate, and small-norm (e.g. ~1e-11 GeV) matrices to
+    relative FP64 machine precision.
     """
     n = M.shape[0]
     if n == 0:
@@ -90,10 +101,24 @@ def takagi_factorization(M: np.ndarray, *, deg_tol: float = 1e-10) -> tuple[np.n
     U = U_desc[:, ::-1].copy()
     s = s_desc[::-1].copy()
 
+    s_max = float(s[-1])
+    if s_max == 0.0:
+        return np.eye(n, dtype=np.complex128), s
+
     # S = U^H M U^* is block-diagonal with unitary*sigma blocks on degenerate subspaces
     S = U.conj().T @ M_sym @ U.conj()
-    s_scale = max(float(s[-1]), 1.0)
+    s_scale = max(s_max, 1e-300)
     U_tak = np.empty_like(U)
+
+    # Probe weights for simultaneously diagonalizing commuting (Re W, Im W)
+    _probe_weights = (
+        (1.0, 0.37),
+        (0.37, -1.0),
+        (1.0, 0.718281828459),
+        (0.61803398875, 1.0),
+        (1.0, 0.0),
+        (0.0, 1.0),
+    )
 
     i = 0
     while i < n:
@@ -103,7 +128,7 @@ def takagi_factorization(M: np.ndarray, *, deg_tol: float = 1e-10) -> tuple[np.n
         U_blk = U[:, i:j]
         if j - i == 1:
             entry = S[i, i]
-            phase = np.angle(entry) if abs(entry) > 1e-30 else 0.0
+            phase = float(np.angle(entry)) if abs(entry) > 1e-30 * s_scale else 0.0
             U_tak[:, i] = U_blk[:, 0] * np.exp(0.5j * phase)
         else:
             if s[i] <= 1e-30 * s_scale:
@@ -112,16 +137,29 @@ def takagi_factorization(M: np.ndarray, *, deg_tol: float = 1e-10) -> tuple[np.n
                 # W = S_blk / s_i is complex symmetric & unitary => Re(W), Im(W) commute
                 W = S[i:j, i:j] / s[i]
                 W = 0.5 * (W + W.T)
-                # Diagonalize generic real symmetric combination Re(W) + 0.37*Im(W)
-                _, O = np.linalg.eigh(W.real + 0.37 * W.imag)
-                diag_W = np.diag(O.T @ W @ O)
+                best_O: np.ndarray | None = None
+                best_off = float("inf")
+                for w_re, w_im in _probe_weights:
+                    _, O_cand = np.linalg.eigh(w_re * W.real + w_im * W.imag)
+                    W_rot = O_cand.T @ W @ O_cand
+                    off = float(np.max(np.abs(W_rot - np.diag(np.diag(W_rot)))))
+                    if off < best_off:
+                        best_off = off
+                        best_O = O_cand
+                    if off < 1e-12:
+                        break
+                assert best_O is not None
+                diag_W = np.diag(best_O.T @ W @ best_O)
                 phases = np.angle(diag_W)
-                U_tak[:, i:j] = U_blk @ O @ np.diag(np.exp(0.5j * phases))
+                U_tak[:, i:j] = U_blk @ best_O @ np.diag(np.exp(0.5j * phases))
         i = j
 
+    m_scale = float(np.max(np.abs(M_sym)))
     recon_err = float(np.max(np.abs(U_tak @ np.diag(s) @ U_tak.T - M_sym)))
-    if recon_err > 1e-9 * max(1.0, float(np.max(np.abs(M_sym)))):
-        raise RuntimeError(f"Takagi factorization accuracy degraded: err={recon_err:.2e}")
+    if m_scale > 0.0 and recon_err > 1e-9 * m_scale:
+        raise RuntimeError(
+            f"Takagi factorization accuracy degraded: rel_err={recon_err / m_scale:.2e}"
+        )
     return U_tak, s
 
 # =============================================================================
@@ -135,7 +173,12 @@ def compute_coupled_betas(
 ) -> tuple[float, float, float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Evaluate exact coupled derivatives (dg1/dt, dg2/dt, dg3/dt, dlam/dt,
-    dY_u/dt, dY_d/dt, dY_e/dt, dY_nu/dt, dM_R/dt, dW_nu/dt) for t = ln(mu).
+    dY_u/dt, dY_d/dt, dY_e/dt, dY_nu/dt, dM_R/dt, dW_nu/dt) for t = ln(mu)
+    in the 2-component Weyl L-R convention.
+
+    Note: Under ``loop_order=2``, all renormalizable couplings (g1, g2, g3, lam,
+    Y_u, Y_d, Y_e, Y_nu, M_R) run at exact 2-loop Machacek-Vaughn order, while
+    the dimension-5 Weinberg operator W_nu runs at 1-loop SM EFT order.
     """
     g1, g2, g3, lam = state.g1, state.g2, state.g3, state.lam
     g1_2, g2_2, g3_2 = g1 * g1, g2 * g2, g3 * g3
@@ -188,11 +231,13 @@ def compute_coupled_betas(
     )
 
     # 1-loop heavy RHN Majorana mass & dim-5 Weinberg operator W_nu
+    # U(3)_L covariance in Weyl L-R convention (W_nu -> U_L^T W_nu U_L, H_f -> U_L^T H_f U_L^*):
+    #   H_f W_nu + W_nu H_f^T -> U_L^T (H_f W_nu + W_nu H_f^T) U_L
     bMR_1 = (Rnu.T @ MR + MR @ Rnu) if n_R > 0 else np.zeros_like(MR)
     bWnu_1 = (
         (-3.0 * g2_2 + 4.0 * lam + 2.0 * T) * Wnu
-        - 1.5 * (He.T @ Wnu + Wnu @ He)
-        + 0.5 * (Hnu.T @ Wnu + Wnu @ Hnu)
+        - 1.5 * (He @ Wnu + Wnu @ He.T)
+        + 0.5 * (Hnu @ Wnu + Wnu @ Hnu.T)
     )
 
     if loop_order == 1:
@@ -240,12 +285,13 @@ def compute_coupled_betas(
     )
     scalar_common = 6.0 * (lam ** 2) - chi4_H + 2.5 * Y4_g
 
-    # 3. Exact 2-loop Yukawa matrices (Luo-Xiao / Machacek-Vaughn)
+    # 3. Exact 2-loop Yukawa matrices (Machacek-Vaughn 1984 Eq. 4.3 / Luo-Xiao 2003 Eq. 7,
+    #    Hermitian-conjugated into row=L, col=R Weyl convention)
     HuHd, HdHu = Hu @ Hd, Hd @ Hu
     HeHnu, HnuHe = He @ Hnu, Hnu @ He
 
     bYu_2 = (
-        1.5 * Hu2 - HuHd - 0.25 * HdHu + 2.75 * Hd2
+        1.5 * Hu2 - 0.25 * HuHd - HdHu + 2.75 * Hd2
         + T * (-2.25 * Hu + 1.25 * Hd)
         - 12.0 * lam * Hu
         + ((223.0 / 80.0) * g1_2 + (135.0 / 16.0) * g2_2 + 16.0 * g3_2) * Hu
@@ -258,7 +304,7 @@ def compute_coupled_betas(
     ) @ Yu
 
     bYd_2 = (
-        1.5 * Hd2 - HdHu - 0.25 * HuHd + 2.75 * Hu2
+        1.5 * Hd2 - 0.25 * HdHu - HuHd + 2.75 * Hu2
         + T * (-2.25 * Hd + 1.25 * Hu)
         - 12.0 * lam * Hd
         + ((187.0 / 80.0) * g1_2 + (135.0 / 16.0) * g2_2 + 16.0 * g3_2) * Hd
@@ -271,7 +317,7 @@ def compute_coupled_betas(
     ) @ Yd
 
     bYe_2 = (
-        1.5 * He2 - HeHnu - 0.25 * HnuHe + 2.75 * Hnu2
+        1.5 * He2 - 0.25 * HeHnu - HnuHe + 2.75 * Hnu2
         + T * (-2.25 * He + 1.25 * Hnu)
         - 12.0 * lam * He
         + ((387.0 / 80.0) * g1_2 + (135.0 / 16.0) * g2_2) * He
@@ -284,7 +330,7 @@ def compute_coupled_betas(
 
     bYnu_2 = (
         (
-            1.5 * Hnu2 - HnuHe - 0.25 * HeHnu + 2.75 * He2
+            1.5 * Hnu2 - 0.25 * HnuHe - HeHnu + 2.75 * He2
             + T * (-2.25 * Hnu + 1.25 * He)
             - 12.0 * lam * Hnu
             + ((279.0 / 80.0) * g1_2 + (135.0 / 16.0) * g2_2) * Hnu
@@ -329,15 +375,18 @@ def compute_coupled_betas(
         + (-(9.0 / 100.0) * g1_4 - (3.0 / 10.0) * g1_2 * g2_2 - 0.75 * g2_4) * tr_Hnu
     )
 
-    # 2-loop heavy RHN Majorana mass (Pirogov-Zenkin / Antusch)
+    # 5. Exact 2-loop heavy RHN Majorana mass (Machacek-Vaughn 1984 Eq. 3.7-3.8 /
+    #    Luo-Wang-Xiao 2003 / Ibarra-Strobl-Toma 2020):
+    #    gamma_2(nu^c) = -(1/4) R_nu^2 - (1/4) Y_nu^dag H_e Y_nu
+    #                    + (-(3/2) T + (3/4) g1^2 + (15/4) g2^2) R_nu
+    #    plus 1PI crossed-Higgs box term +4 R_nu^T M_R R_nu
     if n_R > 0:
-        Rnu_2_left = (
-            -0.5 * (Rnu @ Rnu)
-            - 1.5 * (Ynu.conj().T @ He @ Ynu)
-            - (1.5 * T - (17.0 / 20.0) * g1_2 - (15.0 / 4.0) * g2_2) * Rnu
+        gam2_nuR = (
+            -0.25 * (Rnu @ Rnu)
+            - 0.25 * (Ynu.conj().T @ He @ Ynu)
+            + (-1.5 * T + 0.75 * g1_2 + (15.0 / 4.0) * g2_2) * Rnu
         )
-        # Note: Leading 2-loop gauge + Yukawa anomalous dimension on nu_R (symmetric)
-        bMR_2 = Rnu_2_left.T @ MR + MR @ Rnu_2_left
+        bMR_2 = gam2_nuR.T @ MR + MR @ gam2_nuR + 4.0 * (Rnu.T @ MR @ Rnu)
     else:
         bMR_2 = np.zeros_like(MR)
 
@@ -358,16 +407,22 @@ def compute_coupled_betas(
 # 4. State Vector Packing, Sequential M_R Decoupling & FP64 Integrator
 # =============================================================================
 
+def _cmat_to_f64_1d(arr: np.ndarray) -> np.ndarray:
+    """Safely view a complex matrix as a contiguous 1D float64 array."""
+    if arr.size == 0:
+        return np.zeros((0,), dtype=np.float64)
+    return np.ascontiguousarray(arr, dtype=np.complex128).view(np.float64).ravel()
+
 def _pack_state(st: CoupledRGState) -> np.ndarray:
     """Pack CoupledRGState into a contiguous FP64 1D real vector for ODE integration."""
     parts = [
         np.array([st.g1, st.g2, st.g3, st.lam], dtype=np.float64),
-        st.Y_u.view(np.float64).ravel(),
-        st.Y_d.view(np.float64).ravel(),
-        st.Y_e.view(np.float64).ravel(),
-        st.Y_nu.view(np.float64).ravel(),
-        st.M_R.view(np.float64).ravel(),
-        st.W_nu.view(np.float64).ravel(),
+        _cmat_to_f64_1d(st.Y_u),
+        _cmat_to_f64_1d(st.Y_d),
+        _cmat_to_f64_1d(st.Y_e),
+        _cmat_to_f64_1d(st.Y_nu),
+        _cmat_to_f64_1d(st.M_R),
+        _cmat_to_f64_1d(st.W_nu),
     ]
     return np.concatenate(parts)
 
@@ -415,6 +470,10 @@ def _decouple_heaviest_rhn(
     Y_tilde = state.Y_nu @ U_tak.conj()
 
     m_heavy = float(m_vals[-1])
+    if m_heavy <= 0.0:
+        raise ValueError(
+            f"Cannot decouple massless/zero heavy neutrino state (m_heavy={m_heavy})."
+        )
     y_heavy = Y_tilde[:, -1]
     W_after_local = state.W_nu + np.outer(y_heavy, y_heavy) / m_heavy
     W_after_local = 0.5 * (W_after_local + W_after_local.T)
@@ -458,7 +517,8 @@ def _integrate_segment_fp64(
     """
     Integrate one EFT segment with fixed n_R from start_state.scale_log_mu -> t_end.
     Returns (states_list, triggered_rhn_threshold, hit_landau_pole).
-    Uses SciPy DOP853 with exact event root-finding if available, else adaptive RK4.
+    Uses SciPy DOP853 with exact event root-finding if available, else fixed-step
+    FP64 RK4 with linear threshold interpolation.
     """
     n_R = start_state.n_active_rhn
     t0 = start_state.scale_log_mu
@@ -472,12 +532,12 @@ def _integrate_segment_fp64(
         )
         return np.concatenate([
             np.array([dg1, dg2, dg3, dlam], dtype=np.float64),
-            dYu.view(np.float64).ravel(),
-            dYd.view(np.float64).ravel(),
-            dYe.view(np.float64).ravel(),
-            dYnu.view(np.float64).ravel(),
-            dMR.view(np.float64).ravel(),
-            dWnu.view(np.float64).ravel(),
+            _cmat_to_f64_1d(dYu),
+            _cmat_to_f64_1d(dYd),
+            _cmat_to_f64_1d(dYe),
+            _cmat_to_f64_1d(dYnu),
+            _cmat_to_f64_1d(dMR),
+            _cmat_to_f64_1d(dWnu),
         ])
 
     def _max_coupling(st: CoupledRGState) -> float:
@@ -497,7 +557,7 @@ def _integrate_segment_fp64(
         return t - math.log(max(float(svals[0]), 1e-30))
 
     try:
-        from scipy.integrate import solve_ivp  # type: ignore[import-untyped]
+        from scipy.integrate import solve_ivp
 
         events: list[Any] = []
 
@@ -527,14 +587,19 @@ def _integrate_segment_fp64(
             events=events,
         )
 
-        states = [_unpack_state(sol.y[:, col], float(sol.t[col]), n_R) for col in range(len(sol.t))]
         hit_landau = len(sol.t_events[0]) > 0
         hit_rhn = (len(events) > 1) and (len(sol.t_events[1]) > 0)
+        if (not sol.success) and (not hit_landau) and (not hit_rhn):
+            raise RuntimeError(f"Coupled RG segment integration failed: {sol.message}")
+
+        states = [_unpack_state(sol.y[:, col], float(sol.t[col]), n_R) for col in range(len(sol.t))]
+        if not states:
+            states = [start_state]
 
         if hit_rhn:
             t_th = float(sol.t_events[1][0])
             y_th = sol.y_events[1][0]
-            if not states or abs(states[-1].scale_log_mu - t_th) > 1e-12:
+            if abs(states[-1].scale_log_mu - t_th) > 1e-12:
                 states.append(_unpack_state(y_th, t_th, n_R))
         return states, hit_rhn, hit_landau
 
@@ -573,13 +638,35 @@ def _integrate_segment_fp64(
             states.append(_unpack_state(y, tb, n_R))
         return states, False, False
 
+def _wrap_deg(rad: float) -> float:
+    """Wrap angle in radians to degrees in (-180, 180]."""
+    deg = math.degrees(rad) % 360.0
+    if deg > 180.0:
+        deg -= 360.0
+    return deg
+
 def extract_low_energy_observables(
     state: CoupledRGState,
     *,
     v_ew_gev: float = 174.104,
-    M_L_gev: Optional[np.ndarray] = None,
+    M_L_gev: np.ndarray | None = None,
+    ordering: Literal["NO", "IO"] = "NO",
 ) -> dict[str, Any]:
-    """Compute physical fermion masses, CKM, PMNS, Jarlskog & m_bb at state.mu_gev."""
+    """
+    Compute physical fermion masses, CKM, PMNS, Majorana phases, Jarlskog & m_bb
+    at state.mu_gev in the 2-component Weyl L-R convention.
+
+    Notes:
+      - Uses exact Autonne-Takagi factorization on M_nu_ev (preserving Majorana phases).
+      - ``ordering`` selects Normal Ordering ("NO": m1 <= m2 <= m3, dm3l = dm31 > 0)
+        or Inverted Ordering ("IO": m3 <= m1 <= m2, dm3l = dm32 < 0).
+      - When Type-II M_L was already initialized into W_nu(M_GUT) = -M_L / v_ew^2 and
+        RG-evolved (as done by ``run_coupled_gut_to_ir_rg``), pass ``M_L_gev=None`` to
+        avoid double-counting.
+    """
+    if ordering not in ("NO", "IO"):
+        raise ValueError(f"ordering must be 'NO' or 'IO', got {ordering!r}.")
+
     def _svd_asc(M: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         U, s, _ = np.linalg.svd(M)
         return U[:, ::-1], s[::-1]
@@ -594,9 +681,14 @@ def extract_low_energy_observables(
         Q = U_mix[0, 1] * U_mix[1, 2] * np.conj(U_mix[0, 2]) * np.conj(U_mix[1, 1])
         J = float(np.imag(Q))
         cos_s = float(np.real(Q)) + ((aU[0, 1] ** 2) * (aU[1, 2] ** 2) * (aU[0, 2] ** 2)) / c13_sq
+        delta_rad = math.atan2(J, cos_s)
         return {
-            "s12": s12, "s23": s23, "s13": s13,
-            "J": J, "delta_deg": math.degrees(math.atan2(J, cos_s)),
+            "s12": s12,
+            "s23": s23,
+            "s13": s13,
+            "J": J,
+            "delta_rad": delta_rad,
+            "delta_deg": math.degrees(delta_rad),
         }
 
     M_u = v_ew_gev * state.Y_u
@@ -611,14 +703,37 @@ def extract_low_energy_observables(
     Uu, mu = _svd_asc(M_u)
     Ud, md = _svd_asc(M_d)
     Ue, me = _svd_asc(M_e)
-    Unu, mnu = _svd_asc(M_nu_ev)
+    Unu_asc, mnu_asc = takagi_factorization(M_nu_ev)
 
-    ckm = _mix_invs(Uu.T @ Ud.conj())
-    pmns = _mix_invs(Ue.T @ Unu.conj())
+    if ordering == "NO":
+        perm = [0, 1, 2]
+    else:
+        perm = [1, 2, 0]
+    Unu = Unu_asc[:, perm]
+    mnu = mnu_asc[perm]
+
+    U_ckm = Uu.T @ Ud.conj()
+    U_pmns = Ue.T @ Unu.conj()
+    ckm = _mix_invs(U_ckm)
+    pmns = _mix_invs(U_pmns)
+
+    # PDG Majorana phases from first row of U_PMNS:
+    #   alpha_21 = 2 arg(U_e2 U_e1^*),  alpha_31 = 2 (arg(U_e3 U_e1^*) + delta)
+    phi_e1 = float(np.angle(U_pmns[0, 0])) if abs(U_pmns[0, 0]) > 1e-30 else 0.0
+    phi_e2 = float(np.angle(U_pmns[0, 1])) if abs(U_pmns[0, 1]) > 1e-30 else 0.0
+    phi_e3 = float(np.angle(U_pmns[0, 2])) if abs(U_pmns[0, 2]) > 1e-30 else 0.0
+    alpha21_deg = _wrap_deg(2.0 * (phi_e2 - phi_e1))
+    alpha31_deg = _wrap_deg(2.0 * (phi_e3 - phi_e1 + pmns["delta_rad"]))
+
     M_nu_flav = Ue.conj().T @ M_nu_ev @ Ue.conj()
+    dm21_sq = float(mnu[1] ** 2 - mnu[0] ** 2)
+    dm31_sq = float(mnu[2] ** 2 - mnu[0] ** 2)
+    dm3l_sq = dm31_sq if ordering == "NO" else float(mnu[2] ** 2 - mnu[1] ** 2)
+    m_lightest = float(mnu[0] if ordering == "NO" else mnu[2])
 
     return {
         "mu_gev": state.mu_gev,
+        "ordering": ordering,
         "g1": state.g1,
         "g2": state.g2,
         "g3": state.g3,
@@ -627,8 +742,10 @@ def extract_low_energy_observables(
         "m_d_gev": md.tolist(),
         "m_e_gev": me.tolist(),
         "m_nu_ev": mnu.tolist(),
-        "dm21_sq_ev2": float(mnu[1] ** 2 - mnu[0] ** 2),
-        "dm31_sq_ev2": float(mnu[2] ** 2 - mnu[0] ** 2),
+        "m_lightest_ev": m_lightest,
+        "dm21_sq_ev2": dm21_sq,
+        "dm31_sq_ev2": dm31_sq,
+        "dm3l_sq_ev2": dm3l_sq,
         "ckm_s12": ckm["s12"],
         "ckm_s23": ckm["s23"],
         "ckm_s13": ckm["s13"],
@@ -639,6 +756,8 @@ def extract_low_energy_observables(
         "pmns_sin2_13": pmns["s13"] ** 2,
         "pmns_J": pmns["J"],
         "pmns_delta_deg": pmns["delta_deg"],
+        "majorana_alpha21_deg": alpha21_deg,
+        "majorana_alpha31_deg": alpha31_deg,
         "m_betabeta_ev": float(np.abs(M_nu_flav[0, 0])),
     }
 
@@ -652,12 +771,17 @@ def run_coupled_gut_to_ir_rg(
     loop_order: Literal[1, 2] = 2,
     points_per_segment: int = 60,
     decouple_rhns: bool = True,
-    intermediate_chain: Optional[Literal["PS_422", "PS_422D", "LR_3221", "LR_3221D"]] = None,
+    intermediate_chain: Literal["PS_422", "PS_422D", "LR_3221", "LR_3221D"] | None = None,
+    ordering: Literal["NO", "IO"] = "NO",
 ) -> CoupledRGResult:
     """
     Evolve a Spin(10) GUTYukawaBoundaryExport down from mu_gut_gev to mu_ir_gev
     under coupled 1-loop or 2-loop SM + nuSM RGEs, sequentially integrating out
     heavy right-handed neutrinos at mu = M_{R3}, M_{R2}, M_{R1} into W_nu.
+
+    Type-II seesaw M_L (for M_Delta >= M_GUT) is matched into the dimension-5
+    Weinberg operator at M_GUT via ``W_nu(M_GUT) = -M_L / v_ew^2`` so that it
+    evolves under the Weinberg RGE down to mu_ir_gev.
     """
     if intermediate_chain is not None:
         from intertwiner.spin10_unification_proton import run_two_stage_coupled_gut_to_ir_rg
@@ -672,8 +796,14 @@ def run_coupled_gut_to_ir_rg(
         )
         return two_st.coupled_rg
 
+    if boundary.v_ew_gev <= 0.0:
+        raise ValueError(f"boundary.v_ew_gev must be positive, got {boundary.v_ew_gev}.")
+
     t_start = math.log(mu_gut_gev)
     t_end = math.log(mu_ir_gev)
+
+    M_L_sym = 0.5 * (boundary.M_L_gev + boundary.M_L_gev.T).astype(np.complex128)
+    W_nu_gut = -M_L_sym / (boundary.v_ew_gev ** 2)
 
     cur_state = CoupledRGState(
         scale_log_mu=t_start,
@@ -686,21 +816,25 @@ def run_coupled_gut_to_ir_rg(
         Y_e=boundary.Y_e.astype(np.complex128).copy(),
         Y_nu=boundary.Y_nu.astype(np.complex128).copy(),
         M_R=0.5 * (boundary.M_R_gev + boundary.M_R_gev.T).astype(np.complex128),
-        W_nu=np.zeros((3, 3), dtype=np.complex128),
+        W_nu=W_nu_gut,
     )
 
     all_states: list[CoupledRGState] = []
     thresholds: list[ThresholdDecouplingEvent] = []
     hit_landau = False
 
-    # Decouple any RHNs already heavier than mu_gut_gev upfront
-    while decouple_rhns and cur_state.n_active_rhn > 0:
-        svals = np.linalg.svd(cur_state.M_R, compute_uv=False)
-        if float(svals[0]) >= cur_state.mu_gev:
-            cur_state, ev = _decouple_heaviest_rhn(cur_state)
-            thresholds.append(ev)
-        else:
-            break
+    def _decouple_above_scale(st: CoupledRGState) -> CoupledRGState:
+        while decouple_rhns and st.n_active_rhn > 0:
+            svals = np.linalg.svd(st.M_R, compute_uv=False)
+            if float(svals[0]) >= st.mu_gev * (1.0 - 1e-12):
+                st, ev = _decouple_heaviest_rhn(st)
+                thresholds.append(ev)
+            else:
+                break
+        return st
+
+    # Decouple any RHNs already heavier than (or degenerate with) mu_gut_gev upfront
+    cur_state = _decouple_above_scale(cur_state)
 
     while True:
         seg_states, hit_rhn, hit_landau = _integrate_segment_fp64(
@@ -719,14 +853,16 @@ def run_coupled_gut_to_ir_rg(
         if hit_landau or not hit_rhn:
             break
 
+        # Decouple the triggered RHN AND any remaining degenerate RHNs at/above this scale
         cur_state, ev = _decouple_heaviest_rhn(cur_state)
         thresholds.append(ev)
+        cur_state = _decouple_above_scale(cur_state)
         if cur_state.scale_log_mu <= t_end + 1e-12:
             break
 
     t_grid = np.array([s.scale_log_mu for s in all_states], dtype=np.float64)
     final_obs = extract_low_energy_observables(
-        cur_state, v_ew_gev=boundary.v_ew_gev, M_L_gev=boundary.M_L_gev
+        cur_state, v_ew_gev=boundary.v_ew_gev, M_L_gev=None, ordering=ordering
     )
     return CoupledRGResult(
         loop_order=loop_order,
@@ -778,7 +914,7 @@ if __name__ == "__main__":
     beta_g3_2_num = (b_2l[2] - b_1l[2]) / INV_16PI2_SQ
     beta_g3_2_ref = (g3**3) * ((11.0 / 10.0) * g1_2 + 4.5 * g2_2 - 26.0 * g3_2 - 2.0 * yt**2 - 2.0 * yb**2)
     assert abs(beta_g3_2_num - beta_g3_2_ref) < 1e-12
-    print(f"[PASS] Exact 2-loop SM beta_yt^(2) & beta_g3^(2) match Buttazzo/Luo-Xiao to <1e-12.")
+    print("[PASS] Exact 2-loop SM beta_yt^(2) & beta_g3^(2) match Buttazzo/Luo-Xiao to <1e-12.")
 
     # --- Test 2: Exact Autonne-Takagi on Both Distinct & Degenerate Complex Symmetric M_R ---
     rng = np.random.default_rng(7)
@@ -803,8 +939,10 @@ if __name__ == "__main__":
     ], dtype=np.complex128)
     U_ckm, _ = np.linalg.qr(V_ckm_like)
 
+    # In 2-component Weyl L-R convention, V_CKM = U_u^T @ U_d^*; with Y_u diagonal (U_u = I),
+    # setting Y_d = U_ckm^* @ diag(...) yields V_CKM = U_ckm with positive delta_CKM.
     Y_u_gut = np.diag([4.5e-6, 2.2e-3, 0.42]).astype(np.complex128)
-    Y_d_gut = U_ckm @ np.diag([1.0e-5, 2.0e-4, 9.6e-3]).astype(np.complex128)
+    Y_d_gut = U_ckm.conj() @ np.diag([1.0e-5, 2.0e-4, 9.6e-3]).astype(np.complex128)
     Y_e_gut = np.diag([2.9e-6, 6.0e-4, 1.03e-2]).astype(np.complex128)
     Y_nu_gut = np.array([
         [1e-4, 4e-3, 1.2e-2 * np.exp(0.6j)],

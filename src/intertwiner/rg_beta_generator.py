@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import itertools
 import math
+import warnings
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Callable, Literal, Optional, Sequence
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, model_validator
 
 from intertwiner.blackboard_ast import (
     ExactRational,
@@ -23,7 +25,6 @@ from intertwiner.gap_sla_branching import (
     ChiralMultiplet,
     exact_dynkin_index,
     fundamental_weight_gram_matrix,
-    simple_algebra_dim,
 )
 from intertwiner.gap_sla_chain import (
     ChainStageReport,
@@ -44,7 +45,29 @@ class MatterMultiplet(BaseModel):
     factor_dims: tuple[int, ...]
     u1_charges: tuple[ExactRational, ...] = ()
     multiplicity: int = 1
-    label: Optional[str] = None
+    label: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_multiplet(self) -> MatterMultiplet:
+        if len(self.factor_weights) != len(self.factor_dims):
+            raise ValueError(
+                f"MatterMultiplet factor_weights length ({len(self.factor_weights)}) "
+                f"must match factor_dims length ({len(self.factor_dims)})."
+            )
+        if any(d < 1 for d in self.factor_dims):
+            raise ValueError(
+                f"MatterMultiplet factor_dims must all be >= 1, got {self.factor_dims}."
+            )
+        if self.multiplicity < 0:
+            raise ValueError(
+                f"MatterMultiplet multiplicity must be >= 0, got {self.multiplicity}."
+            )
+        if self.field_kind == "real_scalar" and any(q.p != 0 for q in self.u1_charges):
+            raise ValueError(
+                "A real_scalar multiplet must be self-conjugate and cannot carry nonzero "
+                f"U(1) charges (got {self.u1_charges}); use field_kind='complex_scalar'."
+            )
+        return self
 
     @property
     def total_dim(self) -> int:
@@ -56,7 +79,7 @@ class MatterMultiplet(BaseModel):
     @classmethod
     def from_branching_term(
         cls, term: BranchingTerm, field_kind: FieldKind = "weyl_fermion", scale_mult: int = 1
-    ) -> "MatterMultiplet":
+    ) -> MatterMultiplet:
         return cls(
             field_kind=field_kind,
             factor_weights=term.factor_weights,
@@ -72,13 +95,13 @@ class CouplingSymbolDecl(BaseModel):
     name: str
     factor_kind: Literal["simple", "u1"]
     cartan_label: str
-    gut_normalization_k: Optional[ExactRational] = None
+    gut_normalization_k: ExactRational | None = None
 
 class RGFlowSample(BaseModel):
     """Matches DiscreteComplexSpec.rg_trajectory schema."""
     scale_log_mu: float
     couplings: dict[str, float]
-    beta_estimates: Optional[dict[str, float]] = None
+    beta_estimates: dict[str, float] | None = None
 
 class JetSpaceSample(BaseModel):
     """Exact FP64 jet prolongation (a, da/dt, d2a/dt2, ..., d^k a/dt^k) for SINDy."""
@@ -92,6 +115,8 @@ class FixedPointCandidate(BaseModel):
     a_star: dict[str, ExactRational]
     g_star_approx: dict[str, float]
     is_physical_positive: bool
+    jacobian_eigenvalues_real: list[float] | None = None
+    stability: Literal["IR_ATTRACTIVE", "UV_ATTRACTIVE", "SADDLE", "MARGINAL", "UNPHYSICAL"] | None = None
 
 # =============================================================================
 # 2. Exact Bourbaki Bilinear Forms & Lie Group Invariants (C2(G), C2(R), T(R))
@@ -101,12 +126,22 @@ def dual_coxeter_number(family: str, rank: int) -> int:
     """Exact C2(adj) = h^vee normalized to long roots squared length (theta, theta) = 2."""
     fam = family.upper()
     if fam == "A":
+        if rank < 1:
+            raise ValueError(f"Unsupported simple Lie algebra {family}{rank}.")
         return rank + 1
     if fam == "B":
+        if rank < 1:
+            raise ValueError(f"Unsupported simple Lie algebra {family}{rank}.")
+        if rank == 1:
+            return 2  # B_1 ~= A_1 ~= su(2)
         return 2 * rank - 1
     if fam == "C":
+        if rank < 1:
+            raise ValueError(f"Unsupported simple Lie algebra {family}{rank}.")
         return rank + 1
     if fam == "D":
+        if rank < 3:
+            raise ValueError(f"D_{rank} is not simple; decompose into A1/U1 first.")
         return 2 * rank - 2
     exceptional = {("E", 6): 12, ("E", 7): 18, ("E", 8): 30, ("F", 4): 9, ("G", 2): 4}
     if (fam, rank) in exceptional:
@@ -120,6 +155,8 @@ def bourbaki_bilinear_matrix(family: str, rank: int) -> list[list[Fraction]]:
     """
     fam = family.upper()
     F = Fraction
+    if rank < 1:
+        raise ValueError(f"Unsupported simple Lie algebra {family}{rank}.")
     mat = [[F(0) for _ in range(rank)] for _ in range(rank)]
 
     if fam == "A":
@@ -128,10 +165,13 @@ def bourbaki_bilinear_matrix(family: str, rank: int) -> list[list[Fraction]]:
             if i + 1 < rank:
                 mat[i][i + 1] = mat[i + 1][i] = F(-1)
     elif fam == "B":
-        for i in range(rank):
-            mat[i][i] = F(1) if i == rank - 1 else F(2)
-            if i + 1 < rank:
-                mat[i][i + 1] = mat[i + 1][i] = F(-1)
+        if rank == 1:
+            mat[0][0] = F(2)  # B_1 ~= A_1: sole root has squared length 2
+        else:
+            for i in range(rank):
+                mat[i][i] = F(1) if i == rank - 1 else F(2)
+                if i + 1 < rank:
+                    mat[i][i + 1] = mat[i + 1][i] = F(-1)
     elif fam == "C":
         for i in range(rank):
             mat[i][i] = F(2) if i == rank - 1 else F(1)
@@ -200,6 +240,8 @@ class RGSystemSpec:
     beta_hashes_1loop: dict[str, str]
     beta_asts_2loop: dict[str, ExprAST]
     beta_hashes_2loop: dict[str, str]
+    has_scalars: bool = False
+    two_loop_yukawa_note: str | None = None
 
     @property
     def coupling_names(self) -> list[str]:
@@ -217,7 +259,12 @@ class RGSystemSpec:
         """Convert GUT-normalized a_i back to physical g_i (undoing sqrt(k_alpha) on U(1))."""
         out: dict[str, float] = {}
         for c in self.couplings:
-            g_gut = math.sqrt(max(0.0, 16.0 * (math.pi**2) * a_map[c.name]))
+            a_val = float(a_map[c.name])
+            if (not math.isfinite(a_val)) or a_val < 0.0:
+                raise ValueError(
+                    f"Unphysical loop coupling {c.name}={a_val}; must be finite and >= 0."
+                )
+            g_gut = math.sqrt(16.0 * (math.pi**2) * a_val)
             if c.factor_kind == "u1" and c.gut_normalization_k is not None:
                 k_val = float(c.gut_normalization_k.to_fraction())
                 out[c.name] = g_gut / math.sqrt(k_val)
@@ -228,7 +275,7 @@ class RGSystemSpec:
 def _build_beta_ast(
     sym_name: str,
     b_i: Fraction,
-    B_row: Optional[dict[str, Fraction]],
+    B_row: dict[str, Fraction] | None,
     all_names: Sequence[str],
 ) -> tuple[ExprAST, str]:
     """
@@ -266,14 +313,19 @@ def build_rg_system_from_stage(
     *,
     uv_scalar_spectrum: Sequence[ChiralMultiplet] = (),
     extra_ir_matter: Sequence[MatterMultiplet] = (),
-    fermion_filter: Optional[Callable[[BranchingTerm], bool]] = None,
-    scalar_filter: Optional[Callable[[BranchingTerm], bool]] = None,
+    fermion_filter: Callable[[BranchingTerm], bool] | None = None,
+    scalar_filter: Callable[[BranchingTerm], bool] | None = None,
     coupling_name_prefix: str = "a_",
 ) -> RGSystemSpec:
     """
-    Consume a verified ChainStageReport and compute exact 1-loop & 2-loop
-    Machacek-Vaughn gauge coupling beta functions in GUT-normalized loop
-    variables a_i = g_i^2 / (16 pi^2).
+    Consume a verified ChainStageReport and compute exact 1-loop & pure-gauge
+    (zero-Yukawa) 2-loop Machacek-Vaughn gauge coupling beta functions in
+    GUT-normalized loop variables a_i = g_i^2 / (16 pi^2).
+
+    Scope note: When scalar multiplets are present (e.g., Higgs fields), 2-loop
+    Yukawa feedback terms ``-C_{ak} Y_k^2`` are omitted because Yukawa matrices
+    are not part of the pure-gauge spectrum specification. For coupled 2-loop
+    gauge-Yukawa-quartic running, use ``rg_gauge_yukawa.py``.
     """
     simple_factors = stage.active_simple_factors
     u1_labels = stage.u1_labels
@@ -356,7 +408,21 @@ def build_rg_system_from_stage(
         for u2 in range(u1 + 1, n_u1)
     }
 
+    has_scalars = False
     for m_irrep in matter:
+        if len(m_irrep.factor_weights) != n_simple or len(m_irrep.factor_dims) != n_simple:
+            raise ValueError(
+                f"MatterMultiplet {m_irrep.label or ''} has {len(m_irrep.factor_weights)} "
+                f"simple-factor weights/dims, expected {n_simple} for stage {stage.step_name}."
+            )
+        if len(m_irrep.u1_charges) != n_u1:
+            raise ValueError(
+                f"MatterMultiplet {m_irrep.label or ''} has {len(m_irrep.u1_charges)} "
+                f"U(1) charges, expected {n_u1} for stage {stage.step_name}."
+            )
+        if m_irrep.field_kind in ("complex_scalar", "real_scalar") and m_irrep.multiplicity > 0:
+            has_scalars = True
+
         mult = Fraction(m_irrep.multiplicity)
         tot_dim = m_irrep.total_dim
 
@@ -366,6 +432,11 @@ def build_rg_system_from_stage(
 
         for idx, (fam, rk) in enumerate(simple_factors):
             w_idx = m_irrep.factor_weights[idx]
+            if len(w_idx) != rk:
+                raise ValueError(
+                    f"MatterMultiplet {m_irrep.label or ''} weight {w_idx} has length "
+                    f"{len(w_idx)}, expected rank {rk} for factor {fam}{rk}."
+                )
             dim_idx = m_irrep.factor_dims[idx]
             other_dim = tot_dim // dim_idx
             t_val = exact_dynkin_index(fam, rk, w_idx, dim_idx, weight_grams[idx])
@@ -429,6 +500,14 @@ def build_rg_system_from_stage(
         asts_1l[name], hashes_1l[name] = a1, h1
         asts_2l[name], hashes_2l[name] = a2, h2
 
+    yukawa_note = (
+        "Pure-gauge / zero-Yukawa 2-loop Machacek-Vaughn beta functions: "
+        "scalar multiplets are present, so 2-loop Yukawa contributions (-C_ak Y_k^2) "
+        "are omitted. Use rg_gauge_yukawa.py for coupled gauge-Yukawa evolution."
+        if has_scalars
+        else None
+    )
+
     return RGSystemSpec(
         stage_name=stage.step_name,
         couplings=tuple(couplings),
@@ -440,18 +519,62 @@ def build_rg_system_from_stage(
         beta_hashes_1loop=hashes_1l,
         beta_asts_2loop=asts_2l,
         beta_hashes_2loop=hashes_2l,
+        has_scalars=has_scalars,
+        two_loop_yukawa_note=yukawa_note,
     )
 
 # =============================================================================
 # 4. Exact Rational 2-Loop Fixed-Point Solver (Banks-Zaks / IR Attractors)
 # =============================================================================
 
+def _classify_fixed_point_stability(
+    subset: Sequence[str],
+    sol: Sequence[Fraction],
+    sub_B: Sequence[Sequence[Fraction]],
+    all_pos: bool,
+) -> tuple[
+    list[float],
+    Literal["IR_ATTRACTIVE", "UV_ATTRACTIVE", "SADDLE", "MARGINAL", "UNPHYSICAL"],
+]:
+    """
+    Compute real parts of eigenvalues of the active-subspace 2-loop Jacobian
+    J_ij = d(beta_i)/d(a_j)|_{a*} = 2 (a_i*)^2 B_ij and classify stability
+    (for t = ln(mu): Re(lambda) > 0 => IR-attractive, Re(lambda) < 0 => UV-attractive).
+    """
+    m = len(subset)
+    J = [
+        [2.0 * (float(sol[i]) ** 2) * float(sub_B[i][j]) for j in range(m)]
+        for i in range(m)
+    ]
+    if m == 1:
+        eig_reals = [J[0][0]]
+    else:
+        import numpy as np
+
+        eigs = np.linalg.eigvals(np.array(J, dtype=np.float64))
+        eig_reals = sorted(float(ev.real) for ev in eigs)
+
+    if not all_pos:
+        return eig_reals, "UNPHYSICAL"
+    tol = 1e-12 * max(1.0, max(abs(x) for x in eig_reals))
+    if all(x > tol for x in eig_reals):
+        return eig_reals, "IR_ATTRACTIVE"
+    if all(x < -tol for x in eig_reals):
+        return eig_reals, "UV_ATTRACTIVE"
+    if any(x > tol for x in eig_reals) and any(x < -tol for x in eig_reals):
+        return eig_reals, "SADDLE"
+    return eig_reals, "MARGINAL"
+
+
 def find_exact_2loop_fixed_points(rg: RGSystemSpec) -> list[FixedPointCandidate]:
     """
-    Enumerate all non-trivial 2-loop gauge fixed points solving B_S a_S^* = -b_S
-    over every non-empty active coupling subset S (setting couplings outside S to 0).
+    Enumerate all non-trivial pure-gauge / zero-Yukawa 2-loop fixed points solving
+    B_S a_S^* = -b_S over every non-empty active coupling subset S (setting couplings
+    outside S to 0), including physical U(1) 1/sqrt(k_alpha) rescaling and active-subspace
+    Jacobian eigenvalue stability classification.
     """
     names = rg.coupling_names
+    coupling_by_name = {c.name: c for c in rg.couplings}
     results: list[FixedPointCandidate] = []
 
     for r in range(1, len(names) + 1):
@@ -466,19 +589,29 @@ def find_exact_2loop_fixed_points(rg: RGSystemSpec) -> list[FixedPointCandidate]
             a_star_map = {n: ExactRational(p=0, q=1) for n in names}
             g_star_map = {n: 0.0 for n in names}
             all_pos = True
-            for n, val in zip(subset, sol):
+            for n, val in zip(subset, sol, strict=True):
                 if val <= 0:
                     all_pos = False
                 a_star_map[n] = ExactRational.from_fraction(val)
-                g_star_map[n] = (
-                    math.sqrt(16.0 * (math.pi**2) * float(val)) if val > 0 else float("nan")
-                )
+                if val > 0:
+                    g_gut = math.sqrt(16.0 * (math.pi**2) * float(val))
+                    c_decl = coupling_by_name[n]
+                    if c_decl.factor_kind == "u1" and c_decl.gut_normalization_k is not None:
+                        k_val = float(c_decl.gut_normalization_k.to_fraction())
+                        g_star_map[n] = g_gut / math.sqrt(k_val)
+                    else:
+                        g_star_map[n] = g_gut
+                else:
+                    g_star_map[n] = float("nan")
+            eig_reals, stability = _classify_fixed_point_stability(subset, sol, sub_B, all_pos)
             results.append(
                 FixedPointCandidate(
                     active_couplings=list(subset),
                     a_star=a_star_map,
                     g_star_approx=g_star_map,
                     is_physical_positive=all_pos,
+                    jacobian_eigenvalues_real=eig_reals,
+                    stability=stability,
                 )
             )
     return results
@@ -520,6 +653,8 @@ def compute_exact_jet_prolongation(
     via recursive binomial Leibniz differentiation of the polynomial beta vector field.
     Zero finite-difference truncation error.
     """
+    if jet_order < 0:
+        raise ValueError(f"jet_order must be >= 0, got {jet_order}.")
     n = len(a_vec)
     jets: list[list[float]] = [[float(a_vec[i])] for i in range(n)]
     if jet_order == 0:
@@ -559,10 +694,11 @@ def _rk4_integrate_fp64(
     rhs: Callable[[list[float]], list[float]],
     substeps_per_interval: int = 16,
     blowup_cap: float = 1e2,
-) -> list[tuple[float, list[float]]]:
+) -> tuple[list[tuple[float, list[float]]], bool]:
     """Dependency-free FP64 classical RK4 integrator with Landau-pole guard."""
     y = list(y0)
     out: list[tuple[float, list[float]]] = [(float(t_grid[0]), list(y))]
+    hit_landau = False
 
     for idx in range(len(t_grid) - 1):
         t0, t1 = float(t_grid[idx]), float(t_grid[idx + 1])
@@ -581,9 +717,10 @@ def _rk4_integrate_fp64(
                 diverged = True
                 break
         if diverged:
+            hit_landau = True
             break
         out.append((t1, list(y)))
-    return out
+    return out, hit_landau
 
 def simulate_rg_trajectories(
     rg: RGSystemSpec,
@@ -595,13 +732,28 @@ def simulate_rg_trajectories(
     jet_order: int = 3,
     substeps_per_interval: int = 16,
     blowup_cap: float = 1e2,
+    allow_diagonal_approximation: bool = False,
+    raise_on_landau_pole: bool = False,
 ) -> tuple[list[RGFlowSample], list[JetSpaceSample]]:
     """
-    Integrate the 1-loop or 2-loop gauge RG system in FP64 (supports both UV->IR
-    when t_span[1] < t_span[0] and IR->UV when t_span[1] > t_span[0]) and return:
+    Integrate the 1-loop or pure-gauge 2-loop gauge RG system in FP64 (supports both
+    UV->IR when t_span[1] < t_span[0] and IR->UV when t_span[1] > t_span[0]) and return:
       1. RGFlowSample list for DiscreteComplexSpec.rg_trajectory
       2. Exact analytical JetSpaceSample list for Jet-Space SINDy / AI Poincare
+
+    Raises NotImplementedError if ``rg.has_kinetic_mixing`` is True unless
+    ``allow_diagonal_approximation=True`` is explicitly passed.
     """
+    if rg.has_kinetic_mixing and not allow_diagonal_approximation:
+        raise NotImplementedError(
+            f"Stage '{rg.stage_name}' has nonzero 1-loop U(1) kinetic mixing "
+            f"({rg.kinetic_mixing_1loop}); integrating diagonal gauge beta equations "
+            "is invalid without evolving the upper-triangular gauge-coupling matrix G. "
+            "Pass allow_diagonal_approximation=True to explicitly force the diagonal approximation."
+        )
+    if jet_order < 0:
+        raise ValueError(f"jet_order must be >= 0, got {jet_order}.")
+
     names = rg.coupling_names
     b_fp64 = [float(rg.one_loop_b[n]) for n in names]
     B_fp64 = [[float(rg.two_loop_B[i][j]) for j in names] for i in names]
@@ -618,8 +770,10 @@ def simulate_rg_trajectories(
 
     # Prefer SciPy DOP853 if available; fall back to pure-Python FP64 RK4
     states: list[tuple[float, list[float]]]
+    hit_landau = False
+    landau_t: float | None = None
     try:
-        from scipy.integrate import solve_ivp  # type: ignore[import-untyped]
+        from scipy.integrate import solve_ivp
 
         def landau_event(_t: float, y: Any) -> float:
             return blowup_cap - max(abs(float(v)) for v in y)
@@ -637,14 +791,32 @@ def simulate_rg_trajectories(
             atol=1e-14,
             events=landau_event,
         )
+        hit_landau = bool(sol.t_events and len(sol.t_events[0]) > 0)
+        if hit_landau:
+            landau_t = float(sol.t_events[0][0])
+        if (not sol.success) and (not hit_landau):
+            raise RuntimeError(f"RG trajectory integration failed: {sol.message}")
         states = [
             (float(sol.t[col]), [float(sol.y[row, col]) for row in range(len(names))])
             for col in range(len(sol.t))
         ]
     except ImportError:
-        states = _rk4_integrate_fp64(
+        states, hit_landau = _rk4_integrate_fp64(
             y0, t_grid, rhs, substeps_per_interval=substeps_per_interval, blowup_cap=blowup_cap
         )
+        if hit_landau and states:
+            landau_t = states[-1][0]
+
+    if hit_landau:
+        msg = (
+            f"RG integration for stage '{rg.stage_name}' hit Landau pole "
+            f"(|a| >= {blowup_cap}) near t={landau_t:.4f}."
+            if landau_t is not None
+            else f"RG integration for stage '{rg.stage_name}' hit Landau pole (|a| >= {blowup_cap})."
+        )
+        if raise_on_landau_pole:
+            raise RuntimeError(msg)
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
 
     rg_samples: list[RGFlowSample] = []
     jet_samples: list[JetSpaceSample] = []
@@ -832,7 +1004,8 @@ if __name__ == "__main__":
     )
     fps = find_exact_2loop_fixed_points(bz_rg)
     assert len(fps) == 1 and fps[0].is_physical_positive
-    # SU(3), Nf=16: b0 = -1/3, B00 = 326/3 => a* = 1/326
-    assert fps[0].a_star["a_A2_0"] == ExactRational(p=1, q=326), fps[0]
+    # SU(3), Nf=16: b0 = -1/3, B00 = -102 + (38/3)*16 = 302/3 => a* = 1/302 (IR-attractive)
+    assert fps[0].a_star["a_A2_0"] == ExactRational(p=1, q=302), fps[0]
+    assert fps[0].stability == "IR_ATTRACTIVE", fps[0]
     print(f"[PASS] Exact Banks-Zaks IR fixed point verified: a* = {fps[0].a_star['a_A2_0'].p}/{fps[0].a_star['a_A2_0'].q}")
 

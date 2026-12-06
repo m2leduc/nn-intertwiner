@@ -5,7 +5,7 @@ import json
 import math
 import re
 from fractions import Fraction
-from typing import Any, Literal, Optional, Union
+from typing import Any, Literal
 
 import sympy as sp
 from pydantic import BaseModel, Field, model_validator
@@ -15,13 +15,13 @@ from pydantic import BaseModel, Field, model_validator
 # =============================================================================
 
 AstOp = Literal[
-    "sym", "rat", "add", "mul", "pow",
+    "sym", "rat", "add", "mul", "ncmul", "pow",
     "wedge", "inner", "commutator", "anticommutator",
-    "trace", "diff", "eq", "le",
+    "trace", "diff", "eq", "le", "lt",
 ]
 
 COMMUTATIVE_OPS = frozenset({"add", "mul", "inner", "anticommutator", "eq"})
-ANTISYMMETRIC_OPS = frozenset({"wedge", "commutator"})
+ANTISYMMETRIC_OPS = frozenset({"commutator"})
 MULTILINEAR_OPS = frozenset({"wedge", "inner", "commutator", "anticommutator", "trace"})
 POLYNOMIAL_OPS = frozenset({"sym", "rat", "add", "mul", "pow"})
 
@@ -30,7 +30,7 @@ class ExactRational(BaseModel):
     q: int = 1
 
     @model_validator(mode="after")
-    def _normalize(self) -> "ExactRational":
+    def _normalize(self) -> ExactRational:
         if self.q == 0:
             raise ValueError("Denominator cannot be zero.")
         if self.p == 0:
@@ -45,22 +45,34 @@ class ExactRational(BaseModel):
         return self
 
     @classmethod
-    def from_fraction(cls, f: Fraction) -> "ExactRational":
+    def from_fraction(cls, f: Fraction) -> ExactRational:
         return cls(p=f.numerator, q=f.denominator)
 
     @classmethod
     def from_float(
-        cls, val: float, *, tol: float = 1e-9, max_denominator: int = 10**6
-    ) -> "ExactRational":
+        cls,
+        val: float,
+        *,
+        tol: float = 1e-9,
+        max_denominator: int = 10**6,
+        zero_tol: float = 1e-15,
+    ) -> ExactRational:
         if not math.isfinite(val):
             raise ValueError(f"Non-finite float cannot enter blackboard: {val}")
-        if abs(val) < tol:
+        if val == 0.0 or abs(val) <= zero_tol:
             return cls(p=0, q=1)
         frac = Fraction(val).limit_denominator(max_denominator)
-        if abs(float(frac) - val) > tol * max(1.0, abs(val)):
-            raise ValueError(
-                f"Float {val!r} failed exact rational snapping within tol={tol}."
-            )
+        if frac == 0 or abs(float(frac) - val) > tol * abs(val):
+            # Preserve legitimate small nonzero physics quantities (e.g. 1e-10)
+            # instead of silently snapping them to 0 when |val| < 1/max_denominator.
+            if abs(val) < 1.0 / max_denominator:
+                scale_exp = math.ceil(-math.log10(abs(val)))
+                scaled_den = min(10 ** (scale_exp + 6), 10**18)
+                frac = Fraction(val).limit_denominator(scaled_den)
+            if frac == 0 or abs(float(frac) - val) > tol * abs(val):
+                raise ValueError(
+                    f"Float {val!r} failed exact rational snapping within tol={tol}."
+                )
         return cls(p=frac.numerator, q=frac.denominator)
 
     def to_fraction(self) -> Fraction:
@@ -78,20 +90,34 @@ class ExactRational(BaseModel):
 class ExprAST(BaseModel):
     """Canonical S-expression AST for cross-module symbolic invariants."""
     op: AstOp
-    value: Optional[Union[str, ExactRational]] = None
-    args: list["ExprAST"] = Field(default_factory=list)
+    value: str | ExactRational | None = None
+    args: list[ExprAST] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _validate_arity(self) -> "ExprAST":
-        if self.op == "sym" and not isinstance(self.value, str):
-            raise ValueError("op='sym' requires a string symbol name.")
-        if self.op == "rat" and not isinstance(self.value, ExactRational):
-            raise ValueError("op='rat' requires an ExactRational value.")
-        if self.op in {"pow", "wedge", "inner", "commutator", "anticommutator", "diff", "eq", "le"}:
+    def _validate_arity(self) -> ExprAST:
+        if self.op == "sym":
+            if not isinstance(self.value, str) or not self.value:
+                raise ValueError("op='sym' requires a non-empty string symbol name.")
+            if self.args:
+                raise ValueError("op='sym' must not have child args.")
+        elif self.op == "rat":
+            if not isinstance(self.value, ExactRational):
+                raise ValueError("op='rat' requires an ExactRational value.")
+            if self.args:
+                raise ValueError("op='rat' must not have child args.")
+        elif self.op in {"add", "mul", "ncmul"}:
+            if len(self.args) < 1:
+                raise ValueError(f"op={self.op!r} requires at least 1 arg.")
+        elif self.op in {
+            "pow", "wedge", "inner", "commutator", "anticommutator", "diff", "eq", "le", "lt"
+        }:
             if len(self.args) != 2:
                 raise ValueError(f"op={self.op!r} requires exactly 2 args.")
-        if self.op == "trace" and len(self.args) != 1:
-            raise ValueError("op='trace' requires exactly 1 arg.")
+            if self.op == "diff" and self.args[1].op != "sym":
+                raise ValueError("op='diff' requires its second arg (variable) to have op='sym'.")
+        elif self.op == "trace":
+            if len(self.args) != 1:
+                raise ValueError("op='trace' requires exactly 1 arg.")
         return self
 
 # Convenience constructors
@@ -103,6 +129,23 @@ def Rat(p: int, q: int = 1) -> ExprAST:
 
 def Op(op: AstOp, *args: ExprAST) -> ExprAST:
     return ExprAST(op=op, args=list(args))
+
+def rat_ast_bounded(
+    val: float,
+    max_denom: int = 10**6,
+    bound: float = 1e12,
+    allow_nonfinite: bool = False,
+) -> ExprAST:
+    """Convert a float to a bounded ExactRational ExprAST with explicit non-finite policy."""
+    fval = float(val)
+    if not math.isfinite(fval):
+        if allow_nonfinite:
+            return Rat(0)
+        raise ValueError(f"Non-finite float cannot be quantized to ExprAST: {val!r}")
+    if bound > 0.0:
+        fval = max(-bound, min(bound, fval))
+    frac = Fraction(fval).limit_denominator(max_denom)
+    return ExprAST(op="rat", value=ExactRational.from_fraction(frac))
 
 # =============================================================================
 # 2. Monic Graded-Lex Canonicalizer & SHA-256 Content Hashing
@@ -152,7 +195,12 @@ def _scale_ast(coeff: Fraction, node: ExprAST) -> ExprAST:
         return ExprAST(op="rat", value=ExactRational.from_fraction(coeff * node.value.to_fraction()))
     if node.op == "mul":
         c0, core = _pull_scalar(node)
-        return _scale_ast(coeff * c0, core)
+        if core is not node:
+            return _scale_ast(coeff * c0, core)
+        return ExprAST(
+            op="mul",
+            args=[ExprAST(op="rat", value=ExactRational.from_fraction(coeff)), *node.args],
+        )
     return ExprAST(op="mul", args=[ExprAST(op="rat", value=ExactRational.from_fraction(coeff)), node])
 
 def _canonicalize_polynomial(node: ExprAST, *, make_monic: bool) -> ExprAST:
@@ -164,7 +212,7 @@ def _canonicalize_polynomial(node: ExprAST, *, make_monic: bool) -> ExprAST:
         val = sp.Rational(sp_expr)
         if val == 0:
             return Rat(0)
-        return Rat(1) if make_monic else Rat(int(val.p), int(val.q))
+        return Rat(int(val.p), int(val.q))
 
     poly = sp.Poly(sp_expr, *free_syms, domain=sp.QQ)
     term_dict = poly.as_dict()
@@ -188,7 +236,7 @@ def _canonicalize_polynomial(node: ExprAST, *, make_monic: bool) -> ExprAST:
         rat_coeff = ExactRational(p=int(coeff.numerator), q=int(coeff.denominator))
 
         factors: list[ExprAST] = []
-        for sym, exp in zip(free_syms, exp_tuple):
+        for sym, exp in zip(free_syms, exp_tuple, strict=True):
             if exp == 1:
                 factors.append(Sym(sym.name))
             elif exp > 1:
@@ -221,22 +269,29 @@ def canonicalize_ast(node: ExprAST, *, make_monic: bool = True) -> ExprAST:
         norm_residual = canonicalize_ast(diff_expr, make_monic=make_monic)
         return Op("eq", norm_residual, Rat(0))
 
-    if node.op == "le":
+    if node.op in {"le", "lt"}:
         # Preserve inequality direction: only divide by positive leading scalar
         diff_expr = Op("add", node.args[0], Op("mul", Rat(-1), node.args[1]))
         norm_residual = canonicalize_ast(diff_expr, make_monic=False)
-        if make_monic:
-            c, core = _pull_scalar(norm_residual)
-            if c != 0:
-                norm_residual = _scale_ast(Fraction(1, abs(c)), norm_residual)
-        return Op("le", norm_residual, Rat(0))
+        if make_monic and norm_residual.op != "rat":
+            if norm_residual.op == "add" and norm_residual.args:
+                c, _ = _pull_scalar(norm_residual.args[0])
+                if c != 0 and abs(c) != 1:
+                    inv_c = Fraction(1, 1) / abs(c)
+                    norm_residual = canonicalize_ast(
+                        Op("mul", ExprAST(op="rat", value=ExactRational.from_fraction(inv_c)), norm_residual),
+                        make_monic=False,
+                    )
+            else:
+                c, _ = _pull_scalar(norm_residual)
+                if c != 0 and abs(c) != 1:
+                    norm_residual = _scale_ast(Fraction(1, 1) / abs(c), norm_residual)
+        return Op(node.op, norm_residual, Rat(0))
 
     # Recursively canonicalize children WITHOUT top-level monic rescaling
     args = [canonicalize_ast(a, make_monic=False) for a in node.args]
 
     if node.op in {"sym", "rat"}:
-        if node.op == "rat" and make_monic and isinstance(node.value, ExactRational) and not node.value.is_zero():
-            return Rat(1)
         return node
 
     if node.op == "pow":
@@ -247,8 +302,10 @@ def canonicalize_ast(node: ExprAST, *, make_monic: bool = True) -> ExprAST:
             if exp.value.is_one():
                 return base
             if base.op == "rat" and isinstance(base.value, ExactRational) and exp.value.q == 1:
+                if base.value.is_zero() and exp.value.p < 0:
+                    raise ValueError("Division by zero in AST power: 0 raised to negative exponent.")
                 f = base.value.to_fraction() ** exp.value.p
-                return Rat(1) if (make_monic and f != 0) else ExprAST(op="rat", value=ExactRational.from_fraction(f))
+                return ExprAST(op="rat", value=ExactRational.from_fraction(f))
         return Op("pow", base, exp)
 
     if node.op == "mul":
@@ -263,12 +320,36 @@ def canonicalize_ast(node: ExprAST, *, make_monic: bool = True) -> ExprAST:
                     flat.append(item)
         if coeff == 0:
             return Rat(0)
+        if not flat:
+            return ExprAST(op="rat", value=ExactRational.from_fraction(coeff))
         flat.sort(key=_sort_key)
         if make_monic:
             coeff = Fraction(1, 1)
-        if not flat:
-            return ExprAST(op="rat", value=ExactRational.from_fraction(coeff))
         core = flat[0] if len(flat) == 1 else ExprAST(op="mul", args=flat)
+        return _scale_ast(coeff, core)
+
+    if node.op == "ncmul":
+        # Non-commutative associative product: pull rational scalars out, preserve factor order
+        nc_flat: list[ExprAST] = []
+        coeff = Fraction(1, 1)
+        for a in args:
+            items = a.args if a.op == "ncmul" else [a]
+            for item in items:
+                c_item, core_item = _pull_scalar(item)
+                coeff *= c_item
+                if core_item.op == "rat" and isinstance(core_item.value, ExactRational):
+                    coeff *= core_item.value.to_fraction()
+                elif core_item.op == "ncmul":
+                    nc_flat.extend(core_item.args)
+                else:
+                    nc_flat.append(core_item)
+        if coeff == 0:
+            return Rat(0)
+        if not nc_flat:
+            return ExprAST(op="rat", value=ExactRational.from_fraction(coeff))
+        if make_monic:
+            coeff = Fraction(1, 1)
+        core = nc_flat[0] if len(nc_flat) == 1 else ExprAST(op="ncmul", args=nc_flat)
         return _scale_ast(coeff, core)
 
     if node.op == "add":
@@ -300,7 +381,7 @@ def canonicalize_ast(node: ExprAST, *, make_monic: bool = True) -> ExprAST:
             return Rat(0)
 
         scale = Fraction(1, 1)
-        if make_monic:
+        if make_monic and not (len(terms) == 1 and terms[0][0] == "~const"):
             scale = Fraction(1, 1) / terms[0][1]
 
         out_terms = [
@@ -371,35 +452,70 @@ _SYMPY_FN_TO_OP: dict[Any, AstOp] = {
     TraceFn: "trace",
 }
 
-def ast_to_sympy(node: ExprAST) -> sp.Basic:
+def ast_to_sympy(node: ExprAST, *, noncommutative: bool = False) -> sp.Basic:
     op = node.op
     if op == "sym":
-        return sp.Symbol(str(node.value))
+        return sp.Symbol(str(node.value), commutative=not noncommutative)
     if op == "rat":
         assert isinstance(node.value, ExactRational)
         return node.value.to_sympy()
     if op == "add":
-        return sp.Add(*(ast_to_sympy(a) for a in node.args))
+        return sp.Add(*(ast_to_sympy(a, noncommutative=noncommutative) for a in node.args))
     if op == "mul":
-        return sp.Mul(*(ast_to_sympy(a) for a in node.args))
+        return sp.Mul(*(ast_to_sympy(a, noncommutative=noncommutative) for a in node.args))
+    if op == "ncmul":
+        return sp.Mul(*(ast_to_sympy(a, noncommutative=True) for a in node.args))
     if op == "pow":
-        return sp.Pow(ast_to_sympy(node.args[0]), ast_to_sympy(node.args[1]))
+        return sp.Pow(
+            ast_to_sympy(node.args[0], noncommutative=noncommutative),
+            ast_to_sympy(node.args[1], noncommutative=False),
+        )
     if op == "wedge":
-        return WedgeFn(ast_to_sympy(node.args[0]), ast_to_sympy(node.args[1]))
+        return WedgeFn(
+            ast_to_sympy(node.args[0], noncommutative=noncommutative),
+            ast_to_sympy(node.args[1], noncommutative=noncommutative),
+        )
     if op == "inner":
-        return InnerFn(ast_to_sympy(node.args[0]), ast_to_sympy(node.args[1]))
+        return InnerFn(
+            ast_to_sympy(node.args[0], noncommutative=noncommutative),
+            ast_to_sympy(node.args[1], noncommutative=noncommutative),
+        )
     if op == "commutator":
-        return CommutatorFn(ast_to_sympy(node.args[0]), ast_to_sympy(node.args[1]))
+        return CommutatorFn(
+            ast_to_sympy(node.args[0], noncommutative=True),
+            ast_to_sympy(node.args[1], noncommutative=True),
+        )
     if op == "anticommutator":
-        return AntiCommutatorFn(ast_to_sympy(node.args[0]), ast_to_sympy(node.args[1]))
+        return AntiCommutatorFn(
+            ast_to_sympy(node.args[0], noncommutative=True),
+            ast_to_sympy(node.args[1], noncommutative=True),
+        )
     if op == "trace":
-        return TraceFn(ast_to_sympy(node.args[0]))
+        return TraceFn(ast_to_sympy(node.args[0], noncommutative=True))
     if op == "diff":
-        return sp.Derivative(ast_to_sympy(node.args[0]), ast_to_sympy(node.args[1]), evaluate=False)
+        return sp.Derivative(
+            ast_to_sympy(node.args[0], noncommutative=noncommutative),
+            ast_to_sympy(node.args[1], noncommutative=False),
+            evaluate=False,
+        )
     if op == "eq":
-        return sp.Eq(ast_to_sympy(node.args[0]), ast_to_sympy(node.args[1]), evaluate=False)
+        return sp.Eq(
+            ast_to_sympy(node.args[0], noncommutative=noncommutative),
+            ast_to_sympy(node.args[1], noncommutative=noncommutative),
+            evaluate=False,
+        )
     if op == "le":
-        return sp.Le(ast_to_sympy(node.args[0]), ast_to_sympy(node.args[1]), evaluate=False)
+        return sp.Le(
+            ast_to_sympy(node.args[0], noncommutative=noncommutative),
+            ast_to_sympy(node.args[1], noncommutative=noncommutative),
+            evaluate=False,
+        )
+    if op == "lt":
+        return sp.Lt(
+            ast_to_sympy(node.args[0], noncommutative=noncommutative),
+            ast_to_sympy(node.args[1], noncommutative=noncommutative),
+            evaluate=False,
+        )
     raise ValueError(f"Unsupported AST op: {op}")
 
 def sympy_to_ast(
@@ -407,6 +523,12 @@ def sympy_to_ast(
 ) -> ExprAST:
     if isinstance(expr, sp.Symbol):
         return Sym(expr.name)
+    if expr is sp.I:
+        return Sym("I")
+    if expr is sp.pi:
+        return Sym("pi")
+    if expr is sp.E:
+        return Sym("E")
     if isinstance(expr, sp.Integer):
         return Rat(int(expr), 1)
     if isinstance(expr, sp.Rational):
@@ -424,8 +546,9 @@ def sympy_to_ast(
             args=[sympy_to_ast(a, float_tol=float_tol, max_denominator=max_denominator) for a in expr.args],
         )
     if isinstance(expr, sp.Mul):
+        is_nc = any(not a.is_commutative for a in expr.args)
         return ExprAST(
-            op="mul",
+            op="ncmul" if is_nc else "mul",
             args=[sympy_to_ast(a, float_tol=float_tol, max_denominator=max_denominator) for a in expr.args],
         )
     if isinstance(expr, sp.Pow):
@@ -453,6 +576,24 @@ def sympy_to_ast(
             sympy_to_ast(expr.lhs, float_tol=float_tol, max_denominator=max_denominator),
             sympy_to_ast(expr.rhs, float_tol=float_tol, max_denominator=max_denominator),
         )
+    if isinstance(expr, sp.Ge):
+        return Op(
+            "le",
+            sympy_to_ast(expr.rhs, float_tol=float_tol, max_denominator=max_denominator),
+            sympy_to_ast(expr.lhs, float_tol=float_tol, max_denominator=max_denominator),
+        )
+    if isinstance(expr, sp.Lt):
+        return Op(
+            "lt",
+            sympy_to_ast(expr.lhs, float_tol=float_tol, max_denominator=max_denominator),
+            sympy_to_ast(expr.rhs, float_tol=float_tol, max_denominator=max_denominator),
+        )
+    if isinstance(expr, sp.Gt):
+        return Op(
+            "lt",
+            sympy_to_ast(expr.rhs, float_tol=float_tol, max_denominator=max_denominator),
+            sympy_to_ast(expr.lhs, float_tol=float_tol, max_denominator=max_denominator),
+        )
     if expr.func in _SYMPY_FN_TO_OP:
         return ExprAST(
             op=_SYMPY_FN_TO_OP[expr.func],
@@ -464,7 +605,7 @@ def sympy_to_ast(
 # 4. Bidirectional GAP & SageMath Adapters (Emitter + Recursive-Descent Parser)
 # =============================================================================
 
-_PREC = {"eq": 1, "le": 1, "add": 2, "mul": 3, "pow": 4, "atom": 5}
+_PREC = {"eq": 1, "le": 1, "lt": 1, "add": 2, "mul": 3, "ncmul": 3, "pow": 4, "atom": 5}
 
 _FUNC_ALIASES: dict[str, AstOp] = {
     "wedge": "wedge",
@@ -475,6 +616,7 @@ _FUNC_ALIASES: dict[str, AstOp] = {
     "trace": "trace",
     "tracemat": "trace",
     "diff": "diff",
+    "ncmul": "ncmul",
 }
 
 def _emit_cas(node: ExprAST, dialect: Literal["gap", "sage"], parent_prec: int = 0) -> str:
@@ -527,16 +669,18 @@ def _emit_cas(node: ExprAST, dialect: Literal["gap", "sage"], parent_prec: int =
 
     if op == "pow":
         lhs = _emit_cas(node.args[0], dialect, _PREC["pow"] + 1)
-        rhs = _emit_cas(node.args[1], dialect, _PREC["pow"])
+        rhs_prec = _PREC["pow"] + 1 if dialect == "gap" else _PREC["pow"]
+        rhs = _emit_cas(node.args[1], dialect, rhs_prec)
         s = f"{lhs}{pow_sym}{rhs}"
         return f"({s})" if parent_prec > _PREC["pow"] else s
 
-    if op in {"eq", "le"}:
-        sym = eq_sym if op == "eq" else "<="
+    if op in {"eq", "le", "lt"}:
+        sym = eq_sym if op == "eq" else ("<=" if op == "le" else "<")
         s = f"{_emit_cas(node.args[0], dialect, _PREC['eq'] + 1)} {sym} {_emit_cas(node.args[1], dialect, _PREC['eq'] + 1)}"
         return f"({s})" if parent_prec > _PREC["eq"] else s
 
     fn_names = {
+        "ncmul": "NCMul",
         "wedge": "Wedge",
         "inner": "Inner",
         "commutator": "LieBracket",
@@ -561,7 +705,7 @@ _TOKEN_RE = re.compile(
         (?P<FLOAT>\d+\.\d+(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)
       | (?P<INT>\d+)
       | (?P<IDENT>[A-Za-z_][A-Za-z0-9_]*)
-      | (?P<OP>\*\*|==|<=|[+\-*/^=(),])
+      | (?P<OP>\*\*|==|<=|>=|[+\-*/^=<>(),])
     )
     """,
     re.VERBOSE,
@@ -584,10 +728,10 @@ class _CASParser:
             pos = m.end()
         self.pos = 0
 
-    def peek(self) -> Optional[tuple[str, str]]:
+    def peek(self) -> tuple[str, str] | None:
         return self.tokens[self.pos] if self.pos < len(self.tokens) else None
 
-    def consume(self, expected: Optional[str] = None) -> tuple[str, str]:
+    def consume(self, expected: str | None = None) -> tuple[str, str]:
         tok = self.peek()
         if tok is None:
             raise ValueError("Unexpected end of expression.")
@@ -605,10 +749,18 @@ class _CASParser:
     def _parse_comparison(self) -> ExprAST:
         left = self._parse_additive()
         tok = self.peek()
-        if tok and tok[1] in {"=", "==", "<="}:
+        if tok and tok[1] in {"=", "==", "<=", ">=", "<", ">"}:
             op_str = self.consume()[1]
             right = self._parse_additive()
-            return Op("le" if op_str == "<=" else "eq", left, right)
+            if op_str in {"=", "=="}:
+                return Op("eq", left, right)
+            if op_str == "<=":
+                return Op("le", left, right)
+            if op_str == ">=":
+                return Op("le", right, left)
+            if op_str == "<":
+                return Op("lt", left, right)
+            return Op("lt", right, left)
         return left
 
     def _parse_additive(self) -> ExprAST:
@@ -632,6 +784,8 @@ class _CASParser:
                     and isinstance(left.value, ExactRational)
                     and isinstance(right.value, ExactRational)
                 ):
+                    if right.value.is_zero():
+                        raise ValueError("Division by zero in CAS expression.")
                     left = ExprAST(
                         op="rat",
                         value=ExactRational.from_fraction(
@@ -686,37 +840,48 @@ class _CASParser:
         if kind == "IDENT":
             name = self.consume()[1]
             # Function call
-            if self.peek() and self.peek()[1] == "(":
+            next_tok = self.peek()
+            if next_tok is not None and next_tok[1] == "(":
                 self.consume("(")
-                # Special case: Sage Rational((p, q)) or QQ(p)
-                if name == "Rational" and self.peek() and self.peek()[1] == "(":
-                    self.consume("(")
-                    num = self._parse_unary()
-                    self.consume(",")
-                    den = self._parse_unary()
-                    self.consume(")")
-                    self.consume(")")
+                # Special case: Sage Rational((p, q)), Rational(p, q), or QQ(p)
+                if name == "Rational":
+                    inner_tok = self.peek()
+                    if inner_tok is not None and inner_tok[1] == "(":
+                        self.consume("(")
+                        num = self._parse_unary()
+                        self.consume(",")
+                        den = self._parse_unary()
+                        self.consume(")")
+                        self.consume(")")
+                    else:
+                        num = self._parse_unary()
+                        self.consume(",")
+                        den = self._parse_unary()
+                        self.consume(")")
                     if (
                         num.op == "rat" and den.op == "rat"
                         and isinstance(num.value, ExactRational)
                         and isinstance(den.value, ExactRational)
                     ):
+                        if den.value.is_zero():
+                            raise ValueError("Division by zero in Rational(p, q).")
                         return ExprAST(
                             op="rat",
                             value=ExactRational.from_fraction(
                                 num.value.to_fraction() / den.value.to_fraction()
                             ),
                         )
-                    raise ValueError("Rational((p, q)) requires integer arguments.")
+                    raise ValueError("Rational(p, q) requires integer/rational arguments.")
                 if name == "QQ":
                     inner = self._parse_additive()
                     self.consume(")")
                     return inner
 
                 call_args: list[ExprAST] = []
-                if self.peek() and self.peek()[1] != ")":
+                arg_tok = self.peek()
+                if arg_tok is not None and arg_tok[1] != ")":
                     call_args.append(self._parse_comparison())
-                    while self.peek() and self.peek()[1] == ",":
+                    while (sep_tok := self.peek()) is not None and sep_tok[1] == ",":
                         self.consume(",")
                         call_args.append(self._parse_comparison())
                 self.consume(")")
@@ -763,7 +928,8 @@ if __name__ == "__main__":
     nc_canon, h_nc1 = hash_expr_ast(nc_raw, make_monic=True)
     _, h_nc2 = hash_expr_ast(nc_ref, make_monic=True)
     assert h_nc1 == h_nc2
-    assert canonicalize_ast(Op("wedge", Sym("e1"), Sym("e1"))) == Rat(0)
+    assert canonicalize_ast(Op("commutator", Sym("T1"), Sym("T1"))) == Rat(0)
+    assert canonicalize_ast(Op("wedge", Sym("F"), Sym("F"))) == Op("wedge", Sym("F"), Sym("F"))
     print(f"[PASS] Lie bracket antisymmetry + collapse: {ast_to_gap(nc_canon)} | sha256={h_nc1[:16]}...")
 
     # 3. SymPy, GAP, and SageMath bidirectional round-trip hash preservation

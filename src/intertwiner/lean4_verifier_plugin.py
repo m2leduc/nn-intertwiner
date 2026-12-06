@@ -1,24 +1,25 @@
 from __future__ import annotations
 
 import hashlib
-import json
+import logging
 import math
+import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
-from fractions import Fraction
 from pathlib import Path
-from typing import Any, Literal, Optional, Sequence
+from typing import Any
+
+from pydantic import ValidationError
 
 from intertwiner.blackboard_ast import (
     ExactRational,
     ExprAST,
-    Op,
-    Rat,
-    canonicalize_ast,
 )
 from intertwiner.blackboard_worker import (
     ArtifactKind,
@@ -30,13 +31,16 @@ from intertwiner.equivariant_simplicial_gnn import DiscreteComplexSpec, SparseMa
 from intertwiner.gap_lie_verifier import normalize_structure_constants
 from intertwiner.jet_sindy_poincare import DynamicalInvariantSpec
 
+psycopg: Any
 try:
-    import psycopg  # type: ignore[import-untyped]
+    import psycopg
 except ImportError:
     psycopg = None
 
+logger = logging.getLogger(__name__)
+
 ALLOWED_KERNEL_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
-FORBIDDEN_AXIOMS = frozenset({"sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler"})
+MAX_PEXPR_EXPONENT = 64
 
 # =============================================================================
 # 1. Pure Lean 4 Core Prelude (No Mathlib; Verified Polynomial, CSR & Lie Kernel)
@@ -227,8 +231,23 @@ def multiplyRow (rowA : List (Nat × Int)) (matB : Array (List (Nat × Int))) : 
 def rowIsZero (mod2 : Bool) (row : List (Nat × Int)) : Bool :=
   row.all (fun p => if mod2 then (p.2 % 2 == 0) else (p.2 == 0))
 
+def csrRowBoundsOk (numCols : Nat) (row : List (Nat × Int)) : Bool :=
+  row.all (fun p => p.1 < numCols)
+
+def csrBoundsOk (numCols : Nat) (mat : Array (List (Nat × Int))) : Bool :=
+  mat.toList.all (csrRowBoundsOk numCols)
+
 def csrProductIsZero (mod2 : Bool) (matA matB : Array (List (Nat × Int))) : Bool :=
   matA.toList.all (fun rowA => rowIsZero mod2 (multiplyRow rowA matB))
+
+def csrProductIsZeroChecked (mod2 : Bool) (numColsA numColsB : Nat)
+    (matA matB : Array (List (Nat × Int))) : Bool :=
+  matA.size > 0
+  && matB.size > 0
+  && numColsA == matB.size
+  && csrBoundsOk numColsA matA
+  && csrBoundsOk numColsB matB
+  && csrProductIsZero mod2 matA matB
 
 -- ---------------------------------------------------------------------------
 -- C. Exact Lie Structure-Constant Antisymmetry & Jacobi Checker (Cleared Int)
@@ -272,11 +291,34 @@ end PhysicsBlackboard
 
 _IDENT_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_]")
 
+def _sanitize_lean_ident(name: str, *, prefix: str = "id_") -> str:
+    """Strictly sanitize an arbitrary string into a safe Lean 4 [A-Za-z0-9_] identifier."""
+    cleaned = _IDENT_SANITIZE_RE.sub("_", name).strip("_")
+    if not cleaned or not (cleaned[0].isalpha() or cleaned[0] == "_"):
+        return prefix + (cleaned if cleaned else "0")
+    return cleaned
+
 def _safe_lean_var(name: str) -> str:
     return "v_" + _IDENT_SANITIZE_RE.sub("_", name)
 
-def _fmt_int_lean(n: int) -> str:
-    return f"({n} : Int)" if n < 0 else f"({n} : Int)"
+def _build_unique_lean_var_index(ordered_syms: Sequence[str]) -> dict[str, tuple[int, str]]:
+    """
+    Map each distinct symbol name to (index, unique_lean_identifier),
+    preventing binder shadowing when distinct names sanitize to the same string
+    (e.g. 'x-1' vs 'x_1').
+    """
+    used: set[str] = set()
+    var_index: dict[str, tuple[int, str]] = {}
+    for idx, sym in enumerate(ordered_syms):
+        base = _safe_lean_var(sym)
+        cand = base
+        suffix = 1
+        while cand in used:
+            cand = f"{base}_{suffix}"
+            suffix += 1
+        used.add(cand)
+        var_index[sym] = (idx, cand)
+    return var_index
 
 def _collect_ast_symbols(node: ExprAST, out: set[str]) -> None:
     if node.op == "sym" and isinstance(node.value, str):
@@ -308,10 +350,10 @@ class _LeanPExprTree:
 
 def _p_const(n: int) -> _LeanPExprTree:
     s = f"({n})" if n < 0 else str(n)
-    return _LeanPExprTree(pexpr_src=f"PExpr.c {s}", int_src=f"({n} : Int)")
+    return _LeanPExprTree(pexpr_src=f"(PExpr.c {s})", int_src=f"({n} : Int)")
 
 def _p_var(idx: int, lean_var: str) -> _LeanPExprTree:
-    return _LeanPExprTree(pexpr_src=f"PExpr.v {idx}", int_src=lean_var)
+    return _LeanPExprTree(pexpr_src=f"(PExpr.v {idx})", int_src=lean_var)
 
 def _p_add(a: _LeanPExprTree, b: _LeanPExprTree) -> _LeanPExprTree:
     return _LeanPExprTree(
@@ -371,6 +413,10 @@ def _compile_ast_structural(
         base, exp = node.args
         assert exp.op == "rat" and isinstance(exp.value, ExactRational) and exp.value.q == 1
         k = exp.value.p
+        if k < 0 or k > MAX_PEXPR_EXPONENT:
+            raise ValueError(
+                f"Exponent {k} outside allowed PExpr range [0, {MAX_PEXPR_EXPONENT}]."
+            )
         if k == 0:
             return _p_const(1), 1
         b_tree, b_den = _compile_ast_structural(base, var_index)
@@ -390,14 +436,15 @@ def emit_lean_expr_identity_obligation(
     Emit a universally quantified Lean 4 theorem proving lhs_ast == rhs_ast
     over Int (after clearing positive common denominator D) via kernel reflection.
     """
+    safe_thm = _sanitize_lean_ident(theorem_name, prefix="thm_")
     if not (_is_poly_expr_ast(lhs_ast) and _is_poly_expr_ast(rhs_ast)):
-        raise ValueError(f"Theorem {theorem_name} requires polynomial ExprAST operands.")
+        raise ValueError(f"Theorem {safe_thm} requires polynomial ExprAST operands.")
 
     syms: set[str] = set()
     _collect_ast_symbols(lhs_ast, syms)
     _collect_ast_symbols(rhs_ast, syms)
     ordered_syms = sorted(syms)
-    var_index = {s: (i, _safe_lean_var(s)) for i, s in enumerate(ordered_syms)}
+    var_index = _build_unique_lean_var_index(ordered_syms)
 
     lhs_tree, d_l = _compile_ast_structural(lhs_ast, var_index)
     rhs_tree, d_r = _compile_ast_structural(rhs_ast, var_index)
@@ -408,32 +455,57 @@ def emit_lean_expr_identity_obligation(
         rhs_tree = _p_mul(_p_const(D // d_r), rhs_tree)
 
     lines = [
-        f"def {theorem_name}_lhs : PExpr := {lhs_tree.pexpr_src}",
-        f"def {theorem_name}_rhs : PExpr := {rhs_tree.pexpr_src}",
+        f"def {safe_thm}_lhs : PExpr := {lhs_tree.pexpr_src}",
+        f"def {safe_thm}_rhs : PExpr := {rhs_tree.pexpr_src}",
     ]
 
     if ordered_syms:
-        binders = " ".join(f"({_safe_lean_var(s)} : Int)" for s in ordered_syms)
-        intros = " ".join(_safe_lean_var(s) for s in ordered_syms)
-        arms = " ".join(f"| {i} => {_safe_lean_var(s)}" for i, s in enumerate(ordered_syms))
+        binders = " ".join(f"({var_index[s][1]} : Int)" for s in ordered_syms)
+        intros = " ".join(var_index[s][1] for s in ordered_syms)
+        arms = " ".join(f"| {var_index[s][0]} => {var_index[s][1]}" for s in ordered_syms)
         env_fn = f"(fun idx => match idx with {arms} | _ => 0)"
         lines.extend([
-            f"theorem {theorem_name} : ∀ {binders}, {lhs_tree.int_src} = {rhs_tree.int_src} := by",
+            f"theorem {safe_thm} : ∀ {binders}, {lhs_tree.int_src} = {rhs_tree.int_src} := by",
             f"  intro {intros}",
-            f"  exact peq_of_norm {theorem_name}_lhs {theorem_name}_rhs (by decide) {env_fn}",
+            f"  exact peq_of_norm {safe_thm}_lhs {safe_thm}_rhs (by decide) {env_fn}",
         ])
     else:
         lines.extend([
-            f"theorem {theorem_name} : {lhs_tree.int_src} = {rhs_tree.int_src} := by",
-            f"  exact peq_of_norm {theorem_name}_lhs {theorem_name}_rhs (by decide) (fun _ => 0)",
+            f"theorem {safe_thm} : {lhs_tree.int_src} = {rhs_tree.int_src} := by",
+            f"  exact peq_of_norm {safe_thm}_lhs {safe_thm}_rhs (by decide) (fun _ => 0)",
         ])
 
-    lines.append(f"#print axioms {theorem_name}")
+    lines.append(f"#print axioms {safe_thm}")
     return "\n".join(lines)
 
 # =============================================================================
 # 3. Artifact-to-Lean-4 Obligation Compilers
 # =============================================================================
+
+def _validate_csr_matrix(mat: SparseMatrixCSR, label: str) -> None:
+    """Validate CSR shape, field, row_ptr, and column bounds before emitting Lean code."""
+    if mat.field not in {"Z", "GF2"}:
+        raise ValueError(
+            f"CSR matrix {label} uses unsupported field {mat.field!r}; Lean 4 supports 'Z' or 'GF2'."
+        )
+    n_rows, n_cols = mat.shape
+    if n_rows <= 0 or n_cols <= 0:
+        raise ValueError(f"CSR matrix {label} must have positive shape, got {mat.shape}.")
+    if len(mat.row_ptr) != n_rows + 1:
+        raise ValueError(
+            f"CSR matrix {label} row_ptr length {len(mat.row_ptr)} != shape[0]+1 ({n_rows + 1})."
+        )
+    if mat.row_ptr[0] != 0 or mat.row_ptr[-1] != len(mat.col_idx) or len(mat.col_idx) != len(mat.vals):
+        raise ValueError(f"CSR matrix {label} has inconsistent row_ptr/col_idx/vals lengths.")
+    for r in range(n_rows):
+        if mat.row_ptr[r] > mat.row_ptr[r + 1]:
+            raise ValueError(f"CSR matrix {label} has non-monotonic row_ptr at row {r}.")
+        for idx in range(mat.row_ptr[r], mat.row_ptr[r + 1]):
+            c = mat.col_idx[idx]
+            if c < 0 or c >= n_cols:
+                raise ValueError(
+                    f"CSR matrix {label} column index {c} out of bounds [0, {n_cols}) at row {r}."
+                )
 
 def _csr_to_lean_array_literal(mat: SparseMatrixCSR) -> str:
     rows: list[str] = []
@@ -454,49 +526,75 @@ class LeanObligationBundle:
     checked_axioms: tuple[str, ...]
 
 def compile_algebraic_spec_obligations(payload: dict[str, Any]) -> LeanObligationBundle:
-    """Translate AlgebraicSpec anomaly checks and invariant_basis AST equivalences into Lean 4."""
+    """
+    Translate AlgebraicSpec anomaly checks and non-tautological equational
+    invariant_basis identities into Lean 4.
+    Fail-closed: refuses missing anomaly fields and refuses FORMALLY_PROVEN
+    if only trivial scalar `0 = 0` or `p == canonicalize(p)` tautologies exist.
+    """
     blocks: list[str] = []
     theorems: list[str] = []
     axioms: list[str] = []
 
-    # 1. Exact rational anomaly-free obligations
+    # 1. Exact rational anomaly-free obligations (fail-closed if any key is missing)
     for field_name, thm in [
         ("anomaly_cubic_gauge", "algebraic_cubic_gauge_anomaly_zero"),
         ("anomaly_mixed_grav", "algebraic_mixed_grav_anomaly_zero"),
     ]:
-        rat_raw = payload.get(field_name, {"p": 0, "q": 1})
-        p_val = int(rat_raw.get("p", 0))
-        q_val = int(rat_raw.get("q", 1))
+        if field_name not in payload or payload[field_name] is None:
+            raise ValueError(
+                f"ALGEBRAIC_SPEC missing required anomaly field {field_name!r}; refusing fail-open verification."
+            )
+        rat_raw = payload[field_name]
+        if not isinstance(rat_raw, dict) or "p" not in rat_raw or "q" not in rat_raw:
+            raise ValueError(f"ALGEBRAIC_SPEC field {field_name!r} must be a rational dict with 'p' and 'q'.")
+        p_val = int(rat_raw["p"])
+        q_val = int(rat_raw["q"])
         blocks.extend([
-            f"theorem {thm} : ({p_val} : Int) = 0 ∧ ({q_val} : Nat) > 0 := by decide",
+            f"theorem {thm} : ({p_val} : Int) = 0 ∧ ({q_val} : Int) > 0 := by decide",
             f"#print axioms {thm}",
         ])
         theorems.append(thm)
         axioms.append(f"LEAN4_{thm.upper()}")
 
-    witten = int(payload.get("witten_su2_parity", 0))
+    if "witten_su2_parity" not in payload or payload["witten_su2_parity"] is None:
+        raise ValueError(
+            "ALGEBRAIC_SPEC missing required field 'witten_su2_parity'; refusing fail-open verification."
+        )
+    witten = int(payload["witten_su2_parity"])
     thm_w = "algebraic_witten_su2_parity_zero"
     blocks.extend([
-        f"theorem {thm_w} : ({witten} : Nat) % 2 = 0 := by decide",
+        f"theorem {thm_w} : ({witten} : Int) % 2 = 0 := by decide",
         f"#print axioms {thm_w}",
     ])
     theorems.append(thm_w)
     axioms.append("LEAN4_WITTEN_SU2_PARITY_ZERO")
 
-    # 2. Universal polynomial AST equivalence proofs for invariant_basis (raw vs canonical)
+    # 2. Genuine non-tautological equational polynomial obligations in invariant_basis
+    n_substantive = 0
     for idx, poly in enumerate(payload.get("invariant_basis", [])):
         raw_ast = ExprAST.model_validate(poly["expr"])
         if raw_ast.op == "eq":
+            if len(raw_ast.args) != 2:
+                raise ValueError(f"ALGEBRAIC_SPEC invariant_basis[{idx}] eq node must have 2 operands.")
+            lhs_ast, rhs_ast = raw_ast.args[0], raw_ast.args[1]
+            if not (_is_poly_expr_ast(lhs_ast) and _is_poly_expr_ast(rhs_ast)):
+                raise ValueError(
+                    f"ALGEBRAIC_SPEC invariant_basis[{idx}] contains non-polynomial eq operands; refusing partial FORMALLY_PROVEN."
+                )
+            if lhs_ast == rhs_ast:
+                continue  # Syntactic reflexivity is tautological
             thm_name = f"algebraic_inv_eq_{idx}"
-            blocks.append(emit_lean_expr_identity_obligation(thm_name, raw_ast.args[0], raw_ast.args[1]))
+            blocks.append(emit_lean_expr_identity_obligation(thm_name, lhs_ast, rhs_ast))
             theorems.append(thm_name)
             axioms.append(f"LEAN4_INVARIANT_EQ_{idx}")
-        elif _is_poly_expr_ast(raw_ast):
-            canon_nonmonic = canonicalize_ast(raw_ast, make_monic=False)
-            thm_name = f"algebraic_inv_canon_{idx}"
-            blocks.append(emit_lean_expr_identity_obligation(thm_name, raw_ast, canon_nonmonic))
-            theorems.append(thm_name)
-            axioms.append(f"LEAN4_INVARIANT_CANON_{idx}")
+            n_substantive += 1
+
+    if n_substantive == 0:
+        raise ValueError(
+            "ALGEBRAIC_SPEC has no non-tautological polynomial equational obligations "
+            "(refusing to award FORMALLY_PROVEN on self-declared 0=0 or p==canonicalize(p) tautologies)."
+        )
 
     src = LEAN4_CORE_PRELUDE + "\nopen PhysicsBlackboard\n\n" + "\n\n".join(blocks) + "\n"
     return LeanObligationBundle(src, tuple(theorems), tuple(axioms))
@@ -504,6 +602,8 @@ def compile_algebraic_spec_obligations(payload: dict[str, Any]) -> LeanObligatio
 def compile_discrete_complex_obligations(payload: dict[str, Any]) -> LeanObligationBundle:
     """Translate DiscreteComplexSpec boundary_ops into Lean 4 d_{k-1} * d_k == 0 proofs."""
     spec = DiscreteComplexSpec.model_validate(payload)
+    if not spec.boundary_ops:
+        raise ValueError("DiscreteComplexSpec has empty boundary_ops.")
     blocks: list[str] = []
     theorems: list[str] = []
     axioms: list[str] = []
@@ -514,14 +614,30 @@ def compile_discrete_complex_obligations(payload: dict[str, Any]) -> LeanObligat
             continue
         d_prev = spec.boundary_ops[k - 1]
         d_cur = spec.boundary_ops[k]
-        mod2 = (d_prev.field == "GF2") or (d_cur.field == "GF2")
+        _validate_csr_matrix(d_prev, f"d_{k - 1}")
+        _validate_csr_matrix(d_cur, f"d_{k}")
+        if d_prev.field != d_cur.field:
+            raise ValueError(
+                f"Mixed boundary operator fields d_{k - 1} ({d_prev.field!r}) vs "
+                f"d_{k} ({d_cur.field!r}); refusing silent mod-2 downgrade."
+            )
+        if d_prev.shape[1] != d_cur.shape[0]:
+            raise ValueError(
+                f"Incompatible boundary matrix shapes for d_{k - 1} * d_{k}: "
+                f"{d_prev.shape} vs {d_cur.shape}."
+            )
+        mod2 = d_prev.field == "GF2"
         mod2_lit = "true" if mod2 else "false"
         thm_name = f"boundary_sq_zero_d{k - 1}_d{k}"
 
         blocks.extend([
             f"def mat_d{k - 1}_{k}_A : Array (List (Nat × Int)) := {_csr_to_lean_array_literal(d_prev)}",
             f"def mat_d{k - 1}_{k}_B : Array (List (Nat × Int)) := {_csr_to_lean_array_literal(d_cur)}",
-            f"theorem {thm_name} : csrProductIsZero {mod2_lit} mat_d{k - 1}_{k}_A mat_d{k - 1}_{k}_B = true := by decide",
+            (
+                f"theorem {thm_name} : csrProductIsZeroChecked {mod2_lit} "
+                f"{d_prev.shape[1]} {d_cur.shape[1]} "
+                f"mat_d{k - 1}_{k}_A mat_d{k - 1}_{k}_B = true := by decide"
+            ),
             f"#print axioms {thm_name}",
         ])
         theorems.append(thm_name)
@@ -533,61 +649,65 @@ def compile_discrete_complex_obligations(payload: dict[str, Any]) -> LeanObligat
     src = LEAN4_CORE_PRELUDE + "\nopen PhysicsBlackboard\n\n" + "\n\n".join(blocks) + "\n"
     return LeanObligationBundle(src, tuple(theorems), tuple(axioms))
 
+def compile_lie_structure_constant_blocks(
+    spec: DynamicalInvariantSpec,
+) -> tuple[list[str], list[str], list[str]]:
+    """
+    Compile exact Lie antisymmetry & Jacobi identity Lean 4 blocks for a
+    DynamicalInvariantSpec with non-empty structure_constants.
+    Returns (blocks, theorem_names, checked_axioms).
+    """
+    if not spec.structure_constants:
+        return [], [], []
+    gen_names = [g.name for g in spec.symmetry_generators] or None
+    names, tensor, antisym_w = normalize_structure_constants(
+        spec.structure_constants, generator_names=gen_names
+    )
+    if antisym_w is not None:
+        raise ValueError(f"Cannot formalize invalid structure constants: {antisym_w}")
+
+    dim = len(names)
+    lcm_den = 1
+    for frac in tensor.values():
+        lcm_den = math.lcm(lcm_den, frac.denominator)
+
+    buckets: list[list[str]] = [[] for _ in range(dim * dim)]
+    for (a1, b1, c1), frac in sorted(tensor.items()):
+        ival = int(frac * lcm_den)
+        if ival != 0:
+            v_str = f"({ival})" if ival < 0 else str(ival)
+            buckets[(a1 - 1) * dim + (b1 - 1)].append(f"({c1 - 1}, {v_str})")
+
+    table_lit = "#[\n  " + ",\n  ".join("[" + ", ".join(b) + "]" for b in buckets) + "\n]"
+    blocks = [
+        f"def lie_dim : Nat := {dim}",
+        f"def lie_sc_table : Array (List (Nat × Int)) := {table_lit}",
+        "theorem lie_antisymmetry : checkLieAntisym lie_dim lie_sc_table = true := by decide",
+        "#print axioms lie_antisymmetry",
+        "theorem lie_jacobi_identity : checkLieJacobi lie_dim lie_sc_table = true := by decide",
+        "#print axioms lie_jacobi_identity",
+    ]
+    return blocks, ["lie_antisymmetry", "lie_jacobi_identity"], [
+        "LEAN4_LIE_ANTISYMMETRY",
+        "LEAN4_LIE_JACOBI_IDENTITY",
+    ]
+
 def compile_dynamical_invariant_obligations(payload: dict[str, Any]) -> LeanObligationBundle:
     """
     Translate DynamicalInvariantSpec structure_constants (antisymmetry + Jacobi)
-    and polynomial conserved_invariants (raw == canonical) into Lean 4 obligations.
+    into Lean 4 obligations.
+    Refuses tautological `inv.expr == canonicalize_ast(inv.expr)` certifications:
+    for conservation proofs dh/dt = 0, use Lean4ConservationPlugin with vector_field_ast.
     """
     spec = DynamicalInvariantSpec.model_validate(payload)
-    blocks: list[str] = []
-    theorems: list[str] = []
-    axioms: list[str] = []
-
-    # 1. Exact Lie antisymmetry & Jacobi identity over cleared Int structure constants
-    if spec.structure_constants:
-        gen_names = [g.name for g in spec.symmetry_generators] or None
-        names, tensor, antisym_w = normalize_structure_constants(
-            spec.structure_constants, generator_names=gen_names
-        )
-        if antisym_w is not None:
-            raise ValueError(f"Cannot formalize invalid structure constants: {antisym_w}")
-
-        dim = len(names)
-        lcm_den = 1
-        for frac in tensor.values():
-            lcm_den = math.lcm(lcm_den, frac.denominator)
-
-        # Build dim*dim table indexed by a0 * dim + b0
-        buckets: list[list[str]] = [[] for _ in range(dim * dim)]
-        for (a1, b1, c1), frac in sorted(tensor.items()):
-            ival = int(frac * lcm_den)
-            if ival != 0:
-                v_str = f"({ival})" if ival < 0 else str(ival)
-                buckets[(a1 - 1) * dim + (b1 - 1)].append(f"({c1 - 1}, {v_str})")
-
-        table_lit = "#[\n  " + ",\n  ".join("[" + ", ".join(b) + "]" for b in buckets) + "\n]"
-        blocks.extend([
-            f"def lie_dim : Nat := {dim}",
-            f"def lie_sc_table : Array (List (Nat × Int)) := {table_lit}",
-            "theorem lie_antisymmetry : checkLieAntisym lie_dim lie_sc_table = true := by decide",
-            "#print axioms lie_antisymmetry",
-            "theorem lie_jacobi_identity : checkLieJacobi lie_dim lie_sc_table = true := by decide",
-            "#print axioms lie_jacobi_identity",
-        ])
-        theorems.extend(["lie_antisymmetry", "lie_jacobi_identity"])
-        axioms.extend(["LEAN4_LIE_ANTISYMMETRY", "LEAN4_LIE_JACOBI_IDENTITY"])
-
-    # 2. Polynomial canonicalization obligations for conserved invariants
-    for idx, inv in enumerate(spec.conserved_invariants):
-        if _is_poly_expr_ast(inv.expr):
-            canon_nonmonic = canonicalize_ast(inv.expr, make_monic=False)
-            thm = f"dynamical_inv_canon_{idx}"
-            blocks.append(emit_lean_expr_identity_obligation(thm, inv.expr, canon_nonmonic))
-            theorems.append(thm)
-            axioms.append(f"LEAN4_INVARIANT_CANON_{idx}")
+    blocks, theorems, axioms = compile_lie_structure_constant_blocks(spec)
 
     if not theorems:
-        raise ValueError("DynamicalInvariantSpec contains no Lean-formalizable polynomial or Lie obligations.")
+        raise ValueError(
+            "Base DYNAMICAL_INVARIANT Lean 4 verification requires non-empty structure_constants "
+            "(or use Lean4ConservationPlugin with vector_field_ast for algebraic dh/dt = 0 proofs); "
+            "refusing tautological canonicalization certification."
+        )
 
     src = LEAN4_CORE_PRELUDE + "\nopen PhysicsBlackboard\n\n" + "\n\n".join(blocks) + "\n"
     return LeanObligationBundle(src, tuple(theorems), tuple(axioms))
@@ -596,12 +716,22 @@ def compile_expr_identities_bundle(
     identities: Sequence[tuple[str, ExprAST, ExprAST]]
 ) -> LeanObligationBundle:
     """Compile arbitrary named polynomial ExprAST identities (lhs == rhs) into one Lean 4 file."""
+    if not identities:
+        raise ValueError("Cannot compile an empty expression-identities bundle.")
+
     blocks: list[str] = []
     theorems: list[str] = []
     axioms: list[str] = []
+    used_names: set[str] = set()
 
     for name, lhs, rhs in identities:
-        safe_thm = "id_" + _IDENT_SANITIZE_RE.sub("_", name)
+        base_thm = "id_" + _sanitize_lean_ident(name, prefix="e_")
+        safe_thm = base_thm
+        suffix = 1
+        while safe_thm in used_names:
+            safe_thm = f"{base_thm}_{suffix}"
+            suffix += 1
+        used_names.add(safe_thm)
         blocks.append(emit_lean_expr_identity_obligation(safe_thm, lhs, rhs))
         theorems.append(safe_thm)
         axioms.append(f"LEAN4_{safe_thm.upper()}")
@@ -677,7 +807,7 @@ class Lean4VerifierPlugin:
         self,
         *,
         lean_binary: str = "lean",
-        lake_project_dir: Optional[str | Path] = None,
+        lake_project_dir: str | Path | None = None,
         timeout_sec: float = 60.0,
     ) -> None:
         self.lean_binary = lean_binary
@@ -690,6 +820,23 @@ class Lean4VerifierPlugin:
         return shutil.which(self.lean_binary) is not None
 
     def run_lean_bundle(self, bundle: LeanObligationBundle) -> LeanRunReport:
+        if not bundle.theorem_names:
+            log_hash = hashlib.sha256(
+                (bundle.lean_source + "\nEMPTY_BUNDLE").encode("utf-8")
+            ).hexdigest()
+            return LeanRunReport(
+                ok=False,
+                timed_out=False,
+                returncode=-1,
+                theorem_axioms={},
+                forbidden_axioms_found={},
+                missing_theorems=(),
+                diagnostics=[{"severity": "error", "message": "Empty Lean obligation bundle (0 theorems)."}],
+                stdout="",
+                stderr="",
+                proof_log_hash=log_hash,
+            )
+
         if not self.is_available():
             raise FileNotFoundError(
                 f"Lean 4 executable {self.lean_binary!r} not found on PATH. "
@@ -707,16 +854,22 @@ class Lean4VerifierPlugin:
                 cmd = [shutil.which(self.lean_binary) or self.lean_binary, str(lean_file)]
                 cwd = tmpdir
 
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
             try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=cwd,
-                    capture_output=True,
-                    text=True,
-                    timeout=self.timeout_sec,
-                    check=False,
-                )
+                stdout, stderr = proc.communicate(timeout=self.timeout_sec)
             except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.communicate()
                 log_hash = hashlib.sha256(
                     (bundle.lean_source + "\nTIMEOUT").encode("utf-8")
                 ).hexdigest()
@@ -734,11 +887,18 @@ class Lean4VerifierPlugin:
                 )
 
         found_ax, forbidden, missing, diags = parse_lean_axioms_and_diagnostics(
-            proc.stdout, proc.stderr, bundle.theorem_names
+            stdout, stderr, bundle.theorem_names
         )
-        ok = (proc.returncode == 0) and (not forbidden) and (not missing)
+        has_error_diag = any(d.get("severity") == "error" for d in diags)
+        ok = (
+            (proc.returncode == 0)
+            and (not forbidden)
+            and (not missing)
+            and (not has_error_diag)
+            and bool(bundle.theorem_names)
+        )
         log_hash = hashlib.sha256(
-            (bundle.lean_source + "\n---STDOUT---\n" + proc.stdout + "\n---STDERR---\n" + proc.stderr).encode("utf-8")
+            (bundle.lean_source + "\n---STDOUT---\n" + stdout + "\n---STDERR---\n" + stderr).encode("utf-8")
         ).hexdigest()
 
         return LeanRunReport(
@@ -749,8 +909,8 @@ class Lean4VerifierPlugin:
             forbidden_axioms_found=forbidden,
             missing_theorems=missing,
             diagnostics=diags,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
+            stdout=stdout,
+            stderr=stderr,
             proof_log_hash=log_hash,
         )
 
@@ -764,18 +924,33 @@ class Lean4VerifierPlugin:
         if artifact_kind == "DYNAMICAL_INVARIANT":
             return compile_dynamical_invariant_obligations(payload)
         if artifact_kind == "BRIDGE_MORPHISM":
-            # Verify polynomial symbol_dictionary canonicalization & polynomial validity_constraints
+            # Require genuine non-tautological polynomial equational validity_constraints.
+            # Never pass on mere ast == canonicalize(ast) or silently skip non-polynomial constraints.
+            raw_constraints = payload.get("validity_constraints", [])
+            if not raw_constraints:
+                raise ValueError(
+                    "BridgeMorphism has no validity_constraints; refusing tautological FORMALLY_PROVEN."
+                )
             id_list: list[tuple[str, ExprAST, ExprAST]] = []
-            for lbl, raw in payload.get("symbol_dictionary", {}).items():
-                ast_obj = ExprAST.model_validate(raw)
-                if _is_poly_expr_ast(ast_obj):
-                    id_list.append((f"sym_{lbl}", ast_obj, canonicalize_ast(ast_obj, make_monic=False)))
-            for idx, raw_c in enumerate(payload.get("validity_constraints", [])):
+            for idx, raw_c in enumerate(raw_constraints):
                 c_ast = ExprAST.model_validate(raw_c)
-                if c_ast.op == "eq" and _is_poly_expr_ast(c_ast.args[0]) and _is_poly_expr_ast(c_ast.args[1]):
-                    id_list.append((f"constraint_{idx}", c_ast.args[0], c_ast.args[1]))
+                if (
+                    c_ast.op != "eq"
+                    or len(c_ast.args) != 2
+                    or not (_is_poly_expr_ast(c_ast.args[0]) and _is_poly_expr_ast(c_ast.args[1]))
+                ):
+                    raise ValueError(
+                        f"BridgeMorphism validity_constraints[{idx}] is not a polynomial equality; "
+                        "refusing partial FORMALLY_PROVEN."
+                    )
+                if c_ast.args[0] == c_ast.args[1]:
+                    continue  # Skip trivial syntactic reflexivity
+                id_list.append((f"constraint_{idx}", c_ast.args[0], c_ast.args[1]))
             if not id_list:
-                raise ValueError("BridgeMorphism has no polynomial Lean 4 obligations.")
+                raise ValueError(
+                    "BridgeMorphism validity_constraints are all syntactically trivial (lhs == rhs); "
+                    "refusing tautological FORMALLY_PROVEN."
+                )
             return compile_expr_identities_bundle(id_list)
         raise ValueError(f"Lean4VerifierPlugin does not support artifact_kind={artifact_kind!r}.")
 
@@ -802,7 +977,7 @@ class Lean4VerifierPlugin:
                 granted_state=None,
                 checked_axioms=["REQUIRES_SYMBOLIC_PASS_PRECONDITION"],
                 proof_or_log_hash=hashlib.sha256(
-                    f"precond:{canonical_hash}:{current_epistemic_state}".encode("utf-8")
+                    f"precond:{canonical_hash}:{current_epistemic_state}".encode()
                 ).hexdigest(),
                 counterexample_witness={
                     "violation": "NOT_AT_SYMBOLIC_PASS",
@@ -811,7 +986,24 @@ class Lean4VerifierPlugin:
                 elapsed_ms=int((time.perf_counter() - t0) * 1000),
             )
 
-        bundle = self.compile_artifact_bundle(artifact_kind, payload)
+        try:
+            bundle = self.compile_artifact_bundle(artifact_kind, payload)
+        except (ValueError, ValidationError) as exc:
+            return GateEvaluationResult(
+                target_hash=canonical_hash,
+                verifier_engine="LEAN4",
+                verdict="UNDECIDED",
+                granted_state=None,
+                checked_axioms=["LEAN4_OBLIGATION_COMPILATION_REJECTED"],
+                proof_or_log_hash=hashlib.sha256(
+                    f"unformalizable:{canonical_hash}:{exc}".encode()
+                ).hexdigest(),
+                counterexample_witness={
+                    "violation": "LEAN4_UNFORMALIZABLE",
+                    "detail": str(exc),
+                },
+                elapsed_ms=int((time.perf_counter() - t0) * 1000),
+            )
 
         if not self.is_available():
             return GateEvaluationResult(
@@ -889,7 +1081,7 @@ class Lean4EnabledGateDispatcher(VerificationGateDispatcher):
     def __init__(
         self,
         *,
-        lean_plugin: Optional[Lean4VerifierPlugin] = None,
+        lean_plugin: Lean4VerifierPlugin | None = None,
         auto_promote_to_lean4: bool = False,
         **kwargs: Any,
     ) -> None:
@@ -904,7 +1096,7 @@ class Lean4EnabledGateDispatcher(VerificationGateDispatcher):
         artifact_kind: ArtifactKind,
         payload: dict[str, Any],
         parents: Sequence[dict[str, Any]] = (),
-        precision_floor: Optional[float] = None,
+        precision_floor: float | None = None,
         requested_gate: str = "AUTO",
         current_epistemic_state: str = "CONJECTURED",
     ) -> GateEvaluationResult:
@@ -933,18 +1125,23 @@ class Lean4EnabledGateDispatcher(VerificationGateDispatcher):
             and sym_res.granted_state == "SYMBOLIC_PASS"
             and self.lean_plugin.is_available()
         ):
-            try:
-                lean_res = self.lean_plugin.verify_artifact(
-                    canonical_hash=canonical_hash,
-                    artifact_kind=artifact_kind,
-                    payload=payload,
-                    current_epistemic_state="SYMBOLIC_PASS",
-                    require_symbolic_pass=True,
-                )
-                if lean_res.verdict in ("PASS", "FAIL"):
-                    return lean_res
-            except ValueError:
-                pass  # Artifact has no Lean-formalizable subset; keep SYMBOLIC_PASS
+            lean_res = self.lean_plugin.verify_artifact(
+                canonical_hash=canonical_hash,
+                artifact_kind=artifact_kind,
+                payload=payload,
+                current_epistemic_state="SYMBOLIC_PASS",
+                require_symbolic_pass=True,
+            )
+            if lean_res.verdict in ("PASS", "FAIL"):
+                return lean_res
+            logger.warning(
+                "Lean 4 inline promotion for %s (%s) returned %s: %s",
+                artifact_kind,
+                canonical_hash[:12],
+                lean_res.verdict,
+                lean_res.counterexample_witness,
+            )
+            return lean_res
 
         return sym_res
 
@@ -966,7 +1163,7 @@ async def enqueue_lean4_promotions(dsn: str, *, limit: int = 25) -> int:
                       FROM blackboard_artifacts a
                      WHERE a.epistemic_state = 'SYMBOLIC_PASS'
                        AND a.artifact_kind IN (
-                           'ALGEBRAIC_SPEC', 'DISCRETE_COMPLEX', 'DYNAMICAL_INVARIANT'
+                           'ALGEBRAIC_SPEC', 'DISCRETE_COMPLEX', 'DYNAMICAL_INVARIANT', 'BRIDGE_MORPHISM'
                        )
                        AND NOT EXISTS (
                            SELECT 1
@@ -991,22 +1188,25 @@ async def enqueue_lean4_promotions(dsn: str, *, limit: int = 25) -> int:
 
 if __name__ == "__main__":
     import sympy as sp
-    from intertwiner.blackboard_ast import sympy_to_ast
+
+    from intertwiner.blackboard_ast import Op, sympy_to_ast
     from intertwiner.equivariant_simplicial_gnn import TorusCellComplex2D
     from intertwiner.jet_sindy_poincare import SymbolDecl
 
     plugin = Lean4VerifierPlugin()
     dispatcher = Lean4EnabledGateDispatcher(lean_plugin=plugin)
 
-    # 1. AlgebraicSpec with rational polynomial invariant_basis (2*(x+y)^2 vs expanded)
+    # 1. AlgebraicSpec with non-tautological polynomial equality invariant_basis
     x, y = sp.symbols("x y")
     raw_poly = sympy_to_ast(sp.Rational(1, 2) * (x + y) ** 2)
+    expanded_poly = sympy_to_ast(sp.Rational(1, 2) * x**2 + x * y + sp.Rational(1, 2) * y**2)
+    eq_poly = Op("eq", raw_poly, expanded_poly)
     alg_payload = {
         "clifford_signature": [3, 0, 0],
         "cartan_type": "A1",
         "subgroup_cartan": None,
         "symbols": [{"name": "x", "domain": "real"}, {"name": "y", "domain": "real"}],
-        "invariant_basis": [{"label": "casimir_test", "grade": 0, "degree": 2, "expr": raw_poly.model_dump(mode="json")}],
+        "invariant_basis": [{"label": "casimir_test", "grade": 0, "degree": 2, "expr": eq_poly.model_dump(mode="json")}],
         "anomaly_cubic_gauge": {"p": 0, "q": 1},
         "anomaly_mixed_grav": {"p": 0, "q": 1},
         "witten_su2_parity": 0,

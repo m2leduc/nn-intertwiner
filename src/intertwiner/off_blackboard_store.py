@@ -3,10 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Optional, Sequence
+from typing import Any, Literal
 
 import numpy as np
 
@@ -19,20 +21,28 @@ from intertwiner.rg_gauge_yukawa import (
 from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 
 # Optional columnar Parquet backend (clean NPZ fallback if absent)
+pa: Any = None
+pq: Any = None
 try:
-    import pyarrow as pa  # type: ignore[import-untyped]
-    import pyarrow.parquet as pq  # type: ignore[import-untyped]
+    import pyarrow as _pa
+    import pyarrow.parquet as _pq
+
+    pa = _pa
+    pq = _pq
 except ImportError:
-    pa = None
-    pq = None
+    pass
 
 # Optional PostgreSQL v3 driver for registering blobs alongside blackboard_artifacts
+psycopg: Any = None
+Jsonb: Any = None
 try:
-    import psycopg  # type: ignore[import-untyped]
-    from psycopg.types.json import Jsonb  # type: ignore[import-untyped]
+    import psycopg as _psycopg
+    from psycopg.types.json import Jsonb as _Jsonb
+
+    psycopg = _psycopg
+    Jsonb = _Jsonb
 except ImportError:
-    psycopg = None
-    Jsonb = None
+    pass
 
 BlobKind = Literal["GUT_YUKAWA_BOUNDARY", "COUPLED_RG_RESULT", "JET_TRAJECTORY_ENSEMBLE"]
 StorageFormat = Literal["npz", "parquet"]
@@ -54,11 +64,37 @@ class BlobRecord:
 # 1. Deterministic Little-Endian Hashing & Atomic Disk Helpers
 # =============================================================================
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+def _validate_blob_hash(blob_hash: str) -> str:
+    if not isinstance(blob_hash, str) or not _SHA256_HEX_RE.match(blob_hash):
+        raise ValueError(f"Invalid blob_hash (expected 64 lowercase hex chars): {blob_hash!r}")
+    return blob_hash
+
 def _canonical_json_bytes(obj: Any) -> bytes:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return json.dumps(
+        obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
 
 def _le_bytes(arr: np.ndarray, dtype: Literal["<f8", "<c16", "<i4", "<i8"] = "<f8") -> bytes:
     c = np.ascontiguousarray(arr, dtype=dtype)
+    if dtype == "<f8":
+        if np.any(c == 0.0):
+            c = c.copy()
+            c[c == 0.0] = 0.0
+    elif dtype == "<c16":
+        re_part = c.real
+        im_part = c.imag
+        if np.any(re_part == 0.0) or np.any(im_part == 0.0):
+            re_c = re_part.copy()
+            im_c = im_part.copy()
+            re_c[re_c == 0.0] = 0.0
+            im_c[im_c == 0.0] = 0.0
+            c = np.ascontiguousarray(re_c + 1j * im_c, dtype="<c16")
     return c.tobytes()
 
 def _hash_canonical_parts(domain_tag: str, meta: dict[str, Any], buffers: Sequence[bytes]) -> str:
@@ -90,7 +126,7 @@ def _atomic_write_npz(dest: Path, arrays: dict[str, np.ndarray], *, compressed: 
     """Write NPZ atomically via an open binary handle (avoids NumPy's auto-.npz suffix)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.parent / f".tmp_{uuid.uuid4().hex}"
-    saver = np.savez_compressed if compressed else np.savez
+    saver: Any = np.savez_compressed if compressed else np.savez
     try:
         with open(tmp, "wb") as fh:
             saver(fh, **arrays)
@@ -136,27 +172,51 @@ class LocalArtifactStore:
         self.compressed_npz = compressed_npz
 
     def _shard_dir(self, blob_hash: str) -> Path:
-        return self.blobs_dir / blob_hash[:2] / blob_hash[2:4]
+        h = _validate_blob_hash(blob_hash)
+        return self.blobs_dir / h[:2] / h[2:4]
 
     def _meta_path(self, blob_hash: str) -> Path:
-        return self._shard_dir(blob_hash) / f"{blob_hash}.meta.json"
+        h = _validate_blob_hash(blob_hash)
+        return self._shard_dir(h) / f"{h}.meta.json"
 
     def _data_path(self, blob_hash: str, fmt: StorageFormat) -> Path:
-        return self._shard_dir(blob_hash) / f"{blob_hash}.{fmt}"
+        h = _validate_blob_hash(blob_hash)
+        return self._shard_dir(h) / f"{h}.{fmt}"
+
+    def _resolve_rel_path(self, rel_path: str) -> Path:
+        if (
+            not isinstance(rel_path, str)
+            or not rel_path
+            or rel_path.startswith("/")
+            or ".." in Path(rel_path).parts
+        ):
+            raise ValueError(f"Unsafe or invalid rel_path: {rel_path!r}")
+        resolved = (self.root / rel_path).resolve()
+        if not resolved.is_relative_to(self.root):
+            raise ValueError(f"Path traversal detected: {rel_path!r} escapes store root {self.root}")
+        return resolved
 
     def exists(self, blob_hash: str) -> bool:
         return self._meta_path(blob_hash).is_file()
 
     def get_record(self, blob_hash: str) -> BlobRecord:
-        mp = self._meta_path(blob_hash)
+        h = _validate_blob_hash(blob_hash)
+        mp = self._meta_path(h)
         if not mp.is_file():
-            raise FileNotFoundError(f"Blob {blob_hash} not found in {self.root}")
+            raise FileNotFoundError(f"Blob {h} not found in {self.root}")
         raw = json.loads(mp.read_text(encoding="utf-8"))
+        rec_hash = raw.get("blob_hash")
+        if rec_hash != h:
+            raise BlobIntegrityError(
+                f"Sidecar blob_hash mismatch: requested {h}, sidecar has {rec_hash!r}"
+            )
+        rel_path = str(raw["rel_path"])
+        self._resolve_rel_path(rel_path)
         return BlobRecord(
-            blob_hash=raw["blob_hash"],
+            blob_hash=rec_hash,
             blob_kind=raw["blob_kind"],
             storage_format=raw["storage_format"],
-            rel_path=raw["rel_path"],
+            rel_path=rel_path,
             byte_size=int(raw["byte_size"]),
             metadata=raw["metadata"],
             already_existed=True,
@@ -244,7 +304,7 @@ class LocalArtifactStore:
         rec = self.get_record(blob_hash)
         if rec.blob_kind != "GUT_YUKAWA_BOUNDARY":
             raise TypeError(f"Expected GUT_YUKAWA_BOUNDARY, got {rec.blob_kind}")
-        data_path = self.root / rec.rel_path
+        data_path = self._resolve_rel_path(rec.rel_path)
         with np.load(data_path, allow_pickle=False) as z:
             meta = json.loads(bytes(z["meta_json"]).decode("utf-8"))
             out = GUTYukawaBoundaryExport(
@@ -353,11 +413,25 @@ class LocalArtifactStore:
 
     @staticmethod
     def _hash_rg_arrays(arrays: dict[str, np.ndarray], meta: dict[str, Any]) -> str:
-        key_order = [
-            "t_grid", "scalars", "n_active_rhn", "Y_u", "Y_d", "Y_e", "Y_nu", "M_R", "W_nu",
-            "final_scalars", "final_Y_u", "final_Y_d", "final_Y_e", "final_Y_nu", "final_M_R", "final_W_nu",
+        key_dtypes: list[tuple[str, Literal["<f8", "<c16", "<i4", "<i8"]]] = [
+            ("t_grid", "<f8"),
+            ("scalars", "<f8"),
+            ("n_active_rhn", "<i4"),
+            ("Y_u", "<c16"),
+            ("Y_d", "<c16"),
+            ("Y_e", "<c16"),
+            ("Y_nu", "<c16"),
+            ("M_R", "<c16"),
+            ("W_nu", "<c16"),
+            ("final_scalars", "<f8"),
+            ("final_Y_u", "<c16"),
+            ("final_Y_d", "<c16"),
+            ("final_Y_e", "<c16"),
+            ("final_Y_nu", "<c16"),
+            ("final_M_R", "<c16"),
+            ("final_W_nu", "<c16"),
         ]
-        bufs = [np.ascontiguousarray(arrays[k]).tobytes() for k in key_order]
+        bufs = [_le_bytes(arrays[k], dt) for k, dt in key_dtypes]
         return _hash_canonical_parts("COUPLED_RG_RESULT", meta, bufs)
 
     def put_coupled_rg_result(self, rg_res: CoupledRGResult) -> BlobRecord:
@@ -388,7 +462,7 @@ class LocalArtifactStore:
         rec = self.get_record(blob_hash)
         if rec.blob_kind != "COUPLED_RG_RESULT":
             raise TypeError(f"Expected COUPLED_RG_RESULT, got {rec.blob_kind}")
-        data_path = self.root / rec.rel_path
+        data_path = self._resolve_rel_path(rec.rel_path)
 
         with np.load(data_path, allow_pickle=False) as z:
             meta = json.loads(bytes(z["meta_json"]).decode("utf-8"))
@@ -443,7 +517,12 @@ class LocalArtifactStore:
             )
             for t in meta["thresholds"]
         )
-        loop_ord: Literal[1, 2] = 1 if int(meta["loop_order"]) == 1 else 2
+        raw_loop_ord = int(meta["loop_order"])
+        if raw_loop_ord not in (1, 2):
+            raise ValueError(
+                f"Invalid loop_order in COUPLED_RG_RESULT metadata: {raw_loop_ord!r} (expected 1 or 2)."
+            )
+        loop_ord: Literal[1, 2] = 1 if raw_loop_ord == 1 else 2
         res = CoupledRGResult(
             loop_order=loop_ord,
             t_grid=t_grid,
@@ -470,7 +549,7 @@ class LocalArtifactStore:
     def _pack_jet_ensemble(
         trajectories: Sequence[Sequence[JetSpaceSample]],
         *,
-        symbol_order: Optional[Sequence[str]] = None,
+        symbol_order: Sequence[str] | None = None,
     ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
         if not trajectories or not any(trajectories):
             raise ValueError("Cannot persist an empty JetSpaceSample ensemble.")
@@ -530,7 +609,7 @@ class LocalArtifactStore:
         self,
         trajectories: Sequence[Sequence[JetSpaceSample]] | Sequence[JetSpaceSample],
         *,
-        symbol_order: Optional[Sequence[str]] = None,
+        symbol_order: Sequence[str] | None = None,
         prefer_format: StorageFormat = "parquet",
     ) -> BlobRecord:
         # Accept either a single trajectory or a sequence of trajectories
@@ -558,7 +637,7 @@ class LocalArtifactStore:
             names = meta["symbol_names"]
             max_ord = int(meta["max_jet_order"])
             jt = arrays["jet_tensor"]
-            for s_idx, sym in enumerate(names):
+            for s_idx, _sym in enumerate(names):
                 for r in range(max_ord + 1):
                     cols[f"c{s_idx}_d{r}"] = pa.array(jt[:, s_idx, r], type=pa.float64())
 
@@ -572,13 +651,25 @@ class LocalArtifactStore:
             arrays_out["meta_json"] = np.frombuffer(_canonical_json_bytes(meta), dtype=np.uint8)
             _atomic_write_npz(data_path, arrays_out, compressed=self.compressed_npz)
 
-        return self._write_sidecar(
+        # Guard against concurrent writer race across .parquet vs .npz formats
+        if self.exists(blob_hash):
+            existing = self.get_record(blob_hash)
+            if existing.storage_format != fmt:
+                data_path.unlink(missing_ok=True)
+            return existing
+
+        rec = self._write_sidecar(
             blob_hash=blob_hash,
             blob_kind="JET_TRAJECTORY_ENSEMBLE",
             storage_format=fmt,
             data_path=data_path,
             metadata=meta,
         )
+        other_fmt: StorageFormat = "npz" if fmt == "parquet" else "parquet"
+        other_path = self._data_path(blob_hash, other_fmt)
+        if other_path.exists():
+            other_path.unlink(missing_ok=True)
+        return rec
 
     def load_jet_trajectories(
         self, blob_hash: str, *, verify_hash: bool = True
@@ -586,7 +677,7 @@ class LocalArtifactStore:
         rec = self.get_record(blob_hash)
         if rec.blob_kind != "JET_TRAJECTORY_ENSEMBLE":
             raise TypeError(f"Expected JET_TRAJECTORY_ENSEMBLE, got {rec.blob_kind}")
-        data_path = self.root / rec.rel_path
+        data_path = self._resolve_rel_path(rec.rel_path)
 
         if rec.storage_format == "parquet":
             if pq is None:
@@ -632,13 +723,25 @@ class LocalArtifactStore:
                 )
 
         n_trajs = int(meta["num_trajectories"])
+        if n_trajs < 0:
+            raise ValueError(f"Invalid num_trajectories: {n_trajs}")
+        tensor_max_ord = jet_tensor.shape[2] - 1 if jet_tensor.ndim == 3 else -1
         grouped: list[list[tuple[int, JetSpaceSample]]] = [[] for _ in range(n_trajs)]
         for row_i in range(len(traj_id)):
             t_i = int(traj_id[row_i])
+            if t_i < 0 or t_i >= n_trajs:
+                raise ValueError(
+                    f"Row {row_i} has out-of-bounds traj_id={t_i} (num_trajectories={n_trajs})."
+                )
             s_i = int(step_idx[row_i])
             j_ord = int(jet_order[row_i])
+            if j_ord < 0 or j_ord > max_ord or j_ord > tensor_max_ord:
+                raise ValueError(
+                    f"Row {row_i} has out-of-bounds jet_order={j_ord} "
+                    f"(max_jet_order={max_ord}, tensor_max={tensor_max_ord})."
+                )
             jets = {
-                sym: tuple(float(jet_tensor[row_i, s_idx, r]) for r in range(j_ord + 1))
+                sym: [float(jet_tensor[row_i, s_idx, r]) for r in range(j_ord + 1)]
                 for s_idx, sym in enumerate(names)
             }
             grouped[t_i].append(
@@ -665,13 +768,21 @@ class LocalArtifactStore:
         corrupt: dict[str, str] = {}
         for h in self.list_blob_hashes():
             try:
+                _validate_blob_hash(h)
                 rec = self.get_record(h)
+                if rec.blob_hash != h:
+                    raise BlobIntegrityError(
+                        f"Sidecar blob_hash mismatch: filename {h} vs metadata {rec.blob_hash}"
+                    )
+                self._resolve_rel_path(rec.rel_path)
                 if rec.blob_kind == "GUT_YUKAWA_BOUNDARY":
                     self.load_gut_boundary(h, verify_hash=True)
                 elif rec.blob_kind == "COUPLED_RG_RESULT":
                     self.load_coupled_rg_result(h, verify_hash=True)
                 elif rec.blob_kind == "JET_TRAJECTORY_ENSEMBLE":
                     self.load_jet_trajectories(h, verify_hash=True)
+                else:
+                    raise BlobIntegrityError(f"Unknown blob_kind: {rec.blob_kind!r}")
                 ok.append(h)
             except Exception as exc:
                 corrupt[h] = str(exc)
@@ -684,8 +795,12 @@ class LocalArtifactStore:
         orphans = [h for h in self.list_blob_hashes() if h not in referenced_hashes]
         if not dry_run:
             for h in orphans:
+                _validate_blob_hash(h)
                 rec = self.get_record(h)
-                (self.root / rec.rel_path).unlink(missing_ok=True)
+                self._resolve_rel_path(rec.rel_path).unlink(missing_ok=True)
+                # Clean up any alternate-format orphan from concurrent parquet/npz writes
+                self._data_path(h, "npz").unlink(missing_ok=True)
+                self._data_path(h, "parquet").unlink(missing_ok=True)
                 self._meta_path(h).unlink(missing_ok=True)
         return orphans
 
@@ -694,18 +809,23 @@ class LocalArtifactStore:
 # =============================================================================
 
 async def register_blob_in_postgres(
-    dsn: str,
+    dsn: str | None,
     record: BlobRecord,
     *,
-    artifact_hash: Optional[str] = None,
+    artifact_hash: str | None = None,
     link_role: str = "numerical_payload",
+    conn: Any = None,
 ) -> None:
     """Upsert blob metadata into artifact_blobs and optionally link to blackboard_artifacts."""
     if psycopg is None or Jsonb is None:
         raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL registration.")
-    async with await psycopg.AsyncConnection.connect(dsn) as conn:
-        async with conn.transaction():
-            async with conn.cursor() as cur:
+    _validate_blob_hash(record.blob_hash)
+    if artifact_hash is not None:
+        _validate_blob_hash(artifact_hash)
+
+    async def _execute_with_conn(active_conn: Any) -> None:
+        async with active_conn.transaction():
+            async with active_conn.cursor() as cur:
                 await cur.execute(
                     """
                     INSERT INTO artifact_blobs (
@@ -732,12 +852,21 @@ async def register_blob_in_postgres(
                         (artifact_hash, record.blob_hash, link_role),
                     )
 
+    if conn is not None:
+        await _execute_with_conn(conn)
+        return
+    if not dsn:
+        raise ValueError("Either `dsn` or an existing `conn` must be provided.")
+    async with await psycopg.AsyncConnection.connect(dsn) as new_conn:
+        await _execute_with_conn(new_conn)
+
 # =============================================================================
 # 4. Self-Test: Exact Round-Trips, Cross-Format Hash Identity & Tamper Detection
 # =============================================================================
 
 if __name__ == "__main__":
     import tempfile
+
     from intertwiner.rg_gauge_yukawa import run_coupled_gut_to_ir_rg
     from intertwiner.rg_gauge_yukawa_blackboard import coupled_rg_to_jet_trajectories
 
@@ -786,7 +915,7 @@ if __name__ == "__main__":
         loaded_rg = store.load_coupled_rg_result(rec_rg.blob_hash)
         assert len(loaded_rg.states) == len(rg_res.states)
         assert len(loaded_rg.thresholds) == len(rg_res.thresholds) == 3
-        for s_orig, s_load in zip(rg_res.states, loaded_rg.states):
+        for s_orig, s_load in zip(rg_res.states, loaded_rg.states, strict=True):
             assert s_orig.n_active_rhn == s_load.n_active_rhn
             assert np.array_equal(s_orig.Y_nu, s_load.Y_nu)
             assert np.array_equal(s_orig.M_R, s_load.M_R)

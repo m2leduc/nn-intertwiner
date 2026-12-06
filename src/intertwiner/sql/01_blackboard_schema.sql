@@ -94,15 +94,15 @@ CREATE TABLE blackboard_artifacts (
             OR payload ? 'embedding_vector'
         )),
 
-    -- AlgebraicSpec cannot hold SYMBOLIC_PASS / FORMALLY_PROVEN with non-zero anomalies
+    -- AlgebraicSpec cannot hold SYMBOLIC_PASS / FORMALLY_PROVEN with non-zero or missing anomalies (fail-closed)
     CONSTRAINT chk_algebraic_anomaly_free_on_pass
         CHECK (
             artifact_kind <> 'ALGEBRAIC_SPEC'
             OR epistemic_state NOT IN ('SYMBOLIC_PASS', 'FORMALLY_PROVEN')
             OR (
-                COALESCE((payload->'anomaly_cubic_gauge'->>'p')::INT, 0) = 0
-                AND COALESCE((payload->'anomaly_mixed_grav'->>'p')::INT, 0) = 0
-                AND COALESCE((payload->>'witten_su2_parity')::INT, 0) = 0
+                COALESCE((payload->'anomaly_cubic_gauge'->>'p')::NUMERIC, 1) = 0
+                AND COALESCE((payload->'anomaly_mixed_grav'->>'p')::NUMERIC, 1) = 0
+                AND COALESCE((payload->>'witten_su2_parity')::NUMERIC, 1) = 0
             )
         ),
 
@@ -130,9 +130,40 @@ CREATE TABLE artifact_provenance (
         REFERENCES blackboard_artifacts(canonical_hash) ON DELETE RESTRICT,
     relation_role TEXT     NOT NULL DEFAULT 'derived_from',
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (child_hash, parent_hash),
+    PRIMARY KEY (child_hash, parent_hash, relation_role),
     CHECK (child_hash <> parent_hash)
 );
+
+-- Enforce full DAG acyclicity on artifact_provenance (blocks 2+ cycles)
+CREATE OR REPLACE FUNCTION trg_enforce_provenance_dag()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    v_cycle BOOLEAN;
+BEGIN
+    WITH RECURSIVE ancestors(node) AS (
+        SELECT ap.parent_hash
+          FROM artifact_provenance ap
+         WHERE ap.child_hash = NEW.parent_hash
+        UNION
+        SELECT ap.parent_hash
+          FROM artifact_provenance ap
+          JOIN ancestors a ON ap.child_hash = a.node
+    )
+    SELECT EXISTS (
+        SELECT 1 FROM ancestors WHERE node = NEW.child_hash
+    ) INTO v_cycle;
+
+    IF v_cycle THEN
+        RAISE EXCEPTION 'Provenance cycle detected: inserting edge (% -> %) would violate DAG acyclicity.',
+            NEW.child_hash, NEW.parent_hash;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER t_enforce_provenance_dag
+    BEFORE INSERT OR UPDATE ON artifact_provenance
+    FOR EACH ROW EXECUTE FUNCTION trg_enforce_provenance_dag();
 
 -- ---------------------------------------------------------------------------
 -- 4. Cross-Model Canonical ExprAST Index (O(1) Invariant Collision Joins)
@@ -281,23 +312,35 @@ RETURNS SMALLINT LANGUAGE SQL IMMUTABLE AS $$
     END;
 $$;
 
--- Guard inserts/updates on blackboard_artifacts: immutable payloads, gate-only state upgrades
+-- Guard inserts/updates/deletes on blackboard_artifacts: immutable payloads & metadata, gate-only state upgrades
 CREATE OR REPLACE FUNCTION trg_guard_artifact_immutability()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'INSERT' THEN
-        IF NEW.epistemic_state <> 'CONJECTURED' AND NEW.producer_module <> 'verifier' THEN
-            RAISE EXCEPTION 'Non-verifier producers must insert artifacts in CONJECTURED state (got %)', NEW.epistemic_state;
+        IF NEW.epistemic_state <> 'CONJECTURED' THEN
+            RAISE EXCEPTION 'All artifacts must be inserted in CONJECTURED state (got %)', NEW.epistemic_state;
         END IF;
         RETURN NEW;
     END IF;
 
-    -- UPDATE path: freeze content-addressed fields
-    IF NEW.canonical_hash <> OLD.canonical_hash
-       OR NEW.artifact_kind <> OLD.artifact_kind
-       OR NEW.payload <> OLD.payload
-       OR NEW.producer_module <> OLD.producer_module THEN
-        RAISE EXCEPTION 'blackboard_artifacts payloads and canonical hashes are strictly immutable.';
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'blackboard_artifacts is strictly append-only (DELETE forbidden).';
+    END IF;
+
+    -- UPDATE path: freeze all content-addressed and envelope metadata fields
+    IF NEW.artifact_id IS DISTINCT FROM OLD.artifact_id
+       OR NEW.canonical_hash IS DISTINCT FROM OLD.canonical_hash
+       OR NEW.artifact_kind IS DISTINCT FROM OLD.artifact_kind
+       OR NEW.producer_module IS DISTINCT FROM OLD.producer_module
+       OR NEW.model_version IS DISTINCT FROM OLD.model_version
+       OR NEW.precision_mode IS DISTINCT FROM OLD.precision_mode
+       OR NEW.ood_regime_tag IS DISTINCT FROM OLD.ood_regime_tag
+       OR NEW.invariance_class IS DISTINCT FROM OLD.invariance_class
+       OR NEW.residual_l2 IS DISTINCT FROM OLD.residual_l2
+       OR NEW.precision_floor IS DISTINCT FROM OLD.precision_floor
+       OR NEW.payload IS DISTINCT FROM OLD.payload
+       OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+        RAISE EXCEPTION 'blackboard_artifacts payloads and envelope metadata are strictly immutable.';
     END IF;
 
     IF NEW.epistemic_state <> OLD.epistemic_state THEN
@@ -321,7 +364,7 @@ END;
 $$;
 
 CREATE TRIGGER t_guard_artifact_immutability
-    BEFORE INSERT OR UPDATE ON blackboard_artifacts
+    BEFORE INSERT OR UPDATE OR DELETE ON blackboard_artifacts
     FOR EACH ROW EXECUTE FUNCTION trg_guard_artifact_immutability();
 
 -- Auto-enqueue verification job + notify worker whenever a CONJECTURED artifact arrives
@@ -367,7 +410,11 @@ CREATE TRIGGER t_forbid_cert_mutation
 
 -- Certificate insert drives epistemic_state upgrade & routes counterexample witnesses
 CREATE OR REPLACE FUNCTION trg_apply_verification_certificate()
-RETURNS TRIGGER LANGUAGE plpgsql AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
 DECLARE
     v_cur_state epistemic_state_enum;
     v_producer  producer_module_enum;
@@ -379,14 +426,23 @@ BEGIN
      WHERE canonical_hash = NEW.target_hash
        FOR UPDATE;
 
-    PERFORM set_config('blackboard.internal_gate', 'on', true);
+    IF NEW.verdict = 'FAIL' AND v_cur_state = 'FORMALLY_PROVEN' THEN
+        RAISE EXCEPTION 'Contradictory FAIL certificate rejected for already FORMALLY_PROVEN artifact %.', NEW.target_hash;
+    END IF;
 
     IF NEW.verdict = 'PASS' THEN
         IF v_cur_state NOT IN ('FORMALLY_PROVEN', 'REFUTED')
            AND epistemic_state_rank(NEW.granted_state) > epistemic_state_rank(v_cur_state) THEN
-            UPDATE blackboard_artifacts
-               SET epistemic_state = NEW.granted_state
-             WHERE canonical_hash = NEW.target_hash;
+            BEGIN
+                PERFORM set_config('blackboard.internal_gate', 'on', true);
+                UPDATE blackboard_artifacts
+                   SET epistemic_state = NEW.granted_state
+                 WHERE canonical_hash = NEW.target_hash;
+                PERFORM set_config('blackboard.internal_gate', 'off', true);
+            EXCEPTION WHEN OTHERS THEN
+                PERFORM set_config('blackboard.internal_gate', 'off', true);
+                RAISE;
+            END;
         END IF;
 
         PERFORM pg_notify(
@@ -400,10 +456,17 @@ BEGIN
         );
 
     ELSIF NEW.verdict = 'FAIL' THEN
-        IF v_cur_state NOT IN ('FORMALLY_PROVEN', 'REFUTED') THEN
-            UPDATE blackboard_artifacts
-               SET epistemic_state = 'REFUTED'
-             WHERE canonical_hash = NEW.target_hash;
+        IF v_cur_state <> 'REFUTED' THEN
+            BEGIN
+                PERFORM set_config('blackboard.internal_gate', 'on', true);
+                UPDATE blackboard_artifacts
+                   SET epistemic_state = 'REFUTED'
+                 WHERE canonical_hash = NEW.target_hash;
+                PERFORM set_config('blackboard.internal_gate', 'off', true);
+            EXCEPTION WHEN OTHERS THEN
+                PERFORM set_config('blackboard.internal_gate', 'off', true);
+                RAISE;
+            END;
         END IF;
 
         v_violation := COALESCE(
