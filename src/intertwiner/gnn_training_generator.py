@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import hashlib
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Optional, Sequence
+from typing import Any, Literal
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F_nn
+from scipy.special import ive
 
 from intertwiner.blackboard_controller import CounterexampleRow
 from intertwiner.equivariant_simplicial_gnn import (
@@ -27,14 +30,36 @@ from intertwiner.training_generators_base import (
     BaseTrainingGenerator,
     CheckpointManifest,
     ContentAddressedCheckpointStore,
-    CounterexampleReplayBuffer,
-    CurriculumState,
     ReplaySample,
 )
 
 # =============================================================================
-# PART A: SU(2) Lattice Gauge Coarse-Graining & Continuum 2-Loop RG Generator
+# PART A: 2D SU(2) Wilson Lattice Blocking & Exact Area-Law RG Generator
 # =============================================================================
+
+def su2_2d_wilson_plaquette(beta: float) -> float:
+    """
+    Exact 2D pure SU(2) Wilson fundamental plaquette expectation value via
+    character expansion:
+        u(beta) = <ReTr(P)/2> = I_2(beta) / I_1(beta)
+    Evaluated using exponentially scaled Bessel functions `ive` for overflow-free FP64.
+    """
+    b = max(1e-8, float(beta))
+    return float(ive(2, b) / max(float(ive(1, b)), 1e-300))
+
+
+def su2_2d_exact_blocking_targets(beta: float) -> tuple[float, float, float]:
+    """
+    Exact 2D pure SU(2) Wilson area-law 2x2 block-spin RG targets:
+      - Fine 1x1 plaquette:   <P_fine>   = u(beta) = I_2(beta) / I_1(beta)
+      - Coarse 1x1 plaquette: <P_coarse> = u(beta)^4  (area = 4 fine plaquettes)
+      - Coarse 2x1 rectangle: <W_{2x1}>  = <P_coarse>^2 = u(beta)^8 (exact 2D area law)
+    """
+    u = su2_2d_wilson_plaquette(beta)
+    p_coarse = u ** 4
+    rect_coarse = p_coarse * p_coarse
+    return u, p_coarse, rect_coarse
+
 
 def su2_continuum_2loop_rg_step(
     a_start: float,
@@ -44,10 +69,10 @@ def su2_continuum_2loop_rg_step(
     n_steps: int = 32,
 ) -> float:
     """
-    Integrate exact 2-loop Machacek-Vaughn SU(2) gauge RG over Delta t = ln(mu_c / mu_f):
+    Integrate exact 4D 2-loop Machacek-Vaughn SU(2) gauge RG over Delta t = ln(mu_c / mu_f):
         da/dt = 2*b_0*a^2 + 2*B_0*a^3,   a = g^2 / (16 pi^2)
     with b_0 = -22/3 + (2/3)*N_f and B_0 = -136/3 + (49/6)*N_f.
-    For 2x2 block-spin decimation (a_lat -> 2*a_lat), delta_t = -ln(2).
+    Retained as a 4D continuum reference utility (not used to supervise 2D lattices).
     """
     b0 = -22.0 / 3.0 + (2.0 / 3.0) * n_f_dirac
     B0 = -136.0 / 3.0 + (49.0 / 6.0) * n_f_dirac
@@ -73,15 +98,21 @@ class SU2LatticeBatchSample:
     U_fine: torch.Tensor              # (B_cfg, n1, 4) complex-free FP64 unit quaternions
     mean_plaq_fine: float
     a_fine_plaq: float
-    a_target_coarse_2loop: float
+    a_target_coarse: float
     target_plaq_coarse: float
     target_rect_coarse: float
+
+    @property
+    def a_target_coarse_2loop(self) -> float:
+        """Backward-compatible alias for `a_target_coarse`."""
+        return self.a_target_coarse
 
 class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
     """
     Streams thermalized 2D SU(2) Wilson gauge ensembles across (L, beta) curricula
-    paired with exact continuum 2-loop RG coarse-graining targets (Delta t = -ln 2)
-    and area-law 2x1 Wilson-rectangle consistency targets.
+    paired with exact 2D SU(2) Wilson area-law 2x2 blocking targets:
+      <P_coarse> = u(beta)^4 = (I_2(beta)/I_1(beta))^4,
+      <W_{2x1,coarse}> = <P_coarse>^2.
     """
 
     def __init__(
@@ -94,7 +125,7 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
         pool_refresh_every: int = 6,
         n_f_dirac: int = 0,
         seed: int = 42,
-        device: Optional[torch.device] = None,
+        device: torch.device | None = None,
     ) -> None:
         super().__init__(
             model_family="su2_simplicial_rg",
@@ -123,7 +154,7 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
             self._complex_cache[L] = TorusCellComplex2D(L, device=self.device)
         return self._complex_cache[L]
 
-    def _build_sample(self, L: int, beta: float, *, n_cfgs: Optional[int] = None) -> SU2LatticeBatchSample:
+    def _build_sample(self, L: int, beta: float, *, n_cfgs: int | None = None) -> SU2LatticeBatchSample:
         cplx = self.get_complex(L)
         B_cfg = n_cfgs or self.configs_per_sample
         U = sample_su2_wilson_ensemble(
@@ -138,12 +169,12 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
             mean_p = float(w11.mean().item())
 
         a_fine = max(1e-8, (1.0 - mean_p) / (6.0 * (math.pi ** 2)))
-        a_tgt = su2_continuum_2loop_rg_step(
-            a_fine, delta_t=-math.log(2.0), n_f_dirac=self.n_f_dirac
-        )
-        # Convert target continuum 2-loop coupling back to target coarse plaquette & area-law 2x1 rect
-        p_tgt = max(0.05, min(0.995, 1.0 - 6.0 * (math.pi ** 2) * a_tgt))
+        # Exact 2D SU(2) Wilson area-law 2x2 blocking targets:
+        # <P_coarse> = u(beta)^4, <W_{2x1}> = <P_coarse>^2
+        _, p_tgt, rect_tgt = su2_2d_exact_blocking_targets(beta)
+        p_tgt = max(0.05, min(0.995, p_tgt))
         rect_tgt = p_tgt * p_tgt
+        a_tgt = max(1e-8, (1.0 - p_tgt) / (6.0 * (math.pi ** 2)))
 
         return SU2LatticeBatchSample(
             L=L,
@@ -151,13 +182,13 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
             U_fine=U,
             mean_plaq_fine=mean_p,
             a_fine_plaq=a_fine,
-            a_target_coarse_2loop=a_tgt,
+            a_target_coarse=a_tgt,
             target_plaq_coarse=p_tgt,
             target_rect_coarse=rect_tgt,
         )
 
     def sample_synthetic(
-        self, batch_size: int, *, difficulty: Optional[float] = None
+        self, batch_size: int, *, difficulty: float | None = None
     ) -> list[SU2LatticeBatchSample]:
         diff = self.curriculum.difficulty if difficulty is None else float(difficulty)
         b_lo, b_hi = self.beta_range
@@ -199,7 +230,7 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
             syms = rec.metadata.get("symbol_names", [])
             if "a_su2_plaq" not in syms:
                 continue
-            trajs = blob_store.load_jet_trajectories(h, verify_hash=False)
+            trajs = blob_store.load_jet_trajectories(h, verify_hash=True)
             if not trajs or not trajs[0]:
                 continue
             a0 = float(trajs[0][0].jets["a_su2_plaq"][0])
@@ -213,7 +244,7 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
             ingested += 1
         return ingested
 
-    def format_counterexample(self, row: CounterexampleRow) -> Optional[dict[str, Any]]:
+    def format_counterexample(self, row: CounterexampleRow) -> dict[str, Any] | None:
         if row.violation_code not in {
             "INVARIANT_DRIFT_EXCEEDED",
             "BOUNDARY_SQUARED_NONZERO",
@@ -236,7 +267,7 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
 def train_gauge_equivariant_simplicial_rg(
     generator: SU2LatticeRGGenerator,
     *,
-    layer: Optional[GaugeEquivariantSimplicialLayer] = None,
+    layer: GaugeEquivariantSimplicialLayer | None = None,
     n_smear_steps: int = 2,
     smear_dt: float = 0.65,
     steps: int = 40,
@@ -244,17 +275,18 @@ def train_gauge_equivariant_simplicial_rg(
     lr: float = 4e-2,
     rect_loss_weight: float = 0.35,
     ood_eval_L: int = 8,
-    checkpoint_store: Optional[ContentAddressedCheckpointStore] = None,
+    checkpoint_store: ContentAddressedCheckpointStore | None = None,
 ) -> tuple[GaugeEquivariantSimplicialLayer, dict[str, Any]]:
     """
     Train GaugeEquivariantSimplicialLayer so `n_smear_steps` of covariant L-Exp
     smearing followed by 2x2 block-spin decimation matches:
-      1. Exact continuum 2-loop SU(2) RG coupling a_coarse(Delta t = -ln 2), and
-      2. Coarse 2x1 Wilson-rectangle / 1x1 plaquette area-law consistency.
+      1. Exact 2D SU(2) Wilson area-law blocking target <P_coarse> = u(beta)^4, and
+      2. Coarse 2x1 Wilson-rectangle / 1x1 plaquette area-law consistency <W_{2x1}> = <P>^2.
     Audits exact SU(2) gauge equivariance and zero-shot OOD transfer to `ood_eval_L`.
     """
     dev = generator.device
     model = (layer or GaugeEquivariantSimplicialLayer(hidden_dim=16, base_rate=0.28)).to(dev)
+    model.train()
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.1)
 
@@ -277,10 +309,10 @@ def train_gauge_equivariant_simplicial_rg(
             a_per_cfg = torch.clamp((1.0 - p_per_cfg) / (6.0 * (math.pi ** 2)), min=1e-8)
             n_cfg = max(1, int(a_per_cfg.numel()))
             mc_se = float(a_per_cfg.std(unbiased=False).item()) / math.sqrt(n_cfg)
-            mc_floor_rel = mc_se / max(s.a_target_coarse_2loop, 1e-6)
+            mc_floor_rel = mc_se / max(s.a_target_coarse, 1e-6)
 
-        # Relative 2-loop RG coupling error + Wilson area-law rectangle consistency
-        rel_rg = (a_c - s.a_target_coarse_2loop) / max(s.a_target_coarse_2loop, 1e-6)
+        # Relative 2D exact Wilson blocking error + Wilson area-law rectangle consistency
+        rel_rg = (a_c - s.a_target_coarse) / max(s.a_target_coarse, 1e-6)
         loss_rg = rel_rg ** 2
         loss_rect = (mean_r_c - mean_p_c * mean_p_c) ** 2 + (mean_r_c - s.target_rect_coarse) ** 2
         return loss_rg + rect_loss_weight * loss_rect, float(torch.abs(rel_rg).item()), mc_floor_rel
@@ -289,7 +321,7 @@ def train_gauge_equivariant_simplicial_rg(
     last_rel_err = 1.0
     mc_floors: list[float] = []
 
-    for step in range(1, steps + 1):
+    for _step in range(1, steps + 1):
         mb = generator.mix_batch(batch_size, negative_replay_ratio=0.33, positive_replay_ratio=0.20)
         samples = list(mb.synthetic) + list(mb.verified_positives)
         # Re-simulate hard counterexample (L, beta) points directly on-the-fly
@@ -329,6 +361,7 @@ def train_gauge_equivariant_simplicial_rg(
         generator.curriculum.update(loss=l_val, pass_rate=smooth_pass)
 
     # Exact post-training SU(2) gauge-equivariance audit & zero-shot OOD lattice transfer
+    model.eval()
     with torch.no_grad():
         cplx_ood = generator.get_complex(ood_eval_L)
         ood_sample = generator._build_sample(ood_eval_L, beta=3.0, n_cfgs=12)
@@ -341,8 +374,10 @@ def train_gauge_equivariant_simplicial_rg(
         rhs = gauge_transform_links(cplx_ood, model(cplx_ood, U_t, dt=smear_dt), om)
         eq_err = float(torch.max(torch.abs(lhs - rhs)).item())
 
+    first_linear = model.gate_net[0]
+    actual_hidden_dim = int(first_linear.out_features) if isinstance(first_linear, nn.Linear) else 16
     mean_mc_floor = float(np.mean(mc_floors)) if mc_floors else ood_mc_floor
-    manifest: Optional[CheckpointManifest] = None
+    manifest: CheckpointManifest | None = None
     if checkpoint_store is not None:
         manifest = checkpoint_store.save(
             model,
@@ -350,20 +385,24 @@ def train_gauge_equivariant_simplicial_rg(
             producer_module="equivariant_gnn",
             step=steps,
             metrics={
-                "initial_loss": loss_hist[0],
-                "final_loss": loss_hist[-1],
+                "initial_loss": loss_hist[0] if loss_hist else 0.0,
+                "final_loss": loss_hist[-1] if loss_hist else 0.0,
                 "train_rel_rg_err": last_rel_err,
                 "ood_rel_rg_err": ood_rel_err,
                 "mc_noise_floor_rel": mean_mc_floor,
                 "gauge_equivariance_err": eq_err,
             },
             curriculum=generator.curriculum,
-            arch_config={"hidden_dim": 16, "n_smear_steps": n_smear_steps, "smear_dt": smear_dt},
+            arch_config={
+                "hidden_dim": actual_hidden_dim,
+                "n_smear_steps": n_smear_steps,
+                "smear_dt": smear_dt,
+            },
         )
 
     return model, {
-        "initial_loss": loss_hist[0],
-        "final_loss": loss_hist[-1],
+        "initial_loss": loss_hist[0] if loss_hist else 0.0,
+        "final_loss": loss_hist[-1] if loss_hist else 0.0,
         "train_rel_rg_err": last_rel_err,
         "ood_eval_L": ood_eval_L,
         "ood_rel_rg_err": ood_rel_err,
@@ -418,9 +457,42 @@ def _rref_gf2(M: np.ndarray) -> tuple[np.ndarray, list[int]]:
         r += 1
     return A[: len(pivots)], pivots
 
+def _reduce_logical_weights(logicals: np.ndarray, hz_dense: np.ndarray) -> np.ndarray:
+    """
+    Greedy stabilizer-row weight reduction over GF(2): XOR each logical Z operator
+    with rows of H_Z whenever that strictly decreases its Hamming weight.
+    Preserves the exact logical coset [L_Z] in ker(H_X) / rowspan(H_Z) while
+    preventing exponential gradient vanishing in smooth coset losses.
+    """
+    if logicals.shape[0] == 0 or hz_dense.shape[0] == 0:
+        return logicals
+    reduced = logicals.copy()
+    hz_rows = hz_dense.astype(np.int64) % 2
+    for i in range(reduced.shape[0]):
+        cur = reduced[i]
+        cur_w = int(np.sum(cur))
+        improved = True
+        while improved:
+            improved = False
+            best_w = cur_w
+            best_vec = cur
+            for r in range(hz_rows.shape[0]):
+                cand = cur ^ hz_rows[r]
+                w = int(np.sum(cand))
+                if w < best_w:
+                    best_w = w
+                    best_vec = cand
+            if best_w < cur_w:
+                cur = best_vec
+                cur_w = best_w
+                improved = True
+        reduced[i] = cur
+    return reduced
+
+
 def _compute_css_logical_z_ops(hx_dense: np.ndarray, hz_dense: np.ndarray) -> np.ndarray:
     """
-    Compute an exact basis of logical Z-operators L_Z in ker_GF2(H_X) / rowspan_GF2(H_Z).
+    Compute an exact low-weight basis of logical Z-operators L_Z in ker_GF2(H_X) / rowspan_GF2(H_Z).
     Guarantees H_X @ L_Z^T == 0 (mod 2) and linear independence modulo Z-stabilizers.
     """
     n = hx_dense.shape[1]
@@ -455,7 +527,7 @@ def _compute_css_logical_z_ops(hx_dense: np.ndarray, hz_dense: np.ndarray) -> np
 
     if not logicals:
         return np.zeros((0, n), dtype=np.int64)
-    L_Z = np.stack(logicals, axis=0)
+    L_Z = _reduce_logical_weights(np.stack(logicals, axis=0), hz_dense)
     assert np.all((hx_dense @ L_Z.T) % 2 == 0), "Logical Z failed to commute with H_X!"
     return L_Z
 
@@ -483,7 +555,7 @@ def _pack_css_bundle(
     d_bound: int,
     device: torch.device,
     *,
-    logical_z_override: Optional[np.ndarray] = None,
+    logical_z_override: np.ndarray | None = None,
 ) -> CSSCodeBundle:
     hx_mod = hx_dense.astype(np.int64) % 2
     hz_mod = hz_dense.astype(np.int64) % 2
@@ -657,11 +729,11 @@ class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
     def __init__(
         self,
         *,
-        train_codes: Optional[Sequence[CSSCodeBundle]] = None,
+        train_codes: Sequence[CSSCodeBundle] | None = None,
         p_range: tuple[float, float] = (0.015, 0.11),
         shots_per_batch: int = 48,
         seed: int = 42,
-        device: Optional[torch.device] = None,
+        device: torch.device | None = None,
     ) -> None:
         super().__init__(
             model_family="qec_tanner_neural_bp",
@@ -685,6 +757,12 @@ class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
             codes = list(train_codes)
         self.codes: dict[str, CSSCodeBundle] = {c.name: c for c in codes}
         self.code_names: tuple[str, ...] = tuple(self.codes.keys())
+        # Precompute qubit-to-qubit Tanner 2-hop adjacency (qubits sharing a Z-check)
+        self._qubit_nbrs: dict[str, list[np.ndarray]] = {}
+        for c in codes:
+            adj = (c.hz_dense.T @ c.hz_dense) > 0
+            np.fill_diagonal(adj, False)
+            self._qubit_nbrs[c.name] = [np.flatnonzero(adj[q]) for q in range(c.n)]
 
     def _sample_rare_importance_errors(
         self,
@@ -695,43 +773,77 @@ class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
         difficulty: float,
     ) -> TannerSyndromeBatch:
         """
-        Mix:
-          - 50% tempered-proposal importance samples at p_prop > p_phys with exact
-            self-normalized log-likelihood ratio weights w(e) = P_phys(e)/P_prop(e).
-          - 50% targeted multi-qubit rare clusters (weight 2 .. ceil(d/2)+1) near
-            random check neighborhoods to expose short-cycle BP traps.
+        Stratified rare-error sampler combining:
+          - 50% exact zero-truncated Bernoulli(p_prop) importance samples with
+            exact unbiased self-normalized importance weights w(e) = P_phys(e|wt>=1) / P_prop(e|wt>=1)
+            (no post-hoc mutation of zero-weight rows and no ad-hoc exponent tempering).
+          - 50% Tanner-graph-localized multi-qubit clusters (weight 2 .. ceil(d/2)+1)
+            grown across qubits sharing Z-checks to expose short-cycle BP traps.
+        Each stratum is self-normalized independently so cluster shots do not bias IS weights.
         """
         n = code.n
         n_imp = n_shots // 2
         n_clu = n_shots - n_imp
 
-        # 1. Tempered proposal sampling for low-p rare-error enrichment
-        p_prop = min(0.16, max(p_phys, p_phys * (1.4 + 0.8 * difficulty) + 0.015))
+        # 1. Exact zero-truncated Bernoulli(p_prop) importance sampling
+        p_prop = min(0.14, max(p_phys, p_phys * (1.20 + 0.35 * difficulty) + 0.008))
         e_imp = (self.rng.random((n_imp, n)) < p_prop).astype(np.int64)
-        # Ensure at least one error on half the tempered shots so gradients stay rich
+        # Rejection-resample zero-weight rows to draw strictly from Bernoulli(p_prop | wt >= 1)
         zero_rows = np.flatnonzero(e_imp.sum(axis=1) == 0)
-        for r in zero_rows[::2]:
-            e_imp[r, int(self.rng.integers(0, n))] = 1
-
+        for _ in range(16):
+            if zero_rows.size == 0:
+                break
+            e_imp[zero_rows] = (self.rng.random((zero_rows.size, n)) < p_prop).astype(np.int64)
+            zero_rows = zero_rows[e_imp[zero_rows].sum(axis=1) == 0]
+        # Exact unbiased log-likelihood ratio for zero-truncated Bernoulli:
+        # normalizing constants (1 - (1-p)^n) cancel in self-normalization;
+        # if any row remained zero after 16 retries, handle exact unconditioned ratio cleanly.
         wt_imp = e_imp.sum(axis=1).astype(np.float64)
         log_w = wt_imp * math.log(p_phys / p_prop) + (n - wt_imp) * math.log((1.0 - p_phys) / (1.0 - p_prop))
-        # Tempered self-normalized importance weights (power 0.35 avoids variance collapse)
-        log_w_st = 0.35 * (log_w - float(np.max(log_w)))
-        w_imp = np.exp(log_w_st)
+        # Exact self-normalized importance weights (shift by max for numerical stability)
+        log_w_shifted = np.clip(log_w - float(np.max(log_w)), -40.0, 0.0)
+        w_imp = np.exp(log_w_shifted)
         w_imp = w_imp / max(float(np.mean(w_imp)), 1e-12)
 
-        # 2. Targeted rare multi-qubit clusters (weight 2 .. min(5, d_bound + 1))
+        # 2. Tanner-graph-localized rare multi-qubit clusters (qubits sharing Z-checks)
         e_clu = np.zeros((n_clu, n), dtype=np.int64)
         max_w = max(2, min(5, int(math.ceil(code.d_bound / 2.0)) + 1 + int(difficulty > 0.5)))
+        q_nbrs = self._qubit_nbrs.get(code.name)
+        if q_nbrs is None:
+            adj = (code.hz_dense.T @ code.hz_dense) > 0
+            np.fill_diagonal(adj, False)
+            q_nbrs = [np.flatnonzero(adj[q]) for q in range(n)]
+            self._qubit_nbrs[code.name] = q_nbrs
+
         for r in range(n_clu):
-            w_t = int(self.rng.integers(2, max_w + 1))
-            # Seed near a random Z-check to activate short Tanner cycles
+            w_t = min(n, int(self.rng.integers(2, max_w + 1)))
             chk = int(self.rng.integers(0, code.hz_dense.shape[0]))
-            nbrs = np.flatnonzero(code.hz_dense[chk])
-            pick0 = int(nbrs[int(self.rng.integers(0, len(nbrs)))]) if len(nbrs) else int(self.rng.integers(0, n))
-            e_clu[r, pick0] = 1
-            extra = self.rng.choice(n, size=min(n, w_t - 1), replace=False)
-            e_clu[r, extra] = 1
+            chk_qubits = np.flatnonzero(code.hz_dense[chk])
+            seed_q = (
+                int(chk_qubits[int(self.rng.integers(0, len(chk_qubits)))])
+                if len(chk_qubits) > 0
+                else int(self.rng.integers(0, n))
+            )
+            cluster = [seed_q]
+            cluster_set = {seed_q}
+            while len(cluster) < w_t:
+                # Collect all unvisited qubits sharing a Z-check with current cluster
+                frontier: list[int] = []
+                for q in cluster:
+                    for nb in q_nbrs[q]:
+                        nb_i = int(nb)
+                        if nb_i not in cluster_set:
+                            frontier.append(nb_i)
+                if frontier:
+                    nxt = frontier[int(self.rng.integers(0, len(frontier)))]
+                else:
+                    remaining = [q for q in range(n) if q not in cluster_set]
+                    if not remaining:
+                        break
+                    nxt = remaining[int(self.rng.integers(0, len(remaining)))]
+                cluster.append(nxt)
+                cluster_set.add(nxt)
+            e_clu[r, cluster] = 1
         w_clu = np.ones(n_clu, dtype=np.float64)
 
         errors = np.vstack([e_imp, e_clu])
@@ -752,7 +864,7 @@ class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
         )
 
     def sample_synthetic(
-        self, batch_size: int, *, difficulty: Optional[float] = None
+        self, batch_size: int, *, difficulty: float | None = None
     ) -> list[TannerSyndromeBatch]:
         diff = self.curriculum.difficulty if difficulty is None else float(difficulty)
         p_lo, p_hi = self.p_range
@@ -772,7 +884,7 @@ class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
         self,
         bp: EquivariantTannerNeuralBP,
         *,
-        code_name: Optional[str] = None,
+        code_name: str | None = None,
         p_phys: float = 0.06,
         n_probe: int = 64,
         max_store: int = 16,
@@ -784,7 +896,13 @@ class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
         c_name = code_name or self.code_names[int(self.rng.integers(0, len(self.code_names)))]
         code = self.codes[c_name]
         probe = self._sample_rare_importance_errors(code, p_phys, n_probe, difficulty=1.0)
-        post = bp(code.hz_csr, probe.syndrome, probe.channel_llr).cpu().numpy()
+        was_training = bp.training
+        bp.eval()
+        try:
+            post = bp(code.hz_csr, probe.syndrome, probe.channel_llr).cpu().numpy()
+        finally:
+            if was_training:
+                bp.train()
         pred = (post < 0.0).astype(np.int64)
         true_e = probe.true_error.cpu().numpy().astype(np.int64)
         residual = true_e ^ pred
@@ -797,7 +915,11 @@ class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
         for idx in hard_idxs[:max_store]:
             viol = "QEC_BP_STALLED_SYNDROME" if syn_unsat[idx] else "QEC_LOGICAL_COSET_FLIP"
             err_vec = true_e[idx]
-            sid = f"qec:{c_name}:{int(self.rng.integers(0, 10_000_000))}"
+            # Deterministic content-based sample_id so identical stalled errors deduplicate cleanly
+            err_digest = hashlib.sha256(
+                f"{c_name}:{p_phys:.4f}:{err_vec.tobytes().hex()}".encode("ascii")
+            ).hexdigest()[:16]
+            sid = f"qec:{c_name}:{err_digest}"
             self.replay.add_negative(
                 sample_id=sid,
                 violation_code=viol,
@@ -814,7 +936,7 @@ class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
     def ingest_verified_blobs(self, blob_store: LocalArtifactStore, *, limit: int = 32) -> int:
         return 0  # QEC training samples are generated exactly from verified CSS parity matrices
 
-    def format_counterexample(self, row: CounterexampleRow) -> Optional[dict[str, Any]]:
+    def format_counterexample(self, row: CounterexampleRow) -> dict[str, Any] | None:
         if row.violation_code not in {
             "QEC_BP_STALLED_SYNDROME",
             "QEC_LOGICAL_COSET_FLIP",
@@ -822,13 +944,21 @@ class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
         }:
             return None
         w = row.witness
-        c_name = str(w.get("code_name", self.code_names[0]))
-        if c_name not in self.codes:
+        raw_code = w.get("code_name")
+        if raw_code is None:
             c_name = self.code_names[0]
+        else:
+            c_name = str(raw_code)
+            if c_name not in self.codes:
+                # Reject unknown/OOD code names cleanly rather than silently remapping
+                return None
         code = self.codes[c_name]
         p_phys = float(np.clip(float(w.get("p_phys", 0.05)), *self.p_range))
-        if "true_error" in w and len(w["true_error"]) == code.n:
-            err = [int(x) % 2 for x in w["true_error"]]
+        if "true_error" in w:
+            raw_err = w["true_error"]
+            if len(raw_err) != code.n:
+                return None
+            err = [int(x) % 2 for x in raw_err]
         else:
             # Synthesize a weight-2 error on a check neighborhood if witness omitted raw bitstring
             e_arr = np.zeros(code.n, dtype=np.int64)
@@ -838,7 +968,12 @@ class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
         return {"code_name": c_name, "p_phys": p_phys, "true_error": err}
 
     def decode_positive_replay(self, sample: ReplaySample) -> TannerSyndromeBatch:
-        return self._assemble_replay_batch([sample])[0]
+        batches = self._assemble_replay_batch([sample])
+        if not batches:
+            raise KeyError(
+                f"Unknown or unsupported QEC code_name {sample.payload.get('code_name')!r} in replay sample."
+            )
+        return batches[0]
 
     def _assemble_replay_batch(self, items: Sequence[ReplaySample]) -> list[TannerSyndromeBatch]:
         """Group hard-tail ReplaySamples by code_name into vectorized TannerSyndromeBatches."""
@@ -911,12 +1046,19 @@ def compute_tanner_coset_loss(
     syn_per_shot = 0.5 * (1.0 - target_syn_parity * soft_syn_parity).mean(dim=-1)
     loss_syn = torch.mean(iw * syn_per_shot)
 
-    # 3. Smooth logical coset loss (residual parity sign = (1 - 2*e_v) * t_pred_v)
+    # 3. Smooth logical coset loss (numerically stable log-abs product on weight-reduced L_Z)
     if code.k > 0:
         t_res = (1.0 - 2.0 * true_error) * t_pred       # (B, n)
         t_lz = t_res[:, code.lz_nbr_idx]                # (B, k, w_max)
-        t_lz_masked = torch.where(code.lz_nbr_mask.unsqueeze(0), t_lz, torch.ones_like(t_lz))
-        soft_lz_parity = torch.prod(t_lz_masked, dim=-1)  # (B, k)
+        mask_lz = code.lz_nbr_mask.unsqueeze(0)
+        t_lz_masked = torch.where(mask_lz, t_lz, torch.ones_like(t_lz))
+        sign_lz = torch.prod(torch.where(t_lz_masked < 0.0, -1.0, 1.0), dim=-1)
+        log_abs_lz = torch.where(
+            mask_lz,
+            torch.log(torch.clamp(torch.abs(t_lz_masked), min=1e-12)),
+            torch.zeros_like(t_lz_masked),
+        )
+        soft_lz_parity = sign_lz * torch.exp(torch.clamp(log_abs_lz.sum(dim=-1), min=-30.0, max=0.0))
         coset_per_shot = 0.5 * (1.0 - soft_lz_parity).mean(dim=-1)
         loss_coset = torch.mean(iw * coset_per_shot)
     else:
@@ -945,11 +1087,17 @@ def evaluate_tanner_decoder_metrics(
     syns = (errs @ code.hz_dense.T) % 2
     llr_val = math.log((1.0 - p_phys) / p_phys)
 
-    post = bp(
-        code.hz_csr,
-        torch.tensor(syns, dtype=torch.float64, device=dev),
-        torch.full((n_shots, code.n), llr_val, dtype=torch.float64, device=dev),
-    ).cpu().numpy()
+    was_training = bp.training
+    bp.eval()
+    try:
+        post = bp(
+            code.hz_csr,
+            torch.tensor(syns, dtype=torch.float64, device=dev),
+            torch.full((n_shots, code.n), llr_val, dtype=torch.float64, device=dev),
+        ).cpu().numpy()
+    finally:
+        if was_training:
+            bp.train()
     pred = (post < 0.0).astype(np.int64)
     res = errs ^ pred
     unsat = np.any(((res @ code.hz_dense.T) % 2) != 0, axis=1)
@@ -966,14 +1114,14 @@ def evaluate_tanner_decoder_metrics(
 def train_equivariant_tanner_bp(
     generator: QECTannerTrainingGenerator,
     *,
-    decoder: Optional[EquivariantTannerNeuralBP] = None,
+    decoder: EquivariantTannerNeuralBP | None = None,
     n_iters: int = 8,
     steps: int = 60,
     codes_per_step: int = 3,
     lr: float = 1.5e-2,
     mine_every: int = 15,
-    ood_eval_codes: Optional[Sequence[CSSCodeBundle]] = None,
-    checkpoint_store: Optional[ContentAddressedCheckpointStore] = None,
+    ood_eval_codes: Sequence[CSSCodeBundle] | None = None,
+    checkpoint_store: ContentAddressedCheckpointStore | None = None,
 ) -> tuple[EquivariantTannerNeuralBP, dict[str, Any]]:
     """
     Train EquivariantTannerNeuralBP across multiple CSS & qLDPC codes using
@@ -982,6 +1130,7 @@ def train_equivariant_tanner_bp(
     """
     dev = generator.device
     bp = (decoder or EquivariantTannerNeuralBP(n_iters=n_iters)).to(dev)
+    bp.train()
     opt = torch.optim.AdamW(bp.parameters(), lr=lr, weight_decay=0.0)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.02)
 
@@ -1025,6 +1174,7 @@ def train_equivariant_tanner_bp(
         loss_hist.append(l_val)
         generator.curriculum.update(loss=l_val, pass_rate=1.0 - float(np.mean(syn_vals)))
 
+    bp.eval()
     # Plain undamped BP baseline (alpha=1, beta=1, gamma=1, damp=sigmoid(20)~1.0)
     plain_bp = EquivariantTannerNeuralBP(n_iters=bp.n_iters).to(dev)
     with torch.no_grad():
@@ -1032,6 +1182,7 @@ def train_equivariant_tanner_bp(
         plain_bp.beta_v2c.fill_(1.0)
         plain_bp.logit_damp.fill_(20.0)
         plain_bp.gamma_out.fill_(1.0)
+    plain_bp.eval()
 
     # Zero-shot OOD evaluation on larger unseen toric, surface & qLDPC codes
     if ood_eval_codes is None:
@@ -1063,11 +1214,11 @@ def train_equivariant_tanner_bp(
             )
 
     mean_damp = float(torch.sigmoid(bp.logit_damp).mean().item())
-    manifest: Optional[CheckpointManifest] = None
+    manifest: CheckpointManifest | None = None
     if checkpoint_store is not None:
         flat_metrics = {
-            "initial_loss": loss_hist[0],
-            "final_loss": loss_hist[-1],
+            "initial_loss": loss_hist[0] if loss_hist else 0.0,
+            "final_loss": loss_hist[-1] if loss_hist else 0.0,
             "mined_stalled_syndromes": float(mined_total),
             "mean_damp_alpha": mean_damp,
         }
@@ -1093,8 +1244,8 @@ def train_equivariant_tanner_bp(
         )
 
     return bp, {
-        "initial_loss": loss_hist[0],
-        "final_loss": loss_hist[-1],
+        "initial_loss": loss_hist[0] if loss_hist else 0.0,
+        "final_loss": loss_hist[-1] if loss_hist else 0.0,
         "mined_stalled_syndromes": mined_total,
         "mean_damp_alpha": mean_damp,
         "ood_metrics": ood_metrics,

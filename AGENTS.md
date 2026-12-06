@@ -1,0 +1,83 @@
+# AGENTS.md — Engineering, Physics & Verification Standards for `nn-intertwiner`
+
+This file defines mandatory conventions, invariants, and validation gates for all human contributors and AI agents working in this repository.
+
+---
+
+## 1. Repository Layout
+
+- `src/intertwiner/` — Core neuro-symbolic physics stack (AST, off-blackboard content-addressed store, Clifford algebra & Spin(10) Higgs/Yukawa engine, RG/unification/proton-decay/leptogenesis physics, GAP/SLA Lie & branching verifiers, Jet-SINDy / AI Poincaré discovery, Lean 4 formalization, equivariant simplicial/Tanner GNNs, training generators, blackboard workers/controller/dashboard/CLI).
+- `src/intertwiner/sql/` — PostgreSQL DDL schemas and migrations (`01_blackboard_schema.sql`, `02_artifact_blobs_migration.sql`).
+- `tests/` — Offline and live integration/regression suites (`test_full_stack_integration.py`, `test_training_generators.py`, and regression suites).
+- `.github/workflows/ci.yml` — Automated CI checks.
+
+---
+
+## 2. Non-Negotiable Rules
+
+1. **Never weaken tests or verification gates to make CI pass.** Fix the underlying mathematics, physics, or implementation instead.
+2. **Never fabricate or rubber-stamp epistemic states.**
+   - `SYMBOLIC_PASS` requires actual symbolic/exact verification (SymPy, GAP/SLA, exact rational algebra), never trusting self-declared JSON fields.
+   - `FORMALLY_PROVEN` requires genuine non-tautological Lean 4 proofs (never `0 = 0`, never `p == canonicalize(p)`, never silently skipping unformalizable invariants, never vacuous zero-denominator proofs, and zero `sorry`/`axiom`/`native_decide`/`Lean.ofReduceBool`).
+   - SQL gates must always **fail closed** (missing/NULL fields must fail, never default to `0`/pass).
+3. **Never introduce code injection or path-traversal vulnerabilities.**
+   - All identifiers interpolated into Lean 4 or GAP scripts must be strictly validated/sanitized (`[A-Za-z0-9_]` whitelists, validated Cartan family/rank domains, no control characters or quotes in file paths).
+   - All content-addressed store hashes must match `^[0-9a-f]{64}$` and all resolved paths must satisfy `resolved.is_relative_to(root)`.
+   - Never log or display plaintext database passwords (including libpq key-value `password=...` DSNs).
+4. **Never serialize `NaN` or `Infinity` into JSON/PostgreSQL JSONB.** Always pass `allow_nan=False` and guard non-finite floats before rational quantization.
+5. **Respect read-only review/audit documents.** Never modify review reports (e.g. `review-pass-1.md`) unless explicitly instructed by the user.
+
+---
+
+## 3. Mathematical Physics & Numerical Invariants
+
+Any change touching physics, Lie algebra, or numerical modules must preserve these invariants:
+
+- **Clifford & Spin(10) Higgs (`clifford_*.py`, `spin10_yukawa_*.py`):**
+  - `vector_rotation_matrix` must satisfy $O(0) = I_{10}$ and $\det(O) = +1 \in SO(10)$.
+  - Complex SVD nullspaces must take `.conj()` (`Vh[rank:].conj()`).
+  - Canonical Higgs VEV operators across $10_H$, $\overline{126}_H$, and $120_A$ must use consistent unit Frobenius normalization in the $SO(10)$ kinetic basis, and $120_A$ neutral components must be explicitly projected into definite $Y = \pm 1/2$ eigenstates.
+  - Complex symmetric neutrino mass matrices $M_\nu$ must be diagonalized via scale-invariant **Autonne–Takagi factorization** (never raw SVD), preserving NO vs IO ordering explicitly.
+- **RG Evolution & Unification (`rg_*.py`, `spin10_unification_proton.py`, `spin10_leptogenesis_cosmo.py`):**
+  - All 1-loop/2-loop Yukawa and Weinberg RGEs must follow the documented 2-component Weyl $L$-$R$ convention and satisfy exact $U(3)_L$ flavor covariance.
+  - Type-II seesaw $M_L$ must be evolved via $W_\nu(M_{\text{GUT}}) = -M_L/v^2$, never added un-evolved at $M_Z$.
+  - Proton decay $\Gamma(p \to e^+ \pi^0)$ must include the exact Fierz factor and exact Abbott–Wise $U(1)_Y$ anomalous dimensions (`23/20` for $A_{SR}$, `11/20` for $A_{SL}$).
+  - Leptogenesis Boltzmann integration must scale `z_max` in the weak-washout regime ($K \ll 1$) and avoid floating-point overflow at large $K$.
+- **GAP/SLA (`gap_*.py`):**
+  - Equal-rank subalgebra embeddings must verify `P_coroot` orientation.
+  - $U(1)$ scaling must be solved globally across all branching rules in a stage (never independently per rule).
+  - Witten $\mathbb{Z}_2$ global anomaly checks must cover $A_1, B_1, B_2, C_n$, and cubic anomaly checks must cover $A_n$ ($n \ge 2$) and $D_3$.
+- **AST & SINDy (`blackboard_ast.py`, `jet_sindy_poincare.py`):**
+  - Never commute non-commutative products (`ncmul`) or collapse `wedge(F, F)` for unknown/even-grade forms.
+  - Never snap nonzero scalar constants to `Rat(1)` under `make_monic=True`.
+  - Keep single-monomial invariants in the nullspace, preserve signed `dt_mean` in Koopman EDMD, and compute exact $\mathbb{F}_2$ boundary ranks for $\beta_1$.
+- **DRY Principle:** Keep a single canonical source of truth for flavor observable extraction, SM RG beta functions, GAP SLA execution, bounded rational AST conversion, and worker job loops.
+
+---
+
+## 4. Mandatory Validation Gate Before Completion
+
+Before declaring any task or PR complete, run and pass **all** of the following checks from the repository root:
+
+```bash
+# 1. Lint (must be 0 errors)
+.venv/bin/ruff check src tests
+
+# 2. Static type checking (must be 0 errors)
+.venv/bin/mypy src/intertwiner
+
+# 3. Full offline test suite (must be 0 failures)
+.venv/bin/pytest -v
+```
+
+When modifying Lean 4, GAP/SLA, or PostgreSQL code (and the corresponding tools are available in the environment):
+
+```bash
+# 4. Live verification gates (when lean / gap / BLACKBOARD_TEST_DSN are available)
+.venv/bin/pytest -v --run-live
+```
+
+### Reporting Requirements
+- Summarize all modified files with clickable file links.
+- Report exact command outputs/counts for `ruff`, `mypy`, and `pytest`.
+- Explicitly call out any skipped live tests (e.g., missing GAP or PostgreSQL) and any design decisions requiring user input.

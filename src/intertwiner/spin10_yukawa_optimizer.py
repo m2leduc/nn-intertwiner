@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import copy
 import dataclasses
 import itertools
+import logging
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Optional, Sequence
+from typing import Any
 
 import numpy as np
 import torch
@@ -23,6 +24,11 @@ from intertwiner.spin10_yukawa_observables import (
     compute_flavor_observables,
     compute_gut_chi2_loss,
 )
+
+logger = logging.getLogger(__name__)
+
+class _NonFiniteLossError(Exception):
+    """Internal sentinel raised inside L-BFGS closure on non-finite loss."""
 
 # =============================================================================
 # 1. Optimizer Configuration, Viability Gate & Result Dataclasses
@@ -78,10 +84,10 @@ class YukawaFitResult:
     # Extracted best-fit complex/real numpy arrays (ready for BridgeMorphism in Iteration 3)
     Y10: np.ndarray
     Y126: np.ndarray
-    Y120: Optional[np.ndarray]
+    Y120: np.ndarray | None
     v10: np.ndarray
     v126: np.ndarray
-    v120: Optional[np.ndarray]
+    v120: np.ndarray | None
     M_u: np.ndarray
     M_d: np.ndarray
     M_e: np.ndarray
@@ -92,6 +98,9 @@ class YukawaFitResult:
     observables_summary: dict[str, Any]
     state_dict: dict[str, torch.Tensor]
     elapsed_sec: float
+    n_effective_params: int = 0
+    dof: int = 0
+    is_underconstrained: bool = False
 
 # =============================================================================
 # 2. Per-Candidate Gradient Clipping, Reseeding & State Utilities
@@ -109,15 +118,19 @@ def _clip_grad_per_candidate(
     dev = active_params[0].device
     norm_sq = torch.zeros(B, dtype=torch.float64, device=dev)
     for p in active_params:
-        p.grad.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
-        flat = p.grad.reshape(B, -1)
+        grad = p.grad
+        assert grad is not None
+        grad.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
+        flat = grad.reshape(B, -1)
         norm_sq = norm_sq + torch.sum(flat * flat, dim=-1)
 
     norms = torch.sqrt(norm_sq + 1e-30)
     scales = torch.clamp(max_norm / norms, max=1.0)
     for p in active_params:
-        view_shape = (B,) + (1,) * (p.grad.ndim - 1)
-        p.grad.mul_(scales.view(view_shape))
+        grad = p.grad
+        assert grad is not None
+        view_shape = (B,) + (1,) * (grad.ndim - 1)
+        grad.mul_(scales.view(view_shape))
 
 def _reseed_stalled_candidates(
     model: BatchedSpin10YukawaTexture,
@@ -164,14 +177,25 @@ def _reseed_stalled_candidates(
             torch.randint(0, elites.numel(), (replace_idx.numel(),), device=dev, generator=gen)
         ]
 
-        for p in model.parameters():
+        for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
             cloned = p.data[src_choices].clone()
-            scale = torch.clamp(torch.abs(cloned), min=1e-3)
-            jitter = noise_scale * scale * torch.randn(
-                cloned.shape, dtype=p.dtype, device=dev, generator=gen
-            )
+            if "phase" in name:
+                jitter = noise_scale * math.pi * torch.randn(
+                    cloned.shape, dtype=p.dtype, device=dev, generator=gen
+                )
+            elif "log" in name:
+                # Additive jitter on log-scale parameters (e.g. log10_vR, log_y126_diag)
+                # avoids catastrophic multi-decade multiplicative jumps.
+                jitter = noise_scale * torch.randn(
+                    cloned.shape, dtype=p.dtype, device=dev, generator=gen
+                )
+            else:
+                scale = torch.clamp(torch.abs(cloned), min=1e-3)
+                jitter = noise_scale * scale * torch.randn(
+                    cloned.shape, dtype=p.dtype, device=dev, generator=gen
+                )
             p.data[replace_idx] = cloned + jitter
 
             # Reset AdamW moment estimates on replaced slots so stale gradients don't destabilize
@@ -196,7 +220,7 @@ def _extract_single_candidate(
         v_ew_gev=batched.v_ew_gev,
     ).to(batched.extractor.basis.device)
     with torch.no_grad():
-        for p_dst, p_src in zip(single.parameters(), batched.parameters()):
+        for p_dst, p_src in zip(single.parameters(), batched.parameters(), strict=True):
             p_dst.data.copy_(p_src.data[idx : idx + 1])
             p_dst.requires_grad_(p_src.requires_grad)
     return single
@@ -236,10 +260,21 @@ def _polish_lbfgs(
     best_state = {k: v.detach().clone() for k, v in single.state_dict().items()}
 
     with torch.no_grad():
+        d_init = single.build_yukawas_and_vevs()
+        m_init = single.extractor.extract(
+            single.extractor.contract_multi_gen(
+                Y10=d_init["Y10"],
+                v10=d_init["v10"],
+                Y126=d_init["Y126"],
+                v126=d_init["v126"],
+                Y120=d_init["Y120"],
+                v120=d_init["v120"],
+            )
+        )
         init_loss, _ = compute_gut_chi2_loss(
-            compute_flavor_observables(single(), ordering=target.ordering),
+            compute_flavor_observables(m_init, ordering=target.ordering),
             target,
-            yukawas=single.build_yukawas_and_vevs(),
+            yukawas=d_init,
             reg_weight=reg_weight,
         )
         best_val = float(init_loss[0].item()) if torch.isfinite(init_loss[0]) else float("inf")
@@ -271,7 +306,9 @@ def _polish_lbfgs(
         loss = loss_vec[0]
 
         if not torch.isfinite(loss):
-            return torch.tensor(1e12, dtype=torch.float64, device=loss.device, requires_grad=True)
+            # Abort L-BFGS immediately rather than returning a detached constant
+            # without backward(), which would leave zero grads and corrupt curvature pairs.
+            raise _NonFiniteLossError("Non-finite loss encountered during L-BFGS line search.")
 
         loss.backward()
         for p in active_params:
@@ -286,8 +323,13 @@ def _polish_lbfgs(
 
     try:
         opt.step(_closure)
-    except RuntimeError:
+    except _NonFiniteLossError:
         pass
+    except RuntimeError as exc:
+        # Never swallow CUDA OOM or device memory exhaustion
+        if "out of memory" in str(exc).lower():
+            raise
+        logger.debug("L-BFGS aborted with numerical RuntimeError: %s", exc)
 
     single.load_state_dict(best_state)
     return best_val
@@ -299,15 +341,21 @@ def _polish_lbfgs(
 def evaluate_viability(
     masses: ExtractedMassMatrices,
     obs: FlavorObservables,
-    yukawas: dict[str, Optional[torch.Tensor]],
+    yukawas: dict[str, torch.Tensor | None],
     target: GUTTargetBenchmarks,
 ) -> ViabilityReport:
-    """Evaluate perturbativity, leptogenesis, seesaw composition, and color exactness on index 0."""
+    """
+    Evaluate perturbativity (entrywise + spectral), Davidson-Ibarra leptogenesis
+    proxy (full flavored Boltzmann eta_B is computed in spin10_leptogenesis_cosmo),
+    seesaw composition, and color exactness on index 0.
+    """
     max_y = 0.0
+    max_y_spec = 0.0
     for key in ("Y10", "Y126", "Y120"):
         Y = yukawas.get(key)
         if Y is not None:
             max_y = max(max_y, float(torch.max(torch.abs(Y[0])).item()))
+            max_y_spec = max(max_y_spec, float(torch.linalg.svdvals(Y[0])[0].item()))
 
     color_err = float(masses.color_universality_err[0].item())
     mr1 = float(obs.m_R_gev[0, 0].item())
@@ -321,13 +369,16 @@ def evaluate_viability(
     norm_1 = float(torch.linalg.norm(m_type1_ev).item())
     type_ii_frac = norm_l / (norm_l + norm_1 + 1e-30)
 
-    is_pert = max_y <= target.max_yukawa_entry
-    lepto_ok = mr1 >= target.min_mr1_gev
+    # Effective light neutrino mass parameter m_tilde_1 = (M_nuD^dag M_nuD)_{11} / M_{R1}
+    # Quick washout & Davidson-Ibarra proxy: M_{R1} >= min_mr1_gev and non-vanishing Dirac Yukawa
+    y_nu_norm = float(torch.linalg.norm(masses.M_nu_D[0] / target.v_ew_gev).item())
+    is_pert = (max_y <= target.max_yukawa_entry) and (max_y_spec <= target.max_yukawa_entry)
+    lepto_ok = (mr1 >= target.min_mr1_gev) and (mr1 <= target.max_mr3_gev) and (y_nu_norm > 1e-6)
     sub_gut_ok = mr3 <= target.max_mr3_gev
     color_ok = color_err < 1e-11
 
     return ViabilityReport(
-        max_yukawa_abs=max_y,
+        max_yukawa_abs=max(max_y, max_y_spec),
         is_perturbative=is_pert,
         color_universality_err=color_err,
         mr1_gev=mr1,
@@ -356,8 +407,19 @@ def _package_fit_result(
         loss_vec, brk = compute_gut_chi2_loss(obs, target, yukawas=d, reg_weight=config.reg_weight)
         viab = evaluate_viability(masses, obs, d, target)
 
-    n_free = sum(p.numel() for p in single.parameters() if p.requires_grad)
+    n_free, n_eff = single.effective_physical_param_count()
     n_obs = 19 if config.weight_pmns_J > 0.0 else 18
+    dof = n_obs - n_eff
+    is_underconstrained = dof <= 0
+    if is_underconstrained:
+        logger.debug(
+            "Model %s is underconstrained/saturated: n_obs=%d, n_eff_params=%d (raw=%d, dof=%d).",
+            config.label,
+            n_obs,
+            n_eff,
+            n_free,
+            dof,
+        )
 
     obs_summary = {
         "ordering": target.ordering,
@@ -380,9 +442,16 @@ def _package_fit_result(
         "pmns_sin2_13": float(obs.pmns_sin2_13[0].item()),
         "pmns_J": float(obs.pmns_J[0].item()),
         "pmns_delta_deg": math.degrees(float(obs.pmns_delta_rad[0].item())),
+        "majorana_alpha21_deg": math.degrees(float(obs.majorana_alpha21_rad[0].item())),
+        "majorana_alpha31_deg": math.degrees(float(obs.majorana_alpha31_rad[0].item())),
         "m_betabeta_ev": float(obs.m_betabeta_ev[0].item()),
+        "n_effective_params": n_eff,
+        "dof": dof,
+        "is_underconstrained": is_underconstrained,
     }
 
+    Y10_t, Y126_t, v10_t, v126_t = d["Y10"], d["Y126"], d["v10"], d["v126"]
+    assert Y10_t is not None and Y126_t is not None and v10_t is not None and v126_t is not None
     return YukawaFitResult(
         config=config,
         chi2_total=float(brk["chi2_total"][0].item()),
@@ -391,11 +460,11 @@ def _package_fit_result(
         n_free_params=n_free,
         chi2_breakdown={k: float(v[0].item()) for k, v in brk.items()},
         viability=viab,
-        Y10=d["Y10"][0].cpu().numpy(),
-        Y126=d["Y126"][0].cpu().numpy(),
+        Y10=Y10_t[0].cpu().numpy(),
+        Y126=Y126_t[0].cpu().numpy(),
         Y120=d["Y120"][0].cpu().numpy() if d["Y120"] is not None else None,
-        v10=d["v10"][0].cpu().numpy(),
-        v126=d["v126"][0].cpu().numpy(),
+        v10=v10_t[0].cpu().numpy(),
+        v126=v126_t[0].cpu().numpy(),
         v120=d["v120"][0].cpu().numpy() if d["v120"] is not None else None,
         M_u=masses.M_u[0].cpu().numpy(),
         M_d=masses.M_d[0].cpu().numpy(),
@@ -407,6 +476,9 @@ def _package_fit_result(
         observables_summary=obs_summary,
         state_dict={k: v.detach().cpu().clone() for k, v in single.state_dict().items()},
         elapsed_sec=elapsed_sec,
+        n_effective_params=n_eff,
+        dof=dof,
+        is_underconstrained=is_underconstrained,
     )
 
 # =============================================================================
@@ -417,8 +489,8 @@ def optimize_spin10_yukawa_texture(
     extractor: DifferentiableSpin10MassExtractor,
     config: OptimizerConfig,
     *,
-    base_target: Optional[GUTTargetBenchmarks] = None,
-    flow_prior: Optional[Any] = None,
+    base_target: GUTTargetBenchmarks | None = None,
+    flow_prior: Any | None = None,
 ) -> YukawaFitResult:
     """
     Fit one Spin(10) Yukawa configuration in 3 stages on GPU/CPU:
@@ -460,18 +532,28 @@ def optimize_spin10_yukawa_texture(
         ).to(dev)
         with torch.no_grad():
             d_f = m_flow.build_yukawas_and_vevs()
+            masses_f = extractor.extract(
+                extractor.contract_multi_gen(
+                    Y10=d_f["Y10"], v10=d_f["v10"], Y126=d_f["Y126"], v126=d_f["v126"], Y120=d_f["Y120"], v120=d_f["v120"]
+                )
+            )
             c_f, _ = compute_gut_chi2_loss(
-                compute_flavor_observables(m_flow(), ordering=target.ordering),
+                compute_flavor_observables(masses_f, ordering=target.ordering),
                 target,
                 yukawas=d_f,
-                reg_weight=0.0,
+                reg_weight=config.reg_weight,
             )
             d_r = m_rand.build_yukawas_and_vevs()
+            masses_r = extractor.extract(
+                extractor.contract_multi_gen(
+                    Y10=d_r["Y10"], v10=d_r["v10"], Y126=d_r["Y126"], v126=d_r["v126"], Y120=d_r["Y120"], v120=d_r["v120"]
+                )
+            )
             c_r, _ = compute_gut_chi2_loss(
-                compute_flavor_observables(m_rand(), ordering=target.ordering),
+                compute_flavor_observables(masses_r, ordering=target.ordering),
                 target,
                 yukawas=d_r,
-                reg_weight=0.0,
+                reg_weight=config.reg_weight,
             )
             codec = TextureParameterCodec(
                 extractor, mode=config.mode, include_type_ii=config.include_type_ii
@@ -530,7 +612,12 @@ def optimize_spin10_yukawa_texture(
     # Rank final Adam candidates with full regularizer weight
     with torch.no_grad():
         d_fin = batched.build_yukawas_and_vevs()
-        obs_fin = compute_flavor_observables(batched(), ordering=target.ordering)
+        masses_fin = extractor.extract(
+            extractor.contract_multi_gen(
+                Y10=d_fin["Y10"], v10=d_fin["v10"], Y126=d_fin["Y126"], v126=d_fin["v126"], Y120=d_fin["Y120"], v120=d_fin["v120"]
+            )
+        )
+        obs_fin = compute_flavor_observables(masses_fin, ordering=target.ordering)
         final_vec, _ = compute_gut_chi2_loss(
             obs_fin, target, yukawas=d_fin, reg_weight=config.reg_weight
         )
@@ -538,7 +625,7 @@ def optimize_spin10_yukawa_texture(
         top_indices = torch.argsort(ranking_vals)[: max(1, min(config.top_k_polish, config.batch_size))].tolist()
 
     # --- Stage 2: Top-K High-Precision L-BFGS Polish ---
-    best_model: Optional[BatchedSpin10YukawaTexture] = None
+    best_model: BatchedSpin10YukawaTexture | None = None
     best_loss = float("inf")
 
     for idx in top_indices:
@@ -575,9 +662,9 @@ def run_spin10_texture_sweep(
     top_k_polish: int = 4,
     lbfgs_steps: int = 80,
     basin_hops: int = 3,
-    base_target: Optional[GUTTargetBenchmarks] = None,
+    base_target: GUTTargetBenchmarks | None = None,
     seed: int = 42,
-    device: Optional[torch.device] = None,
+    device: torch.device | None = None,
 ) -> list[YukawaFitResult]:
     """
     Sweep all requested combinations of (TextureMode, NeutrinoOrdering, Type-I vs
@@ -607,20 +694,26 @@ def run_spin10_texture_sweep(
         )
         results.append(optimize_spin10_yukawa_texture(extractor, cfg, base_target=base_target))
 
-    results.sort(key=lambda r: (0 if r.viability.all_gates_passed else 1, r.chi2_total))
+    results.sort(
+        key=lambda r: (
+            0 if r.viability.all_gates_passed else 1,
+            r.chi2_total if math.isfinite(r.chi2_total) else float("inf"),
+        )
+    )
     return results
 
 def format_sweep_table(results: Sequence[YukawaFitResult]) -> str:
     header = (
-        f"{'Configuration':42s} | {'chi2':>8s} | {'viable':>6s} | "
-        f"{'max|Y|':>6s} | {'sum_mnu':>7s} | {'dCP_l(deg)':>10s} | {'m_bb(meV)':>9s} | {'t(s)':>5s}"
+        f"{'Configuration':42s} | {'chi2':>8s} | {'dof':>4s} | {'viable':>6s} | "
+        f"{'max|Y|':>6s} | {'sum_mnu':>10s} | {'dCP_l(deg)':>10s} | {'m_bb(meV)':>9s} | {'t(s)':>5s}"
     )
     lines = [header, "-" * len(header)]
     for r in results:
         v, obs = r.viability, r.observables_summary
+        chi2_str = f"{r.chi2_total:8.2f}" if math.isfinite(r.chi2_total) else f"{'NaN':>8s}"
         lines.append(
-            f"{r.config.label:42s} | {r.chi2_total:8.2f} | {str(v.all_gates_passed):>6s} | "
-            f"{v.max_yukawa_abs:6.2f} | {1e3 * v.sum_m_nu_ev:5.1f}meV | "
+            f"{r.config.label:42s} | {chi2_str} | {r.dof:4d} | {str(v.all_gates_passed):>6s} | "
+            f"{v.max_yukawa_abs:6.2f} | {1e3 * v.sum_m_nu_ev:7.1f}meV | "
             f"{obs['pmns_delta_deg']:10.1f} | {1e3 * obs['m_betabeta_ev']:9.2f} | {r.elapsed_sec:5.1f}"
         )
     return "\n".join(lines)

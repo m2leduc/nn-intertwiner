@@ -1,23 +1,21 @@
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from fractions import Fraction
-from typing import Any, Literal, Optional, Sequence
+from typing import Any, Literal
 
 import numpy as np
 import sympy as sp
 
 from intertwiner.blackboard_ast import (
-    ExactRational,
     ExprAST,
     Rat,
     ast_to_gap,
     ast_to_sympy,
-    canonicalize_ast,
     hash_expr_ast,
+    rat_ast_bounded,
     sympy_to_ast,
 )
 from intertwiner.clifford_bridge_proposer import (
@@ -31,7 +29,15 @@ from intertwiner.rg_gauge_yukawa import (
     CoupledRGResult,
     CoupledRGState,
     compute_coupled_betas,
+    extract_low_energy_observables,
     run_coupled_gut_to_ir_rg,
+)
+from intertwiner.spin10_unification_proton import (
+    IntermediateChain,
+    ProtonDecayReport,
+    TwoStageUnificationResult,
+    build_unification_proton_bridge_checks,
+    run_two_stage_coupled_gut_to_ir_rg,
 )
 from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 from intertwiner.spin10_yukawa_observables import NUFIT60_PRESETS, GUTTargetBenchmarks, NeutrinoOrdering
@@ -225,10 +231,12 @@ def compute_state_invariants_and_derivatives(
       - 'loop_traces':
           a_1, a_2, a_3, a_lam, a_t (= Tr(Hu)/16pi^2), a_b (= Tr(Hd)/16pi^2),
           a_tau (= Tr(He)/16pi^2), a_nu (= Tr(Hnu)/16pi^2)
-          (matches CoupledBetaASTBundle symbol names identically for SINDy!)
+          (matches CoupledBetaASTBundle symbol names identically for SINDy under
+          the rank-1 / 3rd-generation-dominance closure where Tr(H_f^k) = Tr(H_f)^k).
       - 'full_flavor_invariants':
           adds tr_HuHd, jarlskog_det_im (= Im(Tr([Hu,Hd]^3)/3)),
-          and sum_mnu_sq_ev2 (= (1e9 * v_EW^2)^2 * Tr(W_eff^dag W_eff)).
+          and sum_mnu_sq_ev2 (= (1e9 * v_EW^2)^2 * Tr(W_eff^dag W_eff),
+          which includes evolved Type-II M_L via state.W_nu).
     """
     dg1, dg2, dg3, dlam, dYu, dYd, dYe, dYnu, dMR, dWnu = compute_coupled_betas(
         state, loop_order=loop_order
@@ -349,8 +357,9 @@ def coupled_rg_to_jet_trajectories(
 @dataclass(frozen=True)
 class LowEnergyMZBenchmarks:
     """
-    SM MS-bar running masses at mu = M_Z (PDG 2024/2026) and NuFIT 6.0
-    (IC24 + SK-atm) oscillation targets for Normal or Inverted Ordering.
+    SM MS-bar running masses and gauge/quartic couplings at mu = M_Z
+    (Antusch & Maurer, JHEP 11 (2013) 115) and NuFIT 6.0 (IC19 + SK-atm)
+    oscillation targets for Normal or Inverted Ordering.
     """
     mu_mz_gev: float = 91.1876
     v_ew_gev: float = 174.104
@@ -359,6 +368,11 @@ class LowEnergyMZBenchmarks:
     g1_mz: float = 0.461425
     g2_mz: float = 0.65184
     g3_mz: float = 1.2143
+    lam_mz: float = 0.1291
+    err_g1_mz: float = 0.0020
+    err_g2_mz: float = 0.0030
+    err_g3_mz: float = 0.0060
+    err_lam_mz: float = 0.0100
 
     m_u_mz_gev: tuple[float, float, float] = (1.27e-3, 0.619, 171.7)
     m_d_mz_gev: tuple[float, float, float] = (2.90e-3, 0.055, 2.89)
@@ -377,7 +391,7 @@ class LowEnergyMZBenchmarks:
     err_ckm_s13: float = 0.00018
     err_ckm_J: float = 0.15e-5
 
-    # NuFIT 6.0 defaults (NO; call .nufit60("IO") for Inverted Ordering)
+    # NuFIT 6.0 (IC19 + SK-atm) defaults (NO; call .nufit60("IO") for Inverted Ordering)
     dm21_sq_ev2: float = 7.49e-5
     dm3l_sq_ev2: float = +2.513e-3
     err_dm21_sq: float = 0.19e-5
@@ -392,14 +406,21 @@ class LowEnergyMZBenchmarks:
     @classmethod
     def nufit60(
         cls, ordering: NeutrinoOrdering = "NO", **overrides: float
-    ) -> "LowEnergyMZBenchmarks":
-        preset = {k: v for k, v in NUFIT60_PRESETS[ordering].items() if k != "pmns_delta_cp_rad"}
-        return cls(ordering=ordering, **preset, **overrides)
+    ) -> LowEnergyMZBenchmarks:
+        _skip = {"pmns_delta_cp_rad", "err_pmns_delta_cp_rad"}
+        preset: dict[str, Any] = {
+            k: v for k, v in NUFIT60_PRESETS[ordering].items() if k not in _skip
+        }
+        preset.update(overrides)
+        return cls(ordering=ordering, **preset)
 
-    def with_ordering(self, ordering: NeutrinoOrdering) -> "LowEnergyMZBenchmarks":
+    def with_ordering(self, ordering: NeutrinoOrdering) -> LowEnergyMZBenchmarks:
         if ordering == self.ordering:
             return self
-        preset = {k: v for k, v in NUFIT60_PRESETS[ordering].items() if k != "pmns_delta_cp_rad"}
+        _skip = {"pmns_delta_cp_rad", "err_pmns_delta_cp_rad"}
+        preset: dict[str, Any] = {
+            k: v for k, v in NUFIT60_PRESETS[ordering].items() if k not in _skip
+        }
         return dataclasses.replace(self, ordering=ordering, **preset)
 
 @dataclass(frozen=True)
@@ -415,97 +436,37 @@ class UVToIRRoundTripReport:
     bridge: BridgeMorphism
     bridge_hash: str
     accepted: bool
+    unification: TwoStageUnificationResult | None = None
+    proton_decay: ProtonDecayReport | None = None
 
 def extract_ordered_observables(
     state: CoupledRGState,
     *,
     ordering: NeutrinoOrdering = "NO",
     v_ew_gev: float = 174.104,
-    M_L_gev: Optional[np.ndarray] = None,
+    M_L_gev: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """
-    Extract physical masses, CKM, PMNS, Jarlskog & m_bb at state.mu_gev with
-    exact PDG neutrino ordering: (s0, s1, s2) for NO and (s1, s2, s0) for IO.
+    Canonical thin wrapper around ``rg_gauge_yukawa.extract_low_energy_observables``
+    using exact Autonne-Takagi factorization and PDG NO/IO ordering.
     """
-    def _svd_asc(M: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        U, s, _ = np.linalg.svd(M)
-        return U[:, ::-1], s[::-1]
-
-    def _mix_invs(U_mix: np.ndarray) -> dict[str, float]:
-        aU = np.abs(U_mix)
-        s13 = float(np.clip(aU[0, 2], 0.0, 1.0 - 1e-12))
-        c13_sq = max(1.0 - s13 * s13, 1e-12)
-        c13 = math.sqrt(c13_sq)
-        s12 = float(np.clip(aU[0, 1] / c13, 0.0, 1.0))
-        s23 = float(np.clip(aU[1, 2] / c13, 0.0, 1.0))
-        Q = U_mix[0, 1] * U_mix[1, 2] * np.conj(U_mix[0, 2]) * np.conj(U_mix[1, 1])
-        J = float(np.imag(Q))
-        cos_s = float(np.real(Q)) + ((aU[0, 1] ** 2) * (aU[1, 2] ** 2) * (aU[0, 2] ** 2)) / c13_sq
-        return {
-            "s12": s12, "s23": s23, "s13": s13,
-            "J": J, "delta_deg": math.degrees(math.atan2(J, cos_s)),
-        }
-
-    M_u, M_d, M_e = v_ew_gev * state.Y_u, v_ew_gev * state.Y_d, v_ew_gev * state.Y_e
-    W_eff = state.effective_weinberg_gev_inv()
-    M_nu_gev = -(v_ew_gev ** 2) * W_eff
-    if M_L_gev is not None:
-        M_nu_gev = M_L_gev + M_nu_gev
-    M_nu_ev = 1e9 * 0.5 * (M_nu_gev + M_nu_gev.T)
-
-    Uu, mu = _svd_asc(M_u)
-    Ud, md = _svd_asc(M_d)
-    Ue, me = _svd_asc(M_e)
-    Unu_asc, mnu_asc = _svd_asc(M_nu_ev)
-
-    if ordering == "NO":
-        Unu, mnu = Unu_asc, mnu_asc
-    else:
-        perm = [1, 2, 0]
-        Unu, mnu = Unu_asc[:, perm], mnu_asc[perm]
-
-    ckm = _mix_invs(Uu.T @ Ud.conj())
-    pmns = _mix_invs(Ue.T @ Unu.conj())
-    M_nu_flav = Ue.conj().T @ M_nu_ev @ Ue.conj()
-
-    dm21_sq = float(mnu[1] ** 2 - mnu[0] ** 2)
-    dm31_sq = float(mnu[2] ** 2 - mnu[0] ** 2)
-    dm32_sq = float(mnu[2] ** 2 - mnu[1] ** 2)
-    dm3l_sq = dm31_sq if ordering == "NO" else dm32_sq
-
-    return {
-        "ordering": ordering,
-        "mu_gev": state.mu_gev,
-        "g1": state.g1,
-        "g2": state.g2,
-        "g3": state.g3,
-        "lam": state.lam,
-        "m_u_gev": mu.tolist(),
-        "m_d_gev": md.tolist(),
-        "m_e_gev": me.tolist(),
-        "m_nu_ev": mnu.tolist(),       # (m_1, m_2, m_3) in PDG order
-        "dm21_sq_ev2": dm21_sq,
-        "dm31_sq_ev2": dm31_sq,
-        "dm32_sq_ev2": dm32_sq,
-        "dm3l_sq_ev2": dm3l_sq,
-        "ckm_s12": ckm["s12"],
-        "ckm_s23": ckm["s23"],
-        "ckm_s13": ckm["s13"],
-        "ckm_J": ckm["J"],
-        "ckm_delta_deg": ckm["delta_deg"],
-        "pmns_sin2_12": pmns["s12"] ** 2,
-        "pmns_sin2_23": pmns["s23"] ** 2,
-        "pmns_sin2_13": pmns["s13"] ** 2,
-        "pmns_J": pmns["J"],
-        "pmns_delta_deg": pmns["delta_deg"],
-        "m_betabeta_ev": float(np.abs(M_nu_flav[0, 0])),
-    }
+    obs = extract_low_energy_observables(
+        state,
+        v_ew_gev=v_ew_gev,
+        M_L_gev=M_L_gev,
+        ordering=ordering,
+    )
+    mnu = obs["m_nu_ev"]
+    obs["dm32_sq_ev2"] = float(mnu[2] ** 2 - mnu[1] ** 2)
+    return obs
 
 def score_mz_observables(
     obs_mz: dict[str, Any],
     mz_target: LowEnergyMZBenchmarks,
+    *,
+    include_gauge_quartic: bool = True,
 ) -> tuple[float, dict[str, float]]:
-    """Compute exact log-mass + linear-mixing chi2 at M_Z for NO or IO."""
+    """Compute exact log-mass + linear-mixing (+ gauge & quartic) chi2 at M_Z for NO or IO."""
     if obs_mz.get("ordering", "NO") != mz_target.ordering:
         raise ValueError(
             f"Ordering mismatch: obs_mz={obs_mz.get('ordering')!r} vs mz_target={mz_target.ordering!r}."
@@ -514,7 +475,7 @@ def score_mz_observables(
     def _log_pull(pred: Sequence[float], tgt: Sequence[float], rel: Sequence[float]) -> float:
         return sum(
             ((math.log(max(float(p), 1e-30)) - math.log(t)) / s) ** 2
-            for p, t, s in zip(pred, tgt, rel)
+            for p, t, s in zip(pred, tgt, rel, strict=True)
         )
 
     c_u = _log_pull(obs_mz["m_u_gev"], mz_target.m_u_mz_gev, mz_target.rel_err_u)
@@ -543,57 +504,96 @@ def score_mz_observables(
         + ((obs_mz["pmns_sin2_13"] - mz_target.pmns_sin2_13) / mz_target.err_pmns_sin2_13) ** 2
     )
 
-    total = c_u + c_d + c_e + c_ckm + c_dm + c_pmns
-    return total, {
-        "chi2_u": c_u, "chi2_d": c_d, "chi2_e": c_e,
-        "chi2_ckm": c_ckm, "chi2_dm": c_dm, "chi2_pmns": c_pmns,
-    }
+    c_gauge = 0.0
+    if all(k in obs_mz for k in ("g1", "g2", "g3")):
+        c_gauge = (
+            ((float(obs_mz["g1"]) - mz_target.g1_mz) / mz_target.err_g1_mz) ** 2
+            + ((float(obs_mz["g2"]) - mz_target.g2_mz) / mz_target.err_g2_mz) ** 2
+            + ((float(obs_mz["g3"]) - mz_target.g3_mz) / mz_target.err_g3_mz) ** 2
+        )
+    c_lam = 0.0
+    if "lam" in obs_mz:
+        c_lam = ((float(obs_mz["lam"]) - mz_target.lam_mz) / mz_target.err_lam_mz) ** 2
 
-def _rat_ast_bounded(val: float, max_den: int = 1000) -> ExprAST:
-    if not math.isfinite(val):
-        raise ValueError(f"Non-finite scalar cannot enter blackboard ExprAST: {val}")
-    if abs(val) < 1e-12:
-        return Rat(0)
-    return ExprAST(op="rat", value=ExactRational.from_fraction(Fraction(val).limit_denominator(max_den)))
+    total = c_u + c_d + c_e + c_ckm + c_dm + c_pmns
+    if include_gauge_quartic:
+        total = total + c_gauge + c_lam
+
+    return total, {
+        "chi2_u": c_u,
+        "chi2_d": c_d,
+        "chi2_e": c_e,
+        "chi2_ckm": c_ckm,
+        "chi2_dm": c_dm,
+        "chi2_pmns": c_pmns,
+        "chi2_gauge": c_gauge,
+        "chi2_lam": c_lam,
+    }
 
 def verify_gut_boundary_at_mz(
     boundary: GUTYukawaBoundaryExport,
     *,
     ordering: NeutrinoOrdering = "NO",
-    mz_target: Optional[LowEnergyMZBenchmarks] = None,
+    mz_target: LowEnergyMZBenchmarks | None = None,
     mu_gut_gev: float = 2.0e16,
-    g_gut: tuple[float, float, float] = (0.525, 0.525, 0.525),
-    lam_gut: float = 0.02,
+    g_gut: tuple[float, float, float] = (0.5877, 0.5177, 0.5172),
+    lam_gut: float = 0.0,
     loop_order: Literal[1, 2] = 2,
     points_per_segment: int = 50,
     jet_subset: ObservableSubset = "loop_traces",
     max_mz_chi2_accept: float = 35.0,
     min_higgs_lambda_bound: float = -0.05,
+    intermediate_chain: IntermediateChain | None = None,
+    enforce_hyper_k_10yr: bool = False,
 ) -> UVToIRRoundTripReport:
-    """Ordering-aware UV->M_Z round-trip verifier emitting RG_FLOW_LIFT BridgeMorphism."""
+    """
+    Ordering-aware UV->M_Z round-trip verifier emitting RG_FLOW_LIFT BridgeMorphism.
+    When ``intermediate_chain`` is provided (e.g. 'PS_422', 'LR_3221'), runs full
+    two-stage Spin(10) gauge unification + proton decay + coupled Yukawa/seesaw RG.
+    """
     tgt = (
         mz_target.with_ordering(ordering)
         if mz_target is not None
         else LowEnergyMZBenchmarks.nufit60(ordering)
     )
-    rg_res = run_coupled_gut_to_ir_rg(
-        boundary,
-        mu_gut_gev=mu_gut_gev,
-        mu_ir_gev=tgt.mu_mz_gev,
-        g_gut=g_gut,
-        lam_gut=lam_gut,
-        loop_order=loop_order,
-        points_per_segment=points_per_segment,
-        decouple_rhns=True,
-    )
+    unif_res: TwoStageUnificationResult | None = None
+    pdecay_res: ProtonDecayReport | None = None
 
+    if intermediate_chain is not None:
+        two_st = run_two_stage_coupled_gut_to_ir_rg(
+            boundary,
+            chain=intermediate_chain,
+            g_mz=(tgt.g1_mz, tgt.g2_mz, tgt.g3_mz),
+            lam_mi=lam_gut,
+            loop_order=loop_order,
+            points_per_segment=points_per_segment,
+            decouple_rhns=True,
+            ordering=ordering,
+        )
+        rg_res = two_st.coupled_rg
+        unif_res = two_st.unification
+        pdecay_res = two_st.proton_decay
+    else:
+        rg_res = run_coupled_gut_to_ir_rg(
+            boundary,
+            mu_gut_gev=mu_gut_gev,
+            mu_ir_gev=tgt.mu_mz_gev,
+            g_gut=g_gut,
+            lam_gut=lam_gut,
+            loop_order=loop_order,
+            points_per_segment=points_per_segment,
+            decouple_rhns=True,
+            ordering=ordering,
+        )
+
+    # Type-II M_L was already matched into W_nu(M_GUT) = -M_L/v^2 and RG-evolved;
+    # pass M_L_gev=None to avoid double-counting or adding un-evolved M_L at M_Z.
     obs_ir = extract_ordered_observables(
         rg_res.final_state,
         ordering=ordering,
         v_ew_gev=boundary.v_ew_gev,
-        M_L_gev=boundary.M_L_gev,
+        M_L_gev=None,
     )
-    # Attach ordering-consistent IR observables onto the returned CoupledRGResult
     rg_res = dataclasses.replace(rg_res, final_observables=obs_ir)
 
     chi2_mz, brk = score_mz_observables(obs_ir, tgt)
@@ -603,7 +603,21 @@ def verify_gut_boundary_at_mz(
         rg_res, subset=jet_subset, v_ew_gev=boundary.v_ew_gev
     )
 
-    ord_sign_ok = (obs_ir["dm3l_sq_ev2"] > 0.0) if ordering == "NO" else (obs_ir["dm3l_sq_ev2"] < 0.0)
+    # Non-tautological physical ordering check:
+    # Given ascending neutrino masses s0 <= s1 <= s2, genuine NO has the small
+    # solar gap at the bottom (s1^2 - s0^2 < s2^2 - s1^2), whereas genuine IO
+    # has the small solar gap at the top (s2^2 - s1^2 < s1^2 - s0^2).
+    m_asc = sorted(float(x) for x in obs_ir["m_nu_ev"])
+    gap_low = m_asc[1] ** 2 - m_asc[0] ** 2
+    gap_high = m_asc[2] ** 2 - m_asc[1] ** 2
+    if ordering == "NO":
+        ord_sign_ok = (gap_high > gap_low) and (gap_low > 0.0)
+        ord_disc = 0.0 if ord_sign_ok else max(0.0, gap_low - gap_high)
+    else:
+        ord_sign_ok = (gap_low > gap_high) and (gap_high > 0.0)
+        ord_disc = 0.0 if ord_sign_ok else max(0.0, gap_high - gap_low)
+
+    chi2_finite = math.isfinite(chi2_mz)
     checks = [
         CommutingCheck(
             source_op="coupled_rg_no_landau_pole",
@@ -619,8 +633,8 @@ def verify_gut_boundary_at_mz(
         ),
         CommutingCheck(
             source_op="coupled_rg_neutrino_ordering_sign",
-            target_op="dm31_sq > 0 (NO)" if ordering == "NO" else "dm32_sq < 0 (IO)",
-            discrepancy_norm=0.0 if ord_sign_ok else abs(float(obs_ir["dm3l_sq_ev2"])),
+            target_op="s1^2 - s0^2 < s2^2 - s1^2 (NO)" if ordering == "NO" else "s2^2 - s1^2 < s1^2 - s0^2 (IO)",
+            discrepancy_norm=ord_disc,
             exact_symbolic_match=ord_sign_ok,
         ),
         CommutingCheck(
@@ -629,32 +643,44 @@ def verify_gut_boundary_at_mz(
             discrepancy_norm=0.0
             if min_lam_st.lam >= min_higgs_lambda_bound
             else (min_higgs_lambda_bound - min_lam_st.lam),
-            exact_symbolic_match=(min_lam_st.lam >= min_higgs_lambda_bound),
+            exact_symbolic_match=(math.isfinite(min_lam_st.lam) and min_lam_st.lam >= min_higgs_lambda_bound),
         ),
         CommutingCheck(
             source_op="coupled_rg_mz_chi2_gate",
             target_op=f"chi2_MZ <= {max_mz_chi2_accept:.2f}",
-            discrepancy_norm=0.0 if chi2_mz <= max_mz_chi2_accept else (chi2_mz - max_mz_chi2_accept),
-            exact_symbolic_match=(math.isfinite(chi2_mz) and chi2_mz <= max_mz_chi2_accept),
+            discrepancy_norm=0.0
+            if (chi2_finite and chi2_mz <= max_mz_chi2_accept)
+            else (chi2_mz - max_mz_chi2_accept if chi2_finite else 1e12),
+            exact_symbolic_match=(chi2_finite and chi2_mz <= max_mz_chi2_accept),
         ),
     ]
 
+    # Guard against non-finite floats on Landau-pole blowup so BridgeMorphism
+    # construction never crashes (Landau gate above already marks exact_symbolic_match=False).
+    allow_nf = rg_res.hit_landau_pole or (not chi2_finite)
     sym_dict: dict[str, ExprAST] = {
         "RG_Loop_Order": Rat(loop_order),
         "RG_Neutrino_Ordering": Rat(1 if ordering == "NO" else -1),
         "RG_RHN_Thresholds_Decoupled": Rat(len(rg_res.thresholds)),
-        "RG_MZ_Chi2_Total": _rat_ast_bounded(chi2_mz, max_den=1000),
-        "RG_Min_Higgs_Lambda": _rat_ast_bounded(min_lam_st.lam, max_den=10000),
-        "RG_IR_m_t_GeV": _rat_ast_bounded(obs_ir["m_u_gev"][2], max_den=1000),
-        "RG_IR_m_b_GeV": _rat_ast_bounded(obs_ir["m_d_gev"][2], max_den=1000),
-        "RG_IR_m_tau_GeV": _rat_ast_bounded(obs_ir["m_e_gev"][2], max_den=1000),
-        "RG_IR_dm3l_sq_x1e3": _rat_ast_bounded(1e3 * obs_ir["dm3l_sq_ev2"], max_den=10000),
-        "RG_IR_CKM_J_x1e5": _rat_ast_bounded(1e5 * obs_ir["ckm_J"], max_den=1000),
-        "RG_IR_PMNS_Sin2_12": _rat_ast_bounded(obs_ir["pmns_sin2_12"], max_den=10000),
-        "RG_IR_PMNS_Sin2_23": _rat_ast_bounded(obs_ir["pmns_sin2_23"], max_den=10000),
-        "RG_IR_PMNS_Sin2_13": _rat_ast_bounded(obs_ir["pmns_sin2_13"], max_den=10000),
-        "RG_IR_M_BetaBeta_meV": _rat_ast_bounded(1e3 * obs_ir["m_betabeta_ev"], max_den=1000),
+        "RG_MZ_Chi2_Total": rat_ast_bounded(chi2_mz, max_denom=1000, allow_nonfinite=allow_nf),
+        "RG_Min_Higgs_Lambda": rat_ast_bounded(min_lam_st.lam, max_denom=10000, allow_nonfinite=allow_nf),
+        "RG_IR_m_t_GeV": rat_ast_bounded(obs_ir["m_u_gev"][2], max_denom=1000, allow_nonfinite=allow_nf),
+        "RG_IR_m_b_GeV": rat_ast_bounded(obs_ir["m_d_gev"][2], max_denom=1000, allow_nonfinite=allow_nf),
+        "RG_IR_m_tau_GeV": rat_ast_bounded(obs_ir["m_e_gev"][2], max_denom=1000, allow_nonfinite=allow_nf),
+        "RG_IR_dm3l_sq_x1e3": rat_ast_bounded(1e3 * obs_ir["dm3l_sq_ev2"], max_denom=10000, allow_nonfinite=allow_nf),
+        "RG_IR_CKM_J_x1e5": rat_ast_bounded(1e5 * obs_ir["ckm_J"], max_denom=1000, allow_nonfinite=allow_nf),
+        "RG_IR_PMNS_Sin2_12": rat_ast_bounded(obs_ir["pmns_sin2_12"], max_denom=10000, allow_nonfinite=allow_nf),
+        "RG_IR_PMNS_Sin2_23": rat_ast_bounded(obs_ir["pmns_sin2_23"], max_denom=10000, allow_nonfinite=allow_nf),
+        "RG_IR_PMNS_Sin2_13": rat_ast_bounded(obs_ir["pmns_sin2_13"], max_denom=10000, allow_nonfinite=allow_nf),
+        "RG_IR_M_BetaBeta_meV": rat_ast_bounded(1e3 * obs_ir["m_betabeta_ev"], max_denom=1000, allow_nonfinite=allow_nf),
     }
+
+    if unif_res is not None and pdecay_res is not None:
+        u_checks, u_syms = build_unification_proton_bridge_checks(
+            unif_res, pdecay_res, enforce_hyper_k_10yr=enforce_hyper_k_10yr
+        )
+        checks.extend(u_checks)
+        sym_dict.update(u_syms)
 
     bridge = BridgeMorphism(
         source_hash=boundary.bridge_hash,
@@ -676,6 +702,8 @@ def verify_gut_boundary_at_mz(
         bridge=bridge,
         bridge_hash=hash_bridge_morphism(bridge),
         accepted=all(c.exact_symbolic_match for c in checks),
+        unification=unif_res,
+        proton_decay=pdecay_res,
     )
 
 def refine_gut_targets_from_ir(
@@ -683,7 +711,7 @@ def refine_gut_targets_from_ir(
     boundary: GUTYukawaBoundaryExport,
     round_trip: UVToIRRoundTripReport,
     *,
-    mz_target: Optional[LowEnergyMZBenchmarks] = None,
+    mz_target: LowEnergyMZBenchmarks | None = None,
     damping: float = 0.6,
     max_step_ratio: float = 2.0,
 ) -> GUTTargetBenchmarks:
@@ -697,11 +725,12 @@ def refine_gut_targets_from_ir(
         else LowEnergyMZBenchmarks.nufit60(ordering)
     )
     obs_ir = round_trip.rg_result.final_observables
+    # states[0].W_nu already contains -M_L/v^2; pass M_L_gev=None
     obs_uv = extract_ordered_observables(
         round_trip.rg_result.states[0],
         ordering=ordering,
         v_ew_gev=boundary.v_ew_gev,
-        M_L_gev=boundary.M_L_gev,
+        M_L_gev=None,
     )
 
     def _damped_scale(uv_val: float, ir_pred: float, ir_tgt: float) -> float:
@@ -724,6 +753,14 @@ def refine_gut_targets_from_ir(
     )
     dm3l_signed_new = dm3l_mag_new if ordering == "NO" else -dm3l_mag_new
 
+    # Preserve sign of ckm_J relative to target (never silently discard CP sign)
+    j_sign = 1.0 if tgt_mz.ckm_J >= 0.0 else -1.0
+    ckm_j_new = j_sign * _damped_scale(
+        abs(float(obs_uv["ckm_J"])),
+        max(abs(float(obs_ir["ckm_J"])), 1e-12),
+        abs(tgt_mz.ckm_J),
+    )
+
     return dataclasses.replace(
         current_gut_targets.with_ordering(ordering),
         y_u=new_yu,  # type: ignore[arg-type]
@@ -732,7 +769,7 @@ def refine_gut_targets_from_ir(
         ckm_s12=_damped_scale(obs_uv["ckm_s12"], obs_ir["ckm_s12"], tgt_mz.ckm_s12),
         ckm_s23=_damped_scale(obs_uv["ckm_s23"], obs_ir["ckm_s23"], tgt_mz.ckm_s23),
         ckm_s13=_damped_scale(obs_uv["ckm_s13"], obs_ir["ckm_s13"], tgt_mz.ckm_s13),
-        ckm_J=_damped_scale(abs(obs_uv["ckm_J"]), max(abs(obs_ir["ckm_J"]), 1e-12), tgt_mz.ckm_J),
+        ckm_J=ckm_j_new,
         dm21_sq_ev2=_damped_scale(obs_uv["dm21_sq_ev2"], obs_ir["dm21_sq_ev2"], tgt_mz.dm21_sq_ev2),
         dm3l_sq_ev2=dm3l_signed_new,
         pmns_sin2_12=min(0.95, _damped_scale(obs_uv["pmns_sin2_12"], obs_ir["pmns_sin2_12"], tgt_mz.pmns_sin2_12)),
@@ -764,7 +801,11 @@ if __name__ == "__main__":
         W_nu=np.zeros((3, 3), dtype=np.complex128),
     )
 
-    for loop_ord, ast_map in [(1, bundle.beta_asts_1loop), (2, bundle.beta_asts_2loop)]:
+    loop_cases: list[tuple[Literal[1, 2], dict[str, ExprAST]]] = [
+        (1, bundle.beta_asts_1loop),
+        (2, bundle.beta_asts_2loop),
+    ]
+    for loop_ord, ast_map in loop_cases:
         vals, derivs = compute_state_invariants_and_derivatives(
             st_test, loop_order=loop_ord, subset="loop_traces"
         )
@@ -817,7 +858,7 @@ if __name__ == "__main__":
     mid = 25
     j_prev, j_mid, j_next = rt.jet_samples[mid - 1], rt.jet_samples[mid], rt.jet_samples[mid + 1]
     dt_span = j_next.scale_log_mu - j_prev.scale_log_mu
-    for k, (val_m, ana_d) in j_mid.jets.items():
+    for k, (_val_m, ana_d) in j_mid.jets.items():
         fd_d = (j_next.jets[k][0] - j_prev.jets[k][0]) / dt_span
         rel_e = abs(fd_d - ana_d) / max(1e-18, abs(ana_d))
         assert rel_e < 5e-3, (k, ana_d, fd_d, rel_e)
@@ -857,7 +898,7 @@ if __name__ == "__main__":
             points_per_segment=30,
             decouple_rhns=False,
         )
-        _, j_1l = coupled_rg_to_jet_trajectories(
+        _rg_1l, j_1l = coupled_rg_to_jet_trajectories(
             res_1l, subset="loop_traces", include_a_nu=False
         )
         sindy_trajs.append(j_1l)

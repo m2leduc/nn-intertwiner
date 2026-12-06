@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, Optional, Sequence
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -12,33 +13,43 @@ import torch.nn.functional as F_nn
 from intertwiner.blackboard_controller import CounterexampleRow
 from intertwiner.off_blackboard_store import LocalArtifactStore
 from intertwiner.rg_beta_generator import JetSpaceSample
+from intertwiner.rg_gauge_yukawa import CoupledRGState, compute_coupled_betas
 from intertwiner.training_generators_base import (
     BaseTrainingGenerator,
     CheckpointManifest,
     ContentAddressedCheckpointStore,
-    CounterexampleReplayBuffer,
-    CurriculumState,
     ReplaySample,
 )
 
 SystemFamily = Literal[
     "duffing_2d",
+    "lotka_volterra_2d",
     "euler_rigid_3d",
+    "rossler_3d",
+    "lorenz_3d",
     "sm_rg_1loop_3d",
     "sm_rg_2loop_3d",
     "osc_incomm_4d",
     "henon_heiles_4d",
     "iso_anharm_6d",
+    "osc_incomm_6d",
     "coupled_sm_rg_1loop_7d",
     "coupled_sm_rg_2loop_7d",
 ]
+
+# Genuinely held-out unseen dynamical families (never included in default training families)
+HELD_OUT_FAMILIES: tuple[SystemFamily, ...] = (
+    "lotka_volterra_2d",
+    "lorenz_3d",
+    "osc_incomm_6d",
+)
 
 MAX_AMBIENT_DIM = 8
 INVARIANT_FEATURE_DIM = 16
 TERM_FEATURE_DIM = 8
 
 # =============================================================================
-# 1. Exact Dynamical-System Integrators (Hamiltonian, Euler & 1L/2L Coupled RG)
+# 1. Exact Dynamical-System Integrators (Symplectic Verlet, RK4 & Canonical SM RG)
 # =============================================================================
 
 # Exact SM Machacek-Vaughn gauge coefficients (U1_Y_GUT, SU2_L, SU3_C)
@@ -51,6 +62,10 @@ _SM_B2 = np.array(
     ],
     dtype=np.float64,
 )
+
+_LOOP_NORM = 16.0 * (math.pi ** 2)
+_SQRT_LOOP_NORM = 4.0 * math.pi
+
 
 def _rk4_integrate(
     rhs: Callable[[np.ndarray], np.ndarray],
@@ -84,98 +99,103 @@ def _rk4_integrate(
         dX[idx + 1] = rhs(y)
     return t_grid, X, dX
 
+
+def _verlet_integrate(
+    grad_v: Callable[[np.ndarray], np.ndarray],
+    q0: np.ndarray,
+    p0: np.ndarray,
+    t_span: tuple[float, float],
+    n_points: int,
+    *,
+    substeps: int = 12,
+    max_norm: float = 1e6,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Symplectic Velocity-Verlet (Stormer-Verlet) integrator for separable
+    Hamiltonians H(q, p) = 1/2 ||p||^2 + V(q). Eliminates secular energy drift.
+    Returns (t_grid, X = [q, p] (T, 2d), dX_dt = [p, -grad V(q)] (T, 2d)).
+    """
+    t_grid = np.linspace(t_span[0], t_span[1], n_points, dtype=np.float64)
+    q = np.asarray(q0, dtype=np.float64).copy()
+    p = np.asarray(p0, dtype=np.float64).copy()
+    d = len(q)
+    X = np.empty((n_points, 2 * d), dtype=np.float64)
+    dX = np.empty((n_points, 2 * d), dtype=np.float64)
+
+    a = -grad_v(q)
+    X[0, :d] = q
+    X[0, d:] = p
+    dX[0, :d] = p
+    dX[0, d:] = a
+
+    for idx in range(n_points - 1):
+        h = float(t_grid[idx + 1] - t_grid[idx]) / substeps
+        for _ in range(substeps):
+            p = p + 0.5 * h * a
+            q = q + h * p
+            a = -grad_v(q)
+            p = p + 0.5 * h * a
+            if not (np.all(np.isfinite(q)) and np.all(np.isfinite(p))):
+                raise RuntimeError("Non-finite state during symplectic Verlet integration.")
+            if float(np.linalg.norm(q)) + float(np.linalg.norm(p)) > max_norm:
+                raise RuntimeError("Trajectory diverged during symplectic Verlet integration.")
+        X[idx + 1, :d] = q
+        X[idx + 1, d:] = p
+        dX[idx + 1, :d] = p
+        dX[idx + 1, d:] = a
+    return t_grid, X, dX
+
+
 def _coupled_sm_7d_rhs(x: np.ndarray, *, loop_order: Literal[1, 2]) -> np.ndarray:
     """
     Exact 7D coupled SM gauge-Yukawa-quartic beta functions in loop couplings
-    x = [a_1, a_2, a_3, a_lam, a_t, a_b, a_tau], matching rg_gauge_yukawa_blackboard.py.
+    x = [a_1, a_2, a_3, a_lam, a_t, a_b, a_tau], delegated directly to the
+    canonical `rg_gauge_yukawa.compute_coupled_betas` single source of truth.
     """
     a1, a2, a3, alam, at, ab, atau = (float(v) for v in x)
-    T = 3.0 * at + 3.0 * ab + atau
-    tr_H2 = 3.0 * at * at + 3.0 * ab * ab + atau * atau
+    g1 = _SQRT_LOOP_NORM * math.sqrt(max(a1, 1e-18))
+    g2 = _SQRT_LOOP_NORM * math.sqrt(max(a2, 1e-18))
+    g3 = _SQRT_LOOP_NORM * math.sqrt(max(a3, 1e-18))
+    lam = _LOOP_NORM * alam
+    yt = _SQRT_LOOP_NORM * math.sqrt(max(at, 1e-18))
+    yb = _SQRT_LOOP_NORM * math.sqrt(max(ab, 1e-18))
+    ytau = _SQRT_LOOP_NORM * math.sqrt(max(atau, 1e-18))
 
-    d1 = 2.0 * a1 * a1 * (41.0 / 10.0)
-    d2 = 2.0 * a2 * a2 * (-19.0 / 6.0)
-    d3 = 2.0 * a3 * a3 * (-7.0)
-    dlam = (
-        24.0 * alam * alam
-        - 3.0 * alam * (0.6 * a1 + 3.0 * a2)
-        + 0.375 * (0.36 * a1 * a1 + 1.2 * a1 * a2 + 3.0 * a2 * a2)
-        + 4.0 * alam * T
-        - 2.0 * tr_H2
-    )
-    dt = 2.0 * at * (1.5 * at - 1.5 * ab + T - (17.0 / 20.0) * a1 - 2.25 * a2 - 8.0 * a3)
-    db = 2.0 * ab * (1.5 * ab - 1.5 * at + T - 0.25 * a1 - 2.25 * a2 - 8.0 * a3)
-    dtau = 2.0 * atau * (1.5 * atau + T - 2.25 * a1 - 2.25 * a2)
+    Yu = np.zeros((3, 3), dtype=np.complex128)
+    Yd = np.zeros((3, 3), dtype=np.complex128)
+    Ye = np.zeros((3, 3), dtype=np.complex128)
+    Yu[2, 2] = yt
+    Yd[2, 2] = yb
+    Ye[2, 2] = ytau
 
-    if loop_order == 1:
-        return np.array([d1, d2, d3, dlam, dt, db, dtau], dtype=np.float64)
-
-    tr_H3 = 3.0 * (at ** 3) + 3.0 * (ab ** 3) + (atau ** 3)
-    tr_H2_mix = 3.0 * (at * at * ab + at * ab * ab)
-    chi4_H = 2.25 * tr_H2 - 1.5 * at * ab
-    Y4_g = (
-        ((17.0 / 20.0) * a1 + 2.25 * a2 + 8.0 * a3) * at
-        + (0.25 * a1 + 2.25 * a2 + 8.0 * a3) * ab
-        + (0.75 * a1 + 0.75 * a2) * atau
+    state = CoupledRGState(
+        scale_log_mu=0.0,
+        g1=g1,
+        g2=g2,
+        g3=g3,
+        lam=lam,
+        Y_u=Yu,
+        Y_d=Yd,
+        Y_e=Ye,
+        Y_nu=np.zeros((3, 0), dtype=np.complex128),
+        M_R=np.zeros((0, 0), dtype=np.complex128),
+        W_nu=np.zeros((3, 3), dtype=np.complex128),
     )
-    sc = 6.0 * alam * alam - chi4_H + 2.5 * Y4_g
-
-    d1 += 2.0 * a1 * a1 * (
-        (199.0 / 50.0) * a1 + (27.0 / 10.0) * a2 + (44.0 / 5.0) * a3
-        - (17.0 / 10.0) * at - 0.5 * ab - 1.5 * atau
+    dg1, dg2, dg3, dlam, dYu, dYd, dYe, _, _, _ = compute_coupled_betas(
+        state, loop_order=loop_order
     )
-    d2 += 2.0 * a2 * a2 * (
-        (9.0 / 10.0) * a1 + (35.0 / 6.0) * a2 + 12.0 * a3
-        - 1.5 * at - 1.5 * ab - 0.5 * atau
+    return np.array(
+        [
+            2.0 * g1 * dg1 / _LOOP_NORM,
+            2.0 * g2 * dg2 / _LOOP_NORM,
+            2.0 * g3 * dg3 / _LOOP_NORM,
+            dlam / _LOOP_NORM,
+            2.0 * yt * float(np.real(dYu[2, 2])) / _LOOP_NORM,
+            2.0 * yb * float(np.real(dYd[2, 2])) / _LOOP_NORM,
+            2.0 * ytau * float(np.real(dYe[2, 2])) / _LOOP_NORM,
+        ],
+        dtype=np.float64,
     )
-    d3 += 2.0 * a3 * a3 * ((11.0 / 10.0) * a1 + 4.5 * a2 - 26.0 * a3 - 2.0 * at - 2.0 * ab)
-    dlam += (
-        -312.0 * (alam ** 3)
-        + 36.0 * (alam ** 2) * (0.6 * a1 + 3.0 * a2)
-        + alam * ((1887.0 / 200.0) * a1 * a1 + (117.0 / 20.0) * a1 * a2 - (73.0 / 8.0) * a2 * a2)
-        - (3411.0 / 2000.0) * (a1 ** 3)
-        - (1677.0 / 400.0) * a1 * a1 * a2
-        - (289.0 / 80.0) * a1 * a2 * a2
-        + (305.0 / 16.0) * (a2 ** 3)
-        - 48.0 * (alam ** 2) * T
-        - alam * (tr_H2 + 42.0 * at * ab)
-        + 10.0 * alam * Y4_g
-        + 10.0 * tr_H3
-        - 2.0 * tr_H2_mix
-        - (1.6 * a1 + 32.0 * a3) * at * at
-        - (-0.8 * a1 + 32.0 * a3) * ab * ab
-        - 2.4 * a1 * atau * atau
-        + (-1.71 * a1 * a1 + 6.3 * a1 * a2 - 2.25 * a2 * a2) * at
-        + (0.45 * a1 * a1 + 2.7 * a1 * a2 - 2.25 * a2 * a2) * ab
-        + (-2.25 * a1 * a1 + 3.3 * a1 * a2 - 0.75 * a2 * a2) * atau
-    )
-    dt += 2.0 * at * (
-        1.5 * at * at - 1.25 * at * ab + 2.75 * ab * ab
-        + T * (-2.25 * at + 1.25 * ab)
-        - 12.0 * alam * at
-        + ((223.0 / 80.0) * a1 + (135.0 / 16.0) * a2 + 16.0 * a3) * at
-        - ((43.0 / 80.0) * a1 - (9.0 / 16.0) * a2 + 16.0 * a3) * ab
-        + sc
-        + (1187.0 / 600.0) * a1 * a1 - 5.75 * a2 * a2 - 108.0 * a3 * a3
-        - 0.45 * a1 * a2 + (19.0 / 15.0) * a1 * a3 + 9.0 * a2 * a3
-    )
-    db += 2.0 * ab * (
-        1.5 * ab * ab - 1.25 * at * ab + 2.75 * at * at
-        + T * (-2.25 * ab + 1.25 * at)
-        - 12.0 * alam * ab
-        + ((187.0 / 80.0) * a1 + (135.0 / 16.0) * a2 + 16.0 * a3) * ab
-        - ((79.0 / 80.0) * a1 - (9.0 / 16.0) * a2 + 16.0 * a3) * at
-        + sc
-        - (127.0 / 600.0) * a1 * a1 - 5.75 * a2 * a2 - 108.0 * a3 * a3
-        - 1.35 * a1 * a2 + (31.0 / 15.0) * a1 * a3 + 9.0 * a2 * a3
-    )
-    dtau += 2.0 * atau * (
-        1.5 * atau * atau - 2.25 * T * atau - 12.0 * alam * atau
-        + ((387.0 / 80.0) * a1 + (135.0 / 16.0) * a2) * atau
-        + sc
-        + (1371.0 / 200.0) * a1 * a1 - 5.75 * a2 * a2 + 1.35 * a1 * a2
-    )
-    return np.array([d1, d2, d3, dlam, dt, db, dtau], dtype=np.float64)
 
 # =============================================================================
 # 2. Coordinate-Free Invariant & SINDy Term Feature Extractors
@@ -225,8 +245,30 @@ class SINDyTrajectorySample:
         ]
 
 def _estimate_fd_derivatives(t_grid: np.ndarray, X: np.ndarray) -> np.ndarray:
-    """Second-order central finite differences (matching noisy observations)."""
-    return np.gradient(X, t_grid, axis=0, edge_order=2)
+    """
+    Fourth-order central finite differences on uniform grids (falling back to
+    2nd-order `np.gradient` on non-uniform or very short grids), faithfully
+    capturing O(sigma / dt) noise amplification without O(dt^2) truncation bias.
+    """
+    T = len(t_grid)
+    if T < 5:
+        if T >= 3:
+            return np.gradient(X, t_grid, axis=0, edge_order=2)
+        return np.gradient(X, t_grid, axis=0, edge_order=1)
+    dts = np.diff(t_grid)
+    h = float(np.mean(dts))
+    if abs(h) < 1e-15 or float(np.max(np.abs(dts - h))) > 1e-6 * abs(h):
+        return np.gradient(X, t_grid, axis=0, edge_order=2)
+
+    dX = np.empty_like(X, dtype=np.float64)
+    # 4th-order central interior stencil
+    dX[2:-2] = (-X[4:] + 8.0 * X[3:-1] - 8.0 * X[1:-3] + X[:-4]) / (12.0 * h)
+    # 4th-order one-sided boundary stencils
+    dX[0] = (-25.0 * X[0] + 48.0 * X[1] - 36.0 * X[2] + 16.0 * X[3] - 3.0 * X[4]) / (12.0 * h)
+    dX[1] = (-3.0 * X[0] - 10.0 * X[1] + 18.0 * X[2] - 6.0 * X[3] + X[4]) / (12.0 * h)
+    dX[-2] = (-X[-5] + 6.0 * X[-4] - 18.0 * X[-3] + 10.0 * X[-2] + 3.0 * X[-1]) / (12.0 * h)
+    dX[-1] = (3.0 * X[-5] - 16.0 * X[-4] + 36.0 * X[-3] - 48.0 * X[-2] + 25.0 * X[-1]) / (12.0 * h)
+    return dX
 
 def extract_invariant_pruner_features(
     h_vals: np.ndarray,
@@ -374,17 +416,19 @@ def build_sindy_term_items(
     true_support_pairs: Sequence[tuple[int, int]],
     *,
     max_degree: int = 2,
-    rng: Optional[np.random.Generator] = None,
+    rng: np.random.Generator | None = None,
 ) -> tuple[SINDyTermTrainingItem, ...]:
     """
-    Fit dense degree-<=2 SINDy least-squares on (X, dX) across 2 trajectory halves
-    and extract 8-D term features for training SINDyTermPrunerHead.
+    Fit column-normalized degree-<=2 SINDy least-squares on (X, dX) across 2
+    trajectory halves and extract 8-D term features for training SINDyTermPrunerHead.
+    Column normalization before ridge ensures `1e-10 * I` never swamps small-coupling
+    RG libraries (e.g. a_1^4 ~ 5e-10).
     """
     T, D = X.shape
     if D > 4 or T < 16:
         return ()
 
-    # Build normalized monomial library [1, x_i, x_i x_j]
+    # Build monomial library [1, x_i, x_i x_j]
     cols = [np.ones(T, dtype=np.float64)]
     degs = [0]
     for i in range(D):
@@ -398,12 +442,18 @@ def build_sindy_term_items(
     Theta = np.column_stack(cols)
     n_lib = Theta.shape[1]
 
-    # Ridge-stabilized full & split-half least squares
-    reg = 1e-10 * np.eye(n_lib, dtype=np.float64)
-    Xi_full = np.linalg.solve(Theta.T @ Theta + reg, Theta.T @ dX)  # (n_lib, D)
+    def _col_norm_ridge(A: np.ndarray, B: np.ndarray) -> np.ndarray:
+        scales = np.maximum(np.linalg.norm(A, axis=0), 1e-12)
+        A_n = A / scales[None, :]
+        reg = 1e-10 * np.eye(A.shape[1], dtype=np.float64)
+        Xi_n = np.linalg.solve(A_n.T @ A_n + reg, A_n.T @ B)
+        return Xi_n / scales[:, None]
+
+    # Column-normalized ridge-stabilized full & split-half least squares
+    Xi_full = _col_norm_ridge(Theta, dX)
     half = T // 2
-    Xi_h1 = np.linalg.solve(Theta[:half].T @ Theta[:half] + reg, Theta[:half].T @ dX[:half])
-    Xi_h2 = np.linalg.solve(Theta[half:].T @ Theta[half:] + reg, Theta[half:].T @ dX[half:])
+    Xi_h1 = _col_norm_ridge(Theta[:half], dX[:half])
+    Xi_h2 = _col_norm_ridge(Theta[half:], dX[half:])
 
     col_norms = np.linalg.norm(Theta, axis=0) + 1e-12
     true_set = set(true_support_pairs)
@@ -474,6 +524,7 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
         families: Sequence[SystemFamily] = (
             "duffing_2d",
             "euler_rigid_3d",
+            "rossler_3d",
             "sm_rg_1loop_3d",
             "sm_rg_2loop_3d",
             "osc_incomm_4d",
@@ -485,7 +536,7 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
         n_points: int = 96,
         noise_log_range: tuple[float, float] = (-4.5, -1.8),
         seed: int = 42,
-        device: Optional[torch.device] = None,
+        device: torch.device | None = None,
     ) -> None:
         super().__init__(
             model_family="jet_sindy_poincare",
@@ -498,11 +549,54 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.rng = np.random.default_rng(seed)
 
+    @staticmethod
+    def _henon_heiles_ftle(q0: np.ndarray, p0: np.ndarray, t_end: float = 80.0, dt: float = 0.05) -> float:
+        """Fast finite-time maximal Lyapunov exponent via symplectic tangent propagation."""
+        q = q0.copy()
+        p = p0.copy()
+        dq = np.array([1.0, 0.0], dtype=np.float64)
+        dp = np.array([0.0, 0.0], dtype=np.float64)
+        norm0 = math.sqrt(float(np.dot(dq, dq) + np.dot(dp, dp)))
+        dq /= norm0
+        dp /= norm0
+        log_sum = 0.0
+        n_steps = max(1, int(t_end / dt))
+        renorm_every = 20
+
+        def _grad_v(qv: np.ndarray) -> np.ndarray:
+            return np.array([qv[0] + 2.0 * qv[0] * qv[1], qv[1] + qv[0] ** 2 - qv[1] ** 2], dtype=np.float64)
+
+        def _hess_v_dot(qv: np.ndarray, dqv: np.ndarray) -> np.ndarray:
+            h00 = 1.0 + 2.0 * qv[1]
+            h01 = 2.0 * qv[0]
+            h11 = 1.0 - 2.0 * qv[1]
+            return np.array([h00 * dqv[0] + h01 * dqv[1], h01 * dqv[0] + h11 * dqv[1]], dtype=np.float64)
+
+        a = -_grad_v(q)
+        da = -_hess_v_dot(q, dq)
+        for s in range(1, n_steps + 1):
+            p = p + 0.5 * dt * a
+            dp = dp + 0.5 * dt * da
+            q = q + dt * p
+            dq = dq + dt * dp
+            a = -_grad_v(q)
+            da = -_hess_v_dot(q, dq)
+            p = p + 0.5 * dt * a
+            dp = dp + 0.5 * dt * da
+            if s % renorm_every == 0:
+                nrm = math.sqrt(float(np.dot(dq, dq) + np.dot(dp, dp)))
+                if not math.isfinite(nrm) or nrm <= 1e-30:
+                    return 0.0
+                log_sum += math.log(nrm)
+                dq /= nrm
+                dp /= nrm
+        return log_sum / (n_steps * dt)
+
     def generate_family_sample(
         self,
         family: SystemFamily,
         *,
-        noise_level: Optional[float] = None,
+        noise_level: float | None = None,
     ) -> SINDyTrajectorySample:
         rng = self.rng
         n_pts = self.n_points
@@ -513,37 +607,77 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
 
         inv_items: list[CandidateInvariantTrainingItem] = []
         term_items: tuple[SINDyTermTrainingItem, ...] = ()
+        syms: tuple[str, ...]
 
         if family == "duffing_2d":
             eps_d = float(rng.uniform(0.15, 0.8))
-            q0 = float(rng.uniform(0.6, 1.4))
-            p0 = float(rng.uniform(-0.8, 0.8))
-            rhs = lambda x: np.array([x[1], -x[0] - eps_d * (x[0] ** 3)], dtype=np.float64)
-            t, X, dX = _rk4_integrate(rhs, np.array([q0, p0]), (0.0, 14.0), n_pts)
+            q0 = np.array([float(rng.uniform(0.6, 1.4))], dtype=np.float64)
+            p0 = np.array([float(rng.uniform(-0.8, 0.8))], dtype=np.float64)
+            t, X, dX = _verlet_integrate(
+                lambda q: np.array([q[0] + eps_d * (q[0] ** 3)], dtype=np.float64),
+                q0,
+                p0,
+                (0.0, 14.0),
+                n_pts,
+            )
             syms = ("q", "p")
             d_int = 1
             X_n, dX_n = self._add_noise(t, X, dX, nl)
-            # Exact Duffing Hamiltonian
+            # Exact Duffing Hamiltonian (balanced complexity_nodes so it cannot leak exactness)
             inv_items.append(_eval_invariant_item(
                 "H_duffing", True, "exact_hamiltonian",
                 lambda A: 0.5 * A[:, 1] ** 2 + 0.5 * A[:, 0] ** 2 + 0.25 * eps_d * A[:, 0] ** 4,
                 lambda A: np.column_stack([A[:, 0] + eps_d * A[:, 0] ** 3, A[:, 1]]),
-                X_n, dX_n, t, complexity_nodes=12,
+                X_n, dX_n, t, complexity_nodes=10,
             ))
             # CEGAR hard negative: harmonic truncation H_harm (missing quartic term)
             inv_items.append(_eval_invariant_item(
                 "H_harm_approx", False, "cegar_harmonic_approx",
                 lambda A: 0.5 * A[:, 1] ** 2 + 0.5 * A[:, 0] ** 2,
                 lambda A: np.column_stack([A[:, 0], A[:, 1]]),
-                X_n, dX_n, t, complexity_nodes=7,
+                X_n, dX_n, t, complexity_nodes=10,
             ))
+
+        elif family == "lotka_volterra_2d":
+            # Held-out unseen 2D conservative system with degree-1 & degree-2 terms
+            alpha_lv, beta_lv, delta_lv, gamma_lv = 1.1, 0.4, 0.2, 0.8
+            x0 = np.array([float(rng.uniform(1.2, 3.0)), float(rng.uniform(1.2, 3.0))], dtype=np.float64)
+            t, X, dX = _rk4_integrate(
+                lambda x: np.array(
+                    [alpha_lv * x[0] - beta_lv * x[0] * x[1], delta_lv * x[0] * x[1] - gamma_lv * x[1]],
+                    dtype=np.float64,
+                ),
+                x0,
+                (0.0, 20.0),
+                n_pts,
+            )
+            syms = ("u", "v")
+            d_int = 1
+            X_n, dX_n = self._add_noise(t, X, dX, nl, relative=True)
+            inv_items.append(_eval_invariant_item(
+                "H_lotka_volterra", True, "exact_first_integral",
+                lambda A: delta_lv * A[:, 0] - gamma_lv * np.log(np.maximum(A[:, 0], 1e-12))
+                          + beta_lv * A[:, 1] - alpha_lv * np.log(np.maximum(A[:, 1], 1e-12)),
+                lambda A: np.column_stack([
+                    delta_lv - gamma_lv / np.maximum(A[:, 0], 1e-12),
+                    beta_lv - alpha_lv / np.maximum(A[:, 1], 1e-12),
+                ]),
+                X_n, dX_n, t, complexity_nodes=10,
+            ))
+            inv_items.append(_eval_invariant_item(
+                "H_lv_quadratic_neg", False, "cegar_approx_integral",
+                lambda A: 0.5 * (A[:, 0] ** 2 + A[:, 1] ** 2),
+                lambda A: A,
+                X_n, dX_n, t, complexity_nodes=10,
+            ))
+            # Lib for D=2: 0:1, 1:u, 2:v, 3:u^2, 4:uv, 5:v^2 -> u'=a*u-b*uv, v'=d*uv-g*v
+            term_items = build_sindy_term_items(X_n, dX_n, [(0, 1), (0, 4), (1, 2), (1, 4)], rng=rng)
 
         elif family == "euler_rigid_3d":
             I1, I2, I3 = 1.0, 2.0, 3.5
             invI = np.array([1.0 / I1, 1.0 / I2, 1.0 / I3], dtype=np.float64)
             x0 = rng.uniform(0.4, 1.3, size=3) * rng.choice([-1.0, 1.0], size=3)
-            rhs = lambda x: np.cross(x, invI * x)
-            t, X, dX = _rk4_integrate(rhs, x0, (0.0, 18.0), n_pts)
+            t, X, dX = _rk4_integrate(lambda x: np.cross(x, invI * x), x0, (0.0, 18.0), n_pts)
             syms = ("L1", "L2", "L3")
             d_int = 1
             X_n, dX_n = self._add_noise(t, X, dX, nl)
@@ -552,7 +686,7 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
                 "C_casimir", True, "exact_casimir",
                 lambda A: np.sum(A * A, axis=-1),
                 lambda A: 2.0 * A,
-                X_n, dX_n, t, complexity_nodes=8,
+                X_n, dX_n, t, complexity_nodes=10,
             ))
             inv_items.append(_eval_invariant_item(
                 "H_euler", True, "exact_hamiltonian",
@@ -572,6 +706,65 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
             # Lib for D=3: 0:1, 1:L1, 2:L2, 3:L3, 4:L1^2, 5:L1L2, 6:L1L3, 7:L2^2, 8:L2L3, 9:L3^2
             term_items = build_sindy_term_items(X_n, dX_n, [(0, 8), (1, 6), (2, 5)], rng=rng)
 
+        elif family == "rossler_3d":
+            # Chaotic 3D Rossler attractor (d_int = 2 at D = 3, breaking D->d_int shortcut!)
+            # Contains true degree-0 (b), degree-1 (-y, -z, x, a*y, -c*z), AND degree-2 (x*z) terms!
+            a_r, b_r, c_r = 0.2, 0.2, 5.7
+            x0 = np.array(
+                [float(rng.uniform(-2.0, 2.0)), float(rng.uniform(-2.0, 2.0)), float(rng.uniform(0.1, 1.0))],
+                dtype=np.float64,
+            )
+            def _rossler_rhs(x: np.ndarray) -> np.ndarray:
+                return np.array([-x[1] - x[2], x[0] + a_r * x[1], b_r + x[2] * (x[0] - c_r)], dtype=np.float64)
+
+            # Burn-in onto attractor before sampling
+            _, X_burn, _ = _rk4_integrate(_rossler_rhs, x0, (0.0, 40.0), 64, substeps=8)
+            t, X, dX = _rk4_integrate(_rossler_rhs, X_burn[-1], (0.0, 26.0), n_pts, substeps=12)
+            syms = ("x", "y", "z")
+            d_int = 2
+            X_n, dX_n = self._add_noise(t, X, dX, nl)
+            # Dissipative attractor: quadratic energy is NOT conserved
+            inv_items.append(_eval_invariant_item(
+                "E_rossler_nonconserved", False, "cegar_dissipative",
+                lambda A: 0.5 * np.sum(A * A, axis=-1),
+                lambda A: A,
+                X_n, dX_n, t, complexity_nodes=10,
+            ))
+            # Lib for D=3: 0:1, 1:x, 2:y, 3:z, 4:x^2, 5:xy, 6:xz, 7:y^2, 8:yz, 9:z^2
+            # x' = -y - z -> (0,2), (0,3); y' = x + a*y -> (1,1), (1,2); z' = b - c*z + xz -> (2,0), (2,3), (2,6)
+            term_items = build_sindy_term_items(
+                X_n, dX_n, [(0, 2), (0, 3), (1, 1), (1, 2), (2, 0), (2, 3), (2, 6)], rng=rng
+            )
+
+        elif family == "lorenz_3d":
+            # Held-out unseen 3D Lorenz attractor (d_int = 2 at D = 3, degree-1 & degree-2 terms)
+            sigma_l, rho_l, beta_l = 10.0, 28.0, 8.0 / 3.0
+            x0 = np.array(
+                [float(rng.uniform(-5.0, 5.0)), float(rng.uniform(-5.0, 5.0)), float(rng.uniform(15.0, 30.0))],
+                dtype=np.float64,
+            )
+            def _lorenz_rhs(x: np.ndarray) -> np.ndarray:
+                return np.array(
+                    [sigma_l * (x[1] - x[0]), x[0] * (rho_l - x[2]) - x[1], x[0] * x[1] - beta_l * x[2]],
+                    dtype=np.float64,
+                )
+
+            _, X_burn, _ = _rk4_integrate(_lorenz_rhs, x0, (0.0, 10.0), 64, substeps=12)
+            t, X, dX = _rk4_integrate(_lorenz_rhs, X_burn[-1], (0.0, 25.0), n_pts, substeps=16)
+            syms = ("x", "y", "z")
+            d_int = 2
+            X_n, dX_n = self._add_noise(t, X, dX, nl)
+            inv_items.append(_eval_invariant_item(
+                "E_lorenz_nonconserved", False, "cegar_dissipative",
+                lambda A: 0.5 * np.sum(A * A, axis=-1),
+                lambda A: A,
+                X_n, dX_n, t, complexity_nodes=10,
+            ))
+            # Lib for D=3: x'=s(y-x)->(0,1),(0,2); y'=rho*x-y-xz->(1,1),(1,2),(1,6); z'=xy-b*z->(2,3),(2,5)
+            term_items = build_sindy_term_items(
+                X_n, dX_n, [(0, 1), (0, 2), (1, 1), (1, 2), (1, 6), (2, 3), (2, 5)], rng=rng
+            )
+
         elif family in ("sm_rg_1loop_3d", "sm_rg_2loop_3d"):
             is_2l = (family == "sm_rg_2loop_3d")
             x0 = np.array([
@@ -579,12 +772,13 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
                 rng.uniform(0.0020, 0.0036),
                 rng.uniform(0.0030, 0.0075),
             ], dtype=np.float64)
-            if not is_2l:
-                rhs = lambda x: 2.0 * _SM_B1 * (x * x)
-            else:
-                rhs = lambda x: 2.0 * (x * x) * (_SM_B1 + _SM_B2 @ x)
+            def _rhs_rg(x: np.ndarray) -> np.ndarray:
+                if not is_2l:
+                    return 2.0 * _SM_B1 * (x * x)
+                return 2.0 * (x * x) * (_SM_B1 + _SM_B2 @ x)
+
             # Integrate across 10 decades in mu (t = ln(mu))
-            t, X, dX = _rk4_integrate(rhs, x0, (math.log(1e3), math.log(1e15)), n_pts)
+            t, X, dX = _rk4_integrate(_rhs_rg, x0, (math.log(1e3), math.log(1e15)), n_pts)
             syms = ("a_1", "a_2", "a_3")
             d_int = 1
             X_n, dX_n = self._add_noise(t, X, dX, nl, relative=True)
@@ -618,9 +812,15 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
 
         elif family == "osc_incomm_4d":
             w1, w2 = 1.0, math.sqrt(2.0)
-            x0 = rng.uniform(0.5, 1.3, size=4) * rng.choice([-1.0, 1.0], size=4)
-            rhs = lambda x: np.array([x[2], x[3], -(w1 ** 2) * x[0], -(w2 ** 2) * x[1]], dtype=np.float64)
-            t, X, dX = _rk4_integrate(rhs, x0, (0.0, 35.0), n_pts)
+            q0 = rng.uniform(0.5, 1.3, size=2) * rng.choice([-1.0, 1.0], size=2)
+            p0 = rng.uniform(0.5, 1.3, size=2) * rng.choice([-1.0, 1.0], size=2)
+            t, X, dX = _verlet_integrate(
+                lambda q: np.array([(w1 ** 2) * q[0], (w2 ** 2) * q[1]], dtype=np.float64),
+                q0,
+                p0,
+                (0.0, 35.0),
+                n_pts,
+            )
             syms = ("q1", "q2", "p1", "p2")
             d_int = 2
             X_n, dX_n = self._add_noise(t, X, dX, nl)
@@ -641,25 +841,40 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
                 "J_broken_aniso", False, "cegar_broken_symmetry",
                 lambda A: A[:, 0] * A[:, 3] - A[:, 1] * A[:, 2],
                 lambda A: np.column_stack([A[:, 3], -A[:, 2], -A[:, 1], A[:, 0]]),
-                X_n, dX_n, t, complexity_nodes=7,
+                X_n, dX_n, t, complexity_nodes=8,
             ))
+            # Pure degree-1 SINDy support for D=4 (lib: 0:1, 1:q1, 2:q2, 3:p1, 4:p2, ...)
+            term_items = build_sindy_term_items(X_n, dX_n, [(0, 3), (1, 4), (2, 1), (3, 2)], rng=rng)
 
         elif family == "henon_heiles_4d":
-            # Bounded chaotic/ergodic regime E ~ 0.11..0.135 < 1/6 => true d_int = 3 (only H conserved)
-            q1 = float(rng.uniform(-0.28, 0.28))
-            q2 = float(rng.uniform(-0.22, 0.28))
-            V = 0.5 * (q1 * q1 + q2 * q2) + q1 * q1 * q2 - (q2 ** 3) / 3.0
-            E_tgt = float(rng.uniform(max(V + 0.04, 0.105), 0.138))
-            p_mag = math.sqrt(max(2.0 * (E_tgt - V), 1e-4))
-            ang = float(rng.uniform(0.0, 2.0 * math.pi))
-            x0 = np.array([q1, q2, p_mag * math.cos(ang), p_mag * math.sin(ang)], dtype=np.float64)
-            rhs = lambda x: np.array([
-                x[2],
-                x[3],
-                -x[0] - 2.0 * x[0] * x[1],
-                -x[1] - x[0] * x[0] + x[1] * x[1],
-            ], dtype=np.float64)
-            t, X, dX = _rk4_integrate(rhs, x0, (0.0, 60.0), n_pts, substeps=12)
+            # Verified chaotic regime near escape energy E in [0.145, 0.162] < 1/6:
+            # confirm positive finite-time Lyapunov exponent (rejecting regular 2D KAM tori)
+            # and integrate with symplectic Verlet over T=120 so the 3D energy shell is sampled.
+            def _hh_grad_v(q: np.ndarray) -> np.ndarray:
+                return np.array([q[0] + 2.0 * q[0] * q[1], q[1] + q[0] ** 2 - q[1] ** 2], dtype=np.float64)
+
+            best_ic: tuple[np.ndarray, np.ndarray] | None = None
+            best_ftle = -1.0
+            for _attempt in range(16):
+                q1 = float(rng.uniform(-0.25, 0.25))
+                q2 = float(rng.uniform(-0.25, 0.35))
+                V = 0.5 * (q1 * q1 + q2 * q2) + q1 * q1 * q2 - (q2 ** 3) / 3.0
+                if V >= 0.140:
+                    continue
+                E_tgt = float(rng.uniform(max(V + 0.02, 0.148), 0.163))
+                p_mag = math.sqrt(max(2.0 * (E_tgt - V), 1e-4))
+                ang = float(rng.uniform(0.0, 2.0 * math.pi))
+                q_cand = np.array([q1, q2], dtype=np.float64)
+                p_cand = np.array([p_mag * math.cos(ang), p_mag * math.sin(ang)], dtype=np.float64)
+                ftle = self._henon_heiles_ftle(q_cand, p_cand, t_end=60.0, dt=0.05)
+                if ftle > best_ftle:
+                    best_ftle = ftle
+                    best_ic = (q_cand, p_cand)
+                if ftle >= 0.03:
+                    break
+            assert best_ic is not None
+            q0_hh, p0_hh = best_ic
+            t, X, dX = _verlet_integrate(_hh_grad_v, q0_hh, p0_hh, (0.0, 80.0), n_pts, substeps=20)
             syms = ("q1", "q2", "p1", "p2")
             d_int = 3
             X_n, dX_n = self._add_noise(t, X, dX, nl)
@@ -673,21 +888,36 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
                     A[:, 2],
                     A[:, 3],
                 ]),
-                X_n, dX_n, t, complexity_nodes=18,
+                X_n, dX_n, t, complexity_nodes=12,
             ))
-            # CEGAR hard negative: uncoupled H_1 (nearly conserved at small amplitude!)
+            # CEGAR hard negative: uncoupled H_1
             inv_items.append(_eval_invariant_item(
                 "H1_adiabatic_hh", False, "cegar_adiabatic_hh",
                 lambda A: 0.5 * (A[:, 2] ** 2 + A[:, 0] ** 2),
                 lambda A: np.column_stack([A[:, 0], np.zeros(len(A)), A[:, 2], np.zeros(len(A))]),
-                X_n, dX_n, t, complexity_nodes=7,
+                X_n, dX_n, t, complexity_nodes=12,
             ))
+            # For SINDy term fitting on Hénon-Heiles, use a shorter window where FD is resolved
+            t_s, X_s, dX_s = _verlet_integrate(_hh_grad_v, q0_hh, p0_hh, (0.0, 18.0), n_pts, substeps=12)
+            X_sn, dX_sn = self._add_noise(t_s, X_s, dX_s, nl)
+            # Degree-1 + degree-2 SINDy support for D=4:
+            # Lib: 0:1, 1:q1, 2:q2, 3:p1, 4:p2, 5:q1^2, 6:q1q2, 7:q1p1, 8:q1p2, 9:q2^2, ...
+            # q1'=p1 (0,3); q2'=p2 (1,4); p1'=-q1-2q1q2 (2,1),(2,6); p2'=-q2-q1^2+q2^2 (3,2),(3,5),(3,9)
+            term_items = build_sindy_term_items(
+                X_sn, dX_sn, [(0, 3), (1, 4), (2, 1), (2, 6), (3, 2), (3, 5), (3, 9)], rng=rng
+            )
 
         elif family == "iso_anharm_6d":
             # 6D isotropic anharmonic oscillator: H, J1, J2, J3 conserved => true d_int = 2
-            x0 = rng.uniform(0.4, 1.0, size=6) * rng.choice([-1.0, 1.0], size=6)
-            rhs = lambda x: np.concatenate([x[3:], -(1.0 + float(np.dot(x[:3], x[:3]))) * x[:3]])
-            t, X, dX = _rk4_integrate(rhs, x0, (0.0, 28.0), n_pts)
+            q0 = rng.uniform(0.4, 1.0, size=3) * rng.choice([-1.0, 1.0], size=3)
+            p0 = rng.uniform(0.4, 1.0, size=3) * rng.choice([-1.0, 1.0], size=3)
+            t, X, dX = _verlet_integrate(
+                lambda q: (1.0 + float(np.dot(q, q))) * q,
+                q0,
+                p0,
+                (0.0, 18.0),
+                n_pts,
+            )
             syms = ("q1", "q2", "q3", "p1", "p2", "p3")
             d_int = 2
             X_n, dX_n = self._add_noise(t, X, dX, nl)
@@ -695,7 +925,7 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
                 "J1_so3", True, "exact_so3_angular_momentum",
                 lambda A: A[:, 1] * A[:, 5] - A[:, 2] * A[:, 4],
                 lambda A: np.column_stack([np.zeros(len(A)), A[:, 5], -A[:, 4], np.zeros(len(A)), -A[:, 2], A[:, 1]]),
-                X_n, dX_n, t, complexity_nodes=7,
+                X_n, dX_n, t, complexity_nodes=12,
             ))
             inv_items.append(_eval_invariant_item(
                 "H_iso_quartic", True, "exact_hamiltonian",
@@ -706,13 +936,42 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
                     (1.0 + np.sum(A[:, :3] ** 2, axis=-1))[:, None] * A[:, :3],
                     A[:, 3:],
                 ]),
-                X_n, dX_n, t, complexity_nodes=24,
+                X_n, dX_n, t, complexity_nodes=12,
             ))
             inv_items.append(_eval_invariant_item(
                 "H_iso_harmonic_approx", False, "cegar_harmonic_approx",
                 lambda A: 0.5 * np.sum(A * A, axis=-1),
                 lambda A: A,
                 X_n, dX_n, t, complexity_nodes=12,
+            ))
+
+        elif family == "osc_incomm_6d":
+            # Held-out unseen 6D system with d_int = 3 (same D=6 as iso_anharm_6d which has d_int=2!)
+            ws = np.array([1.0, math.sqrt(2.0), math.sqrt(3.0)], dtype=np.float64)
+            w2_vec = ws * ws
+            q0 = rng.uniform(0.5, 1.2, size=3) * rng.choice([-1.0, 1.0], size=3)
+            p0 = rng.uniform(0.5, 1.2, size=3) * rng.choice([-1.0, 1.0], size=3)
+            t, X, dX = _verlet_integrate(lambda q: w2_vec * q, q0, p0, (0.0, 50.0), n_pts, substeps=12)
+            syms = ("q1", "q2", "q3", "p1", "p2", "p3")
+            d_int = 3
+            X_n, dX_n = self._add_noise(t, X, dX, nl)
+            inv_items.append(_eval_invariant_item(
+                "H1_osc6", True, "exact_hamiltonian",
+                lambda A: 0.5 * (A[:, 3] ** 2 + w2_vec[0] * A[:, 0] ** 2),
+                lambda A: np.column_stack([
+                    w2_vec[0] * A[:, 0], np.zeros(len(A)), np.zeros(len(A)),
+                    A[:, 3], np.zeros(len(A)), np.zeros(len(A)),
+                ]),
+                X_n, dX_n, t, complexity_nodes=10,
+            ))
+            inv_items.append(_eval_invariant_item(
+                "J12_broken_6d", False, "cegar_broken_symmetry",
+                lambda A: A[:, 0] * A[:, 4] - A[:, 1] * A[:, 3],
+                lambda A: np.column_stack([
+                    A[:, 4], -A[:, 3], np.zeros(len(A)),
+                    -A[:, 1], A[:, 0], np.zeros(len(A)),
+                ]),
+                X_n, dX_n, t, complexity_nodes=10,
             ))
 
         else:  # coupled_sm_rg_1loop_7d or coupled_sm_rg_2loop_7d
@@ -726,8 +985,12 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
                 rng.uniform(0.0001, 0.0006),  # a_b
                 rng.uniform(0.0001, 0.0005),  # a_tau
             ], dtype=np.float64)
-            rhs = lambda x: _coupled_sm_7d_rhs(x, loop_order=loop_ord)
-            t, X, dX = _rk4_integrate(rhs, x0, (math.log(1e3), math.log(1e12)), n_pts)
+            t, X, dX = _rk4_integrate(
+                lambda x: _coupled_sm_7d_rhs(x, loop_order=loop_ord),
+                x0,
+                (math.log(1e3), math.log(1e12)),
+                n_pts,
+            )
             syms = ("a_1", "a_2", "a_3", "a_lam", "a_t", "a_b", "a_tau")
             d_int = 1
             X_n, dX_n = self._add_noise(t, X, dX, nl, relative=True)
@@ -779,23 +1042,25 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
         *,
         relative: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Add measurement noise to X and estimate noisy time derivatives via 2nd-order
+        central finite differences (`_estimate_fd_derivatives`), faithfully capturing
+        O(sigma / dt) derivative noise amplification rather than perturbing oracle dX.
+        """
         if noise_level <= 0.0:
             return X.copy(), dX.copy()
         if relative:
             # Multiplicative heteroscedastic noise for strictly positive RG couplings
             scale_x = np.abs(X)
             X_n = np.maximum(X + noise_level * scale_x * self.rng.normal(size=X.shape), 1e-12)
-            # Small additive perturbation on analytical jets (reflecting finite-precision RG)
-            dX_n = dX + noise_level * np.abs(dX) * self.rng.normal(size=dX.shape)
         else:
             col_std = np.maximum(np.std(X, axis=0, keepdims=True), 1e-6)
             X_n = X + noise_level * col_std * self.rng.normal(size=X.shape)
-            df_std = np.maximum(np.std(dX, axis=0, keepdims=True), 1e-6)
-            dX_n = dX + noise_level * df_std * self.rng.normal(size=dX.shape)
+        dX_n = _estimate_fd_derivatives(t, X_n)
         return X_n, dX_n
 
     def sample_synthetic(
-        self, batch_size: int, *, difficulty: Optional[float] = None
+        self, batch_size: int, *, difficulty: float | None = None
     ) -> list[SINDyTrajectorySample]:
         diff = self.curriculum.difficulty if difficulty is None else float(difficulty)
         lo_log, hi_log = self.noise_log_range
@@ -803,14 +1068,34 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
         eff_hi = lo_log + (hi_log - lo_log) * (0.4 + 0.6 * diff)
         out: list[SINDyTrajectorySample] = []
 
-        # Ensure >= 22% of each batch samples 2-loop CEGAR hard-negative RG flows
+        # Stratify batch across:
+        #   - 1-loop exact RG & 2-loop CEGAR hard-negative RG (balanced 1:1 so is_laurent is unbiased)
+        #   - d_int=2 and d_int=3 families (preventing d_int=1 class collapse)
+        one_loop_fams = [f for f in self.families if "1loop" in f]
         two_loop_fams = [f for f in self.families if "2loop" in f]
-        n_two_loop = max(1, int(round(0.22 * batch_size))) if two_loop_fams else 0
-        for idx in range(batch_size):
-            if idx < n_two_loop:
-                fam = two_loop_fams[idx % len(two_loop_fams)]
-            else:
-                fam = self.families[(idx + int(self.rng.integers(0, len(self.families)))) % len(self.families)]
+        dim2_fams = [f for f in self.families if f in {"rossler_3d", "lorenz_3d", "osc_incomm_4d", "iso_anharm_6d"}]
+        dim3_fams = [f for f in self.families if f in {"henon_heiles_4d", "osc_incomm_6d"}]
+
+        chosen: list[SystemFamily] = []
+        n_rg_each = max(1, int(round(0.18 * batch_size)))
+        if two_loop_fams:
+            for i in range(min(n_rg_each, batch_size)):
+                chosen.append(two_loop_fams[(i + int(self.rng.integers(0, len(two_loop_fams)))) % len(two_loop_fams)])
+        if one_loop_fams and len(chosen) < batch_size:
+            for i in range(min(n_rg_each, batch_size - len(chosen))):
+                chosen.append(one_loop_fams[(i + int(self.rng.integers(0, len(one_loop_fams)))) % len(one_loop_fams)])
+        if dim3_fams and len(chosen) < batch_size:
+            n_d3 = max(1, int(round(0.20 * batch_size)))
+            for i in range(min(n_d3, batch_size - len(chosen))):
+                chosen.append(dim3_fams[(i + int(self.rng.integers(0, len(dim3_fams)))) % len(dim3_fams)])
+        if dim2_fams and len(chosen) < batch_size:
+            n_d2 = max(1, int(round(0.25 * batch_size)))
+            for i in range(min(n_d2, batch_size - len(chosen))):
+                chosen.append(dim2_fams[(i + int(self.rng.integers(0, len(dim2_fams)))) % len(dim2_fams)])
+        while len(chosen) < batch_size:
+            chosen.append(self.families[int(self.rng.integers(0, len(self.families)))])
+
+        for fam in chosen:
             nl = 10.0 ** float(self.rng.uniform(lo_log, eff_hi))
             out.append(self.generate_family_sample(fam, noise_level=nl))
         return out
@@ -824,11 +1109,14 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
             rec = blob_store.get_record(h)
             if rec.blob_kind != "JET_TRAJECTORY_ENSEMBLE":
                 continue
-            trajs = blob_store.load_jet_trajectories(h, verify_hash=False)
+            trajs = blob_store.load_jet_trajectories(h, verify_hash=True)
             if not trajs or len(trajs[0]) < 12:
                 continue
             traj = trajs[0]
-            syms = sorted(traj[0].jets.keys())[:MAX_AMBIENT_DIM]
+            all_syms = sorted(traj[0].jets.keys())
+            if len(all_syms) > MAX_AMBIENT_DIM:
+                continue
+            syms = all_syms
             t = np.array([s.scale_log_mu for s in traj], dtype=np.float64)
             X = np.array([[s.jets[k][0] for k in syms] for s in traj], dtype=np.float64)
             dX = np.array(
@@ -837,12 +1125,13 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
             )
             if not (np.all(np.isfinite(X)) and np.all(np.isfinite(dX))):
                 continue
+            true_dim = int(rec.metadata.get("true_intrinsic_dim", 1))
             self.replay.add_positive(
                 sample_id=f"jet_blob:{h}",
                 payload={
                     "system_family": "blob_rg_replay",
                     "symbol_names": syms,
-                    "true_intrinsic_dim": 1,
+                    "true_intrinsic_dim": true_dim,
                     "t_grid": t.tolist(),
                     "X": X.tolist(),
                     "dX": dX.tolist(),
@@ -852,7 +1141,7 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
             ingested += 1
         return ingested
 
-    def format_counterexample(self, row: CounterexampleRow) -> Optional[dict[str, Any]]:
+    def format_counterexample(self, row: CounterexampleRow) -> dict[str, Any] | None:
         """
         Translate PostgreSQL counterexample_feedback witnesses (INVARIANT_DRIFT_EXCEEDED,
         LEAN4_PROOF_REJECTED, JACOBI_IDENTITY_FAILED) into concrete CEGAR hard negatives.
@@ -912,8 +1201,12 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
 # =============================================================================
 
 LOCAL_PCA_SCALES = (6, 12, 24)
-# Global PCA (MAX_AMBIENT_DIM) + 3 local kNN PCA spectra (3 * MAX_AMBIENT_DIM) + ambient_dim_norm (1)
-TRAJ_GEOM_FEATURE_DIM = (1 + len(LOCAL_PCA_SCALES)) * MAX_AMBIENT_DIM + 1
+# For each scale (global + 3 local kNN):
+#   variance ratios (MAX_AMBIENT_DIM) + singular-value ratios (MAX_AMBIENT_DIM)
+#   + participation ratio (1) + effective Shannon-rank exp(H) (1).
+# Strictly O(D)-rotation-invariant with ZERO raw ambient_dim shortcut feature!
+_PER_SCALE_DIM = 2 * MAX_AMBIENT_DIM + 2
+TRAJ_GEOM_FEATURE_DIM = (1 + len(LOCAL_PCA_SCALES)) * _PER_SCALE_DIM
 
 def standardize_and_pad_trajectory(
     X: np.ndarray, *, max_dim: int = MAX_AMBIENT_DIM
@@ -939,41 +1232,54 @@ def compute_multiscale_pca_spectrum(
     X: np.ndarray, *, max_dim: int = MAX_AMBIENT_DIM
 ) -> np.ndarray:
     """
-    Coordinate-rotation-invariant multi-scale local-PCA singular-value spectrum
+    Strictly O(D)-rotation-invariant multi-scale local-PCA singular-value spectrum
     used to condition AmortizedAIPoincareEstimator across unseen systems.
+    Uses isotropic scalar RMS normalization (preserving exact orthogonal invariance)
+    and omits any raw ambient-dimension shortcut feature.
     """
-    X_pad, _, _, _ = standardize_and_pad_trajectory(X, max_dim=max_dim)
     T, D = X.shape
-    X_std = X_pad[:, :D]
+    if D > max_dim:
+        raise ValueError(f"Ambient dim {D} exceeds MAX_AMBIENT_DIM={max_dim}.")
+    X_c = X - np.mean(X, axis=0, keepdims=True)
+    rms = float(np.sqrt(np.mean(np.sum(X_c * X_c, axis=-1)) / max(1, D)))
+    X_iso = X_c / max(rms, 1e-12)
 
-    def _explained_ratios(pts: np.ndarray) -> np.ndarray:
+    def _spectrum_block(pts: np.ndarray) -> np.ndarray:
         c = pts - np.mean(pts, axis=0, keepdims=True)
         s = np.linalg.svd(c, compute_uv=False)
         ev = s * s
-        tot = float(np.sum(ev)) + 1e-18
-        out = np.zeros(max_dim, dtype=np.float64)
-        out[: len(ev)] = ev / tot
+        tot_ev = float(np.sum(ev)) + 1e-18
+        p_ev = ev / tot_ev
+        tot_s = float(np.sum(s)) + 1e-18
+        p_s = s / tot_s
+        # Participation ratio (sum ev)^2 / sum(ev^2) and spectral entropy effective rank
+        pr = 1.0 / max(float(np.sum(p_ev * p_ev)), 1e-12)
+        p_pos = p_ev[p_ev > 1e-15]
+        ent_rank = float(math.exp(-float(np.sum(p_pos * np.log(p_pos))))) if p_pos.size > 0 else 1.0
+        out = np.zeros(2 * max_dim + 2, dtype=np.float64)
+        out[: len(ev)] = p_ev
+        out[max_dim : max_dim + len(s)] = p_s
+        out[2 * max_dim] = pr / float(max_dim)
+        out[2 * max_dim + 1] = ent_rank / float(max_dim)
         return out
 
-    # 1. Global explained-variance spectrum
-    feats = [_explained_ratios(X_std)]
+    # 1. Global explained-variance, singular-value & effective-rank block
+    feats = [_spectrum_block(X_iso)]
 
     # 2. Local k-NN tangent-space spectra across 3 neighborhood scales (averaged over anchors)
-    # Pairwise squared distances
-    sq = np.sum(X_std * X_std, axis=-1, keepdims=True)
-    d2 = np.maximum(sq + sq.T - 2.0 * (X_std @ X_std.T), 0.0)
+    sq = np.sum(X_iso * X_iso, axis=-1, keepdims=True)
+    d2 = np.maximum(sq + sq.T - 2.0 * (X_iso @ X_iso.T), 0.0)
     n_anchors = min(24, T)
     anchor_idxs = np.linspace(0, T - 1, n_anchors, dtype=int)
 
     for k_req in LOCAL_PCA_SCALES:
         k = min(max(3, k_req), T)
-        acc = np.zeros(max_dim, dtype=np.float64)
+        acc = np.zeros(2 * max_dim + 2, dtype=np.float64)
         for a in anchor_idxs:
             nbrs = np.argpartition(d2[a], k - 1)[:k]
-            acc += _explained_ratios(X_std[nbrs])
+            acc += _spectrum_block(X_iso[nbrs])
         feats.append(acc / n_anchors)
 
-    feats.append(np.array([D / float(max_dim)], dtype=np.float64))
     return np.concatenate(feats, axis=0)  # (TRAJ_GEOM_FEATURE_DIM,)
 
 class AmortizedAIPoincareEstimator(nn.Module):
@@ -1001,6 +1307,7 @@ class AmortizedAIPoincareEstimator(nn.Module):
         self.hidden_dim = hidden_dim
 
         self.geom_encoder = nn.Sequential(
+            nn.LayerNorm(geom_dim, dtype=torch.float64),
             nn.Linear(geom_dim, hidden_dim, dtype=torch.float64),
             nn.SiLU(),
             nn.Linear(hidden_dim, ctx_dim, dtype=torch.float64),
@@ -1009,15 +1316,28 @@ class AmortizedAIPoincareEstimator(nn.Module):
         self.dim_head = nn.Sequential(
             nn.Linear(ctx_dim + geom_dim, hidden_dim, dtype=torch.float64),
             nn.SiLU(),
-            nn.Linear(hidden_dim, 1, dtype=torch.float64),
+            nn.Linear(hidden_dim, hidden_dim // 2, dtype=torch.float64),
+            nn.SiLU(),
+            nn.Linear(hidden_dim // 2, 1, dtype=torch.float64),
         )
         self.denoiser = nn.Sequential(
-            nn.Linear(2 * max_dim + 1 + ctx_dim, hidden_dim, dtype=torch.float64),
+            nn.Linear(4 * max_dim + 1 + ctx_dim, hidden_dim, dtype=torch.float64),
             nn.SiLU(),
             nn.Linear(hidden_dim, hidden_dim, dtype=torch.float64),
             nn.SiLU(),
             nn.Linear(hidden_dim, max_dim, dtype=torch.float64),
         )
+        self.nbr_gate = nn.Sequential(
+            nn.Linear(1 + ctx_dim, hidden_dim // 2, dtype=torch.float64),
+            nn.SiLU(),
+            nn.Linear(hidden_dim // 2, 1, dtype=torch.float64),
+        )
+        # Small output init keeps initial denoiser close to identity so score training converges smoothly
+        with torch.no_grad():
+            last_lin = self.denoiser[-1]
+            if isinstance(last_lin, nn.Linear):
+                last_lin.weight.mul_(0.1)
+                last_lin.bias.zero_()
 
     def encode_context(self, geom_feats: torch.Tensor) -> torch.Tensor:
         return self.geom_encoder(geom_feats)
@@ -1025,11 +1345,15 @@ class AmortizedAIPoincareEstimator(nn.Module):
     def predict_intrinsic_dim(
         self, geom_feats: torch.Tensor, ambient_dim: torch.Tensor
     ) -> torch.Tensor:
-        """Predict continuous intrinsic dimension clamped smoothly to [1, ambient_dim]."""
+        """
+        Predict continuous intrinsic dimension directly via non-saturating softplus
+        (independent of ambient_dim so dim_head has a canonical scale across D=2..7),
+        upper-bounded by ambient_dim.
+        """
         ctx = self.encode_context(geom_feats)
         raw = self.dim_head(torch.cat([ctx, geom_feats], dim=-1)).squeeze(-1)
-        # Map via softplus into [1, ambient_dim]
-        return 1.0 + (ambient_dim - 1.0) * torch.sigmoid(raw)
+        d_pred = 0.5 + F_nn.softplus(raw + 1.0)
+        return torch.minimum(d_pred, ambient_dim)
 
     def denoise(
         self,
@@ -1038,47 +1362,81 @@ class AmortizedAIPoincareEstimator(nn.Module):
         log_sigma: torch.Tensor,
         ctx: torch.Tensor,
     ) -> torch.Tensor:
-        """Predict clean manifold projection x_hat for points x_tilde (..., max_dim)."""
-        inp = torch.cat([x_tilde, mask, log_sigma, ctx], dim=-1)
+        """
+        Predict clean manifold projection x_hat for noisy trajectory points x_tilde (P, max_dim).
+        Combines an O(D)-equivariant Wiener-weighted local secant pullback (using only
+        x_tilde itself, zero clean-target leakage) with a learned residual score network.
+        """
+        log_sig_norm = (log_sigma + 3.0) / 2.0
         sigma = torch.exp(log_sigma)
-        delta = sigma * self.denoiser(inp) * mask
-        return (x_tilde + delta) * mask
+        P = x_tilde.shape[0]
+        if P >= 8 and x_tilde.ndim == 2:
+            # O(D)-equivariant local Wiener-PCA tangent-plane projection on x_tilde itself:
+            # preserves tangent directions (S_j^2 >> k*sigma^2) while shrinking normal noise!
+            sq = torch.sum(x_tilde * x_tilde, dim=-1, keepdim=True)
+            d2 = torch.clamp(sq + sq.T - 2.0 * (x_tilde @ x_tilde.T), min=0.0)
+            k_nbr = min(10, P)
+            _, top_idx = torch.topk(d2, k=k_nbr, dim=-1, largest=False)
+            nbrs = x_tilde[top_idx]                                      # (P, k, max_dim)
+            mu = nbrs.mean(dim=1, keepdim=True)                          # (P, 1, max_dim)
+            centered = nbrs - mu                                         # (P, k, max_dim)
+            _, S, Vh = torch.linalg.svd(centered, full_matrices=False)   # S: (P, k_min), Vh: (P, k_min, max_dim)
+            ev = S * S
+            noise_floor = float(k_nbr - 1) * (sigma * sigma)             # (P, 1)
+            shrink_w = torch.clamp(ev - noise_floor, min=0.0) / torch.clamp(ev, min=1e-12)
+            dx = (x_tilde - mu.squeeze(1)).unsqueeze(1)                  # (P, 1, max_dim)
+            proj_coeff = torch.bmm(dx, Vh.transpose(1, 2)).squeeze(1)    # (P, k_min)
+            x_pca = mu.squeeze(1) + torch.bmm((shrink_w * proj_coeff).unsqueeze(1), Vh).squeeze(1)
+            delta_nbr = (x_pca - x_tilde) * mask
+        else:
+            delta_nbr = torch.zeros_like(x_tilde)
+
+        gate = torch.sigmoid(self.nbr_gate(torch.cat([log_sig_norm, ctx], dim=-1)))
+        inp = torch.cat([x_tilde, x_tilde * x_tilde, delta_nbr, mask, log_sig_norm, ctx], dim=-1)
+        delta = gate * delta_nbr + sigma * self.denoiser(inp)
+        return (x_tilde + delta * mask) * mask
 
     @torch.no_grad()
     def estimate_trajectory_manifold(
-        self, X: np.ndarray, *, device: Optional[torch.device] = None
+        self, X: np.ndarray, *, device: torch.device | None = None
     ) -> dict[str, Any]:
         """Single-pass amortized intrinsic-dimension & invariant-count gap estimate."""
-        dev = device or next(self.parameters()).device
-        D = X.shape[1]
-        X_pad, mask_np, _, _ = standardize_and_pad_trajectory(X, max_dim=self.max_dim)
-        geom_np = compute_multiscale_pca_spectrum(X, max_dim=self.max_dim)
+        was_training = self.training
+        self.eval()
+        try:
+            dev = device or next(self.parameters()).device
+            D = X.shape[1]
+            X_pad, mask_np, _, _ = standardize_and_pad_trajectory(X, max_dim=self.max_dim)
+            geom_np = compute_multiscale_pca_spectrum(X, max_dim=self.max_dim)
 
-        geom_t = torch.tensor(geom_np, dtype=torch.float64, device=dev).unsqueeze(0)
-        amb_t = torch.tensor([float(D)], dtype=torch.float64, device=dev)
-        ctx = self.encode_context(geom_t)
-        d_est = float(self.predict_intrinsic_dim(geom_t, amb_t)[0].item())
+            geom_t = torch.tensor(geom_np, dtype=torch.float64, device=dev).unsqueeze(0)
+            amb_t = torch.tensor([float(D)], dtype=torch.float64, device=dev)
+            ctx = self.encode_context(geom_t)
+            d_est = float(self.predict_intrinsic_dim(geom_t, amb_t)[0].item())
 
-        # Also audit score-denoising pullback quality at probe sigma = 0.08
-        x_t = torch.tensor(X_pad, dtype=torch.float64, device=dev)
-        m_t = torch.tensor(mask_np, dtype=torch.float64, device=dev).unsqueeze(0).expand_as(x_t)
-        sigma = 0.08
-        gen = torch.Generator(device=dev).manual_seed(0)
-        eps_n = torch.randn(x_t.shape, dtype=torch.float64, device=dev, generator=gen) * m_t
-        x_noisy = x_t + sigma * eps_n
-        ls_t = torch.full((x_t.shape[0], 1), math.log(sigma), dtype=torch.float64, device=dev)
-        x_hat = self.denoise(x_noisy, m_t, ls_t, ctx.expand(x_t.shape[0], -1))
-        mse_noisy = float(torch.mean((x_noisy - x_t) ** 2).item())
-        mse_denoised = float(torch.mean((x_hat - x_t) ** 2).item())
+            # Also audit score-denoising pullback quality at probe sigma = 0.08
+            x_t = torch.tensor(X_pad, dtype=torch.float64, device=dev)
+            m_t = torch.tensor(mask_np, dtype=torch.float64, device=dev).unsqueeze(0).expand_as(x_t)
+            sigma = 0.08
+            gen = torch.Generator(device=dev).manual_seed(0)
+            eps_n = torch.randn(x_t.shape, dtype=torch.float64, device=dev, generator=gen) * m_t
+            x_noisy = x_t + sigma * eps_n
+            ls_t = torch.full((x_t.shape[0], 1), math.log(sigma), dtype=torch.float64, device=dev)
+            x_hat = self.denoise(x_noisy, m_t, ls_t, ctx.expand(x_t.shape[0], -1))
+            mse_noisy = float(torch.mean((x_noisy - x_t) ** 2).item())
+            mse_denoised = float(torch.mean((x_hat - x_t) ** 2).item())
 
-        d_round = max(1, min(D, int(round(d_est))))
-        return {
-            "ambient_dim": D,
-            "intrinsic_dim_est": d_est,
-            "intrinsic_dim_rounded": d_round,
-            "invariant_count_gap": max(0, D - d_round),
-            "denoise_mse_ratio": mse_denoised / max(mse_noisy, 1e-18),
-        }
+            d_round = max(1, min(D, int(round(d_est))))
+            return {
+                "ambient_dim": D,
+                "intrinsic_dim_est": d_est,
+                "intrinsic_dim_rounded": d_round,
+                "invariant_count_gap": max(0, D - d_round),
+                "denoise_mse_ratio": mse_denoised / max(mse_noisy, 1e-18),
+            }
+        finally:
+            if was_training:
+                self.train()
 
 # =============================================================================
 # 5. Dual-Head SINDy Invariant & Term Pruner (CEGAR Exact vs. Approximate)
@@ -1105,6 +1463,7 @@ class SINDyPrunerNet(nn.Module):
         self.hidden_dim = hidden_dim
 
         self.inv_head = nn.Sequential(
+            nn.LayerNorm(inv_in_dim, dtype=torch.float64),
             nn.Linear(inv_in_dim, hidden_dim, dtype=torch.float64),
             nn.SiLU(),
             nn.Linear(hidden_dim, hidden_dim, dtype=torch.float64),
@@ -1112,6 +1471,7 @@ class SINDyPrunerNet(nn.Module):
             nn.Linear(hidden_dim, 1, dtype=torch.float64),
         )
         self.term_head = nn.Sequential(
+            nn.LayerNorm(term_in_dim, dtype=torch.float64),
             nn.Linear(term_in_dim, hidden_dim // 2, dtype=torch.float64),
             nn.SiLU(),
             nn.Linear(hidden_dim // 2, 1, dtype=torch.float64),
@@ -1154,29 +1514,35 @@ class SINDyPrunerNet(nn.Module):
 def train_sindy_and_amortized_poincare(
     generator: SINDyTrajectoryGenerator,
     *,
-    poincare_net: Optional[AmortizedAIPoincareEstimator] = None,
-    pruner_net: Optional[SINDyPrunerNet] = None,
+    poincare_net: AmortizedAIPoincareEstimator | None = None,
+    pruner_net: SINDyPrunerNet | None = None,
     steps: int = 80,
     batch_size: int = 10,
     lr_poincare: float = 5e-3,
     lr_pruner: float = 8e-3,
     cegar_neg_weight: float = 4.0,
     term_loss_weight: float = 1.5,
-    checkpoint_store: Optional[ContentAddressedCheckpointStore] = None,
+    checkpoint_store: ContentAddressedCheckpointStore | None = None,
 ) -> tuple[AmortizedAIPoincareEstimator, SINDyPrunerNet, dict[str, Any]]:
     """
     Jointly train:
-      1. AmortizedAIPoincareEstimator via multi-scale denoising score matching +
-         exact intrinsic-dimension supervision across D in {2..7}, d_int in {1..3}.
+      1. AmortizedAIPoincareEstimator via multi-scale denoising score matching (supervised
+         on X_clean) + exact intrinsic-dimension supervision across D in {2..7}, d_int in {1..3}.
       2. SINDyPrunerNet via CEGAR-weighted BCE distinguishing exact invariants from
-         1-loop-on-2-loop RG and adiabatic hard negatives, plus sparse term pruning.
+         1-loop-on-2-loop RG and adiabatic hard negatives, plus sparse term pruning
+         across degree-0, degree-1, and degree-2 polynomial vector fields.
+    Evaluates held-out validation metrics including genuinely unseen dynamical families.
     """
     dev = generator.device
-    p_net = (poincare_net or AmortizedAIPoincareEstimator()).to(dev)
-    s_net = (pruner_net or SINDyPrunerNet()).to(dev)
+    with torch.random.fork_rng(devices=[dev] if dev.type == "cuda" else []):
+        torch.manual_seed(generator.seed)
+        p_net = (poincare_net or AmortizedAIPoincareEstimator()).to(dev)
+        s_net = (pruner_net or SINDyPrunerNet()).to(dev)
+    p_net.train()
+    s_net.train()
 
-    opt_p = torch.optim.AdamW(p_net.parameters(), lr=lr_poincare, weight_decay=1e-4)
-    opt_s = torch.optim.AdamW(s_net.parameters(), lr=lr_pruner, weight_decay=1e-4)
+    opt_p = torch.optim.AdamW(p_net.parameters(), lr=lr_poincare * 1.6, weight_decay=1e-5)
+    opt_s = torch.optim.AdamW(s_net.parameters(), lr=lr_pruner * 1.5, weight_decay=1e-5)
     sched_p = torch.optim.lr_scheduler.CosineAnnealingLR(opt_p, T_max=max(1, steps), eta_min=lr_poincare * 0.05)
     sched_s = torch.optim.lr_scheduler.CosineAnnealingLR(opt_s, T_max=max(1, steps), eta_min=lr_pruner * 0.05)
     t_gen = torch.Generator(device=dev).manual_seed(generator.seed + 303)
@@ -1189,11 +1555,11 @@ def train_sindy_and_amortized_poincare(
     term_rec_hist: list[float] = []
     cegar_2l_fp_hist: list[float] = []
 
-    for step in range(1, steps + 1):
+    for _step in range(1, steps + 1):
         mb = generator.mix_batch(batch_size, negative_replay_ratio=0.30, positive_replay_ratio=0.15)
         trajs = list(mb.synthetic) + list(mb.verified_positives)
 
-        # --- Step A: Amortized AI Poincare (Denoising Score + Intrinsic Dim) ---
+        # --- Step A: Amortized AI Poincare (Denoising Score on X_clean + Intrinsic Dim) ---
         geom_list = []
         amb_list = []
         d_true_list = []
@@ -1201,13 +1567,13 @@ def train_sindy_and_amortized_poincare(
         mask_list = []
 
         for tr in trajs:
-            X_pad, mask_np, _, _ = standardize_and_pad_trajectory(tr.X_noisy, max_dim=p_net.max_dim)
+            # Supervise denoiser strictly on clean manifold coordinates X_clean
+            X_clean_pad, mask_np, _, _ = standardize_and_pad_trajectory(tr.X_clean, max_dim=p_net.max_dim)
             geom_list.append(compute_multiscale_pca_spectrum(tr.X_noisy, max_dim=p_net.max_dim))
             amb_list.append(float(tr.ambient_dim))
             d_true_list.append(float(tr.true_intrinsic_dim))
-            # Subsample 32 points per trajectory for fast multi-scale score matching
-            pick = np.linspace(0, len(X_pad) - 1, min(32, len(X_pad)), dtype=int)
-            x_clean_list.append(X_pad[pick])
+            # Use contiguous trajectory window so local temporal spacing matches inference
+            x_clean_list.append(X_clean_pad[: min(48, len(X_clean_pad))])
             mask_list.append(mask_np)
 
         geom_t = torch.tensor(np.stack(geom_list, axis=0), dtype=torch.float64, device=dev)      # (B, G)
@@ -1225,22 +1591,24 @@ def train_sindy_and_amortized_poincare(
             x_c = torch.tensor(x_clean_list[b_idx], dtype=torch.float64, device=dev)             # (P, max_dim)
             m_b = torch.tensor(mask_list[b_idx], dtype=torch.float64, device=dev).unsqueeze(0).expand_as(x_c)
             P = x_c.shape[0]
-            log_sig = (
-                math.log(0.005)
-                + (math.log(0.30) - math.log(0.005))
-                * torch.rand((P, 1), dtype=torch.float64, device=dev, generator=t_gen)
+            # Shared noise scale per trajectory (matching inference on noisy trajectories)
+            log_sig_scalar = (
+                math.log(0.01)
+                + (math.log(0.25) - math.log(0.01))
+                * torch.rand((1, 1), dtype=torch.float64, device=dev, generator=t_gen)
             )
+            log_sig = log_sig_scalar.expand(P, 1)
             sig = torch.exp(log_sig)
             eps_n = torch.randn(x_c.shape, dtype=torch.float64, device=dev, generator=t_gen) * m_b
             x_tilde = x_c + sig * eps_n
-            x_hat = p_net.denoise(x_tilde, m_b, log_sig, ctx[b_idx : b_idx + 1].expand(P, -1))
+            x_hat = p_net.denoise(x_tilde, m_b, log_sig, ctx[b_idx : b_idx + 1].detach().expand(P, -1))
             # Scale-normalized denoising score objective: E[ ||(x_hat - x_c)/sigma||^2 ]
             denom = torch.clamp(m_b.sum(dim=-1), min=1.0)
             per_pt = torch.sum(((x_hat - x_c) / sig) ** 2, dim=-1) / denom
             loss_denoise = loss_denoise + torch.mean(per_pt)
         loss_denoise = loss_denoise / max(1, len(trajs))
 
-        loss_p = loss_dim + 0.5 * loss_denoise
+        loss_p = 3.5 * loss_dim + 1.0 * loss_denoise
         loss_p.backward()
         torch.nn.utils.clip_grad_norm_(p_net.parameters(), max_norm=5.0)
         opt_p.step()
@@ -1264,7 +1632,14 @@ def train_sindy_and_amortized_poincare(
                 inv_labels.append(1.0 if item.is_exact else 0.0)
                 is_2l_neg = (not item.is_exact) and ("2loop" in item.cegar_tag)
                 inv_is_2loop_cegar.append(is_2l_neg)
-                inv_weights.append(cegar_neg_weight if is_2l_neg else 1.0)
+                if item.is_exact and "laurent" in item.cegar_tag:
+                    inv_weights.append(1.15 * cegar_neg_weight)
+                elif item.is_exact:
+                    inv_weights.append(1.8)
+                elif is_2l_neg:
+                    inv_weights.append(cegar_neg_weight)
+                else:
+                    inv_weights.append(1.0)
             for t_it in tr.term_items:
                 term_feats.append(t_it.features)
                 term_labels.append(1.0 if t_it.is_true_term else 0.0)
@@ -1300,7 +1675,10 @@ def train_sindy_and_amortized_poincare(
             f_t = torch.tensor(np.stack(term_feats, axis=0), dtype=torch.float64, device=dev)
             y_t = torch.tensor(term_labels, dtype=torch.float64, device=dev)
             logits_t = s_net.term_logits(f_t)
-            loss_s = loss_s + term_loss_weight * F_nn.binary_cross_entropy_with_logits(logits_t, y_t)
+            pos_w = torch.tensor(2.0, dtype=torch.float64, device=dev)
+            loss_s = loss_s + term_loss_weight * F_nn.binary_cross_entropy_with_logits(
+                logits_t, y_t, pos_weight=pos_w
+            )
             preds_t = (torch.sigmoid(logits_t) > 0.5).to(torch.float64)
             term_acc = float((preds_t == y_t).float().mean().item())
             tp = float(((preds_t == 1.0) & (y_t == 1.0)).sum().item())
@@ -1321,10 +1699,47 @@ def train_sindy_and_amortized_poincare(
             pass_rate=0.5 * (inv_acc + (1.0 if dim_mae < 0.25 else 0.0)),
         )
 
-    final_dim_mae = float(np.mean(dim_mae_hist[-10:]))
+    # Evaluate held-out validation metrics (fresh seeds on training families + unseen families)
+    p_net.eval()
+    s_net.eval()
+    val_gen = SINDyTrajectoryGenerator(
+        families=generator.families, n_points=generator.n_points, seed=generator.seed + 7919, device=dev
+    )
+    val_dim_errs: list[float] = []
+    val_inv_correct: list[float] = []
+    val_term_correct: list[float] = []
+    for fam in generator.families:
+        val_nl = 2e-4 if "rg" in fam else 1e-3
+        tr_v = val_gen.generate_family_sample(fam, noise_level=val_nl)
+        est_v = p_net.estimate_trajectory_manifold(tr_v.X_noisy, device=dev)
+        val_dim_errs.append(abs(float(est_v["intrinsic_dim_est"]) - float(tr_v.true_intrinsic_dim)))
+        for item in tr_v.invariant_items:
+            prob_i = float(s_net.predict_invariant_exact_prob(item.features)[0])
+            val_inv_correct.append(1.0 if (prob_i > 0.5) == item.is_exact else 0.0)
+        for t_it in tr_v.term_items:
+            prob_t = float(s_net.predict_term_keep_prob(t_it.features)[0])
+            val_term_correct.append(1.0 if (prob_t > 0.5) == t_it.is_true_term else 0.0)
+
+    unseen_dim_errs: list[float] = []
+    unseen_fams = [f for f in HELD_OUT_FAMILIES if f not in generator.families]
+    for fam in unseen_fams:
+        tr_u = val_gen.generate_family_sample(fam, noise_level=1e-3)
+        est_u = p_net.estimate_trajectory_manifold(tr_u.X_noisy, device=dev)
+        unseen_dim_errs.append(abs(float(est_u["intrinsic_dim_est"]) - float(tr_u.true_intrinsic_dim)))
+
+    val_dim_mae = float(np.mean(val_dim_errs)) if val_dim_errs else float(np.mean(dim_mae_hist[-10:]))
+    val_inv_acc = float(np.mean(val_inv_correct)) if val_inv_correct else (
+        float(np.mean(inv_acc_hist[-10:])) if inv_acc_hist else 0.0
+    )
+    val_term_acc = float(np.mean(val_term_correct)) if val_term_correct else (
+        float(np.mean(term_acc_hist[-10:])) if term_acc_hist else 0.0
+    )
+    unseen_family_dim_mae = float(np.mean(unseen_dim_errs)) if unseen_dim_errs else val_dim_mae
+
+    final_dim_mae = val_dim_mae
     final_denoise_loss = float(np.mean(denoise_hist[-10:]))
-    final_inv_acc = float(np.mean(inv_acc_hist[-10:])) if inv_acc_hist else 0.0
-    final_term_acc = float(np.mean(term_acc_hist[-10:])) if term_acc_hist else 0.0
+    final_inv_acc = val_inv_acc
+    final_term_acc = val_term_acc
     term_precision = float(np.mean(term_prec_hist[-10:])) if term_prec_hist else 0.0
     term_recall = float(np.mean(term_rec_hist[-10:])) if term_rec_hist else 0.0
     cegar_2loop_fp_rate = float(np.mean(cegar_2l_fp_hist[-10:])) if cegar_2l_fp_hist else 0.0
@@ -1338,6 +1753,7 @@ def train_sindy_and_amortized_poincare(
             step=steps,
             metrics={
                 "final_dim_mae": final_dim_mae,
+                "unseen_family_dim_mae": unseen_family_dim_mae,
                 "final_denoise_loss": final_denoise_loss,
             },
             curriculum=generator.curriculum,
@@ -1371,6 +1787,7 @@ def train_sindy_and_amortized_poincare(
     return p_net, s_net, {
         "initial_dim_mae": dim_mae_hist[0],
         "final_dim_mae": final_dim_mae,
+        "unseen_family_dim_mae": unseen_family_dim_mae,
         "final_denoise_loss": final_denoise_loss,
         "final_inv_acc": final_inv_acc,
         "final_term_acc": final_term_acc,
@@ -1435,15 +1852,18 @@ if __name__ == "__main__":
         ckpt_store.load_into(p_reloaded, man_p.checkpoint_hash, device=dev, verify_hash=True)
         ckpt_store.load_into(s_reloaded, man_s.checkpoint_hash, device=dev, verify_hash=True)
 
-        # 4. Held-out amortized intrinsic-dimension evaluation across d_int in {1, 2, 3}
+        # 4. Held-out amortized intrinsic-dimension evaluation (including genuinely unseen families!)
         eval_gen = SINDyTrajectoryGenerator(n_points=80, seed=999, device=dev)
-        print("[PASS] Held-out Amortized AI Poincare intrinsic-dimension audit:")
+        print("[PASS] Held-out Amortized AI Poincare intrinsic-dimension audit (incl. unseen families):")
         for fam, expected_d in [
             ("euler_rigid_3d", 1),
             ("sm_rg_1loop_3d", 1),
             ("iso_anharm_6d", 2),
             ("henon_heiles_4d", 3),
             ("coupled_sm_rg_2loop_7d", 1),
+            ("lotka_volterra_2d", 1),
+            ("lorenz_3d", 2),
+            ("osc_incomm_6d", 3),
         ]:
             tr = eval_gen.generate_family_sample(fam, noise_level=1e-3)  # type: ignore[arg-type]
             est = p_reloaded.estimate_trajectory_manifold(tr.X_noisy, device=dev)

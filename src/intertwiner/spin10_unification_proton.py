@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import TYPE_CHECKING, Any, Literal, Optional, Sequence
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
-from intertwiner.blackboard_ast import ExactRational, ExprAST, Rat
+from intertwiner.blackboard_ast import ExprAST, rat_ast_bounded
 from intertwiner.clifford_bridge_proposer import CommutingCheck
 from intertwiner.rg_gauge_yukawa import (
     INV_16PI2,
@@ -186,6 +187,7 @@ def build_intermediate_beta_system(
     chain: IntermediateChain,
     *,
     complex_bidoublet: bool = True,
+    include_sigma_15_2_2: bool = False,
     extra_scalars: Sequence[ProductMultiplet] = (),
 ) -> GaugeGroupBetaSystem:
     """
@@ -195,6 +197,10 @@ def build_intermediate_beta_system(
       - PS_422D : SU(4)_C x SU(2)_L x SU(2)_R x D      [+ Delta_L(10bar,3,1)]
       - LR_3221 : SU(3)_C x SU(2)_L x SU(2)_R x U1_BL  [Phi(1,2,2,0) + Delta_R(1,1,3,+1)]
       - LR_3221D: SU(3)_C x SU(2)_L x SU(2)_R x U1_BL x D [+ Delta_L(1,3,1,-1)]
+
+    Set ``include_sigma_15_2_2=True`` to include the (15,2,2) submultiplet of
+    126bar_H in PS_422/PS_422D when it resides at the intermediate scale M_I
+    rather than M_GUT.
     """
     F = Fraction
     bi_kind: Literal["complex_scalar", "real_scalar"] = (
@@ -202,7 +208,7 @@ def build_intermediate_beta_system(
     )
 
     if chain in ("PS_422", "PS_422D"):
-        factors = (
+        factors: tuple[GaugeFactorSpec, ...] = (
             GaugeFactorSpec("SU4_C", "SU", 4),
             GaugeFactorSpec("SU2_L", "SU", 2),
             GaugeFactorSpec("SU2_R", "SU", 2),
@@ -213,6 +219,10 @@ def build_intermediate_beta_system(
             ProductMultiplet("Phi_122", bi_kind, (su_irrep(4, "singlet"), su_irrep(2, "fund"), su_irrep(2, "fund")), 1),
             ProductMultiplet("Delta_R_1013", "complex_scalar", (su_irrep(4, "sym2"), su_irrep(2, "singlet"), su_irrep(2, "sym2")), 1),
         ]
+        if include_sigma_15_2_2:
+            mults.append(
+                ProductMultiplet("Sigma_1522", "complex_scalar", (su_irrep(4, "adj"), su_irrep(2, "fund"), su_irrep(2, "fund")), 1)
+            )
         if chain == "PS_422D":
             mults.append(
                 ProductMultiplet("Delta_L_1031", "complex_scalar", (su_irrep(4, "sym2"), su_irrep(2, "sym2"), su_irrep(2, "singlet")), 1)
@@ -268,6 +278,7 @@ class TwoStageUnificationResult:
     g_sm_at_mi: tuple[float, float, float]
     intermediate_beta_system: GaugeGroupBetaSystem
     is_hierarchy_physical: bool  # M_Z < M_I < M_GUT < M_Pl_red and alpha_GUT_inv > 1
+    threshold_shifts_gut: tuple[float, ...] | None = None
 
 def _integrate_alpha_inv_2loop(
     alpha_inv_0: np.ndarray,
@@ -308,7 +319,7 @@ def _match_gut_to_intermediate(
     alpha_gut_inv: float,
     *,
     include_msbar_matching: bool = True,
-    threshold_shifts_gut: Optional[Sequence[float]] = None,
+    threshold_shifts_gut: Sequence[float] | None = None,
 ) -> np.ndarray:
     """SO(10) -> G_int exact 1-loop MS-bar matching: alpha_a^-1 = alpha_U^-1 - (8 - C2_a)/(12*pi)."""
     c_ms = 1.0 / (12.0 * math.pi) if include_msbar_matching else 0.0
@@ -328,7 +339,7 @@ def _match_intermediate_to_sm(
     alpha_inv_int: np.ndarray,
     *,
     include_msbar_matching: bool = True,
-    threshold_shifts_mi: Optional[Sequence[float]] = None,
+    threshold_shifts_mi: Sequence[float] | None = None,
 ) -> np.ndarray:
     """
     G_int -> SM (U1_Y_GUT, SU2_L, SU3_C) exact 1-loop MS-bar matching:
@@ -395,11 +406,12 @@ def solve_two_stage_unification(
     chain: IntermediateChain = "PS_422",
     *,
     complex_bidoublet: bool = True,
+    include_sigma_15_2_2: bool = False,
     g_mz: tuple[float, float, float] = (0.461425, 0.65184, 1.2143),
     loop_order: Literal[1, 2] = 2,
     include_msbar_matching: bool = True,
-    threshold_shifts_gut: Optional[Sequence[float]] = None,
-    threshold_shifts_mi: Optional[Sequence[float]] = None,
+    threshold_shifts_gut: Sequence[float] | None = None,
+    threshold_shifts_mi: Sequence[float] | None = None,
     extra_scalars: Sequence[ProductMultiplet] = (),
     max_newton_iters: int = 25,
     tol: float = 1e-10,
@@ -411,7 +423,10 @@ def solve_two_stage_unification(
     """
     sm_sys = build_sm_gauge_beta_system()
     int_sys = build_intermediate_beta_system(
-        chain, complex_bidoublet=complex_bidoublet, extra_scalars=extra_scalars
+        chain,
+        complex_bidoublet=complex_bidoublet,
+        include_sigma_15_2_2=include_sigma_15_2_2,
+        extra_scalars=extra_scalars,
     )
     b_sm, B_sm = sm_sys.b_np, sm_sys.B_np
     b_int, B_int = int_sys.b_np, int_sys.B_np
@@ -524,6 +539,11 @@ def solve_two_stage_unification(
         g_sm_at_mi=(g_sm_mi[0], g_sm_mi[1], g_sm_mi[2]),
         intermediate_beta_system=int_sys,
         is_hierarchy_physical=is_phys,
+        threshold_shifts_gut=(
+            tuple(float(v) for v in threshold_shifts_gut)
+            if threshold_shifts_gut is not None
+            else None
+        ),
     )
 
 # =============================================================================
@@ -553,10 +573,34 @@ class ProtonDecayReport:
     passes_super_k_conservative: bool
     hyper_k_status: HyperKStatus
 
+def _short_distance_rg_factor(
+    a_inv_hi: np.ndarray,
+    a_inv_lo: np.ndarray,
+    gamma: np.ndarray,
+    b: np.ndarray,
+    delta_t: float,
+) -> float:
+    """
+    Evaluate 1-loop short-distance enhancement prod_i (alpha_i(lo)/alpha_i(hi))^(-gamma_i/b_i)
+    with exact smooth limit exp(gamma_i * delta_t / (2*pi*alpha_inv_hi)) when b_i == 0.
+    """
+    prod_val = 1.0
+    for idx in range(len(b)):
+        bi = float(b[idx])
+        gi = float(gamma[idx])
+        ahi = max(float(a_inv_hi[idx]), 1e-6)
+        alo = max(float(a_inv_lo[idx]), 1e-6)
+        if abs(bi) < 1e-12:
+            prod_val *= math.exp(gi * delta_t / (2.0 * math.pi * ahi))
+        else:
+            ratio = min(max(ahi / alo, 1e-6), 1e6)
+            prod_val *= ratio ** (-gi / bi)
+    return float(prod_val)
+
 def compute_proton_decay_e_pi0(
     unif: TwoStageUnificationResult,
     *,
-    boundary: Optional["GUTYukawaBoundaryExport"] = None,
+    boundary: GUTYukawaBoundaryExport | None = None,
     m_x_ratio: float = 1.0,
     m_xprime_ratio: float = 1.0,
     w0_lattice_gev2: float = 0.131,
@@ -569,59 +613,81 @@ def compute_proton_decay_e_pi0(
     with both (X, Y) and (X', Y') leptoquarks:
       1. Integrates 1-loop short-distance RG enhancements A_SL, A_SR dynamically
          across M_GUT -> M_I (using G_422 or G_3221 anomalous dimensions) and
-         M_I -> M_Z (using exact Abbott-Wise SM anomalous dimensions).
-      2. Incorporates |V_ud| from `boundary` (if supplied) or PDG 0.9742.
-      3. Evaluates Super-K (2.4e34 yr) & Hyper-K (7.8e34 / 1.3e35 yr) gates.
+         M_I -> M_Z (using exact Abbott-Wise 1980 SM anomalous dimensions:
+         gamma_1 = 23/20 for A_SR [e^c, d] and 11/20 for A_SL [e, d^c]).
+      2. Incorporates left- and right-handed flavor rotations (U_u, U_d, U_e,
+         V_u, V_d, V_e) from `boundary` when supplied (essential when Y_120 != 0),
+         falling back to PDG |V_ud| = 0.9742 otherwise.
+      3. Uses exact Fierz factor of 2 converting vector currents to scalar lattice
+         matrix element W_0 (default Aoki et al. 2017 W_0 = 0.131(13) GeV^2;
+         updated Yoo et al. 2022 lattice value is W_0 = 0.151(26) GeV^2).
+      4. Evaluates Super-K (2.4e34 yr) & Hyper-K (7.8e34 / 1.3e35 yr) gates.
     """
     sm_sys = build_sm_gauge_beta_system()
     b_sm = sm_sys.b_np
     int_sys = unif.intermediate_beta_system
     b_int = int_sys.b_np
 
-    # Short-distance factor across M_I -> M_Z: prod_i (alpha_i(M_Z)/alpha_i(M_I))^(-gamma_i / b_i)
-    # Note: alpha_i(M_Z)/alpha_i(M_I) == alpha_inv(M_I) / alpha_inv(M_Z)
+    # Short-distance factor across M_I -> M_Z:
+    # Exact Abbott-Wise (1980) U(1)_Y anomalous dimensions:
+    #   SR (e^c, d): gamma_1 = 23/20,  SL (e, d^c): gamma_1 = 11/20.
     a_inv_mz = np.asarray(unif.alpha_inv_at_mz_pred, dtype=np.float64)
     a_inv_mi_sm = np.asarray(unif.alpha_inv_at_mi_below_sm, dtype=np.float64)
-    ratio_sm = np.clip(a_inv_mi_sm / np.clip(a_inv_mz, 1e-6, None), 1e-6, 1e6)
+    dt_sm = math.log(max(unif.m_i_gev, M_Z_GEV) / M_Z_GEV)
 
-    gamma_sm_SL = np.array([23.0 / 20.0, 9.0 / 4.0, 2.0], dtype=np.float64)  # (e, d^c)
-    gamma_sm_SR = np.array([11.0 / 20.0, 9.0 / 4.0, 2.0], dtype=np.float64)  # (e^c, d)
-    A_SL_sm = float(np.prod(np.power(ratio_sm, -gamma_sm_SL / b_sm)))
-    A_SR_sm = float(np.prod(np.power(ratio_sm, -gamma_sm_SR / b_sm)))
+    gamma_sm_SL = np.array([11.0 / 20.0, 9.0 / 4.0, 2.0], dtype=np.float64)  # (e, d^c)
+    gamma_sm_SR = np.array([23.0 / 20.0, 9.0 / 4.0, 2.0], dtype=np.float64)  # (e^c, d)
+    A_SL_sm = _short_distance_rg_factor(a_inv_mi_sm, a_inv_mz, gamma_sm_SL, b_sm, dt_sm)
+    A_SR_sm = _short_distance_rg_factor(a_inv_mi_sm, a_inv_mz, gamma_sm_SR, b_sm, dt_sm)
 
-    # Short-distance factor across M_GUT -> M_I
+    # Short-distance factor across M_GUT -> M_I (preserving any GUT threshold shifts)
     a_inv_gut_int = _match_gut_to_intermediate(
-        unif.chain, unif.alpha_gut_inv, include_msbar_matching=unif.include_msbar_matching
+        unif.chain,
+        unif.alpha_gut_inv,
+        include_msbar_matching=unif.include_msbar_matching,
+        threshold_shifts_gut=unif.threshold_shifts_gut,
     )
     a_inv_mi_int = np.array(
         [unif.alpha_inv_at_mi_above[fac.name] for fac in int_sys.factors], dtype=np.float64
     )
-    ratio_int = np.clip(a_inv_gut_int / np.clip(a_inv_mi_int, 1e-6, None), 1e-6, 1e6)
+    dt_int = math.log(max(unif.m_gut_gev, unif.m_i_gev) / max(unif.m_i_gev, 1.0))
 
     if unif.chain in ("PS_422", "PS_422D"):
         gamma_int = np.array([15.0 / 4.0, 9.0 / 4.0, 9.0 / 4.0], dtype=np.float64)
     else:
         gamma_int = np.array([2.0, 9.0 / 4.0, 9.0 / 4.0, 1.0 / 4.0], dtype=np.float64)
 
-    A_int = float(np.prod(np.power(ratio_int, -gamma_int / b_int)))
+    A_int = _short_distance_rg_factor(a_inv_gut_int, a_inv_mi_int, gamma_int, b_int, dt_int)
     A_SL = A_SL_sm * A_int
     A_SR = A_SR_sm * A_int
 
-    # Extract |V_ud| from fitted boundary if provided (default PDG 0.9742)
+    # Extract flavor rotation overlaps from fitted boundary if provided (default PDG |V_ud|=0.9742)
     v_ud = 0.9742
+    v_ue_l = 1.0
+    v_ue_r = 1.0
+    v_de_l = v_ud
     if boundary is not None:
-        Uu, _, _ = np.linalg.svd(boundary.Y_u)
+        Uu, _, Vhu = np.linalg.svd(boundary.Y_u)
         Ud, _, _ = np.linalg.svd(boundary.Y_d)
-        V_ckm = Uu[:, ::-1].T @ Ud[:, ::-1].conj()
+        Ue, _, Vhe = np.linalg.svd(boundary.Y_e)
+        Uu_a, Ud_a, Ue_a = Uu[:, ::-1], Ud[:, ::-1], Ue[:, ::-1]
+        Vu_a = Vhu.conj().T[:, ::-1]
+        Ve_a = Vhe.conj().T[:, ::-1]
+
+        V_ckm = Uu_a.T @ Ud_a.conj()
         v_ud_calc = float(np.abs(V_ckm[0, 0]))
         if 0.5 < v_ud_calc <= 1.0:
             v_ud = v_ud_calc
+            v_ue_l = float(np.abs((Uu_a.T @ Ue_a.conj())[0, 0]))
+            v_ue_r = float(np.abs((Vu_a.conj().T @ Ve_a)[0, 0]))
+            v_de_l = float(np.abs((Ud_a.T @ Ue_a.conj())[0, 0]))
 
     # Spin(10) leptoquark Wilson coefficients (normalizing by g_GUT^2 / M_GUT^2)
-    #   c(e^c, d) = (1 + |V_ud|^2) / (2 * r_X^2)
-    #   c(e, d^c) = 1 / (2 * r_X^2) + 1 / (2 * r_X'^2)
-    c_SR = 0.5 * (1.0 + v_ud * v_ud) / (m_x_ratio ** 2)
-    c_SL = 0.5 / (m_x_ratio ** 2) + 0.5 / (m_xprime_ratio ** 2)
+    # including the exact Fierz factor of 2 converting vector currents to scalar
+    # lattice matrix element W_0 (reduces to c_SR = (1 + |V_ud|^2)/r_X^2 and
+    # c_SL = 1/r_X^2 + 1/r_X'^2 in the symmetric flavor-aligned limit):
+    c_SR = (v_ue_r * v_ue_l + v_ud * v_de_l) / (m_x_ratio ** 2)
+    c_SL = v_ue_l / (m_x_ratio ** 2) + v_ue_r / (m_xprime_ratio ** 2)
 
     kin = (M_PROTON_GEV / (32.0 * math.pi)) * ((1.0 - (M_PI0_GEV / M_PROTON_GEV) ** 2) ** 2)
     g2_over_m2 = (4.0 * math.pi * unif.alpha_gut) / (unif.m_gut_gev ** 2)
@@ -721,29 +787,44 @@ def _intermediate_yukawa_step_rk4(
         He = Ye @ Ye.conj().T
         Hnu = Ynu @ Ynu.conj().T if Ynu.shape[1] > 0 else np.zeros((3, 3), dtype=np.complex128)
         Rnu = Ynu.conj().T @ Ynu if Ynu.shape[1] > 0 else np.zeros((0, 0), dtype=np.complex128)
-        T = float(np.real(np.trace(3.0 * Hu + 3.0 * Hd + He + Hnu)))
+        # 2HDM bidoublet Phi(1,2,2) Yukawa traces (distinct H_u and H_d doublets above M_I)
+        T_u = float(np.real(np.trace(3.0 * Hu + Hnu)))
+        T_d = float(np.real(np.trace(3.0 * Hd + He)))
 
         if chain in ("PS_422", "PS_422D"):
             g4_2, g2L_2, g2R_2 = float(g_sq[0]), float(g_sq[1]), float(g_sq[2])
             g_q = -(45.0 / 4.0) * g4_2 - 2.25 * g2L_2 - 2.25 * g2R_2
             g_l = g_q
+            g_mr = -(45.0 / 4.0) * g4_2 - 4.5 * g2R_2
             g_w = -3.0 * g2L_2
         else:
             g3_2, g2L_2, g2R_2, gBL_2 = float(g_sq[0]), float(g_sq[1]), float(g_sq[2]), float(g_sq[3])
             g_q = -8.0 * g3_2 - 2.25 * g2L_2 - 2.25 * g2R_2 - 0.25 * gBL_2
             g_l = -2.25 * g2L_2 - 2.25 * g2R_2 - 2.25 * gBL_2
+            g_mr = -4.5 * g2R_2 - 2.25 * gBL_2
             g_w = -3.0 * g2L_2
 
-        dYu = INV_16PI2 * ((1.5 * Hu - 1.5 * Hd + (T + g_q) * I3) @ Yu)
-        dYd = INV_16PI2 * ((1.5 * Hd - 1.5 * Hu + (T + g_q) * I3) @ Yd)
-        dYe = INV_16PI2 * ((1.5 * He - 1.5 * Hnu + (T + g_l) * I3) @ Ye)
+        # 2HDM bidoublet 1-loop Yukawa self-interactions (+0.5 cross-term, separate T_u/T_d)
+        dYu = INV_16PI2 * ((1.5 * Hu + 0.5 * Hd + (T_u + g_q) * I3) @ Yu)
+        dYd = INV_16PI2 * ((1.5 * Hd + 0.5 * Hu + (T_d + g_q) * I3) @ Yd)
+        dYe = INV_16PI2 * ((1.5 * He + 0.5 * Hnu + (T_d + g_l) * I3) @ Ye)
         dYnu = (
-            INV_16PI2 * ((1.5 * Hnu - 1.5 * He + (T + g_l) * I3) @ Ynu)
+            INV_16PI2 * ((1.5 * Hnu + 0.5 * He + (T_u + g_l) * I3) @ Ynu)
             if Ynu.shape[1] > 0
             else np.zeros_like(Ynu)
         )
-        dMR = INV_16PI2 * (Rnu.T @ MR + MR @ Rnu) if MR.shape[0] > 0 else np.zeros_like(MR)
-        dWnu = INV_16PI2 * ((g_w + 2.0 * T) * Wnu - 1.5 * (He.T @ Wnu + Wnu @ He))
+        # Heavy RHN Majorana mass RGE above M_I including SU(2)_R x U(1)_{B-L} / SU(4)_C gauge charges
+        dMR = (
+            INV_16PI2 * (Rnu.T @ MR + MR @ Rnu + g_mr * MR)
+            if MR.shape[0] > 0
+            else np.zeros_like(MR)
+        )
+        # Weyl L-R U(3)_L-covariant Weinberg operator RGE above M_I
+        dWnu = INV_16PI2 * (
+            (g_w + 2.0 * T_u) * Wnu
+            - 1.5 * (He @ Wnu + Wnu @ He.T)
+            + 0.5 * (Hnu @ Wnu + Wnu @ Hnu.T)
+        )
         return da_inv, dYu, dYd, dYe, dYnu, dMR, dWnu
 
     def _to_state(t_val: float, a_inv: np.ndarray, Yu, Yd, Ye, Ynu, MR, Wnu) -> CoupledRGState:
@@ -766,22 +847,23 @@ def _intermediate_yukawa_step_rk4(
         h = (float(t_grid[idx + 1]) - float(t_grid[idx])) / sub
         for _ in range(sub):
             k1 = _int_rhs(a_cur, Yu, Yd, Ye, Ynu, MR, Wnu)
-            k2 = _int_rhs(*(v + 0.5 * h * dv for v, dv in zip((a_cur, Yu, Yd, Ye, Ynu, MR, Wnu), k1)))
-            k3 = _int_rhs(*(v + 0.5 * h * dv for v, dv in zip((a_cur, Yu, Yd, Ye, Ynu, MR, Wnu), k2)))
-            k4 = _int_rhs(*(v + h * dv for v, dv in zip((a_cur, Yu, Yd, Ye, Ynu, MR, Wnu), k3)))
+            k2 = _int_rhs(*(v + 0.5 * h * dv for v, dv in zip((a_cur, Yu, Yd, Ye, Ynu, MR, Wnu), k1, strict=True)))
+            k3 = _int_rhs(*(v + 0.5 * h * dv for v, dv in zip((a_cur, Yu, Yd, Ye, Ynu, MR, Wnu), k2, strict=True)))
+            k4 = _int_rhs(*(v + h * dv for v, dv in zip((a_cur, Yu, Yd, Ye, Ynu, MR, Wnu), k3, strict=True)))
             a_cur, Yu, Yd, Ye, Ynu, MR, Wnu = tuple(
                 v + (h / 6.0) * (d1 + 2.0 * d2 + 2.0 * d3 + d4)
-                for v, d1, d2, d3, d4 in zip((a_cur, Yu, Yd, Ye, Ynu, MR, Wnu), k1, k2, k3, k4)
+                for v, d1, d2, d3, d4 in zip((a_cur, Yu, Yd, Ye, Ynu, MR, Wnu), k1, k2, k3, k4, strict=True)
             )
         states.append(_to_state(float(t_grid[idx + 1]), a_cur, Yu, Yd, Ye, Ynu, MR, Wnu))
 
     return states, a_cur
 
 def run_two_stage_coupled_gut_to_ir_rg(
-    boundary: "GUTYukawaBoundaryExport",
+    boundary: GUTYukawaBoundaryExport,
     *,
     chain: IntermediateChain = "PS_422",
     complex_bidoublet: bool = True,
+    include_sigma_15_2_2: bool = False,
     g_mz: tuple[float, float, float] = (0.461425, 0.65184, 1.2143),
     lam_mi: float = 0.04,
     loop_order: Literal[1, 2] = 2,
@@ -789,18 +871,21 @@ def run_two_stage_coupled_gut_to_ir_rg(
     points_per_segment: int = 40,
     decouple_rhns: bool = True,
     super_k_bound_yr: float = SUPER_K_TAU_E_PI0_YR,
+    ordering: Literal["NO", "IO"] = "NO",
 ) -> TwoStageCoupledRGResult:
     """
     Full two-stage Spin(10) unification + coupled Yukawa/seesaw evolution:
       1. Solves 2-loop gauge unification (M_I, M_GUT, alpha_GUT) for `chain`.
       2. Evaluates Super-K / Hyper-K d=6 proton lifetime tau(p -> e+ pi0).
-      3. Runs M_GUT -> M_I under G_int (PS or LR) and matches cleanly into
+      3. Runs M_GUT -> M_I under G_int (PS or LR, including Type-II M_L matched
+         into W_nu(M_GUT) = -M_L/v_ew^2) and matches cleanly into
          rg_gauge_yukawa.py's 2-loop SM + nuSM engine from M_I -> M_Z with
          sequential M_R3 -> M_R2 -> M_R1 decoupling.
     """
     unif = solve_two_stage_unification(
         chain=chain,
         complex_bidoublet=complex_bidoublet,
+        include_sigma_15_2_2=include_sigma_15_2_2,
         g_mz=g_mz,
         loop_order=loop_order,
         include_msbar_matching=include_msbar_matching,
@@ -813,6 +898,9 @@ def run_two_stage_coupled_gut_to_ir_rg(
     t_mi = math.log(unif.m_i_gev)
     t_mz = math.log(M_Z_GEV)
 
+    M_L_sym = 0.5 * (boundary.M_L_gev + boundary.M_L_gev.T).astype(np.complex128)
+    W_nu_gut = -M_L_sym / (boundary.v_ew_gev ** 2)
+
     init_state = CoupledRGState(
         scale_log_mu=t_gut,
         g1=unif.g_gut, g2=unif.g_gut, g3=unif.g_gut, lam=lam_mi,
@@ -821,7 +909,7 @@ def run_two_stage_coupled_gut_to_ir_rg(
         Y_e=boundary.Y_e.astype(np.complex128).copy(),
         Y_nu=boundary.Y_nu.astype(np.complex128).copy(),
         M_R=0.5 * (boundary.M_R_gev + boundary.M_R_gev.T).astype(np.complex128),
-        W_nu=np.zeros((3, 3), dtype=np.complex128),
+        W_nu=W_nu_gut,
     )
 
     # Stage 1: M_GUT -> M_I under intermediate gauge group
@@ -881,8 +969,9 @@ def run_two_stage_coupled_gut_to_ir_rg(
             break
 
     t_grid = np.array([s.scale_log_mu for s in all_states], dtype=np.float64)
+    # Type-II M_L was initialized into W_nu(M_GUT) = -M_L/v^2 and RG-evolved; pass M_L_gev=None
     final_obs = extract_low_energy_observables(
-        cur_state, v_ew_gev=boundary.v_ew_gev, M_L_gev=boundary.M_L_gev
+        cur_state, v_ew_gev=boundary.v_ew_gev, M_L_gev=None, ordering=ordering
     )
     coupled_rg = CoupledRGResult(
         loop_order=loop_order,
@@ -902,11 +991,6 @@ def run_two_stage_coupled_gut_to_ir_rg(
 # =============================================================================
 # 5. Blackboard BridgeMorphism Gates & Rational Symbol Dictionary Helper
 # =============================================================================
-
-def _rat_ast_safe(val: float, max_den: int = 1000) -> ExprAST:
-    if not math.isfinite(val):
-        return Rat(0)
-    return ExprAST(op="rat", value=ExactRational.from_fraction(Fraction(val).limit_denominator(max_den)))
 
 def build_unification_proton_bridge_checks(
     unif: TwoStageUnificationResult,
@@ -954,14 +1038,14 @@ def build_unification_proton_bridge_checks(
         )
 
     sym_dict: dict[str, ExprAST] = {
-        "GUT_Log10_M_I_GeV": _rat_ast_safe(unif.log10_m_i_gev, max_den=1000),
-        "GUT_Log10_M_GUT_GeV": _rat_ast_safe(unif.log10_m_gut_gev, max_den=1000),
-        "GUT_Alpha_Inv": _rat_ast_safe(unif.alpha_gut_inv, max_den=1000),
-        "Proton_Log10_Tau_e_pi0_Yr": _rat_ast_safe(
-            math.log10(max(pdecay.tau_e_pi0_yr, 1.0)), max_den=1000
+        "GUT_Log10_M_I_GeV": rat_ast_bounded(unif.log10_m_i_gev, max_denom=1000),
+        "GUT_Log10_M_GUT_GeV": rat_ast_bounded(unif.log10_m_gut_gev, max_denom=1000),
+        "GUT_Alpha_Inv": rat_ast_bounded(unif.alpha_gut_inv, max_denom=1000),
+        "Proton_Log10_Tau_e_pi0_Yr": rat_ast_bounded(
+            math.log10(max(pdecay.tau_e_pi0_yr, 1.0)), max_denom=1000
         ),
-        "Proton_A_SL": _rat_ast_safe(pdecay.A_SL, max_den=1000),
-        "Proton_A_SR": _rat_ast_safe(pdecay.A_SR, max_den=1000),
+        "Proton_A_SL": rat_ast_bounded(pdecay.A_SL, max_denom=1000),
+        "Proton_A_SR": rat_ast_bounded(pdecay.A_SR, max_denom=1000),
     }
     return checks, sym_dict
 

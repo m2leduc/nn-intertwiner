@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, Optional, Sequence
+from typing import Literal
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -14,10 +16,13 @@ TextureMode = Literal["M1_10_126", "M3_10_126_120_scpv", "full_10_126_120"]
 NeutrinoOrdering = Literal["NO", "IO"]
 
 # =============================================================================
-# 1. GUT-Scale Target Benchmarks (PDG 2024/2026 Running + NuFIT 6.0 NO / IO)
+# 1. GUT-Scale Target Benchmarks (Non-SUSY SM 2-Loop + NuFIT 6.0 IC19 NO / IO)
 # =============================================================================
 
-# Exact NuFIT 6.0 (IC24 with SK atmospheric data) presets
+# Exact NuFIT 6.0 (2024, IC19 with SK atmospheric data) presets at M_Z.
+# Note: when used as initial GUT-scale shooting targets, neutrino Delta m^2
+# values are M_Z-scale references refined iteratively by RG shooting
+# (Weinberg-operator running shifts Delta m^2 by ~50-80% between M_GUT and M_Z).
 NUFIT60_PRESETS: dict[NeutrinoOrdering, dict[str, float]] = {
     "NO": {
         "dm21_sq_ev2": 7.49e-5,
@@ -31,6 +36,7 @@ NUFIT60_PRESETS: dict[NeutrinoOrdering, dict[str, float]] = {
         "pmns_sin2_13": 0.02215,
         "err_pmns_sin2_13": 0.00057,
         "pmns_delta_cp_rad": math.radians(212.0 - 360.0),  # -148 deg
+        "err_pmns_delta_cp_rad": math.radians(34.0),       # NuFIT 6.0 IC19 + SK-atm ~1sigma
     },
     "IO": {
         "dm21_sq_ev2": 7.49e-5,
@@ -44,29 +50,33 @@ NUFIT60_PRESETS: dict[NeutrinoOrdering, dict[str, float]] = {
         "pmns_sin2_13": 0.02231,
         "err_pmns_sin2_13": 0.00056,
         "pmns_delta_cp_rad": math.radians(274.0 - 360.0),  # -86 deg
+        "err_pmns_delta_cp_rad": math.radians(25.0),       # NuFIT 6.0 IC19 + SK-atm ~1sigma
     },
 }
 
 @dataclass(frozen=True)
 class GUTTargetBenchmarks:
     """
-    SM fermion Yukawa targets at M_GUT = 2e16 GeV (v_EW = 174.104 GeV) and
-    NuFIT 6.0 (IC24 + SK-atm) neutrino parameters for Normal or Inverted Ordering.
+    Non-SUSY SM 2-loop fermion Yukawa targets at M_GUT = 2e16 GeV
+    (Antusch & Maurer, JHEP 11 (2013) 115, v_EW = 174.104 GeV) and
+    NuFIT 6.0 (IC19 + SK-atm) M_Z neutrino reference parameters for Normal
+    or Inverted Ordering (intended as initial UV targets refined by RG shooting).
     """
     v_ew_gev: float = 174.104
     ordering: NeutrinoOrdering = "NO"
 
-    # Running SM Yukawa couplings at M_GUT = 2e16 GeV
-    y_u: tuple[float, float, float] = (4.44e-6, 2.22e-3, 0.405)
-    y_d: tuple[float, float, float] = (1.04e-5, 1.96e-4, 9.63e-3)
+    # Non-SUSY SM 2-loop running Yukawa couplings at M_GUT = 2e16 GeV (Antusch-Maurer 2013)
+    # Note: y_b(M_GUT) ~ 5.70e-3 => m_b/m_tau ~ 0.555 in non-SUSY SM.
+    y_u: tuple[float, float, float] = (2.80e-6, 1.41e-3, 0.405)
+    y_d: tuple[float, float, float] = (6.56e-6, 1.30e-4, 5.70e-3)
     y_e: tuple[float, float, float] = (2.8691e-6, 6.0337e-4, 1.028e-2)
 
     rel_err_u: tuple[float, float, float] = (0.20, 0.03, 0.02)
     rel_err_d: tuple[float, float, float] = (0.10, 0.07, 0.02)
     rel_err_e: tuple[float, float, float] = (0.01, 0.01, 0.01)
 
-    # Quark CKM at M_GUT
-    ckm_s12: float = 0.22708
+    # Quark CKM at M_GUT = 2e16 GeV (non-SUSY SM 2-loop running)
+    ckm_s12: float = 0.2254
     ckm_s23: float = 0.0485
     ckm_s13: float = 0.00420
     ckm_J: float = 3.56e-5
@@ -75,7 +85,7 @@ class GUTTargetBenchmarks:
     err_ckm_s13: float = 0.00020
     err_ckm_J: float = 0.15e-5
 
-    # NuFIT 6.0 neutrino defaults (Normal Ordering; use .nufit60("IO") for IO)
+    # NuFIT 6.0 (IC19 + SK-atm) M_Z neutrino defaults (Normal Ordering; use .nufit60("IO") for IO)
     dm21_sq_ev2: float = 7.49e-5
     dm3l_sq_ev2: float = +2.513e-3       # +dm31_sq (NO) or -|dm32_sq| (IO)
     err_dm21_sq: float = 0.19e-5
@@ -88,6 +98,7 @@ class GUTTargetBenchmarks:
     err_pmns_sin2_13: float = 0.00057
 
     pmns_delta_cp_rad: float = math.radians(212.0 - 360.0)
+    err_pmns_delta_cp_rad: float = math.radians(34.0)
     weight_pmns_J: float = 0.0
 
     max_yukawa_entry: float = math.sqrt(4.0 * math.pi)
@@ -101,15 +112,17 @@ class GUTTargetBenchmarks:
         *,
         weight_pmns_J: float = 0.0,
         **overrides: float,
-    ) -> "GUTTargetBenchmarks":
-        preset = NUFIT60_PRESETS[ordering]
-        return cls(ordering=ordering, weight_pmns_J=weight_pmns_J, **preset, **overrides)
+    ) -> GUTTargetBenchmarks:
+        preset: dict[str, object] = dict(NUFIT60_PRESETS[ordering])
+        preset.update(overrides)
+        return cls(ordering=ordering, weight_pmns_J=weight_pmns_J, **preset)  # type: ignore[arg-type]
 
-    def with_ordering(self, ordering: NeutrinoOrdering) -> "GUTTargetBenchmarks":
+    def with_ordering(self, ordering: NeutrinoOrdering) -> GUTTargetBenchmarks:
         """Preserve custom quark/lepton/CKM targets while swapping only the NuFIT 6.0 sector."""
         if ordering == self.ordering:
             return self
-        return dataclasses.replace(self, ordering=ordering, **NUFIT60_PRESETS[ordering])
+        preset: dict[str, object] = dict(NUFIT60_PRESETS[ordering])
+        return dataclasses.replace(self, ordering=ordering, **preset)  # type: ignore[arg-type]
 
     @property
     def dm31_sq_ev2(self) -> float:
@@ -150,6 +163,20 @@ class DifferentiableSpin10MassExtractor(nn.Module):
     without breaking autograd, and evaluates Type-I + Type-II seesaw M_nu_light.
     """
 
+    phase_u: torch.Tensor
+    phase_d: torch.Tensor
+    phase_e: torch.Tensor
+    phase_nuD: torch.Tensor
+    phase_nuR: torch.Tensor
+    phase_nuL: torch.Tensor
+    v10_Hu: torch.Tensor
+    v10_Hd: torch.Tensor
+    v126_Su: torch.Tensor
+    v126_Sd: torch.Tensor
+    v126_DR: torch.Tensor
+    v126_DL: torch.Tensor
+    v120_neutral_basis: torch.Tensor
+
     def __init__(self, basis: Spin10YukawaBasis) -> None:
         super().__init__()
         self.basis = basis
@@ -172,42 +199,37 @@ class DifferentiableSpin10MassExtractor(nn.Module):
         self.register_buffer("phase_nuR", torch.tensor(sm._phase_nuR, dtype=torch.complex128, device=dev))
         self.register_buffer("phase_nuL", torch.tensor(sm._phase_nuL, dtype=torch.complex128, device=dev))
 
-        # Cache canonical SM-neutral VEV basis vectors in (10_S, 120_A, 126bar_S)
-        singlets = sm.find_su3_u1em_neutral_vev_subspaces()
+        # Cache canonical unit-norm (||M||_F == 1) SM-neutral VEV basis vectors in
+        # (10_S, 120_A, 126bar_S). The 120_A basis is explicitly projected into
+        # definite Y_H = +/-1/2 and Pati-Salam (1,2,2)/(15,2,2) eigenstates with
+        # deterministic phase locking so real w120 * (i * Y120_antisym) guarantees
+        # strictly Hermitian M_u, M_d, M_e, M_nu_D to machine precision (< 1e-13).
         self.register_buffer("v10_Hu", sm.canonical_vev_coords("Hu_10")["v10"].to(dev))
         self.register_buffer("v10_Hd", sm.canonical_vev_coords("Hd_10")["v10"].to(dev))
         self.register_buffer("v126_Su", sm.canonical_vev_coords("Sigma_u_126")["v126"].to(dev))
         self.register_buffer("v126_Sd", sm.canonical_vev_coords("Sigma_d_126")["v126"].to(dev))
         self.register_buffer("v126_DR", sm.canonical_vev_coords("Delta_R_126")["v126"].to(dev))
         self.register_buffer("v126_DL", sm.canonical_vev_coords("Delta_L_126")["v126"].to(dev))
-        # Phase-align each of the 4 neutral 120_A basis vectors to the SM quark/lepton
-        # Brauer-Weyl reference phase so real w120 * (i * Y120_antisym) gives strictly Hermitian M_f.
-        aligned_120 = []
-        for k in range(singlets["120_A"].shape[0]):
-            vec = torch.tensor(singlets["120_A"][k], dtype=torch.complex128, device=dev)
-            M_k = basis.contract_vev(v120=vec)
-            # Pick largest non-zero SM matrix element to lock canonical phase
-            probes = [
-                M_k[self.u_L_slots[0], self.u_Rc_slots[0]] / self.phase_u[0],
-                M_k[self.d_L_slots[0], self.d_Rc_slots[0]] / self.phase_d[0],
-                M_k[self.e_L_slot, self.e_Rc_slot] / self.phase_e,
-                M_k[self.nu_L_slot, self.nu_Rc_slot] / self.phase_nuD,
-            ]
-            dom = max(probes, key=lambda z: float(torch.abs(z).item()))
-            if float(torch.abs(dom).item()) > 1e-12:
-                vec = vec * torch.exp(-1j * torch.angle(dom))
-            aligned_120.append(vec)
-        self.register_buffer("v120_neutral_basis", torch.stack(aligned_120, dim=0))
+        v120_canon = torch.stack(
+            [
+                sm.canonical_vev_coords("Phi_u_1_120")["v120"].to(dev),
+                sm.canonical_vev_coords("Phi_u_15_120")["v120"].to(dev),
+                sm.canonical_vev_coords("Phi_d_1_120")["v120"].to(dev),
+                sm.canonical_vev_coords("Phi_d_15_120")["v120"].to(dev),
+            ],
+            dim=0,
+        )
+        self.register_buffer("v120_neutral_basis", v120_canon)
 
     def contract_multi_gen(
         self,
         *,
-        Y10: Optional[torch.Tensor] = None,
-        v10: Optional[torch.Tensor] = None,
-        Y126: Optional[torch.Tensor] = None,
-        v126: Optional[torch.Tensor] = None,
-        Y120: Optional[torch.Tensor] = None,
-        v120: Optional[torch.Tensor] = None,
+        Y10: torch.Tensor | None = None,
+        v10: torch.Tensor | None = None,
+        Y126: torch.Tensor | None = None,
+        v126: torch.Tensor | None = None,
+        Y120: torch.Tensor | None = None,
+        v120: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Batched Cl(10,0) Yukawa contraction matching Spin10YukawaBasis.multi_generation_mass_matrix:
@@ -263,11 +285,17 @@ class DifferentiableSpin10MassExtractor(nn.Module):
         M_R = 0.5 * (M_R_raw + M_R_raw.transpose(-1, -2))
         M_L = 0.5 * (M_L_raw + M_L_raw.transpose(-1, -2))
 
-        # Exact Type-I + Type-II seesaw: M_nu = M_L - M_nu_D M_R^{-1} M_nu_D^T (in eV)
-        I3 = torch.eye(3, dtype=torch.complex128, device=M_R.device)
-        M_R_reg = M_R + mr_tikhonov_gev * I3
-        X = torch.linalg.solve(M_R_reg, M_nu_D.transpose(-1, -2))
-        M_nu_gev = M_L - torch.matmul(M_nu_D, X)
+        # Exact Type-I + Type-II seesaw: M_nu = M_L - M_nu_D M_R^{-1} M_nu_D^T (in eV).
+        # Use singular-value Tikhonov floor s / (s^2 + eps^2) rather than non-Hermitian
+        # M_R + eps*I so complex symmetric eigenvalues near -eps cannot cause singularities.
+        U_r, s_r, Vh_r = torch.linalg.svd(M_R)
+        eps_sq = float(mr_tikhonov_gev) ** 2
+        s_inv = (s_r / (s_r * s_r + eps_sq)).to(torch.complex128)
+        M_R_inv = torch.matmul(
+            Vh_r.conj().transpose(-1, -2) * s_inv.unsqueeze(-2),
+            U_r.conj().transpose(-1, -2),
+        )
+        M_nu_gev = M_L - torch.matmul(torch.matmul(M_nu_D, M_R_inv), M_nu_D.transpose(-1, -2))
         M_nu_gev = 0.5 * (M_nu_gev + M_nu_gev.transpose(-1, -2))
         M_nu_light_ev = M_nu_gev * 1e9
 
@@ -288,13 +316,28 @@ class DifferentiableSpin10MassExtractor(nn.Module):
 
 class BatchedSpin10YukawaTexture(nn.Module):
     """
-    Batched (B parallel candidates) Cl(10,0) Yukawa texture parameterization:
+    Batched (B parallel candidates) Cl(10,0) Yukawa texture parameterization under
+    the holomorphic Peccei-Quinn U(1)_PQ symmetry (coupling 16_i 16_j to complex
+    10_H, 126bar_H, and 120_H without conjugate 10_H^* / 120_H^* couplings):
       - M1_10_126          : Diagonal positive Y126 + complex symmetric Y10 + 4 EW/seesaw VEVs
       - M3_10_126_120_scpv : Real symmetric Y10 + diagonal positive Y126 + imaginary antisym Y120
+                             (spontaneous CP violation; yields strictly Hermitian M_f)
       - full_10_126_120    : General complex symmetric Y10, Y126 + complex antisymmetric Y120
-    All VEVs are strictly linear combinations of the SU(3)_C x U(1)_em-neutral
-    Cl(10,0) singlets, guaranteeing exact color & charge conservation.
+
+    All VEVs are strictly linear combinations of the unit-Frobenius-norm
+    SU(3)_C x U(1)_em-neutral Cl(10,0) singlets, guaranteeing exact color & charge
+    conservation and representation-unbiased EW normalization.
+
+    Flat / redundant parameter directions:
+      - EW VEV sphere normalization introduces 1 radial scaling flat direction.
+      - Overall rescaling (Y10, v10_u, v10_d) and (Y126, v126_u, v126_d, vR, vL)
+        leave physical mass matrices invariant (2 additional flat directions in M1,
+        3 in M3 including Y120/v120), and full_10_126_120 carries the full 9D U(3)
+        flavor-basis redundancy. Use ``effective_physical_param_count()`` for honest
+        degrees-of-freedom accounting.
     """
+
+    extractor: DifferentiableSpin10MassExtractor
 
     def __init__(
         self,
@@ -307,7 +350,9 @@ class BatchedSpin10YukawaTexture(nn.Module):
         seed: int = 42,
     ) -> None:
         super().__init__()
-        self.extractor = extractor
+        # Store extractor without registering as a child nn.Module so state_dict()
+        # contains only texture parameters and is not bloated with Clifford buffers.
+        object.__setattr__(self, "extractor", extractor)
         self.batch_size = batch_size
         self.mode = mode
         self.include_type_ii = include_type_ii
@@ -395,7 +440,7 @@ class BatchedSpin10YukawaTexture(nn.Module):
         r2 = torch.stack([-off[:, 1], -off[:, 2], z], dim=-1)
         return torch.stack([r0, r1, r2], dim=-2)
 
-    def build_yukawas_and_vevs(self) -> dict[str, Optional[torch.Tensor]]:
+    def build_yukawas_and_vevs(self) -> dict[str, torch.Tensor | None]:
         ex = self.extractor
         v_ew = self.v_ew_gev
 
@@ -457,8 +502,8 @@ class BatchedSpin10YukawaTexture(nn.Module):
             v126 = v126 + vL_gev.unsqueeze(-1) * ex.v126_DL.unsqueeze(0)
 
         # 4. Optional Y120 (antisymmetric) & neutral 120_A VEVs
-        Y120: Optional[torch.Tensor] = None
-        v120: Optional[torch.Tensor] = None
+        Y120: torch.Tensor | None = None
+        v120: torch.Tensor | None = None
         if self.mode != "M1_10_126":
             if self.mode == "M3_10_126_120_scpv":
                 y120_o = 1j * self.y120_im.to(torch.complex128)
@@ -470,6 +515,22 @@ class BatchedSpin10YukawaTexture(nn.Module):
             v120 = v_ew * torch.einsum("bk,ka->ba", w120, ex.v120_neutral_basis)
 
         return {"Y10": Y10, "v10": v10, "Y126": Y126, "v126": v126, "Y120": Y120, "v120": v120}
+
+    def effective_physical_param_count(self) -> tuple[int, int]:
+        """
+        Return (n_raw_active_params, n_effective_physical_params) per candidate,
+        subtracting continuous flat scaling and flavor-basis redundancies.
+        """
+        n_raw = sum(
+            p.numel() // self.batch_size for p in self.parameters() if p.requires_grad
+        )
+        if self.mode == "M1_10_126":
+            n_redundant = 3   # 1 EW radial norm + 2 (Y10/v10, Y126/v126/vR) rescalings
+        elif self.mode == "M3_10_126_120_scpv":
+            n_redundant = 4   # 1 EW radial norm + 3 (Y10, Y126, Y120) rescalings
+        else:
+            n_redundant = 13  # 9D U(3) flavor redundancy + 1 EW radial + 3 rescalings
+        return n_raw, max(1, n_raw - n_redundant)
 
     def forward(self) -> ExtractedMassMatrices:
         d = self.build_yukawas_and_vevs()
@@ -508,26 +569,79 @@ class FlavorObservables:
     pmns_J: torch.Tensor
     pmns_delta_rad: torch.Tensor
     m_betabeta_ev: torch.Tensor
+    majorana_alpha21_rad: torch.Tensor
+    majorana_alpha31_rad: torch.Tensor
 
 def _svd_ascending(M: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Differentiable complex SVD returning (U_asc, S_asc) sorted ascending (gen 1, 2, 3)."""
     U, S, _ = torch.linalg.svd(M)
     return U.flip(-1), S.flip(-1)
 
-def _svd_neutrino_ordered(
+def _takagi_ascending(M: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Scale-invariant Autonne-Takagi factorization M = U_tak @ diag(s) @ U_tak.T
+    with s ascending (s_0 <= s_1 <= s_2).
+      - When autograd is disabled (evaluation), delegates to the exact block-Takagi
+        solver in ``rg_gauge_yukawa.takagi_factorization`` (handles arbitrary
+        degeneracies to FP64 machine precision).
+      - When autograd is enabled (differentiable optimization), applies the exact
+        complex-symmetric phase alignment U_tak = U * exp(i * arg(diag(U^H M U^*))/2)
+        on top of differentiable complex SVD.
+    """
+    M_sym = 0.5 * (M + M.transpose(-1, -2))
+    if not torch.is_grad_enabled() or not M_sym.requires_grad:
+        from intertwiner.rg_gauge_yukawa import takagi_factorization
+
+        orig_shape = M_sym.shape[:-2]
+        flat = M_sym.detach().reshape(-1, M_sym.shape[-2], M_sym.shape[-1]).cpu().numpy()
+        u_list = []
+        s_list = []
+        for idx in range(flat.shape[0]):
+            u_np, s_np = takagi_factorization(flat[idx])
+            u_list.append(u_np)
+            s_list.append(s_np)
+        u_out = torch.from_numpy(np.stack(u_list, axis=0)).to(
+            dtype=torch.complex128, device=M_sym.device
+        ).reshape(*orig_shape, M_sym.shape[-2], M_sym.shape[-1])
+        s_out = torch.from_numpy(np.stack(s_list, axis=0)).to(
+            dtype=torch.float64, device=M_sym.device
+        ).reshape(*orig_shape, M_sym.shape[-1])
+        return u_out, s_out
+
+    U, s = _svd_ascending(M_sym)
+    S = torch.matmul(torch.matmul(U.conj().transpose(-1, -2), M_sym), U.conj())
+    diag_S = torch.diagonal(S, dim1=-2, dim2=-1)
+    s_scale = torch.clamp(s[..., -1:], min=1e-300)
+    safe_mask = torch.abs(diag_S) > (1e-30 * s_scale)
+    safe_diag = torch.where(safe_mask, diag_S, torch.ones_like(diag_S))
+    half_phase = 0.5 * torch.angle(safe_diag)
+    phase_factor = torch.where(
+        safe_mask,
+        torch.exp(1j * half_phase.to(torch.complex128)),
+        torch.ones_like(diag_S),
+    )
+    U_tak = U * phase_factor.unsqueeze(-2)
+    return U_tak, s
+
+def _takagi_neutrino_ordered(
     M_nu: torch.Tensor, ordering: NeutrinoOrdering
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    Return (U_nu_pdg, m_nu_pdg) in standard PDG eigenstate order (nu_1, nu_2, nu_3):
+    Return (U_nu_pdg, m_nu_pdg) via Autonne-Takagi factorization in standard PDG
+    eigenstate order (nu_1, nu_2, nu_3):
       - NO: (s_0, s_1, s_2) -> (m_1, m_2, m_3) with m_1 <= m_2 <= m_3.
-      - IO: permute ascending SVD by [1, 2, 0] -> (s_1, s_2, s_0) = (m_1, m_2, m_3)
+      - IO: permute ascending Takagi by [1, 2, 0] -> (s_1, s_2, s_0) = (m_1, m_2, m_3)
             so m_3 <= m_1 <= m_2 and U_pmns columns align to PDG (1, 2, 3).
     """
-    U_asc, s_asc = _svd_ascending(M_nu)
+    U_asc, s_asc = _takagi_ascending(M_nu)
     if ordering == "NO":
         return U_asc, s_asc
     perm = torch.tensor([1, 2, 0], dtype=torch.long, device=M_nu.device)
     return U_asc.index_select(-1, perm), s_asc.index_select(-1, perm)
+
+def _wrap_rad_pi(angle: torch.Tensor) -> torch.Tensor:
+    """Wrap angle tensor in radians to (-pi, pi]."""
+    return torch.atan2(torch.sin(angle), torch.cos(angle))
 
 def _extract_mixing_invariants(U_mix: torch.Tensor) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
@@ -566,7 +680,7 @@ def compute_flavor_observables(
     U_u, m_u = _svd_ascending(masses.M_u)
     U_d, m_d = _svd_ascending(masses.M_d)
     U_e, m_e = _svd_ascending(masses.M_e)
-    U_nu, m_nu = _svd_neutrino_ordered(masses.M_nu_light_ev, ordering)
+    U_nu, m_nu = _takagi_neutrino_ordered(masses.M_nu_light_ev, ordering)
     _, m_R = _svd_ascending(masses.M_R)
 
     V_ckm = torch.matmul(U_u.transpose(-1, -2), U_d.conj())
@@ -574,6 +688,17 @@ def compute_flavor_observables(
 
     ckm_abs, ckm_s12, ckm_s23, ckm_s13, ckm_J, ckm_delta = _extract_mixing_invariants(V_ckm)
     pmns_abs, pmns_s12, pmns_s23, pmns_s13, pmns_J, pmns_delta = _extract_mixing_invariants(U_pmns)
+
+    # Exact PDG Majorana phases from first row of Takagi-aligned U_PMNS:
+    #   alpha_21 = 2 arg(U_e2 U_e1^*),  alpha_31 = 2 (arg(U_e3 U_e1^*) + delta)
+    u_e1 = U_pmns[..., 0, 0]
+    u_e2 = U_pmns[..., 0, 1]
+    u_e3 = U_pmns[..., 0, 2]
+    phi_e1 = torch.angle(torch.where(torch.abs(u_e1) > 1e-30, u_e1, torch.ones_like(u_e1)))
+    phi_e2 = torch.angle(torch.where(torch.abs(u_e2) > 1e-30, u_e2, torch.ones_like(u_e2)))
+    phi_e3 = torch.angle(torch.where(torch.abs(u_e3) > 1e-30, u_e3, torch.ones_like(u_e3)))
+    alpha21_rad = _wrap_rad_pi(2.0 * (phi_e2 - phi_e1))
+    alpha31_rad = _wrap_rad_pi(2.0 * (phi_e3 - phi_e1 + pmns_delta))
 
     dm21_sq = m_nu[..., 1] ** 2 - m_nu[..., 0] ** 2
     dm31_sq = m_nu[..., 2] ** 2 - m_nu[..., 0] ** 2
@@ -611,13 +736,15 @@ def compute_flavor_observables(
         pmns_J=pmns_J,
         pmns_delta_rad=pmns_delta,
         m_betabeta_ev=m_bb,
+        majorana_alpha21_rad=alpha21_rad,
+        majorana_alpha31_rad=alpha31_rad,
     )
 
 def compute_gut_chi2_loss(
     obs: FlavorObservables,
     target: GUTTargetBenchmarks,
     *,
-    yukawas: Optional[dict[str, Optional[torch.Tensor]]] = None,
+    yukawas: dict[str, torch.Tensor | None] | None = None,
     reg_weight: float = 10.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute per-candidate chi2 supporting both NO (dm31_sq > 0) and IO (dm32_sq < 0)."""
@@ -659,16 +786,13 @@ def compute_gut_chi2_loss(
     )
 
     if target.weight_pmns_J > 0.0:
-        s12 = math.sqrt(target.pmns_sin2_12)
-        s23 = math.sqrt(target.pmns_sin2_23)
-        s13 = math.sqrt(target.pmns_sin2_13)
-        J_tgt = (
-            math.sqrt(1.0 - target.pmns_sin2_12) * s12
-            * math.sqrt(1.0 - target.pmns_sin2_23) * s23
-            * (1.0 - target.pmns_sin2_13) * s13
-            * math.sin(target.pmns_delta_cp_rad)
-        )
-        chi2_pmns = chi2_pmns + target.weight_pmns_J * ((obs.pmns_J - J_tgt) / 0.005) ** 2
+        # 4-quadrant circular distance on delta_CP (avoids delta <-> pi - delta
+        # degeneracy and uses NuFIT's actual angular uncertainty rather than an
+        # over-tight hardcoded sigma_J = 0.005).
+        delta_diff = _wrap_rad_pi(obs.pmns_delta_rad - target.pmns_delta_cp_rad)
+        chi2_pmns = chi2_pmns + target.weight_pmns_J * (
+            delta_diff / max(target.err_pmns_delta_cp_rad, 1e-6)
+        ) ** 2
 
     chi2_phys = chi2_u + chi2_d + chi2_e + chi2_ckm + chi2_dm + chi2_pmns
 
@@ -678,6 +802,9 @@ def compute_gut_chi2_loss(
             Y = yukawas.get(k)
             if Y is not None:
                 pen = pen + torch.sum(torch.relu(torch.abs(Y) - target.max_yukawa_entry) ** 2, dim=(-2, -1))
+                # Basis-invariant spectral norm perturbativity bound ||Y||_2 <= sqrt(4*pi)
+                spec_norm = torch.linalg.svdvals(Y)[..., 0]
+                pen = pen + torch.relu(spec_norm - target.max_yukawa_entry) ** 2
     pen = pen + torch.relu(math.log10(target.min_mr1_gev) - torch.log10(torch.clamp(obs.m_R_gev[..., 0], min=1.0))) ** 2
     pen = pen + torch.relu(torch.log10(torch.clamp(obs.m_R_gev[..., 2], min=1.0)) - math.log10(target.max_mr3_gev)) ** 2
 
@@ -709,6 +836,8 @@ if __name__ == "__main__":
     assert float(torch.max(masses.color_universality_err).item()) < 1e-12
 
     d = model.build_yukawas_and_vevs()
+    assert d["Y10"] is not None and d["v10"] is not None
+    assert d["Y126"] is not None and d["v126"] is not None
     M0_ref = basis.multi_generation_mass_matrix(
         Y10=d["Y10"][0], v10=d["v10"][0], Y126=d["Y126"][0], v126=d["v126"][0]
     )
@@ -731,6 +860,7 @@ if __name__ == "__main__":
 
     # Finite-difference cross-check on y10_re[0, 3]
     eps_fd = 1e-7
+    assert model.y10_re.grad is not None
     analytic_g = float(model.y10_re.grad[0, 3].item())
     with torch.no_grad():
         orig = float(model.y10_re[0, 3].item())

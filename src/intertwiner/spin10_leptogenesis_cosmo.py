@@ -2,22 +2,22 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from fractions import Fraction
-from typing import TYPE_CHECKING, Any, Literal, Optional, Sequence
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
-from intertwiner.blackboard_ast import ExactRational, ExprAST, Rat
+from intertwiner.blackboard_ast import ExprAST, Rat, rat_ast_bounded
 from intertwiner.clifford_bridge_proposer import CommutingCheck
-from intertwiner.rg_gauge_yukawa import CoupledRGResult, CoupledRGState, takagi_factorization
+from intertwiner.rg_gauge_yukawa import CoupledRGResult, takagi_factorization
 from intertwiner.spin10_yukawa_observables import NeutrinoOrdering
 
 if TYPE_CHECKING:
     from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 
 try:
-    from scipy.special import kn as _scipy_kn  # type: ignore[import-untyped]
+    from scipy.special import kn as _scipy_kn
 except ImportError:
     _scipy_kn = None
 
@@ -135,7 +135,7 @@ class FlavoredCPAsymmetryReport:
     K_2_by_flavor: dict[str, float]
     K_2_total: float
     is_resonant_regime: bool                     # True if min_{j!=1} |M_j - M_1| / M_1 < 0.05
-    davidson_ibarra_bound: Optional[float]
+    davidson_ibarra_bound: float | None
 
 def _loop_g_and_r_regulated(x: float, a_j: float) -> tuple[float, float]:
     """
@@ -162,12 +162,14 @@ def compute_flavored_cp_asymmetries(
     M_R_gev: np.ndarray,
     *,
     v_ew_gev: float = 174.104,
-    m_nu_light_ev: Optional[Sequence[float]] = None,
+    m_nu_light_ev: Sequence[float] | None = None,
+    M_L_gev: np.ndarray | None = None,
 ) -> FlavoredCPAsymmetryReport:
     """
-    Rotate (Y_e, Y_nu, M_R) from the Spin(10) flavor basis into the exact
+    Rotate (Y_e, Y_nu, M_R[, M_L]) from the Spin(10) flavor basis into the exact
     charged-lepton & heavy-Majorana mass basis and compute flavored CP asymmetries
-    eps_{i, alpha} and washout parameters K_{i, alpha}.
+    eps_{i, alpha} (including virtual Delta_L triplet loop when M_L_gev != 0)
+    and washout parameters K_{i, alpha}.
     """
     if M_R_gev.shape != (3, 3) or Y_nu.shape != (3, 3):
         raise ValueError(
@@ -206,6 +208,18 @@ def compute_flavored_cp_asymmetries(
                 term_lc = float(np.imag(H_R[j, i] * c_ai_aj)) * r_val
                 eps_mat[i, alpha] += pref * (term_lv + term_lc)
 
+    # Optional Type-II virtual Delta_L triplet loop contribution (Hambye & Senjanovic 2004):
+    #   eps_{i, alpha}^{Delta_L} = +3 M_i / (16 pi v^2 (h^dag h)_{ii}) * Im[ h_{ai}^* sum_b h_{bi}^* (M_L^{mass})^*_{ab} ]
+    if M_L_gev is not None and float(np.linalg.norm(M_L_gev)) > 1e-30:
+        M_L_sym = 0.5 * (M_L_gev + M_L_gev.T).astype(np.complex128)
+        M_L_mass = U_e.conj().T @ M_L_sym @ U_e.conj()
+        M_L_mass_star = M_L_mass.conj()
+        for i in range(3):
+            pref_t2 = 3.0 * m_R[i] / (16.0 * math.pi * (v_ew_gev ** 2) * diag_HR[i])
+            for alpha in range(3):
+                contr_t2 = np.conj(h[alpha, i]) * np.dot(np.conj(h[:, i]), M_L_mass_star[alpha, :])
+                eps_mat[i, alpha] += float(pref_t2 * np.imag(contr_t2))
+
     # Hierarchical EFT cross-check for N_1 (integrating out N_2, N_3 into W_heavy)
     W_heavy_star = (
         np.outer(h[:, 1], h[:, 1]) / m_R[1] + np.outer(h[:, 2], h[:, 2]) / m_R[2]
@@ -230,7 +244,7 @@ def compute_flavored_cp_asymmetries(
     }
 
     min_split = min(abs(m_R[1] - m_R[0]) / m_R[0], abs(m_R[2] - m_R[0]) / m_R[0])
-    di_bound: Optional[float] = None
+    di_bound: float | None = None
     if m_nu_light_ev is not None and len(m_nu_light_ev) == 3:
         dm_max_gev = (max(m_nu_light_ev) - min(m_nu_light_ev)) * 1e-9
         di_bound = float(3.0 * m_R[0] * dm_max_gev / (16.0 * math.pi * (v_ew_gev ** 2)))
@@ -278,21 +292,29 @@ def _bessel_k1_k2(z: float) -> tuple[float, float]:
 def _bdp_efficiency_analytic(
     K: float, *, initial_abundance: InitialAbundance = "thermal"
 ) -> float:
-    """Buchmuller-Di Bari-Plumacher / Blanchet-Di Bari analytic washout efficiency kappa(K)."""
+    """
+    Buchmuller-Di Bari-Plumacher / Blanchet-Di Bari analytic washout efficiency kappa(K).
+    Overflow-free for arbitrarily large K (e.g. K = 5000+) and reproduces exact
+    O(K^2) weak-washout scaling for initial_abundance='zero'.
+    """
     K_pos = max(float(K), 1e-12)
-    z_B = 2.0 + 4.0 * (K_pos ** 0.13) * math.exp(-2.5 / K_pos)
+    z_B = 2.0 + 4.0 * (K_pos ** 0.13) * math.exp(-min(2.5 / K_pos, 700.0))
     if initial_abundance == "thermal":
         arg = 0.5 * K_pos * z_B
         if arg < 1e-6:
             return 1.0 - 0.5 * arg
-        return (2.0 / (K_pos * z_B)) * (1.0 - math.exp(-arg))
+        return (2.0 / (K_pos * z_B)) * (1.0 - math.exp(-min(arg, 700.0)))
 
-    # Zero initial abundance: N(z_eq) production minus early washout
-    n_eq_z = (3.0 * math.pi * K_pos / 4.0) / (1.0 + 3.0 * math.pi * K_pos / 4.0)
-    kap_plus = (2.0 / (K_pos * z_B)) * (1.0 - math.exp(-0.5 * K_pos * z_B * n_eq_z))
-    kap_minus = -2.0 * math.exp(-1.5 * math.pi * K_pos / 4.0) * (
-        math.exp(0.5 * math.pi * K_pos / 4.0) - 1.0
-    ) / max(1.0 + K_pos, 1.0)
+    # Zero initial abundance: overflow-free form with exact O(K^2) weak-washout scaling
+    # and smooth approach to 2 / (K * z_B) in strong washout (K >> 1).
+    x = 3.0 * math.pi * K_pos / 4.0
+    n_bar = x / (1.0 + x)
+    arg_p = 0.5 * K_pos * z_B * n_bar
+    if arg_p < 1e-6:
+        kap_plus = n_bar * (1.0 - 0.5 * arg_p)
+    else:
+        kap_plus = (2.0 / (K_pos * z_B)) * (1.0 - math.exp(-min(arg_p, 700.0)))
+    kap_minus = -n_bar * math.exp(-min(0.25 * math.pi * K_pos, 700.0))
     return max(0.0, kap_plus + kap_minus)
 
 def select_flavor_regime(m_r1_gev: float) -> FlavorRegime:
@@ -309,6 +331,7 @@ def _regime_projection(
     *,
     include_higgs_asymmetry: bool = True,
 ) -> tuple[tuple[str, ...], np.ndarray, np.ndarray, np.ndarray]:
+    labels: tuple[str, ...]
     if regime == "1_flavor":
         labels = ("all",)
         eps_v = np.array([eps_flav["e"] + eps_flav["mu"] + eps_flav["tau"]], dtype=np.float64)
@@ -349,8 +372,14 @@ def _solve_flavored_boltzmann_ode(
         return np.zeros(n_f, dtype=np.float64), 0.0
 
     P_v = K_v / K_tot
-    z_max = max(55.0, 20.0 + 6.0 * math.log1p(K_tot))
-    u_grid = np.linspace(math.log(z_min), math.log(z_max), max(80, n_steps), dtype=np.float64)
+    # Scale z_max with 12 / sqrt(K_tot) in weak washout so N_1 completes out-of-equilibrium
+    # decay (preventing mid-decay truncation that flips the sign of eta_B for K << 1).
+    z_max = min(
+        2000.0,
+        max(55.0, 20.0 + 6.0 * math.log1p(K_tot), 12.0 / math.sqrt(max(K_tot, 1e-8))),
+    )
+    eff_steps = max(80, n_steps, int(80.0 * math.log(z_max / z_min)))
+    u_grid = np.linspace(math.log(z_min), math.log(z_max), eff_steps, dtype=np.float64)
 
     _, k2_0 = _bessel_k1_k2(z_min)
     n_eq_0 = 0.5 * (z_min ** 2) * k2_0
@@ -359,6 +388,7 @@ def _solve_flavored_boltzmann_ode(
 
     # Precompute decay/washout coefficients at u grid & midpoints
     W_mat_base = np.diag(P_v) @ C_mat
+    W_base_norm = float(np.linalg.norm(W_mat_base, ord=2))
 
     def _rates(z: float) -> tuple[float, float, float]:
         if z > 85.0:
@@ -370,9 +400,9 @@ def _solve_flavored_boltzmann_ode(
         W_id = 0.25 * K_tot * (z ** 3) * k1
         return n_eq, D, W_id
 
+    I_f = np.eye(n_f, dtype=np.float64)
     for idx in range(len(u_grid) - 1):
         ua, ub = float(u_grid[idx]), float(u_grid[idx + 1])
-        du = ub - ua
         z_a = math.exp(ua)
         z_m = math.exp(0.5 * (ua + ub))
         z_b = math.exp(ub)
@@ -383,9 +413,6 @@ def _solve_flavored_boltzmann_ode(
         # Exact exponential update for stiff linear decay dN_N1/dz = -D_m*(N_N1 - n_eq_m)
         # (unconditionally stable even for K_tot = 1e5!)
         decay_exp = math.exp(-min(D_m * dz, 700.0))
-        # Exact integrated source S = int D(N_N1 - n_eq) dz over step:
-        #   dN_N1/dz = -D(N_N1 - n_eq)  =>  int D(N_N1 - n_eq) dz = (N_N1 - n_eq_m) * (1 - exp(-D_m dz))
-        # Also include adiabatic drift of n_eq across [z_a, z_b]
         n_eq_a, _, _ = _rates(z_a)
         n_eq_b, _, _ = _rates(z_b)
         dn_eq = n_eq_b - n_eq_a
@@ -404,12 +431,16 @@ def _solve_flavored_boltzmann_ode(
         src_step = -(N_N1_next - N_N1)  # positive during out-of-eq decay
         source_vec = -eps_v * src_step
 
-        # Implicit Crank-Nicolson / Padé(1,1) step for coupled washout matrix W_m * W_mat_base
-        # Unconditionally A-stable for arbitrarily large K_a * W_ID
-        M_step = 0.5 * (W_m * dz) * W_mat_base
-        I_f = np.eye(n_f, dtype=np.float64)
-        rhs = (I_f - M_step) @ N_del + source_vec
-        N_del = np.linalg.solve(I_f + M_step, rhs)
+        # Use L-stable Backward Euler when stiff (W_m * dz * ||W_base||_2 > 2.0) to avoid
+        # Crank-Nicolson oscillatory ringing, and 2nd-order Crank-Nicolson otherwise.
+        stiffness = (W_m * dz) * W_base_norm
+        if stiffness > 2.0:
+            M_be = (W_m * dz) * W_mat_base
+            N_del = np.linalg.solve(I_f + M_be, N_del + source_vec)
+        else:
+            M_step = 0.5 * (W_m * dz) * W_mat_base
+            rhs = (I_f - M_step) @ N_del + source_vec
+            N_del = np.linalg.solve(I_f + M_step, rhs)
         N_N1 = N_N1_next
 
     return N_del, N_N1
@@ -435,10 +466,10 @@ class LeptogenesisReport:
     passes_full_leptogenesis: bool
 
 def evaluate_flavored_leptogenesis(
-    boundary: "GUTYukawaBoundaryExport",
+    boundary: GUTYukawaBoundaryExport,
     *,
-    rg_result: Optional[CoupledRGResult] = None,
-    regime_override: Optional[FlavorRegime] = None,
+    rg_result: CoupledRGResult | None = None,
+    regime_override: FlavorRegime | None = None,
     solver_mode: BoltzmannSolverMode = "boltzmann_ode",
     initial_abundance: InitialAbundance = "thermal",
     include_higgs_asymmetry: bool = True,
@@ -455,7 +486,7 @@ def evaluate_flavored_leptogenesis(
     Y_e_eval = boundary.Y_e
     Y_nu_eval = boundary.Y_nu
     M_R_eval = boundary.M_R_gev
-    m_nu_ev_ref: Optional[list[float]] = None
+    m_nu_ev_ref: list[float] | None = None
 
     if rg_result is not None:
         m_nu_ev_ref = [float(x) for x in rg_result.final_observables.get("m_nu_ev", [])] or None
@@ -473,6 +504,7 @@ def evaluate_flavored_leptogenesis(
         M_R_eval,
         v_ew_gev=boundary.v_ew_gev,
         m_nu_light_ev=m_nu_ev_ref,
+        M_L_gev=boundary.M_L_gev,
     )
 
     regime = regime_override or select_flavor_regime(cp.m_R_gev[0])
@@ -505,23 +537,69 @@ def evaluate_flavored_leptogenesis(
     }
 
     # N_2-dominated leptogenesis diagnostic (Di Bari 2005 / Engelhard et al. 2006):
-    # Asymmetry produced at T ~ M_2 is exponentially attenuated by N_1 washout e^{-3*pi*K_{1,a}/8}
+    # Compute N_2-generated asymmetry in the M_2 flavor regime (reg_2), then decohere
+    # into the M_1 flavor basis (regime) so flavor-protected orthogonal directions
+    # survive N_1 washout. Also handles quasi-degenerate M_2 <= 3*M_1 smoothly.
     eta_B_n2 = 0.0
-    if include_n2_contribution and cp.m_R_gev[1] > 3.0 * cp.m_R_gev[0]:
+    if include_n2_contribution and cp.K_2_total > 1e-14:
         reg_2 = select_flavor_regime(cp.m_R_gev[1])
         lbl2, eps2_v, K2_v, C2_mat = _regime_projection(
             reg_2, cp.eps_2_by_flavor, cp.K_2_by_flavor, include_higgs_asymmetry=include_higgs_asymmetry
         )
-        _, _, K1_proj2, _ = _regime_projection(
-            reg_2, cp.eps_1_by_flavor, cp.K_1_by_flavor, include_higgs_asymmetry=include_higgs_asymmetry
-        )
-        N_del_2 = np.array([
+        N2_raw = np.array([
             -eps2_v[a]
             * _bdp_efficiency_analytic(abs(C2_mat[a, a]) * K2_v[a], initial_abundance=initial_abundance)
-            * math.exp(-min(3.0 * math.pi * K1_proj2[a] / 8.0, 700.0))
             for a in range(len(lbl2))
         ], dtype=np.float64)
-        eta_B_n2 = float(ETA_B_CONVERSION * np.sum(N_del_2))
+
+        # Smooth washout separation factor: 1.0 for M_2 >= 3*M_1, smoothly reduced as M_2 -> M_1
+        sep_factor = min(1.0, max(0.0, (cp.m_R_gev[1] - cp.m_R_gev[0]) / max(2.0 * cp.m_R_gev[0], 1e-30)))
+
+        # Map N2_raw from reg_2 into 3-flavor (e, mu, tau) components for decoherence at M_1
+        K2_e, K2_mu, K2_tau = cp.K_2_by_flavor["e"], cp.K_2_by_flavor["mu"], cp.K_2_by_flavor["tau"]
+        if reg_2 == "1_flavor":
+            k2_sum = max(cp.K_2_total, 1e-30)
+            n2_flav = {
+                "e": N2_raw[0] * (K2_e / k2_sum),
+                "mu": N2_raw[0] * (K2_mu / k2_sum),
+                "tau": N2_raw[0] * (K2_tau / k2_sum),
+            }
+        elif reg_2 == "2_flavor":
+            k2_emu = max(K2_e + K2_mu, 1e-30)
+            n2_flav = {
+                "e": N2_raw[0] * (K2_e / k2_emu),
+                "mu": N2_raw[0] * (K2_mu / k2_emu),
+                "tau": N2_raw[1],
+            }
+        else:
+            n2_flav = {"e": N2_raw[0], "mu": N2_raw[1], "tau": N2_raw[2]}
+
+        # Apply N_1 washout in the M_1 flavor basis (`regime`), preserving orthogonal directions
+        if regime == "1_flavor":
+            # In 1-flavor regime for both N_2 and N_1, only the projection p_12 = |<l_1|l_2>|^2
+            # is washed out by N_1; the orthogonal (1 - p_12) component is flavor-protected!
+            h_mat = cp.h_dirac_mass_basis
+            h1_sq = max(float(np.real(np.vdot(h_mat[:, 0], h_mat[:, 0]))), 1e-300)
+            h2_sq = max(float(np.real(np.vdot(h_mat[:, 1], h_mat[:, 1]))), 1e-300)
+            p_12 = min(1.0, (abs(complex(np.vdot(h_mat[:, 0], h_mat[:, 1]))) ** 2) / (h1_sq * h2_sq))
+            n2_tot = n2_flav["e"] + n2_flav["mu"] + n2_flav["tau"]
+            atten = math.exp(-min(sep_factor * 3.0 * math.pi * cp.K_1_total / 8.0, 700.0))
+            n2_surv = n2_tot * ((1.0 - p_12) + p_12 * atten)
+            eta_B_n2 = float(ETA_B_CONVERSION * n2_surv)
+        elif regime == "2_flavor":
+            n2_emu = n2_flav["e"] + n2_flav["mu"]
+            n2_tau = n2_flav["tau"]
+            k1_emu = cp.K_1_by_flavor["e"] + cp.K_1_by_flavor["mu"]
+            k1_tau = cp.K_1_by_flavor["tau"]
+            surv_emu = n2_emu * math.exp(-min(sep_factor * 3.0 * math.pi * k1_emu / 8.0, 700.0))
+            surv_tau = n2_tau * math.exp(-min(sep_factor * 3.0 * math.pi * k1_tau / 8.0, 700.0))
+            eta_B_n2 = float(ETA_B_CONVERSION * (surv_emu + surv_tau))
+        else:
+            surv_sum = 0.0
+            for fl in ("e", "mu", "tau"):
+                k1_f = cp.K_1_by_flavor[fl]
+                surv_sum += n2_flav[fl] * math.exp(-min(sep_factor * 3.0 * math.pi * k1_f / 8.0, 700.0))
+            eta_B_n2 = float(ETA_B_CONVERSION * surv_sum)
 
     eta_B_tot = eta_B_n1 + (eta_B_n2 if include_n2_contribution else 0.0)
     ratio = eta_B_tot / ETA_B_PLANCK_OBS
@@ -573,9 +651,9 @@ class CosmologyAnd0NuBBReport:
     zero_nubb_status: ZeroNuBBStatus
 
 def evaluate_cosmology_and_0nubb(
-    boundary: "GUTYukawaBoundaryExport",
+    boundary: GUTYukawaBoundaryExport,
     *,
-    rg_result: Optional[CoupledRGResult] = None,
+    rg_result: CoupledRGResult | None = None,
     ordering: NeutrinoOrdering = "NO",
 ) -> CosmologyAnd0NuBBReport:
     """
@@ -584,7 +662,14 @@ def evaluate_cosmology_and_0nubb(
     """
     if rg_result is not None and "m_nu_ev" in rg_result.final_observables:
         obs = rg_result.final_observables
-        m_nu = [float(x) for x in obs["m_nu_ev"]]
+        m_nu_raw = [float(x) for x in obs["m_nu_ev"]]
+        obs_ord = obs.get("ordering")
+        if obs_ord == ordering:
+            m_nu = m_nu_raw
+        else:
+            # Re-order into requested PDG ordering (NO: ascending, IO: [m1, m2, m3] with m3 lightest)
+            m_asc = sorted(m_nu_raw)
+            m_nu = m_asc if ordering == "NO" else [m_asc[1], m_asc[2], m_asc[0]]
         m_bb_mev = 1e3 * float(obs["m_betabeta_ev"])
     else:
         # Reconstruct from boundary directly
@@ -665,18 +750,11 @@ class LeptogenesisCosmoGateConfig:
     sum_mnu_policy: SumMnuPolicy = "desi_dr2_lcdm"
     enforce_kamland_zen_strict: bool = False  # False -> 122 meV (conservative NME); True -> 28 meV
 
-def _rat_ast_bounded(val: float, max_den: int = 1000) -> ExprAST:
-    if not math.isfinite(val):
-        return Rat(0)
-    if abs(val) < 1e-12:
-        return Rat(0)
-    return ExprAST(op="rat", value=ExactRational.from_fraction(Fraction(val).limit_denominator(max_den)))
-
 def build_leptogenesis_cosmo_bridge_checks(
     lepto: LeptogenesisReport,
     cosmo: CosmologyAnd0NuBBReport,
     *,
-    gate_cfg: Optional[LeptogenesisCosmoGateConfig] = None,
+    gate_cfg: LeptogenesisCosmoGateConfig | None = None,
 ) -> tuple[list[CommutingCheck], dict[str, ExprAST]]:
     """
     Emit canonical CommutingChecks & ExactRational ExprASTs to attach onto any
@@ -772,24 +850,24 @@ def build_leptogenesis_cosmo_bridge_checks(
 
     sym_dict: dict[str, ExprAST] = {
         "Lepto_Flavor_Regime": Rat(regime_int),
-        "Lepto_Log10_MR1_GeV": _rat_ast_bounded(math.log10(max(lepto.cp_report.m_R_gev[0], 1.0)), 1000),
-        "Lepto_Eta_B_x1e10": _rat_ast_bounded(lepto.eta_B_total * 1e10, 1000),
-        "Lepto_Eta_B_N1_x1e10": _rat_ast_bounded(lepto.eta_B_n1 * 1e10, 1000),
-        "Lepto_Eta_B_N2_x1e10": _rat_ast_bounded(lepto.eta_B_n2_est * 1e10, 1000),
-        "Lepto_Max_Abs_Eps1_x1e6": _rat_ast_bounded(max_abs_eps1 * 1e6, 1000),
-        "Lepto_K1_Total": _rat_ast_bounded(lepto.cp_report.K_1_total, 100),
-        "Cosmo_Sum_Mnu_meV": _rat_ast_bounded(cosmo.sum_m_nu_ev * 1e3, 1000),
-        "Cosmo_M_Lightest_meV": _rat_ast_bounded(cosmo.m_lightest_ev * 1e3, 1000),
-        "Cosmo_M_BetaBeta_meV": _rat_ast_bounded(cosmo.m_betabeta_mev, 1000),
+        "Lepto_Log10_MR1_GeV": rat_ast_bounded(math.log10(max(lepto.cp_report.m_R_gev[0], 1.0)), max_denom=1000),
+        "Lepto_Eta_B_x1e10": rat_ast_bounded(lepto.eta_B_total * 1e10, max_denom=1000),
+        "Lepto_Eta_B_N1_x1e10": rat_ast_bounded(lepto.eta_B_n1 * 1e10, max_denom=1000),
+        "Lepto_Eta_B_N2_x1e10": rat_ast_bounded(lepto.eta_B_n2_est * 1e10, max_denom=1000),
+        "Lepto_Max_Abs_Eps1_x1e6": rat_ast_bounded(max_abs_eps1 * 1e6, max_denom=1000),
+        "Lepto_K1_Total": rat_ast_bounded(lepto.cp_report.K_1_total, max_denom=100),
+        "Cosmo_Sum_Mnu_meV": rat_ast_bounded(cosmo.sum_m_nu_ev * 1e3, max_denom=1000),
+        "Cosmo_M_Lightest_meV": rat_ast_bounded(cosmo.m_lightest_ev * 1e3, max_denom=1000),
+        "Cosmo_M_BetaBeta_meV": rat_ast_bounded(cosmo.m_betabeta_mev, max_denom=1000),
     }
     return checks, sym_dict
 
 def evaluate_leptogenesis_and_cosmo(
-    boundary: "GUTYukawaBoundaryExport",
+    boundary: GUTYukawaBoundaryExport,
     *,
-    rg_result: Optional[CoupledRGResult] = None,
+    rg_result: CoupledRGResult | None = None,
     ordering: NeutrinoOrdering = "NO",
-    gate_cfg: Optional[LeptogenesisCosmoGateConfig] = None,
+    gate_cfg: LeptogenesisCosmoGateConfig | None = None,
     solver_mode: BoltzmannSolverMode = "boltzmann_ode",
     initial_abundance: InitialAbundance = "thermal",
 ) -> tuple[LeptogenesisReport, CosmologyAnd0NuBBReport, list[CommutingCheck], dict[str, ExprAST]]:
@@ -879,7 +957,8 @@ if __name__ == "__main__":
 
     # --- Test 3: DESI DR2 / Planck sum(m_nu) & KamLAND-Zen / LEGEND Gates on NO vs IO ---
     for ordering in ("NO", "IO"):
-        tgt = GUTTargetBenchmarks.nufit60(ordering)  # type: ignore[arg-type]
+        ord_lit: NeutrinoOrdering = "NO" if ordering == "NO" else "IO"
+        tgt = GUTTargetBenchmarks.nufit60(ord_lit)
         s12, c12 = math.sqrt(tgt.pmns_sin2_12), math.sqrt(1.0 - tgt.pmns_sin2_12)
         s23, c23 = math.sqrt(tgt.pmns_sin2_23), math.sqrt(1.0 - tgt.pmns_sin2_23)
         s13, c13 = math.sqrt(tgt.pmns_sin2_13), math.sqrt(1.0 - tgt.pmns_sin2_13)
@@ -898,7 +977,7 @@ if __name__ == "__main__":
 
         b_ord = dataclasses.replace(b_hier, M_nu_light_ev=M_nu_ev)
         _, cosmo_rep, checks, sym_dict = evaluate_leptogenesis_and_cosmo(
-            b_ord, ordering=ordering  # type: ignore[arg-type]
+            b_ord, ordering=ord_lit
         )
         assert len(checks) >= 6 and len(sym_dict) == 10
         if ordering == "NO":

@@ -5,28 +5,53 @@ import json
 import math
 import os
 import random
+import re
 import time
 import uuid
 from abc import ABC, abstractmethod
-from dataclasses import asdict, dataclass, field
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Generic, Literal, Optional, Sequence, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
-import numpy as np
 import torch
 import torch.nn as nn
 
 from intertwiner.blackboard_controller import CounterexampleRow, ProducerName
 from intertwiner.off_blackboard_store import LocalArtifactStore
 
+_psycopg: Any = None
+_dict_row: Any = None
 try:
-    import psycopg  # type: ignore[import-untyped]
-    from psycopg.rows import dict_row  # type: ignore[import-untyped]
+    import psycopg as _psycopg_mod
+    from psycopg.rows import dict_row as _dict_row_fn
+
+    _psycopg = _psycopg_mod
+    _dict_row = _dict_row_fn
 except ImportError:
-    psycopg = None
-    dict_row = None
+    pass
+
+psycopg = _psycopg
+dict_row = _dict_row
 
 SampleT = TypeVar("SampleT")
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_MODEL_FAMILY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _validate_sha256_hex(h: str, label: str = "checkpoint_hash") -> str:
+    if not isinstance(h, str) or not _SHA256_RE.match(h):
+        raise ValueError(f"Invalid {label}: expected 64 lowercase hex chars, got {h!r}.")
+    return h
+
+
+def _validate_model_family(name: str) -> str:
+    if not isinstance(name, str) or not _MODEL_FAMILY_RE.match(name) or ".." in name:
+        raise ValueError(
+            f"Invalid model_family {name!r}: must match ^[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}}$ without '..'."
+        )
+    return name
 
 # =============================================================================
 # 1. Core Replay, Curriculum & Checkpoint Dataclasses
@@ -40,7 +65,7 @@ class ReplaySample:
     sample_id: str
     source: Literal["synthetic", "verified_blob", "counterexample"]
     priority: float
-    violation_code: Optional[str]
+    violation_code: str | None
     payload: dict[str, Any]
     created_step: int = 0
 
@@ -50,19 +75,22 @@ class CurriculumState:
     max_stage: int = 4
     difficulty: float = 0.0
     steps_completed: int = 0
-    ema_loss: Optional[float] = None
+    steps_in_stage: int = 0
+    ema_loss: float | None = None
     ema_pass_rate: float = 0.0
 
     def update(
         self,
         *,
         loss: float,
-        pass_rate: Optional[float] = None,
+        pass_rate: float | None = None,
         promote_pass_threshold: float = 0.80,
+        min_steps_per_stage: int = 10,
         ema_alpha: float = 0.15,
     ) -> bool:
         """Update EMA stats and advance curriculum stage when pass rate crosses threshold."""
         self.steps_completed += 1
+        self.steps_in_stage += 1
         if math.isfinite(loss):
             self.ema_loss = loss if self.ema_loss is None else (
                 (1.0 - ema_alpha) * self.ema_loss + ema_alpha * loss
@@ -73,17 +101,19 @@ class CurriculumState:
         promoted = False
         if (
             self.stage < self.max_stage
-            and self.steps_completed >= 10 * (self.stage + 1)
+            and self.steps_in_stage >= max(1, int(min_steps_per_stage))
             and self.ema_pass_rate >= promote_pass_threshold
         ):
             self.stage += 1
+            self.steps_in_stage = 0
+            self.ema_pass_rate = 0.0
             self.difficulty = self.stage / max(1, self.max_stage)
             promoted = True
         else:
             self.difficulty = min(1.0, self.stage / max(1, self.max_stage))
         return promoted
 
-    def restore_from_dict(self, data: Optional[dict[str, Any]]) -> None:
+    def restore_from_dict(self, data: dict[str, Any] | None) -> None:
         """Restore curriculum state from a CheckpointManifest.curriculum dictionary."""
         if not data:
             return
@@ -91,6 +121,7 @@ class CurriculumState:
         self.max_stage = int(data.get("max_stage", self.max_stage))
         self.difficulty = float(data.get("difficulty", self.stage / max(1, self.max_stage)))
         self.steps_completed = int(data.get("steps_completed", self.steps_completed))
+        self.steps_in_stage = int(data.get("steps_in_stage", self.steps_in_stage))
         ema_loss = data.get("ema_loss")
         self.ema_loss = None if ema_loss is None else float(ema_loss)
         self.ema_pass_rate = float(data.get("ema_pass_rate", self.ema_pass_rate))
@@ -179,10 +210,12 @@ class CounterexampleReplayBuffer:
         violation_code: str,
         payload: dict[str, Any],
         *,
-        priority: Optional[float] = None,
+        priority: float | None = None,
     ) -> None:
         self._step_counter += 1
         prio = float(priority if priority is not None else DEFAULT_VIOLATION_PRIORITIES.get(violation_code, 1.5))
+        if not math.isfinite(prio):
+            raise ValueError(f"Replay priority must be finite, got {prio!r}.")
         self._negatives[sample_id] = ReplaySample(
             sample_id=sample_id,
             source="counterexample",
@@ -201,10 +234,13 @@ class CounterexampleReplayBuffer:
         priority: float = 1.0,
     ) -> None:
         self._step_counter += 1
+        prio = float(priority)
+        if not math.isfinite(prio):
+            raise ValueError(f"Replay priority must be finite, got {prio!r}.")
         self._positives[sample_id] = ReplaySample(
             sample_id=sample_id,
             source="verified_blob",
-            priority=max(1e-3, float(priority)),
+            priority=max(1e-3, prio),
             violation_code=None,
             payload=payload,
             created_step=self._step_counter,
@@ -244,35 +280,58 @@ async def claim_feedback_from_postgres(
     *,
     producers: Sequence[ProducerName],
     limit: int = 64,
+    after_id: int = 0,
+    mark_consumed: bool = True,
 ) -> list[CounterexampleRow]:
-    """Atomically claim unconsumed counterexample_feedback rows for background training."""
+    """
+    Fetch counterexample_feedback rows for background training.
+      - When `mark_consumed=True` (default): atomically claims unconsumed rows with
+        `FOR UPDATE SKIP LOCKED` and `feedback_id > after_id`.
+      - When `mark_consumed=False`: non-destructive cursor scan (`feedback_id > after_id`)
+        so multiple model families with overlapping `producers` do not starve each other.
+    """
     if psycopg is None or dict_row is None:
         raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL replay.")
 
     async with await psycopg.AsyncConnection.connect(dsn) as conn:
         async with conn.transaction():
             async with conn.cursor(row_factory=dict_row) as cur:
-                await cur.execute(
-                    """
-                    WITH batch AS (
-                        SELECT feedback_id
-                          FROM counterexample_feedback
-                         WHERE NOT consumed_by_training
-                           AND target_producer = ANY(%s::producer_module_enum[])
-                         ORDER BY created_at ASC
-                         LIMIT %s
-                           FOR UPDATE SKIP LOCKED
+                if mark_consumed:
+                    await cur.execute(
+                        """
+                        WITH batch AS (
+                            SELECT feedback_id
+                              FROM counterexample_feedback
+                             WHERE NOT consumed_by_training
+                               AND feedback_id > %s
+                               AND target_producer = ANY(%s::producer_module_enum[])
+                             ORDER BY feedback_id ASC
+                             LIMIT %s
+                               FOR UPDATE SKIP LOCKED
+                        )
+                        UPDATE counterexample_feedback f
+                           SET consumed_by_training = TRUE,
+                               consumed_at = now()
+                          FROM batch
+                         WHERE f.feedback_id = batch.feedback_id
+                        RETURNING f.feedback_id, f.target_hash, f.target_producer,
+                                  f.violation_code, f.witness
+                        """,
+                        (int(after_id), list(producers), int(limit)),
                     )
-                    UPDATE counterexample_feedback f
-                       SET consumed_by_training = TRUE,
-                           consumed_at = now()
-                      FROM batch
-                     WHERE f.feedback_id = batch.feedback_id
-                    RETURNING f.feedback_id, f.target_hash, f.target_producer,
-                              f.violation_code, f.witness
-                    """,
-                    (list(producers), limit),
-                )
+                else:
+                    await cur.execute(
+                        """
+                        SELECT feedback_id, target_hash, target_producer,
+                               violation_code, witness
+                          FROM counterexample_feedback
+                         WHERE feedback_id > %s
+                           AND target_producer = ANY(%s::producer_module_enum[])
+                         ORDER BY feedback_id ASC
+                         LIMIT %s
+                        """,
+                        (int(after_id), list(producers), int(limit)),
+                    )
                 rows = await cur.fetchall()
 
     return [
@@ -286,12 +345,37 @@ async def claim_feedback_from_postgres(
         for r in rows
     ]
 
+
+async def ack_feedback_in_postgres(dsn: str, feedback_ids: Sequence[int]) -> int:
+    """Explicitly mark processed counterexample_feedback IDs as consumed after training."""
+    ids = [int(fid) for fid in feedback_ids]
+    if not ids:
+        return 0
+    if psycopg is None:
+        raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL replay.")
+    async with await psycopg.AsyncConnection.connect(dsn) as conn:
+        async with conn.transaction():
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE counterexample_feedback
+                       SET consumed_by_training = TRUE,
+                           consumed_at = now()
+                     WHERE feedback_id = ANY(%s::bigint[])
+                       AND NOT consumed_by_training
+                    """,
+                    (ids,),
+                )
+                return int(cur.rowcount or 0)
+
 # =============================================================================
 # 3. Content-Addressed Model Checkpoint Store (Outside PostgreSQL)
 # =============================================================================
 
 def _canonical_json_bytes(obj: Any) -> bytes:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return json.dumps(
+        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode("utf-8")
 
 def _atomic_write_bytes(dest: Path, data: bytes) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -310,11 +394,12 @@ def hash_state_dict(
     state_dict: dict[str, torch.Tensor],
     *,
     model_family: str,
-    arch_config: Optional[dict[str, Any]] = None,
+    arch_config: dict[str, Any] | None = None,
 ) -> str:
     """
     Deterministic SHA-256 over canonical little-endian tensor bytes + architecture
     metadata (immune to PyTorch ZIP container timestamps or GPU/CPU device tags).
+    Supports all standard dtypes including bfloat16.
     """
     h = hashlib.sha256()
     h.update(f"ckpt:v1:{model_family}:".encode("ascii"))
@@ -324,12 +409,17 @@ def hash_state_dict(
 
     for key in sorted(state_dict.keys()):
         t = state_dict[key].detach().cpu().contiguous()
-        arr = t.numpy()
+        if t.dtype == torch.bfloat16:
+            arr = t.view(torch.uint16).numpy()
+            dtype_str = "bfloat16"
+        else:
+            arr = t.numpy()
+            dtype_str = str(arr.dtype)
         # Normalize endianness to explicit little-endian for cross-host hash stability
         if arr.dtype.byteorder == ">":
             arr = arr.byteswap().view(arr.dtype.newbyteorder("<"))
         key_b = key.encode("utf-8")
-        dtype_b = str(arr.dtype).encode("ascii")
+        dtype_b = dtype_str.encode("ascii")
         shape_b = _canonical_json_bytes(list(arr.shape))
         raw_b = arr.tobytes()
         for part in (key_b, dtype_b, shape_b, raw_b):
@@ -340,26 +430,44 @@ def hash_state_dict(
 class ContentAddressedCheckpointStore:
     """
     Sharded SHA-256 checkpoint store keeping neural weights off PostgreSQL while
-    exposing compact `model_version_tag = "@"` strings
+    exposing compact `model_version_tag = "<model_family>@<hash[:8]>"` strings
     for `blackboard_artifacts.model_version` provenance.
     """
 
     def __init__(self, root_dir: str | Path) -> None:
         self.root = Path(root_dir).resolve()
-        self.ckpt_dir = self.root / "checkpoints"
+        self.ckpt_dir = (self.root / "checkpoints").resolve()
         self.ckpt_dir.mkdir(parents=True, exist_ok=True)
 
+    def _ensure_within_root(self, path: Path) -> Path:
+        resolved = path.resolve()
+        if not resolved.is_relative_to(self.root):
+            raise ValueError(f"Path {path} escapes checkpoint store root {self.root}.")
+        return resolved
+
     def _shard(self, h: str) -> Path:
-        return self.ckpt_dir / h[:2] / h[2:4]
+        h = _validate_sha256_hex(h)
+        return self._ensure_within_root(self.ckpt_dir / h[:2] / h[2:4])
 
     def _pt_path(self, h: str) -> Path:
-        return self._shard(h) / f"{h}.pt"
+        h = _validate_sha256_hex(h)
+        return self._ensure_within_root(self._shard(h) / f"{h}.pt")
 
     def _meta_path(self, h: str) -> Path:
-        return self._shard(h) / f"{h}.meta.json"
+        h = _validate_sha256_hex(h)
+        return self._ensure_within_root(self._shard(h) / f"{h}.meta.json")
 
     def _latest_path(self, model_family: str) -> Path:
-        return self.ckpt_dir / f"latest_{model_family}.json"
+        model_family = _validate_model_family(model_family)
+        return self._ensure_within_root(self.ckpt_dir / f"latest_{model_family}.json")
+
+    def load_metadata(self, checkpoint_hash: str) -> dict[str, Any]:
+        """Load the JSON metadata sidecar for `checkpoint_hash`."""
+        meta_path = self._meta_path(checkpoint_hash)
+        if not meta_path.is_file():
+            raise FileNotFoundError(f"Checkpoint metadata {checkpoint_hash} not found in {self.ckpt_dir}")
+        data: dict[str, Any] = json.loads(meta_path.read_text(encoding="utf-8"))
+        return data
 
     def save(
         self,
@@ -368,11 +476,12 @@ class ContentAddressedCheckpointStore:
         model_family: str,
         producer_module: ProducerName,
         step: int,
-        metrics: Optional[dict[str, float]] = None,
-        curriculum: Optional[CurriculumState] = None,
-        arch_config: Optional[dict[str, Any]] = None,
+        metrics: dict[str, float] | None = None,
+        curriculum: CurriculumState | None = None,
+        arch_config: dict[str, Any] | None = None,
         update_latest: bool = True,
     ) -> CheckpointManifest:
+        model_family = _validate_model_family(model_family)
         sd_cpu = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         c_hash = hash_state_dict(sd_cpu, model_family=model_family, arch_config=arch_config)
         tag = f"{model_family}@{c_hash[:8]}"
@@ -380,7 +489,7 @@ class ContentAddressedCheckpointStore:
         meta_path = self._meta_path(c_hash)
         already = pt_path.is_file() and meta_path.is_file()
 
-        if not already:
+        if not pt_path.is_file():
             pt_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = pt_path.parent / f".tmp_{uuid.uuid4().hex}.pt"
             try:
@@ -402,26 +511,33 @@ class ContentAddressedCheckpointStore:
 
         rel_path = pt_path.relative_to(self.root).as_posix()
         byte_size = pt_path.stat().st_size
+        clean_metrics: dict[str, float] = {}
+        for k, v in (metrics or {}).items():
+            fv = float(v)
+            if not math.isfinite(fv):
+                raise ValueError(f"Checkpoint metric {k!r} must be finite, got {fv!r}.")
+            clean_metrics[k] = fv
+
         manifest = CheckpointManifest(
             checkpoint_hash=c_hash,
             model_family=model_family,
             producer_module=producer_module,
             model_version_tag=tag,
             step=int(step),
-            metrics={k: float(v) for k, v in (metrics or {}).items()},
+            metrics=clean_metrics,
             curriculum=asdict(curriculum) if curriculum is not None else {},
             rel_path=rel_path,
             byte_size=byte_size,
             already_existed=already,
         )
 
-        if not already:
-            meta_payload = {
-                **asdict(manifest),
-                "arch_config": arch_config or {},
-                "saved_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            }
-            _atomic_write_bytes(meta_path, _canonical_json_bytes(meta_payload))
+        # Always keep meta.json in sync with latest step/metrics/curriculum metadata
+        meta_payload = {
+            **asdict(manifest),
+            "arch_config": arch_config or {},
+            "saved_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        _atomic_write_bytes(meta_path, _canonical_json_bytes(meta_payload))
 
         if update_latest:
             _atomic_write_bytes(
@@ -436,9 +552,10 @@ class ContentAddressedCheckpointStore:
         model: nn.Module,
         checkpoint_hash: str,
         *,
-        device: Optional[torch.device] = None,
+        device: torch.device | None = None,
         verify_hash: bool = True,
     ) -> CheckpointManifest:
+        checkpoint_hash = _validate_sha256_hex(checkpoint_hash)
         meta_path = self._meta_path(checkpoint_hash)
         pt_path = self._pt_path(checkpoint_hash)
         if not meta_path.is_file() or not pt_path.is_file():
@@ -447,6 +564,19 @@ class ContentAddressedCheckpointStore:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         bundle = torch.load(pt_path, map_location="cpu", weights_only=True)
         sd = bundle["state_dict"]
+
+        # Cross-check metadata sidecar against serialized bundle fields
+        if meta.get("checkpoint_hash") != checkpoint_hash:
+            raise CheckpointIntegrityError(
+                f"Metadata hash mismatch: expected {checkpoint_hash}, got {meta.get('checkpoint_hash')!r}"
+            )
+        if bundle.get("model_family") != meta.get("model_family"):
+            raise CheckpointIntegrityError(
+                f"Model family mismatch between bundle ({bundle.get('model_family')!r}) "
+                f"and meta ({meta.get('model_family')!r})"
+            )
+        if bundle.get("arch_config", {}) != meta.get("arch_config", {}):
+            raise CheckpointIntegrityError("arch_config mismatch between checkpoint bundle and meta.json")
 
         if verify_hash:
             recomputed = hash_state_dict(
@@ -476,11 +606,11 @@ class ContentAddressedCheckpointStore:
             already_existed=True,
         )
 
-    def get_latest_hash(self, model_family: str) -> Optional[str]:
+    def get_latest_hash(self, model_family: str) -> str | None:
         lp = self._latest_path(model_family)
         if not lp.is_file():
             return None
-        return str(json.loads(lp.read_text(encoding="utf-8"))["checkpoint_hash"])
+        return _validate_sha256_hex(str(json.loads(lp.read_text(encoding="utf-8"))["checkpoint_hash"]))
 
 # =============================================================================
 # 4. Shared BaseTrainingGenerator ABC
@@ -499,8 +629,8 @@ class BaseTrainingGenerator(ABC, Generic[SampleT]):
         *,
         model_family: str,
         producer_modules: Sequence[ProducerName],
-        replay_buffer: Optional[CounterexampleReplayBuffer] = None,
-        curriculum: Optional[CurriculumState] = None,
+        replay_buffer: CounterexampleReplayBuffer | None = None,
+        curriculum: CurriculumState | None = None,
         seed: int = 42,
     ) -> None:
         self.model_family = model_family
@@ -508,10 +638,11 @@ class BaseTrainingGenerator(ABC, Generic[SampleT]):
         self.replay = replay_buffer or CounterexampleReplayBuffer(seed=seed)
         self.curriculum = curriculum or CurriculumState()
         self.seed = seed
+        self._last_feedback_id: int = 0
 
     @abstractmethod
     def sample_synthetic(
-        self, batch_size: int, *, difficulty: Optional[float] = None
+        self, batch_size: int, *, difficulty: float | None = None
     ) -> list[SampleT]:
         """Generate a batch of fresh exact-physics synthetic training samples."""
 
@@ -522,7 +653,7 @@ class BaseTrainingGenerator(ABC, Generic[SampleT]):
         """Load verified off-blackboard blobs from LocalArtifactStore into positive replay."""
 
     @abstractmethod
-    def format_counterexample(self, row: CounterexampleRow) -> Optional[dict[str, Any]]:
+    def format_counterexample(self, row: CounterexampleRow) -> dict[str, Any] | None:
         """Translate a blackboard CounterexampleRow into a trainer-ready hard-negative payload."""
 
     @abstractmethod
@@ -533,7 +664,7 @@ class BaseTrainingGenerator(ABC, Generic[SampleT]):
         self,
         counterexamples: Sequence[CounterexampleRow] = (),
         *,
-        blob_store: Optional[LocalArtifactStore] = None,
+        blob_store: LocalArtifactStore | None = None,
         blob_limit: int = 64,
     ) -> dict[str, int]:
         """Ingest counterexample witnesses and optional verified blobs into replay memory."""
@@ -556,10 +687,21 @@ class BaseTrainingGenerator(ABC, Generic[SampleT]):
         self,
         dsn: str,
         *,
-        blob_store: Optional[LocalArtifactStore] = None,
+        blob_store: LocalArtifactStore | None = None,
         limit: int = 64,
+        after_id: int | None = None,
+        mark_consumed: bool = False,
     ) -> dict[str, int]:
-        rows = await claim_feedback_from_postgres(dsn, producers=self.producer_modules, limit=limit)
+        cursor = self._last_feedback_id if after_id is None else int(after_id)
+        rows = await claim_feedback_from_postgres(
+            dsn,
+            producers=self.producer_modules,
+            limit=limit,
+            after_id=cursor,
+            mark_consumed=mark_consumed,
+        )
+        if rows:
+            self._last_feedback_id = max(self._last_feedback_id, *(r.feedback_id for r in rows))
         return self.ingest_feedback(rows, blob_store=blob_store, blob_limit=limit)
 
     def mix_batch(
@@ -574,17 +716,18 @@ class BaseTrainingGenerator(ABC, Generic[SampleT]):
         verified positive replay blobs, and prioritized counterexample hard negatives.
         """
         n_pos_replay = min(
-            int(round(batch_size * positive_replay_ratio)),
+            max(0, int(round(batch_size * positive_replay_ratio))),
             self.replay.num_positives,
+            max(0, batch_size),
         )
-        n_synth = max(1, batch_size - n_pos_replay)
+        n_synth = max(0, batch_size - n_pos_replay)
         n_neg = min(
             max(1 if (negative_replay_ratio > 0 and self.replay.num_negatives > 0) else 0,
                 int(round(batch_size * negative_replay_ratio))),
             self.replay.num_negatives,
         )
 
-        synth_items = self.sample_synthetic(n_synth, difficulty=self.curriculum.difficulty)
+        synth_items = self.sample_synthetic(n_synth, difficulty=self.curriculum.difficulty) if n_synth > 0 else []
         pos_items = [self.decode_positive_replay(s) for s in self.replay.sample_positives(n_pos_replay)]
         neg_items = self.replay.sample_negatives(n_neg)
 
@@ -630,7 +773,7 @@ if __name__ == "__main__":
 
         m2 = nn.Sequential(nn.Linear(4, 8, dtype=torch.float64), nn.SiLU(), nn.Linear(8, 2, dtype=torch.float64))
         cstore.load_into(m2, man1.checkpoint_hash, verify_hash=True)
-        for p1, p2 in zip(m1.parameters(), m2.parameters()):
+        for p1, p2 in zip(m1.parameters(), m2.parameters(), strict=True):
             assert torch.equal(p1, p2)
 
         # Tamper with saved tensor and verify CheckpointIntegrityError fires

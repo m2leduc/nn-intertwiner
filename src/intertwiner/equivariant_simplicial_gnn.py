@@ -3,13 +3,15 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Optional, Sequence
+from typing import Literal
 
 import numpy as np
 import torch
 import torch.nn as nn
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from intertwiner.gap_lie_verifier import AlgebraicSpecRef, canonicalize_cartan_spec
 from intertwiner.rg_beta_generator import JetSpaceSample, RGFlowSample
@@ -25,16 +27,41 @@ class SparseMatrixCSR(BaseModel):
     col_idx: list[int]
     vals: list[int]
 
+    @model_validator(mode="after")
+    def _validate_csr_invariants(self) -> SparseMatrixCSR:
+        n_rows, n_cols = self.shape
+        if n_rows < 0 or n_cols < 0:
+            raise ValueError(f"CSR shape dimensions must be non-negative, got {self.shape}.")
+        if len(self.row_ptr) != n_rows + 1:
+            raise ValueError(f"row_ptr length {len(self.row_ptr)} != n_rows + 1 ({n_rows + 1}).")
+        if self.row_ptr[0] != 0:
+            raise ValueError(f"row_ptr[0] must be 0, got {self.row_ptr[0]}.")
+        if len(self.col_idx) != len(self.vals):
+            raise ValueError(f"col_idx length {len(self.col_idx)} != vals length {len(self.vals)}.")
+        if self.row_ptr[-1] != len(self.col_idx):
+            raise ValueError(f"row_ptr[-1] ({self.row_ptr[-1]}) != nnz ({len(self.col_idx)}).")
+        for r in range(n_rows):
+            if self.row_ptr[r] > self.row_ptr[r + 1]:
+                raise ValueError(f"row_ptr is not monotonic at row {r}.")
+        for c in self.col_idx:
+            if c < 0 or c >= n_cols:
+                raise ValueError(f"Column index {c} out of bounds for n_cols={n_cols}.")
+        return self
+
     @classmethod
     def from_coo(
         cls,
         shape: tuple[int, int],
         entries: Sequence[tuple[int, int, int]],
         field: Literal["GF2", "Z", "Q"] = "Z",
-    ) -> "SparseMatrixCSR":
-        n_rows, _ = shape
+    ) -> SparseMatrixCSR:
+        n_rows, n_cols = shape
+        if n_rows < 0 or n_cols < 0:
+            raise ValueError(f"CSR shape dimensions must be non-negative, got {shape}.")
         buckets: list[dict[int, int]] = [{} for _ in range(n_rows)]
         for r, c, v in entries:
+            if r < 0 or r >= n_rows or c < 0 or c >= n_cols:
+                raise ValueError(f"COO index ({r}, {c}) out of bounds for shape {shape}.")
             val = (v % 2) if field == "GF2" else int(v)
             if val == 0:
                 continue
@@ -62,11 +89,15 @@ class SparseMatrixCSR(BaseModel):
                 out[r, self.col_idx[idx]] = self.vals[idx]
         return out
 
-    def matmul_is_zero(self, other: "SparseMatrixCSR") -> bool:
-        """Exact verification of A @ B == 0 over Z or GF(2)."""
+    def matmul_is_zero(self, other: SparseMatrixCSR) -> bool:
+        """Exact verification of A @ B == 0 over Z, Q, or GF(2). Requires matching fields."""
         if self.shape[1] != other.shape[0]:
             raise ValueError(f"Shape mismatch: {self.shape} @ {other.shape}")
-        mod2 = (self.field == "GF2") or (other.field == "GF2")
+        if self.field != other.field:
+            raise ValueError(
+                f"Cannot multiply SparseMatrixCSR over mismatched fields: {self.field!r} vs {other.field!r}."
+            )
+        mod2 = self.field == "GF2"
         for r in range(self.shape[0]):
             acc: dict[int, int] = {}
             for idx_a in range(self.row_ptr[r], self.row_ptr[r + 1]):
@@ -91,21 +122,47 @@ class GaugeObservable(BaseModel):
 class DiscreteComplexSpec(BaseModel):
     complex_type: Literal["TANNER_QEC", "SIMPLICIAL_LATTICE", "CELL_GAUGE_COMPLEX"]
     canonical_graph_hash: str
-    algebraic_parent_hash: Optional[str] = None
+    algebraic_parent_hash: str | None = None
     max_dim: int
     boundary_ops: dict[int, SparseMatrixCSR]
-    code_params: Optional[dict[str, int]] = None
+    code_params: dict[str, int] | None = None
     observables: list[GaugeObservable] = Field(default_factory=list)
     rg_trajectory: list[RGFlowSample] = Field(default_factory=list)
 
 def hash_discrete_complex_spec(spec: DiscreteComplexSpec) -> str:
     payload = spec.model_dump(mode="json")
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    raw = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode("utf-8")
     return hashlib.sha256(b"discrete_complex:v1:" + raw).hexdigest()
 
 # =============================================================================
 # 2. Periodic 2D Cell / Toric Complex Builder & Permutation-Invariant WL Hash
 # =============================================================================
+
+def _gf2_rank(mat: np.ndarray) -> int:
+    """Exact matrix rank over GF(2) via Gaussian elimination."""
+    A = (mat.astype(np.int64) % 2).copy()
+    n_rows, n_cols = A.shape
+    r = 0
+    for c in range(n_cols):
+        if r >= n_rows:
+            break
+        piv = -1
+        for i in range(r, n_rows):
+            if A[i, c] == 1:
+                piv = i
+                break
+        if piv == -1:
+            continue
+        if piv != r:
+            A[[r, piv]] = A[[piv, r]]
+        for i in range(r + 1, n_rows):
+            if A[i, c] == 1:
+                A[i] ^= A[r]
+        r += 1
+    return r
+
 
 def compute_wl_complex_hash(
     d1: SparseMatrixCSR,
@@ -114,45 +171,97 @@ def compute_wl_complex_hash(
     iterations: int = 6,
 ) -> str:
     """
-    Permutation-invariant 1-WL digest of a 2D cell complex (C_2 -> C_1 -> C_0).
-    Reordering vertices, edges, or plaquettes produces the exact same SHA-256 hash.
+    Permutation-invariant oriented 1-WL + topological invariant digest of a 2D cell
+    complex (C_2 -> C_1 -> C_0). Preserves exact invariance under arbitrary vertex,
+    edge, and plaquette relabelings while distinguishing:
+      - Orientable vs non-orientable complexes (e.g. torus vs Klein bottle via ker_R(d2) and signs)
+      - Non-isomorphic regular lattices (e.g. 4x4 vs 2x8 torus via 1-skeleton distance spectra)
+      - Disconnected vs connected complexes (via beta_0, beta_1, beta_2).
     """
     n0, n1 = d1.shape
     _, n2 = d2.shape
     total_nodes = n0 + n1 + n2
-    adj: list[list[int]] = [[] for _ in range(total_nodes)]
+    adj: list[list[tuple[int, int]]] = [[] for _ in range(total_nodes)]
 
-    # Incidence edges between 0-cells [0..n0-1] and 1-cells [n0..n0+n1-1]
+    # Oriented incidence edges between 0-cells [0..n0-1] and 1-cells [n0..n0+n1-1]
+    edge_verts: list[list[int]] = [[] for _ in range(n1)]
     for v in range(n0):
         for idx in range(d1.row_ptr[v], d1.row_ptr[v + 1]):
-            e = n0 + d1.col_idx[idx]
-            adj[v].append(e)
-            adj[e].append(v)
+            e_local = d1.col_idx[idx]
+            val = d1.vals[idx]
+            sgn = 1 if d1.field == "GF2" else (1 if val > 0 else (-1 if val < 0 else 0))
+            e = n0 + e_local
+            adj[v].append((e, sgn))
+            adj[e].append((v, sgn))
+            edge_verts[e_local].append(v)
 
-    # Incidence edges between 1-cells [n0..n0+n1-1] and 2-cells [n0+n1..total-1]
+    # Oriented incidence edges between 1-cells [n0..n0+n1-1] and 2-cells [n0+n1..total-1]
     for e_local in range(n1):
         e = n0 + e_local
         for idx in range(d2.row_ptr[e_local], d2.row_ptr[e_local + 1]):
             f = n0 + n1 + d2.col_idx[idx]
-            adj[e].append(f)
-            adj[f].append(e)
+            val = d2.vals[idx]
+            sgn = 1 if d2.field == "GF2" else (1 if val > 0 else (-1 if val < 0 else 0))
+            adj[e].append((f, sgn))
+            adj[f].append((e, sgn))
 
-    # Initial cell-dimension colors
-    colors = (
-        ["dim0"] * n0
-        + ["dim1"] * n1
-        + ["dim2"] * n2
-    )
+    # 1-skeleton vertex adjacency for permutation-invariant distance spectra & beta_0
+    v_adj: list[list[int]] = [[] for _ in range(n0)]
+    for verts in edge_verts:
+        if len(verts) == 2:
+            u0, u1 = verts
+            v_adj[u0].append(u1)
+            v_adj[u1].append(u0)
+
+    dist_profiles: list[str] = []
+    for start in range(n0):
+        dist = [-1] * n0
+        dist[start] = 0
+        q: deque[int] = deque([start])
+        while q:
+            cur = q.popleft()
+            d_next = dist[cur] + 1
+            for nxt in v_adj[cur]:
+                if dist[nxt] == -1:
+                    dist[nxt] = d_next
+                    q.append(nxt)
+        hist: dict[int, int] = {}
+        for dv in dist:
+            hist[dv] = hist.get(dv, 0) + 1
+        dist_profiles.append(",".join(f"{k}:{hist[k]}" for k in sorted(hist.keys())))
+    dist_profiles.sort()
+
+    # Exact topological invariants: GF(2) Betti numbers + real kernel of d2 (orientability)
+    d1_dense = d1.to_dense_int()
+    d2_dense = d2.to_dense_int()
+    rank_d1_gf2 = _gf2_rank(d1_dense)
+    rank_d2_gf2 = _gf2_rank(d2_dense)
+    beta0 = n0 - rank_d1_gf2
+    beta1_gf2 = (n1 - rank_d1_gf2) - rank_d2_gf2
+    beta2_gf2 = n2 - rank_d2_gf2
+    if d2.field != "GF2":
+        rank_d2_real = int(np.linalg.matrix_rank(d2_dense.astype(np.float64)))
+        ker_d2_real = n2 - rank_d2_real
+    else:
+        ker_d2_real = beta2_gf2
+
+    # Oriented 1-WL color refinement
+    colors = ["dim0"] * n0 + ["dim1"] * n1 + ["dim2"] * n2
     for _ in range(iterations):
         new_colors: list[str] = []
         for u in range(total_nodes):
-            nbrs = sorted(colors[w] for w in adj[u])
+            nbrs = sorted(f"{sgn}:{colors[w]}" for w, sgn in adj[u])
             sig = f"{colors[u]}|{'/'.join(nbrs)}"
             new_colors.append(hashlib.blake2b(sig.encode("ascii"), digest_size=16).hexdigest())
         colors = new_colors
 
-    canonical_str = "|".join(sorted(colors))
-    return hashlib.sha256(b"wl_complex:v1:" + canonical_str.encode("ascii")).hexdigest()
+    topo_header = (
+        f"dims={n0},{n1},{n2}|fields={d1.field},{d2.field}|"
+        f"betti={beta0},{beta1_gf2},{beta2_gf2}|ker2r={ker_d2_real}|"
+        f"dist={'|'.join(dist_profiles)}"
+    )
+    canonical_str = topo_header + "||" + "|".join(sorted(colors))
+    return hashlib.sha256(b"wl_complex:v2:" + canonical_str.encode("ascii")).hexdigest()
 
 class TorusCellComplex2D:
     """
@@ -163,7 +272,7 @@ class TorusCellComplex2D:
     Satisfies exact d1 @ d2 == 0 in Z and CSS commutativity H_X @ H_Z^T == 0 mod 2.
     """
 
-    def __init__(self, L: int, device: Optional[torch.device] = None) -> None:
+    def __init__(self, L: int, device: torch.device | None = None) -> None:
         if L < 2:
             raise ValueError(f"Periodic torus lattice requires L >= 2, got {L}.")
         self.L = L
@@ -313,18 +422,19 @@ def quat_orient(q: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
     return torch.cat([q0, q_vec], dim=-1)
 
 def quat_exp_imag(v: torch.Tensor) -> torch.Tensor:
-    """Exact SU(2) exponential exp(0, v) = (cos|v|, sinc(|v|/pi) * v) in FP64."""
+    """Exact SU(2) exponential exp(0, v) = (cos|v|, sinc(|v|/pi) * v) in FP64 with safe v=0 backward."""
     norm_sq = torch.sum(v * v, dim=-1, keepdim=True)
-    norm = torch.sqrt(norm_sq + 1e-30)
-    # Safe Taylor expansion for small |v| avoids autograd 0/0 instability
-    small = norm < 1e-6
-    sinc_val = torch.where(small, 1.0 - norm_sq / 6.0, torch.sin(norm) / norm)
-    return torch.cat([torch.cos(norm), sinc_val * v], dim=-1)
+    small = norm_sq < 1e-12
+    safe_norm_sq = torch.where(small, torch.ones_like(norm_sq), norm_sq)
+    safe_norm = torch.sqrt(safe_norm_sq)
+    sinc_val = torch.where(small, 1.0 - norm_sq / 6.0, torch.sin(safe_norm) / safe_norm)
+    cos_val = torch.where(small, 1.0 - 0.5 * norm_sq, torch.cos(safe_norm))
+    return torch.cat([cos_val, sinc_val * v], dim=-1)
 
 def quat_normalize(q: torch.Tensor) -> torch.Tensor:
     return q / torch.clamp(torch.linalg.norm(q, dim=-1, keepdim=True), min=1e-15)
 
-def random_su2(shape: tuple[int, ...], device: torch.device, gen: Optional[torch.Generator] = None) -> torch.Tensor:
+def random_su2(shape: tuple[int, ...], device: torch.device, gen: torch.Generator | None = None) -> torch.Tensor:
     """Haar-uniform SU(2) elements via isotropic Gaussian normalization on S^3."""
     raw = torch.randn(*shape, 4, dtype=torch.float64, device=device, generator=gen)
     return quat_normalize(raw)
@@ -386,6 +496,10 @@ def sample_su2_wilson_ensemble(
     S[U] = -beta * sum_f (1/2) Tr(P_f). Exact detailed balance on 4 disjoint sublattices.
     """
     L = complex_2d.L
+    if L % 2 != 0:
+        raise ValueError(
+            f"Checkerboard Metropolis requires even L for exact detailed balance, got L={L}."
+        )
     dev = complex_2d.device
     gen = torch.Generator(device=dev).manual_seed(seed)
 
@@ -532,6 +646,7 @@ class EquivariantTannerNeuralBP(nn.Module):
         self.beta_v2c = nn.Parameter(torch.ones(n_iters, dtype=torch.float64) * 0.85)
         self.logit_damp = nn.Parameter(torch.zeros(n_iters, dtype=torch.float64))
         self.gamma_out = nn.Parameter(torch.tensor(1.0, dtype=torch.float64))
+        self._edge_cache: dict[tuple[int, tuple[int, int], int, str], tuple[torch.Tensor, torch.Tensor]] = {}
 
     @staticmethod
     def _extract_tanner_edges(
@@ -548,6 +663,18 @@ class EquivariantTannerNeuralBP(nn.Module):
             torch.tensor(var_list, dtype=torch.long, device=device),
         )
 
+    def _get_tanner_edges(
+        self, H_csr: SparseMatrixCSR, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (id(H_csr), H_csr.shape, len(H_csr.col_idx), str(device))
+        cached = self._edge_cache.get(key)
+        if cached is None:
+            if len(self._edge_cache) >= 64:
+                self._edge_cache.clear()
+            cached = self._extract_tanner_edges(H_csr, device)
+            self._edge_cache[key] = cached
+        return cached
+
     def forward(
         self,
         H_csr: SparseMatrixCSR,
@@ -555,20 +682,21 @@ class EquivariantTannerNeuralBP(nn.Module):
         channel_llr: torch.Tensor,
     ) -> torch.Tensor:
         """
-        syndrome:    (B, n_checks) float64 in {0.0, 1.0}
-        channel_llr: (B, n_qubits) float64 prior log((1-p)/p)
+        syndrome:    (B, n_checks) float in {0.0, 1.0}
+        channel_llr: (B, n_qubits) float prior log((1-p)/p)
         returns:     (B, n_qubits) posterior LLR (>0 => no error, <0 => error)
         """
         dev = channel_llr.device
+        dtype = channel_llr.dtype
         B, n_vars = channel_llr.shape
         n_chks = H_csr.shape[0]
-        chk_idx, var_idx = self._extract_tanner_edges(H_csr, dev)
+        chk_idx, var_idx = self._get_tanner_edges(H_csr, dev)
         n_edges = chk_idx.shape[0]
 
         # Syndrome parity sign (-1)^{s_c} per check
-        syn_sign = 1.0 - 2.0 * syndrome  # (B, n_chks)
+        syn_sign = 1.0 - 2.0 * syndrome.to(dtype=dtype)  # (B, n_chks)
         m_v2c = channel_llr[:, var_idx].clone()  # (B, n_edges)
-        m_c2v = torch.zeros((B, n_edges), dtype=torch.float64, device=dev)
+        m_c2v = torch.zeros((B, n_edges), dtype=dtype, device=dev)
 
         for it in range(self.n_iters):
             # --- Check-to-Variable step (exact tanh product excluding self) ---
@@ -577,30 +705,30 @@ class EquivariantTannerNeuralBP(nn.Module):
             log_abs = torch.log(torch.clamp(torch.abs(t_in), min=1e-12))
 
             # Aggregate per check via index_add_ (100% permutation-equivariant)
-            neg_count = torch.zeros((B, n_chks), dtype=torch.float64, device=dev)
-            neg_count.index_add_(1, chk_idx, (sign_t < 0).to(torch.float64))
-            sum_log = torch.zeros((B, n_chks), dtype=torch.float64, device=dev)
+            neg_count = torch.zeros((B, n_chks), dtype=dtype, device=dev)
+            neg_count.index_add_(1, chk_idx, (sign_t < 0).to(dtype))
+            sum_log = torch.zeros((B, n_chks), dtype=dtype, device=dev)
             sum_log.index_add_(1, chk_idx, log_abs)
 
             # Cavity values excluding edge e itself
-            excl_neg = neg_count[:, chk_idx] - (sign_t < 0).to(torch.float64)
+            excl_neg = neg_count[:, chk_idx] - (sign_t < 0).to(dtype)
             excl_sign = syn_sign[:, chk_idx] * torch.where((excl_neg % 2) > 0.5, -1.0, 1.0)
             excl_mag = torch.exp(torch.clamp(sum_log[:, chk_idx] - log_abs, max=0.0))
             prod_excl = torch.clamp(excl_sign * excl_mag, min=-1.0 + 1e-12, max=1.0 - 1e-12)
 
-            damp = torch.sigmoid(self.logit_damp[it])
-            m_c2v_new = self.alpha_c2v[it] * (2.0 * torch.atanh(prod_excl))
+            damp = torch.sigmoid(self.logit_damp[it].to(dtype=dtype))
+            m_c2v_new = self.alpha_c2v[it].to(dtype=dtype) * (2.0 * torch.atanh(prod_excl))
             m_c2v = (1.0 - damp) * m_c2v + damp * m_c2v_new
 
             # --- Variable-to-Check step (sum incoming checks excluding self) ---
-            sum_c2v = torch.zeros((B, n_vars), dtype=torch.float64, device=dev)
+            sum_c2v = torch.zeros((B, n_vars), dtype=dtype, device=dev)
             sum_c2v.index_add_(1, var_idx, m_c2v)
-            m_v2c_new = channel_llr[:, var_idx] + self.beta_v2c[it] * (sum_c2v[:, var_idx] - m_c2v)
+            m_v2c_new = channel_llr[:, var_idx] + self.beta_v2c[it].to(dtype=dtype) * (sum_c2v[:, var_idx] - m_c2v)
             m_v2c = (1.0 - damp) * m_v2c + damp * m_v2c_new
 
-        total_c2v = torch.zeros((B, n_vars), dtype=torch.float64, device=dev)
+        total_c2v = torch.zeros((B, n_vars), dtype=dtype, device=dev)
         total_c2v.index_add_(1, var_idx, m_c2v)
-        return channel_llr + self.gamma_out * total_c2v
+        return channel_llr + self.gamma_out.to(dtype=dtype) * total_c2v
 
 # =============================================================================
 # 6. End-to-End Runners: AlgebraicSpecRef -> DiscreteComplexSpec + Jet Handoff
@@ -632,27 +760,34 @@ def discrete_complex_to_jet_samples(
         )
     return out
 
+def _safe_stderr(vals: torch.Tensor) -> float:
+    n = int(vals.numel())
+    if n <= 1:
+        return 0.0
+    return float(vals.std(unbiased=True).item() / math.sqrt(n))
+
+
 def _estimate_derivatives_central(
     t_vals: Sequence[float], series: dict[str, list[float]]
 ) -> list[dict[str, float]]:
-    """FP64 2nd-order finite-difference beta estimates along an RG flow curve."""
+    """FP64 2nd-order finite-difference beta estimates along a (possibly non-uniform) RG curve."""
     T = len(t_vals)
     names = list(series.keys())
-    out: list[dict[str, float]] = []
-    for k in range(T):
-        row: dict[str, float] = {}
-        for n in names:
-            y = series[n]
-            if T == 1:
-                row[n] = 0.0
-            elif k == 0:
-                row[n] = (y[1] - y[0]) / (t_vals[1] - t_vals[0])
-            elif k == T - 1:
-                row[n] = (y[-1] - y[-2]) / (t_vals[-1] - t_vals[-2])
-            else:
-                row[n] = (y[k + 1] - y[k - 1]) / (t_vals[k + 1] - t_vals[k - 1])
-        out.append(row)
-    return out
+    if T == 0:
+        return []
+    t_arr = np.asarray(t_vals, dtype=np.float64)
+    grads: dict[str, np.ndarray] = {}
+    for n in names:
+        y_arr = np.asarray(series[n], dtype=np.float64)
+        if T == 1:
+            grads[n] = np.zeros(1, dtype=np.float64)
+        elif T == 2:
+            dt = float(t_arr[1] - t_arr[0])
+            slope = (float(y_arr[1] - y_arr[0]) / dt) if abs(dt) > 1e-15 else 0.0
+            grads[n] = np.array([slope, slope], dtype=np.float64)
+        else:
+            grads[n] = np.gradient(y_arr, t_arr, edge_order=2)
+    return [{n: float(grads[n][k]) for n in names} for k in range(T)]
 
 @dataclass(frozen=True)
 class DiscreteComplexRunArtifacts:
@@ -669,28 +804,37 @@ def run_su2_simplicial_rg_experiment(
     flow_steps: int = 48,
     flow_dt: float = 0.25,
     coarse_steps: int = 1,
-    layer: Optional[GaugeEquivariantSimplicialLayer] = None,
+    layer: GaugeEquivariantSimplicialLayer | None = None,
     seed: int = 42,
-    device: Optional[torch.device] = None,
+    device: torch.device | None = None,
 ) -> DiscreteComplexRunArtifacts:
     """
     Consume an SU(2) AlgebraicSpecRef (cartan_type='A1'), thermalize 2D SU(2)
-    gauge configurations, run GaugeEquivariantSimplicialLayer continuous flow +
+    gauge configurations, run GaugeEquivariantSimplicialLayer gradient flow +
     2x2 block-spin coarse-graining, and publish a verified DiscreteComplexSpec.
+
+    Tracks the Lüscher gradient-flow running coupling:
+        a_GF(tau) = tau^2 * E(tau) / (6 pi^2),   t_log_mu = -0.5 * ln(8 * tau)
+    where tau = (step + 1) * flow_dt increases toward the IR (decreasing t_log_mu)
+    and a_GF increases toward the IR, yielding the asymptotically-free sign da/d(log mu) < 0.
     """
     simple_factors, _ = canonicalize_cartan_spec(algebraic_spec.cartan_type)
     if "A1" not in simple_factors:
         raise ValueError(
             f"SU(2) simplicial RG expects 'A1' in AlgebraicSpec.cartan_type, got {algebraic_spec.cartan_type!r}."
         )
+    if flow_dt <= 0.0:
+        raise ValueError(f"flow_dt must be positive, got {flow_dt}.")
 
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     cplx = TorusCellComplex2D(L, device=dev)
     rg_layer = (layer or GaugeEquivariantSimplicialLayer()).to(dev)
+    was_training = rg_layer.training
+    rg_layer.eval()
 
     U = sample_su2_wilson_ensemble(cplx, beta=beta_bare, batch_size=batch_size, seed=seed)
 
-    # 1. Measure continuous gauge-equivariant simplicial RG flow (UV -> IR)
+    # 1. Measure continuous gauge-equivariant Lüscher gradient-flow RG trajectory (UV -> IR)
     t_vals: list[float] = []
     series: dict[str, list[float]] = {
         "a_su2_plaq": [],
@@ -699,64 +843,71 @@ def run_su2_simplicial_rg_experiment(
     observables: list[GaugeObservable] = []
 
     U_flow = U.clone()
-    with torch.no_grad():
-        for step in range(flow_steps):
-            # Log energy scale decreases linearly with flow step (UV -> IR)
-            t_log_mu = -0.05 * step
-            _, w11 = compute_plaquette_holonomies(cplx, U_flow)   # (B, n2)
-            w21 = compute_rect_wilson_loops(cplx, U_flow)         # (B, n2)
+    try:
+        with torch.no_grad():
+            for step in range(flow_steps):
+                # Gradient-flow time tau coupled directly to flow_dt; mu(tau) = 1 / sqrt(8 * tau)
+                flow_time = (step + 1) * flow_dt
+                t_log_mu = -0.5 * math.log(max(8.0 * flow_time, 1e-6))
+                _, w11 = compute_plaquette_holonomies(cplx, U_flow)   # (B, n2)
+                w21 = compute_rect_wilson_loops(cplx, U_flow)         # (B, n2)
 
-            p11_per_cfg = w11.mean(dim=-1)
-            p21_per_cfg = w21.mean(dim=-1)
-            mean_11 = float(p11_per_cfg.mean().item())
-            mean_21 = float(p21_per_cfg.mean().item())
+                p11_per_cfg = w11.mean(dim=-1)
+                p21_per_cfg = w21.mean(dim=-1)
+                mean_11 = float(p11_per_cfg.mean().item())
+                mean_21 = float(p21_per_cfg.mean().item())
 
-            # Effective weak-coupling loop variables a = g_eff^2 / (16 pi^2)
-            a_plaq = max(1e-8, (1.0 - mean_11) / (6.0 * (math.pi**2)))
-            a_rect = max(1e-8, (1.0 - mean_21) / (12.0 * (math.pi**2)))
-            t_vals.append(t_log_mu)
-            series["a_su2_plaq"].append(a_plaq)
-            series["a_su2_rect"].append(a_rect)
+                # Lüscher gradient-flow coupling a_GF(tau) ~ tau^2 * <E(tau)>:
+                # increases monotonically toward the IR (da_GF / d(log mu) < 0, asymptotic freedom)
+                flow_scale = flow_time * flow_time
+                a_plaq = max(1e-8, flow_scale * max(1e-8, 1.0 - mean_11) / (6.0 * (math.pi**2)))
+                a_rect = max(1e-8, flow_scale * max(1e-8, 1.0 - mean_21) / (12.0 * (math.pi**2)))
+                t_vals.append(t_log_mu)
+                series["a_su2_plaq"].append(a_plaq)
+                series["a_su2_rect"].append(a_rect)
 
-            if step == 0:
+                if step == 0:
+                    observables.append(
+                        GaugeObservable(
+                            kind="PLAQUETTE_AVG",
+                            support_simplex_ids=list(range(min(8, cplx.n2))),
+                            scale_level=0,
+                            value=mean_11,
+                            stderr=_safe_stderr(p11_per_cfg),
+                        )
+                    )
+                    observables.append(
+                        GaugeObservable(
+                            kind="WILSON_LOOP",
+                            support_simplex_ids=list(range(min(8, cplx.n2))),
+                            scale_level=0,
+                            value=mean_21,
+                            stderr=_safe_stderr(p21_per_cfg),
+                        )
+                    )
+
+                U_flow = rg_layer(cplx, U_flow, dt=flow_dt)
+
+            # 2. Hierarchical 2x2 block-spin coarse-graining observables
+            cur_cplx, cur_U = cplx, U_flow
+            for lvl in range(1, coarse_steps + 1):
+                if cur_cplx.L % 2 != 0 or cur_cplx.L < 4:
+                    break
+                cur_cplx, cur_U = coarse_grain_su2_2x2(cur_cplx, cur_U)
+                _, w_coarse = compute_plaquette_holonomies(cur_cplx, cur_U)
+                p_c = w_coarse.mean(dim=-1)
                 observables.append(
                     GaugeObservable(
                         kind="PLAQUETTE_AVG",
-                        support_simplex_ids=list(range(min(8, cplx.n2))),
-                        scale_level=0,
-                        value=mean_11,
-                        stderr=float(p11_per_cfg.std().item() / math.sqrt(batch_size)),
+                        support_simplex_ids=list(range(min(8, cur_cplx.n2))),
+                        scale_level=lvl,
+                        value=float(p_c.mean().item()),
+                        stderr=_safe_stderr(p_c),
                     )
                 )
-                observables.append(
-                    GaugeObservable(
-                        kind="WILSON_LOOP",
-                        support_simplex_ids=list(range(min(8, cplx.n2))),
-                        scale_level=0,
-                        value=mean_21,
-                        stderr=float(p21_per_cfg.std().item() / math.sqrt(batch_size)),
-                    )
-                )
-
-            U_flow = rg_layer(cplx, U_flow, dt=flow_dt)
-
-        # 2. Hierarchical 2x2 block-spin coarse-graining observables
-        cur_cplx, cur_U = cplx, U_flow
-        for lvl in range(1, coarse_steps + 1):
-            if cur_cplx.L % 2 != 0 or cur_cplx.L < 4:
-                break
-            cur_cplx, cur_U = coarse_grain_su2_2x2(cur_cplx, cur_U)
-            _, w_coarse = compute_plaquette_holonomies(cur_cplx, cur_U)
-            p_c = w_coarse.mean(dim=-1)
-            observables.append(
-                GaugeObservable(
-                    kind="PLAQUETTE_AVG",
-                    support_simplex_ids=list(range(min(8, cur_cplx.n2))),
-                    scale_level=lvl,
-                    value=float(p_c.mean().item()),
-                    stderr=float(p_c.std().item() / math.sqrt(batch_size)),
-                )
-            )
+    finally:
+        if was_training:
+            rg_layer.train()
 
     betas = _estimate_derivatives_central(t_vals, series)
     rg_trajectory = [
@@ -788,23 +939,42 @@ def run_qec_tanner_rg_experiment(
     algebraic_spec: AlgebraicSpecRef,
     *,
     L: int = 6,
-    p_grid: Sequence[float] = tuple(np.linspace(0.02, 0.14, 15).tolist()),
+    lattice_sizes: Sequence[int] | None = None,
+    p_bare: float | None = None,
+    p_grid: Sequence[float] | None = None,
     n_shots: int = 256,
-    decoder: Optional[EquivariantTannerNeuralBP] = None,
+    decoder: EquivariantTannerNeuralBP | None = None,
     seed: int = 42,
-    device: Optional[torch.device] = None,
+    device: torch.device | None = None,
 ) -> DiscreteComplexRunArtifacts:
     """
-    Build a 2D [[2L^2, 2, L]] Z2 toric code Tanner complex, evaluate zero-shot
-    EquivariantTannerNeuralBP decoding across physical error rates p, and publish
-    a DiscreteComplexSpec with LOGICAL_OP / STABILIZER_COSET observables and RG flow.
+    Build 2D [[2L^2, 2, L]] Z2 toric code Tanner complexes and evaluate zero-shot
+    EquivariantTannerNeuralBP decoding along a genuine real-space RG flow across
+    increasing lattice sizes L_1 < L_2 < ... at fixed bare physical error rate p_bare,
+    with scale_log_mu = ln(L_k).
     """
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    cplx = TorusCellComplex2D(L, device=dev)
+    cplx_primary = TorusCellComplex2D(L, device=dev)
     bp = (decoder or EquivariantTannerNeuralBP(n_iters=8)).to(dev)
+    was_training = bp.training
+    bp.eval()
     rng = np.random.default_rng(seed)
 
-    hz_dense = cplx.hz_gf2.to_dense_int()  # (n2, n1)
+    # Determine fixed bare error rate p for real-space RG flow across scales L -> bL
+    if p_bare is not None:
+        p_fixed = float(np.clip(p_bare, 1e-4, 0.49))
+    elif p_grid is not None and len(p_grid) > 0:
+        p_fixed = float(np.clip(p_grid[len(p_grid) // 2], 1e-4, 0.49))
+    else:
+        p_fixed = 0.05
+
+    if lattice_sizes is None:
+        scales = tuple(sorted({max(2, L - 2), L, L + 2, L + 4}))
+    else:
+        scales = tuple(sorted({int(ell) for ell in lattice_sizes if int(ell) >= 2}))
+        if not scales:
+            raise ValueError("lattice_sizes must contain at least one integer >= 2.")
+
     t_vals: list[float] = []
     series: dict[str, list[float]] = {
         "K_z2_bare": [],
@@ -812,42 +982,43 @@ def run_qec_tanner_rg_experiment(
     }
     observables: list[GaugeObservable] = []
 
-    with torch.no_grad():
-        for idx_p, p_err in enumerate(p_grid):
-            p_clamped = float(np.clip(p_err, 1e-4, 0.49))
-            errors = (rng.random((n_shots, cplx.n1)) < p_clamped).astype(np.int64)
-            syndromes = (errors @ hz_dense.T) % 2  # (B, n2)
+    prior_llr = math.log((1.0 - p_fixed) / p_fixed)
+    K_bare = 0.5 * prior_llr
 
-            prior_llr = math.log((1.0 - p_clamped) / p_clamped)
-            syn_t = torch.tensor(syndromes, dtype=torch.float64, device=dev)
-            llr_t = torch.full((n_shots, cplx.n1), prior_llr, dtype=torch.float64, device=dev)
+    try:
+        with torch.no_grad():
+            for ell in scales:
+                cplx_s = cplx_primary if ell == L else TorusCellComplex2D(ell, device=dev)
+                hz_dense = cplx_s.hz_gf2.to_dense_int()
+                errors = (rng.random((n_shots, cplx_s.n1)) < p_fixed).astype(np.int64)
+                syndromes = (errors @ hz_dense.T) % 2
 
-            post_llr = bp(cplx.hz_gf2, syn_t, llr_t).cpu().numpy()
-            pred_err = (post_llr < 0.0).astype(np.int64)
-            residual = (errors ^ pred_err)
+                syn_t = torch.tensor(syndromes, dtype=torch.float64, device=dev)
+                llr_t = torch.full((n_shots, cplx_s.n1), prior_llr, dtype=torch.float64, device=dev)
 
-            # Check syndrome clearance & logical coset error rate
-            syn_res = (residual @ hz_dense.T) % 2
-            unsat_rate = float(np.mean(np.any(syn_res != 0, axis=1)))
-            log_fail = np.any(((residual @ cplx.logical_z_ops.T) % 2) != 0, axis=1) | np.any(
-                syn_res != 0, axis=1
-            )
-            p_log = float(np.mean(log_fail))
-            p_log_safe = float(np.clip(p_log, 1e-4, 0.4999))
+                post_llr = bp(cplx_s.hz_gf2, syn_t, llr_t).cpu().numpy()
+                pred_err = (post_llr < 0.0).astype(np.int64)
+                residual = errors ^ pred_err
 
-            # Nishimori effective Z2 gauge coupling K = 1/2 * ln((1-p)/p)
-            K_bare = 0.5 * math.log((1.0 - p_clamped) / p_clamped)
-            K_eff = 0.5 * math.log((1.0 - p_log_safe) / p_log_safe)
-            t_vals.append(math.log(float(L)) + 0.1 * idx_p)
-            series["K_z2_bare"].append(K_bare)
-            series["K_z2_eff"].append(K_eff)
+                syn_res = (residual @ hz_dense.T) % 2
+                unsat_rate = float(np.mean(np.any(syn_res != 0, axis=1)))
+                log_fail = np.any(((residual @ cplx_s.logical_z_ops.T) % 2) != 0, axis=1) | np.any(
+                    syn_res != 0, axis=1
+                )
+                p_log = float(np.mean(log_fail))
+                p_log_safe = float(np.clip(p_log, 1e-4, 0.4999))
 
-            if idx_p in {0, len(p_grid) // 2, len(p_grid) - 1}:
+                # Real-space RG coupling K_eff(L) at fixed bare p_fixed with scale t = ln(L)
+                K_eff = 0.5 * math.log((1.0 - p_log_safe) / p_log_safe)
+                t_vals.append(math.log(float(ell)))
+                series["K_z2_bare"].append(K_bare)
+                series["K_z2_eff"].append(K_eff)
+
                 observables.append(
                     GaugeObservable(
                         kind="LOGICAL_OP",
-                        support_simplex_ids=[int(i) for i in np.flatnonzero(cplx.logical_z_ops[0])],
-                        scale_level=L,
+                        support_simplex_ids=[int(i) for i in np.flatnonzero(cplx_s.logical_z_ops[0])],
+                        scale_level=ell,
                         value=p_log,
                         stderr=math.sqrt(max(p_log * (1.0 - p_log), 0.0) / n_shots),
                     )
@@ -855,12 +1026,15 @@ def run_qec_tanner_rg_experiment(
                 observables.append(
                     GaugeObservable(
                         kind="STABILIZER_COSET",
-                        support_simplex_ids=list(range(min(8, cplx.n2))),
-                        scale_level=L,
+                        support_simplex_ids=list(range(min(8, cplx_s.n2))),
+                        scale_level=ell,
                         value=1.0 - unsat_rate,
                         stderr=math.sqrt(max(unsat_rate * (1.0 - unsat_rate), 0.0) / n_shots),
                     )
                 )
+    finally:
+        if was_training:
+            bp.train()
 
     betas = _estimate_derivatives_central(t_vals, series)
     rg_trajectory = [
@@ -874,11 +1048,11 @@ def run_qec_tanner_rg_experiment(
 
     spec = DiscreteComplexSpec(
         complex_type="TANNER_QEC",
-        canonical_graph_hash=cplx.canonical_graph_hash,
+        canonical_graph_hash=cplx_primary.canonical_graph_hash,
         algebraic_parent_hash=algebraic_spec.canonical_hash,
         max_dim=2,
-        boundary_ops={1: cplx.hx_gf2, 2: cplx.d2_gf2},
-        code_params={"n": cplx.n1, "k": 2, "d_bound": L},
+        boundary_ops={1: cplx_primary.hx_gf2, 2: cplx_primary.d2_gf2},
+        code_params={"n": cplx_primary.n1, "k": 2, "d_bound": L},
         observables=observables,
         rg_trajectory=rg_trajectory,
     )
@@ -935,8 +1109,8 @@ if __name__ == "__main__":
         # Verify gauge invariance of 2x2 coarse-grained plaquette traces
         c_fine, U_c1 = coarse_grain_su2_2x2(cplx4, lhs)
         _, U_c2 = coarse_grain_su2_2x2(cplx4, rhs)
-        _, tr_c1 = compute_plaquette_holonomies(c_fine, U_c1)
-        _, tr_c2 = compute_plaquette_holonomies(c_fine, U_c2)
+        _p1, tr_c1 = compute_plaquette_holonomies(c_fine, U_c1)
+        _p2, tr_c2 = compute_plaquette_holonomies(c_fine, U_c2)
         coarse_inv_err = float(torch.max(torch.abs(tr_c1 - tr_c2)).item())
 
     assert eq_err < 1e-13 and coarse_inv_err < 1e-13, (eq_err, coarse_inv_err)
@@ -967,6 +1141,7 @@ if __name__ == "__main__":
     alg_z2 = AlgebraicSpecRef(canonical_hash="alg_z2_toric", cartan_type="U1")
     qec_d4 = run_qec_tanner_rg_experiment(alg_z2, L=4, n_shots=128, decoder=bp, device=dev)
     qec_d8_ood = run_qec_tanner_rg_experiment(alg_z2, L=8, n_shots=128, decoder=bp, device=dev)
+    assert qec_d4.spec.code_params is not None and qec_d8_ood.spec.code_params is not None
     print(
         f"[PASS] Tanner Neural BP permutation equivariance={bp_eq_err:.2e}; "
         f"zero-shot OOD transfer d=4 [[{qec_d4.spec.code_params['n']},2,4]] -> "
@@ -976,7 +1151,7 @@ if __name__ == "__main__":
     # --- Test 4: End-to-End Handoff: AlgebraicSpecRef(A1) -> DiscreteComplexSpec -> jet_sindy_poincare.py ---
     alg_su2 = AlgebraicSpecRef(canonical_hash="alg_a1_compact", cartan_type="A1")
     su2_trajs: list[list[JetSpaceSample]] = []
-    last_art: Optional[DiscreteComplexRunArtifacts] = None
+    last_art: DiscreteComplexRunArtifacts | None = None
     for idx_b, beta0 in enumerate([1.8, 2.2, 2.6, 3.0]):
         art = run_su2_simplicial_rg_experiment(
             alg_su2, L=6, beta_bare=beta0, batch_size=12, flow_steps=45, flow_dt=0.25,

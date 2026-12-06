@@ -6,17 +6,20 @@ import dataclasses
 import hashlib
 import itertools
 import json
+import logging
 import math
+import struct
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import torch
 
-from intertwiner.blackboard_ast import ExactRational, ExprAST, Rat
+from intertwiner.blackboard_ast import ExprAST, Rat, rat_ast_bounded
 from intertwiner.blackboard_controller import (
     ArmStats,
     BlackboardArtifactRow,
@@ -31,7 +34,6 @@ from intertwiner.blackboard_controller import (
 from intertwiner.blackboard_worker import (
     GateEvaluationResult,
     VerificationGateDispatcher,
-    extract_indexed_exprs,
 )
 from intertwiner.clifford_bridge_proposer import (
     BridgeMorphism,
@@ -59,6 +61,8 @@ from intertwiner.spin10_yukawa_optimizer import (
 if TYPE_CHECKING:
     from intertwiner.off_blackboard_store import BlobRecord, LocalArtifactStore
     from intertwiner.rg_gauge_yukawa_blackboard import UVToIRRoundTripReport
+
+logger = logging.getLogger(__name__)
 
 ExtendedArmName = Literal["coset_chain", "higgs_vev", "rg_sindy", "yukawa_fit"]
 ConfigGridKey = tuple[TextureMode, NeutrinoOrdering, bool, float]
@@ -95,11 +99,20 @@ class GUTYukawaBoundaryExport:
     M_nu_light_ev: np.ndarray
 
     def content_hash(self) -> str:
+        header = struct.pack("<d", float(self.v_ew_gev))
         buf = b"".join(
             arr.astype(np.complex128).tobytes()
-            for arr in (self.Y_u, self.Y_d, self.Y_e, self.Y_nu, self.M_R_gev, self.M_L_gev)
+            for arr in (
+                self.Y_u,
+                self.Y_d,
+                self.Y_e,
+                self.Y_nu,
+                self.M_R_gev,
+                self.M_L_gev,
+                self.M_nu_light_ev,
+            )
         )
-        return hashlib.sha256(b"gut_yukawa_boundary:v1:" + buf).hexdigest()
+        return hashlib.sha256(b"gut_yukawa_boundary:v2:" + header + buf).hexdigest()
 
 @dataclass(frozen=True)
 class YukawaBridgePackage:
@@ -116,20 +129,17 @@ class ShotYukawaRoundResult:
     """Combined UV Yukawa fit + 2-loop UV->M_Z round-trip shooting result."""
     uv_package: YukawaBridgePackage
     fit: YukawaFitResult
-    round_trip: "UVToIRRoundTripReport"
+    round_trip: UVToIRRoundTripReport
     shooting_iterations_run: int
     chi2_mz_history: tuple[float, ...]
     parent_hashes: tuple[str, ...]
     ood_regime_tag: str
 
 def _rat_ast(val: float, *, max_den: int = 10_000) -> ExprAST:
-    if not math.isfinite(val):
-        raise ValueError(f"Non-finite scalar cannot enter blackboard ExprAST: {val}")
-    if abs(val) < 1e-12:
-        return Rat(0)
-    return ExprAST(op="rat", value=ExactRational.from_fraction(Fraction(val).limit_denominator(max_den)))
+    """Canonical bounded rational AST helper delegating to blackboard_ast.rat_ast_bounded."""
+    return rat_ast_bounded(val, max_denom=max_den, allow_nonfinite=False)
 
-def _normalize_vev_matrix(M: torch.Tensor, min_norm: float = 1e-15) -> Optional[torch.Tensor]:
+def _normalize_vev_matrix(M: torch.Tensor, min_norm: float = 1e-15) -> torch.Tensor | None:
     norm = float(torch.linalg.norm(M).item())
     if not math.isfinite(norm) or norm < min_norm:
         return None
@@ -169,10 +179,10 @@ def package_yukawa_fit_as_bridge(
     extractor: DifferentiableSpin10MassExtractor,
     fit: YukawaFitResult,
     *,
-    target: Optional[GUTTargetBenchmarks] = None,
-    gates: Optional[YukawaAcceptanceGates] = None,
+    target: GUTTargetBenchmarks | None = None,
+    gates: YukawaAcceptanceGates | None = None,
     source_hash: str = "uv_spin10_cl10_0",
-    u1_y_45: Optional[Sequence[Fraction]] = None,
+    u1_y_45: Sequence[Fraction] | None = None,
 ) -> YukawaBridgePackage:
     """Convert an ordering-aware YukawaFitResult into a canonical BridgeMorphism + boundary."""
     tgt = target or GUTTargetBenchmarks.nufit60(
@@ -289,7 +299,7 @@ def package_yukawa_fit_as_bridge(
     bridge = BridgeMorphism(
         source_hash=source_hash,
         target_hash=f"so10_yukawa_{stage_slug}_dim{higgs_rep.unbroken_dim}",
-        morphism_kind="IR_SYMMETRY_ENHANCEMENT",
+        morphism_kind="UV_TO_IR_SYMMETRY_BREAKING",
         symbol_dictionary=sym_dict,
         commuting_checks=all_checks,
         validity_constraints=list(higgs_rep.bridge.validity_constraints),
@@ -351,6 +361,11 @@ _YUKAWA_OP_TO_VIOLATION: dict[str, str] = {
     "coupled_rg_neutrino_ordering_sign": "RG_ORDERING_SIGN_FLIP",
     "coupled_rg_higgs_stability_bound": "RG_HIGGS_INSTABILITY",
     "coupled_rg_mz_chi2_gate": "RG_MZ_CHI2_TOO_HIGH",
+    # Two-stage Spin(10) gauge unification & d=6 proton decay gates
+    "unification_two_stage_convergence": "UNIFICATION_NON_CONVERGENT",
+    "unification_sub_planck_hierarchy": "UNIFICATION_UNPHYSICAL_HIERARCHY",
+    "proton_decay_super_k_gate": "PROTON_DECAY_SUPER_K_EXCLUDED",
+    "proton_decay_hyper_k_gate": "PROTON_DECAY_HYPER_K_EXCLUDED",
     # Flavored leptogenesis & neutrino cosmology / 0nu2beta gates
     "leptogenesis_eta_b_sign_gate": "LEPTOGENESIS_WRONG_BARYON_SIGN",
     "leptogenesis_eta_b_magnitude_gate": "LEPTOGENESIS_INSUFFICIENT_ETA_B",
@@ -376,7 +391,7 @@ class YukawaAwareGateDispatcher(VerificationGateDispatcher):
 
         failures = res.counterexample_witness.get("failures", [])
         mapped_failures: list[dict[str, Any]] = []
-        primary_violation: Optional[str] = None
+        primary_violation: str | None = None
 
         for f in failures:
             f_copy = dict(f)
@@ -421,12 +436,14 @@ class YukawaAdaptiveHyperparams:
     reg_weight: float = 10.0
     max_chi2_accept: float = 25.0
     yukawa_safety_margin: float = 0.0
-    # 2-loop UV-to-IR target shooting settings
+    # 2-loop UV-to-IR target shooting & two-stage unification settings
     shooting_rounds: int = 2
     shooting_damping: float = 0.6
     rg_loop_order: Literal[1, 2] = 2
     rg_points_per_segment: int = 40
-    g_gut: tuple[float, float, float] = (0.525, 0.525, 0.525)
+    intermediate_chain: Literal["PS_422", "PS_422D", "LR_3221", "LR_3221D"] | None = "PS_422"
+    enforce_hyper_k_10yr: bool = False
+    g_gut: tuple[float, float, float] = (0.5877, 0.5177, 0.5172)
     lam_gut: float = 0.04
     max_mz_chi2_accept: float = 35.0
     min_higgs_lambda_bound: float = -0.05
@@ -441,35 +458,40 @@ class YukawaProposalAddon:
     """
     Sweeps all 16 Spin(10) configurations:
       (M1_10_126, M3_10_126_120_scpv) x (NO, IO) x (Type-I, Type-I+II) x (delta_pred, Jcp=1)
-    and runs automatic 2-loop UV-to-IR target shooting per configuration.
+    and runs automatic 2-loop UV-to-IR target shooting with two-stage Spin(10)
+    unification and proton-decay gating per configuration.
     """
 
     def __init__(
         self,
         *,
-        hyperparams: Optional[YukawaAdaptiveHyperparams] = None,
-        ckpt_root_dir: Optional[str | Path] = None,
+        hyperparams: YukawaAdaptiveHyperparams | None = None,
+        ckpt_root_dir: str | Path | None = None,
         seed: int = 42,
-        device: Optional[torch.device] = None,
+        device: torch.device | None = None,
     ) -> None:
-        self.hp = hyperparams or YukawaAdaptiveHyperparams()
+        self._base_hp = hyperparams or YukawaAdaptiveHyperparams()
+        self.hp_by_config: dict[ConfigGridKey, YukawaAdaptiveHyperparams] = {}
+        self._last_config_key: ConfigGridKey | None = None
         self.ckpt_root_dir = Path(ckpt_root_dir) if ckpt_root_dir is not None else None
         self.seed = seed
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-        self._basis: Optional[Spin10YukawaBasis] = None
-        self._extractor: Optional[DifferentiableSpin10MassExtractor] = None
-        self._u1_y_45: Optional[list[Fraction]] = None
-        self._last_flow_version_tag: Optional[str] = None
+        self._basis: Spin10YukawaBasis | None = None
+        self._extractor: DifferentiableSpin10MassExtractor | None = None
+        self._u1_y_45: list[Fraction] | None = None
+        self._last_flow_version_tag: str | None = None
 
         # Full 16-configuration NO/IO sweep grid (interleave NO and IO from the first pulls)
+        modes_grid: tuple[TextureMode, ...] = ("M1_10_126", "M3_10_126_120_scpv")
+        ords_grid: tuple[NeutrinoOrdering, ...] = ("NO", "IO")
         self._grid: list[ConfigGridKey] = [
             (mode, ordering, use_t2, w_cp)
             for use_t2, w_cp, mode, ordering in itertools.product(
                 (False, True),
                 (0.0, 1.0),
-                ("M1_10_126", "M3_10_126_120_scpv"),
-                ("NO", "IO"),
+                modes_grid,
+                ords_grid,
             )
         ]
         self._cursor = 0
@@ -478,6 +500,19 @@ class YukawaProposalAddon:
         self.targets_by_config: dict[ConfigGridKey, GUTTargetBenchmarks] = {}
         self.config_by_hash: dict[str, OptimizerConfig] = {}
         self.last_boundary_exports: dict[str, GUTYukawaBoundaryExport] = {}
+
+    @property
+    def hp(self) -> YukawaAdaptiveHyperparams:
+        """Return hyperparameters for the most recently active configuration (or base template)."""
+        if self._last_config_key is not None and self._last_config_key in self.hp_by_config:
+            return self.hp_by_config[self._last_config_key]
+        return self._base_hp
+
+    def get_config_hp(self, key: ConfigGridKey) -> YukawaAdaptiveHyperparams:
+        """Return isolated per-configuration hyperparameters (never mutating other configs)."""
+        if key not in self.hp_by_config:
+            self.hp_by_config[key] = dataclasses.replace(self._base_hp)
+        return self.hp_by_config[key]
 
     def _ensure_engine(self) -> tuple[DifferentiableSpin10MassExtractor, list[Fraction]]:
         if self._extractor is None:
@@ -490,24 +525,29 @@ class YukawaProposalAddon:
 
     def _get_or_init_target(self, key: ConfigGridKey) -> GUTTargetBenchmarks:
         mode, ordering, use_t2, w_cp = key
+        cfg_hp = self.get_config_hp(key)
         if key not in self.targets_by_config:
             self.targets_by_config[key] = GUTTargetBenchmarks.nufit60(
                 ordering,
                 weight_pmns_J=w_cp,
-                max_yukawa_entry=max(1.5, math.sqrt(4.0 * math.pi) - self.hp.yukawa_safety_margin),
+                max_yukawa_entry=max(1.5, math.sqrt(4.0 * math.pi) - cfg_hp.yukawa_safety_margin),
             )
-        # Always sync current perturbativity safety margin
+        # Always sync current per-config perturbativity safety margin
         cur = self.targets_by_config[key]
         return dataclasses.replace(
             cur,
             weight_pmns_J=w_cp,
-            max_yukawa_entry=max(1.5, math.sqrt(4.0 * math.pi) - self.hp.yukawa_safety_margin),
+            max_yukawa_entry=max(1.5, math.sqrt(4.0 * math.pi) - cfg_hp.yukawa_safety_margin),
         )
 
     def build_config_for_round(
-        self, *, repair: Optional[RepairTicket] = None
+        self, *, repair: RepairTicket | None = None
     ) -> tuple[OptimizerConfig, ConfigGridKey, YukawaAcceptanceGates]:
-        """Select next 16-grid configuration or apply deterministic counterexample repair."""
+        """
+        Select next 16-grid configuration or apply deterministic counterexample repair.
+        Repairs mutate ONLY the isolated per-config hyperparameters for the failed
+        hypothesis and never silently flip physical hypotheses (TypeI/II, M1/M3, NO/IO).
+        """
         if repair is not None:
             prev_cfg = self.config_by_hash.get(repair.failed_hash)
             fallback_mode, fallback_ord, fallback_t2, fallback_wcp = self._grid[
@@ -517,63 +557,64 @@ class YukawaProposalAddon:
             ordering: NeutrinoOrdering = prev_cfg.ordering if prev_cfg is not None else fallback_ord
             use_t2 = prev_cfg.include_type_ii if prev_cfg is not None else fallback_t2
             w_cp = prev_cfg.weight_pmns_J if prev_cfg is not None else fallback_wcp
+            key: ConfigGridKey = (mode, ordering, use_t2, w_cp)
+            cfg_hp = self.get_config_hp(key)
             code = repair.violation_code
 
             if code in {"NON_PERTURBATIVE_YUKAWA", "RG_LANDAU_POLE_HIT"}:
-                self.hp.reg_weight = min(200.0, self.hp.reg_weight * 2.5)
-                self.hp.adam_lr = max(5e-3, self.hp.adam_lr * 0.7)
-                self.hp.yukawa_safety_margin = min(0.6, self.hp.yukawa_safety_margin + 0.15)
+                cfg_hp.reg_weight = min(200.0, cfg_hp.reg_weight * 2.5)
+                cfg_hp.adam_lr = max(5e-3, cfg_hp.adam_lr * 0.7)
+                cfg_hp.yukawa_safety_margin = min(0.6, cfg_hp.yukawa_safety_margin + 0.15)
             elif code == "RG_HIGGS_INSTABILITY":
-                self.hp.lam_gut = min(0.30, self.hp.lam_gut + 0.03)
+                cfg_hp.lam_gut = min(0.30, cfg_hp.lam_gut + 0.03)
             elif code in {"LEPTOGENESIS_SCALE_TOO_LOW", "SUB_GUT_MR_EXCEEDED"}:
-                self.hp.reg_weight = min(200.0, self.hp.reg_weight * 2.0)
-                self.hp.basin_hops = min(5, self.hp.basin_hops + 1)
+                cfg_hp.reg_weight = min(200.0, cfg_hp.reg_weight * 2.0)
+                cfg_hp.basin_hops = min(5, cfg_hp.basin_hops + 1)
             elif code in {"HIGH_CHI2_FIT", "RG_MZ_CHI2_TOO_HIGH", "RG_ORDERING_SIGN_FLIP"}:
-                self.hp.adam_steps = min(1200, int(self.hp.adam_steps * 1.35))
-                self.hp.lbfgs_steps = min(140, int(self.hp.lbfgs_steps * 1.35))
-                self.hp.shooting_rounds = min(4, self.hp.shooting_rounds + 1)
-                if not use_t2:
-                    use_t2 = True
-                elif code != "RG_MZ_CHI2_TOO_HIGH":
-                    mode = "M3_10_126_120_scpv" if mode == "M1_10_126" else "M1_10_126"
-            elif code == "COSMO_DESI_SUM_MNU_EXCEEDED":
-                # DESI DR2 LambdaCDM (< 0.064 eV) excludes IO's >= 0.098 eV floor;
-                # automatically pivot the repair candidate to Normal Ordering (NO).
-                ordering = "NO"
-            elif code in {"COSMO_PLANCK_SUM_MNU_EXCEEDED", "COSMO_KAMLAND_ZEN_MBB_EXCLUDED", "COSMO_LEGEND_200_MBB_EXCLUDED"}:
-                ordering = "NO"
-                self.hp.basin_hops = min(5, self.hp.basin_hops + 1)
-            elif code == "LEPTOGENESIS_WRONG_BARYON_SIGN":
-                # Flip CP-constraint weight or rotate texture family to exit the wrong CP sign basin
-                w_cp = 1.0 if w_cp == 0.0 else 0.0
-                self.hp.basin_hops = min(5, self.hp.basin_hops + 1)
-            elif code == "LEPTOGENESIS_INSUFFICIENT_ETA_B":
-                # Unlock Type-II seesaw or M3 120_A phase freedom and increase search breadth
-                if not use_t2:
-                    use_t2 = True
-                else:
-                    mode = "M3_10_126_120_scpv" if mode == "M1_10_126" else "M1_10_126"
-                self.hp.batch_size = min(128, int(self.hp.batch_size * 1.5))
+                cfg_hp.adam_steps = min(1200, int(cfg_hp.adam_steps * 1.35))
+                cfg_hp.lbfgs_steps = min(140, int(cfg_hp.lbfgs_steps * 1.35))
+                cfg_hp.shooting_rounds = min(4, cfg_hp.shooting_rounds + 1)
+            elif code in {
+                "COSMO_DESI_SUM_MNU_EXCEEDED",
+                "COSMO_PLANCK_SUM_MNU_EXCEEDED",
+                "COSMO_KAMLAND_ZEN_MBB_EXCLUDED",
+                "COSMO_LEGEND_200_MBB_EXCLUDED",
+            }:
+                cfg_hp.basin_hops = min(5, cfg_hp.basin_hops + 1)
+                cfg_hp.batch_size = min(128, int(cfg_hp.batch_size * 1.5))
+            elif code in {"LEPTOGENESIS_WRONG_BARYON_SIGN", "LEPTOGENESIS_INSUFFICIENT_ETA_B"}:
+                cfg_hp.basin_hops = min(5, cfg_hp.basin_hops + 1)
+                cfg_hp.batch_size = min(128, int(cfg_hp.batch_size * 1.5))
+            elif code in {
+                "PROTON_DECAY_SUPER_K_EXCLUDED",
+                "PROTON_DECAY_HYPER_K_EXCLUDED",
+                "UNIFICATION_NON_CONVERGENT",
+                "UNIFICATION_UNPHYSICAL_HIERARCHY",
+            }:
+                # Broken D-parity PS_422 is the canonical Super-K-viable Spin(10) chain
+                cfg_hp.intermediate_chain = "PS_422"
         else:
             mode, ordering, use_t2, w_cp = self._grid[self._cursor % len(self._grid)]
+            key = (mode, ordering, use_t2, w_cp)
+            cfg_hp = self.get_config_hp(key)
 
         self._cursor += 1
-        key: ConfigGridKey = (mode, ordering, use_t2, w_cp)
+        self._last_config_key = key
         cfg = OptimizerConfig(
             mode=mode,
             ordering=ordering,
             include_type_ii=use_t2,
             weight_pmns_J=w_cp,
-            batch_size=self.hp.batch_size,
-            adam_steps=self.hp.adam_steps,
-            adam_lr=self.hp.adam_lr,
-            top_k_polish=self.hp.top_k_polish,
-            lbfgs_steps=self.hp.lbfgs_steps,
-            basin_hops=self.hp.basin_hops,
-            reg_weight=self.hp.reg_weight,
+            batch_size=cfg_hp.batch_size,
+            adam_steps=cfg_hp.adam_steps,
+            adam_lr=cfg_hp.adam_lr,
+            top_k_polish=cfg_hp.top_k_polish,
+            lbfgs_steps=cfg_hp.lbfgs_steps,
+            basin_hops=cfg_hp.basin_hops,
+            reg_weight=cfg_hp.reg_weight,
             seed=self.seed + 53 * self._cursor,
         )
-        gates = YukawaAcceptanceGates(max_chi2_accept=self.hp.max_chi2_accept)
+        gates = YukawaAcceptanceGates(max_chi2_accept=cfg_hp.max_chi2_accept)
         return cfg, key, gates
 
     def propose_with_shooting(
@@ -581,7 +622,7 @@ class YukawaProposalAddon:
         verified_parents: Sequence[BlackboardArtifactRow],
         refuted_hashes: set[str],
         *,
-        repair: Optional[RepairTicket] = None,
+        repair: RepairTicket | None = None,
     ) -> ShotYukawaRoundResult:
         """
         Execute a self-consistent UV <-> IR shooting sequence:
@@ -604,6 +645,7 @@ class YukawaProposalAddon:
 
         extractor, u1_y_45 = self._ensure_engine()
         cfg, key, gates = self.build_config_for_round(repair=repair)
+        cfg_hp = self.get_config_hp(key)
 
         alg_parents = [
             p.canonical_hash
@@ -614,10 +656,10 @@ class YukawaProposalAddon:
         src_hash = alg_parents[0] if alg_parents else "uv_spin10_cl10_0"
         parent_hashes = (src_hash,) if alg_parents else ()
 
-        n_shoot = max(1, self.hp.shooting_rounds)
+        n_shoot = max(1, cfg_hp.shooting_rounds)
         cur_target = self._get_or_init_target(key)
 
-        best_tuple: Optional[tuple[YukawaBridgePackage, YukawaFitResult, Any]] = None
+        best_tuple: tuple[YukawaBridgePackage, YukawaFitResult, Any] | None = None
         best_score = (9, float("inf"))
         chi2_mz_hist: list[float] = []
 
@@ -651,7 +693,8 @@ class YukawaProposalAddon:
                     )
                     man = cstore.load_into(flow_prior, latest_h, device=self.device, verify_hash=True)
                     self._last_flow_version_tag = man.model_version_tag
-            except Exception:
+            except (OSError, json.JSONDecodeError, KeyError, RuntimeError) as exc:
+                logger.warning("Skipping optional flow prior warm-start: %s", exc)
                 flow_prior = None
                 self._last_flow_version_tag = None
 
@@ -671,21 +714,23 @@ class YukawaProposalAddon:
             rt = verify_gut_boundary_at_mz(
                 pkg.boundary_export,
                 ordering=iter_cfg.ordering,
-                g_gut=self.hp.g_gut,
-                lam_gut=self.hp.lam_gut,
-                loop_order=self.hp.rg_loop_order,
-                points_per_segment=self.hp.rg_points_per_segment,
+                g_gut=cfg_hp.g_gut,
+                lam_gut=cfg_hp.lam_gut,
+                loop_order=cfg_hp.rg_loop_order,
+                points_per_segment=cfg_hp.rg_points_per_segment,
                 jet_subset="full_flavor_invariants",
-                max_mz_chi2_accept=self.hp.max_mz_chi2_accept,
-                min_higgs_lambda_bound=self.hp.min_higgs_lambda_bound,
+                max_mz_chi2_accept=cfg_hp.max_mz_chi2_accept,
+                min_higgs_lambda_bound=cfg_hp.min_higgs_lambda_bound,
+                intermediate_chain=cfg_hp.intermediate_chain,
+                enforce_hyper_k_10yr=cfg_hp.enforce_hyper_k_10yr,
             )
             lc_cfg = LeptogenesisCosmoGateConfig(
-                enforce_leptogenesis_sign=self.hp.enforce_leptogenesis,
-                enforce_leptogenesis_magnitude=self.hp.enforce_leptogenesis,
-                eta_b_min_ratio=self.hp.eta_b_min_ratio,
-                eta_b_max_ratio=self.hp.eta_b_max_ratio,
-                sum_mnu_policy=self.hp.sum_mnu_policy,
-                enforce_kamland_zen_strict=self.hp.enforce_kamland_zen_strict,
+                enforce_leptogenesis_sign=cfg_hp.enforce_leptogenesis,
+                enforce_leptogenesis_magnitude=cfg_hp.enforce_leptogenesis,
+                eta_b_min_ratio=cfg_hp.eta_b_min_ratio,
+                eta_b_max_ratio=cfg_hp.eta_b_max_ratio,
+                sum_mnu_policy=cfg_hp.sum_mnu_policy,
+                enforce_kamland_zen_strict=cfg_hp.enforce_kamland_zen_strict,
             )
             _, _, lc_checks, lc_syms = evaluate_leptogenesis_and_cosmo(
                 pkg.boundary_export,
@@ -715,7 +760,7 @@ class YukawaProposalAddon:
             # Stop early if Landau pole hit or already tightly converged at M_Z
             if rt.rg_result.hit_landau_pole:
                 break
-            if pkg.accepted and rt.accepted and rt.chi2_mz_total <= 0.5 * self.hp.max_mz_chi2_accept:
+            if pkg.accepted and rt.accepted and rt.chi2_mz_total <= 0.5 * cfg_hp.max_mz_chi2_accept:
                 break
 
             # Shooting update: refine GUT targets using exact 2-loop UV->IR running factors
@@ -724,7 +769,7 @@ class YukawaProposalAddon:
                     cur_target,
                     pkg.boundary_export,
                     rt,
-                    damping=self.hp.shooting_damping,
+                    damping=cfg_hp.shooting_damping,
                 )
                 self.targets_by_config[key] = cur_target
 
@@ -762,14 +807,14 @@ class YukawaOuterSearchController(OuterSearchController):
         self,
         store: BlackboardStore,
         *,
-        blob_store: Optional["LocalArtifactStore"] = None,
-        blob_root_dir: Optional[str | Path] = None,
-        ckpt_root_dir: Optional[str | Path] = None,
-        pg_dsn: Optional[str] = None,
-        yukawa_hyperparams: Optional[YukawaAdaptiveHyperparams] = None,
+        blob_store: LocalArtifactStore | None = None,
+        blob_root_dir: str | Path | None = None,
+        ckpt_root_dir: str | Path | None = None,
+        pg_dsn: str | None = None,
+        yukawa_hyperparams: YukawaAdaptiveHyperparams | None = None,
         exploration_c: float = 1.35,
         seed: int = 42,
-        device: Optional[torch.device] = None,
+        device: torch.device | None = None,
     ) -> None:
         super().__init__(store, exploration_c=exploration_c, seed=seed, device=device)
         self.memory.arms["yukawa_fit"] = ArmStats()  # type: ignore[index]
@@ -787,7 +832,7 @@ class YukawaOuterSearchController(OuterSearchController):
         self.pg_dsn = pg_dsn
 
         if blob_store is not None:
-            self.blob_store: Optional["LocalArtifactStore"] = blob_store
+            self.blob_store: LocalArtifactStore | None = blob_store
         elif blob_root_dir is not None:
             from intertwiner.off_blackboard_store import LocalArtifactStore
 
@@ -799,8 +844,8 @@ class YukawaOuterSearchController(OuterSearchController):
         self.blob_links: dict[str, list[tuple[str, str]]] = {}
 
     def _compile_repair_ticket(
-        self, fb: CounterexampleRow, failed_row: Optional[BlackboardArtifactRow]
-    ) -> Optional[RepairTicket]:
+        self, fb: CounterexampleRow, failed_row: BlackboardArtifactRow | None
+    ) -> RepairTicket | None:
         code = fb.violation_code
         yukawa_rg_codes = set(_YUKAWA_OP_TO_VIOLATION.values())
 
@@ -824,7 +869,7 @@ class YukawaOuterSearchController(OuterSearchController):
 
     async def _persist_and_link_blob(
         self,
-        rec: "BlobRecord",
+        rec: BlobRecord,
         artifact_hash: str,
         link_role: str,
     ) -> None:
@@ -899,8 +944,8 @@ class YukawaOuterSearchController(OuterSearchController):
                             gnn_ver = f"su2_simplicial_rg@{h_g[:8]}"
                         if (h_s := cstore.get_latest_hash("amortized_ai_poincare")) is not None:
                             sindy_ver = f"amortized_ai_poincare@{h_s[:8]}"
-                    except Exception:
-                        pass
+                    except (OSError, json.JSONDecodeError, KeyError, RuntimeError) as exc:
+                        logger.warning("Failed to resolve optional GNN/SINDy checkpoint tags: %s", exc)
                 h_cplx = await self.store.submit(
                     artifact_kind="DISCRETE_COMPLEX",
                     payload=cplx_payload,
@@ -938,7 +983,7 @@ class YukawaOuterSearchController(OuterSearchController):
             )
 
         # --- Execute 'yukawa_fit' Arm (16 NO/IO + 2-Loop Shooting + Off-Blackboard Blobs) ---
-        self.memory.arms["yukawa_fit"].pulls += 1  # type: ignore[index]
+        self.memory.arms["yukawa_fit"].pulls += 1
         shot = await asyncio.to_thread(
             self.yukawa_addon.propose_with_shooting,
             verified,
@@ -952,7 +997,7 @@ class YukawaOuterSearchController(OuterSearchController):
 
         if pkg.niche not in self.memory.discovered_niches:
             self.memory.discovered_niches.add(pkg.niche)
-            self.memory.arms["yukawa_fit"].reward_sum += 0.5  # type: ignore[index]
+            self.memory.arms["yukawa_fit"].reward_sum += 0.5
 
         # 1. Submit UV Spin(10) Yukawa BridgeMorphism
         uv_model_ver = (
@@ -971,9 +1016,15 @@ class YukawaOuterSearchController(OuterSearchController):
             residual_l2=fit.chi2_total,
         )
 
-        # 2. Anchor IR RG_FLOW_LIFT BridgeMorphism to h_uv and submit
-        rg_bridge_payload = rt.bridge.model_dump(mode="json")
-        rg_bridge_payload["source_hash"] = h_uv
+        # 2. Anchor IR RG_FLOW_LIFT BridgeMorphism to h_uv BEFORE hashing & submission
+        #    so rt.bridge_hash matches the submitted payload's canonical hash.
+        anchored_rg_bridge = rt.bridge.model_copy(update={"source_hash": h_uv})
+        rt = dataclasses.replace(
+            rt,
+            bridge=anchored_rg_bridge,
+            bridge_hash=hash_bridge_morphism(anchored_rg_bridge),
+        )
+        rg_bridge_payload = anchored_rg_bridge.model_dump(mode="json")
         h_rg = await self.store.submit(
             artifact_kind="BRIDGE_MORPHISM",
             payload=rg_bridge_payload,
@@ -986,8 +1037,8 @@ class YukawaOuterSearchController(OuterSearchController):
             residual_l2=rt.chi2_mz_total,
         )
 
-        self.memory.submitted_by_arm[h_uv] = "yukawa_fit"  # type: ignore[assignment]
-        self.memory.submitted_by_arm[h_rg] = "yukawa_fit"  # type: ignore[assignment]
+        self.memory.submitted_by_arm[h_uv] = "yukawa_fit"
+        self.memory.submitted_by_arm[h_rg] = "yukawa_fit"
         self.yukawa_addon.config_by_hash[h_uv] = fit.config
         self.yukawa_addon.config_by_hash[h_rg] = fit.config
         self.yukawa_addon.last_boundary_exports[h_uv] = pkg.boundary_export
@@ -1004,7 +1055,7 @@ class YukawaOuterSearchController(OuterSearchController):
 
         return ControllerRoundSummary(
             round_index=round_index,
-            selected_arm="yukawa_fit",  # type: ignore[arg-type]
+            selected_arm="yukawa_fit",
             was_repair=(repair is not None),
             submitted_hashes=(h_uv, h_rg),
             counterexamples_ingested=n_fb,
