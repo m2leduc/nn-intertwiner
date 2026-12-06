@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import math
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Optional, Sequence
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -21,7 +23,6 @@ from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 from intertwiner.spin10_yukawa_observables import (
     BatchedSpin10YukawaTexture,
     DifferentiableSpin10MassExtractor,
-    ExtractedMassMatrices,
     FlavorObservables,
     GUTTargetBenchmarks,
     NeutrinoOrdering,
@@ -32,8 +33,6 @@ from intertwiner.training_generators_base import (
     BaseTrainingGenerator,
     CheckpointManifest,
     ContentAddressedCheckpointStore,
-    CounterexampleReplayBuffer,
-    CurriculumState,
     ReplaySample,
 )
 
@@ -48,17 +47,18 @@ class CliffordSubalgebraSample:
     feasible: bool                         # True iff exact real-form embedding exists
     subalgebra_dim: int
     feature_vec: np.ndarray                # (10,) invariant signature + Killing features
-    noisy_frame: Optional[np.ndarray]      # (k, m) noisy Spin(p,q)-conjugated bivector frame
-    target_frame: Optional[np.ndarray]     # (k, m) exact Spin(p,q)-conjugated bivector frame
-    target_sc: Optional[np.ndarray]        # (k, k, k) exact structure constants of target_frame
+    noisy_frame: np.ndarray | None         # (k, m) noisy Spin(p,q)-conjugated bivector frame
+    target_frame: np.ndarray | None        # (k, m) exact Spin(p,q)-conjugated bivector frame
+    target_sc: np.ndarray | None           # (k, k, k) exact structure constants of target_frame
 
 def _canonical_subalgebra_frame(
     alg: CliffordBivectorAlgebra,
     subalgebra: Literal["su2", "sl2r", "so4", "so31"],
-) -> Optional[np.ndarray]:
+) -> np.ndarray | None:
     """
     Construct an exact canonical bivector frame W_0 (k, m) inside Cl(p, q) when
     the real form embeds into spin(p, q), or return None if obstructed.
+    Preserves exact (p, q) <-> (q, p) signature isomorphism spin(p, q) ~= spin(q, p).
     """
     p, q, m = alg.p, alg.q, alg.m
 
@@ -85,13 +85,23 @@ def _canonical_subalgebra_frame(
         return None
 
     if subalgebra == "so4":
+        # so(4) ~= su(2) (+) su(2): embeds via p >= 4, q >= 4, or split (p >= 3 and q >= 3)
         if p >= 4:
             return _select_pairs([(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)])
+        if q >= 4:
+            return _select_pairs(
+                [(p, p + 1), (p, p + 2), (p, p + 3), (p + 1, p + 2), (p + 1, p + 3), (p + 2, p + 3)]
+            )
+        if p >= 3 and q >= 3:
+            return _select_pairs([(0, 1), (0, 2), (1, 2), (p, p + 1), (p, p + 2), (p + 1, p + 2)])
         return None
 
     if subalgebra == "so31":
+        # so(3, 1) ~= so(1, 3): symmetric under (p, q) <-> (q, p)
         if p >= 3 and q >= 1:
             return _select_pairs([(0, 1), (0, 2), (0, p), (1, 2), (1, p), (2, p)])
+        if q >= 3 and p >= 1:
+            return _select_pairs([(0, p), (0, p + 1), (0, p + 2), (p, p + 1), (p, p + 2), (p + 1, p + 2)])
         return None
 
     raise ValueError(f"Unknown subalgebra: {subalgebra!r}")
@@ -99,22 +109,29 @@ def _canonical_subalgebra_frame(
 def _real_form_feature_vector(
     p: int, q: int, sub_dim: int, k_pos: int, k_neg: int, k_zero: int
 ) -> np.ndarray:
-    """10-D coordinate-free feature vector for RealFormFeasibilityNet."""
+    """
+    10-D coordinate-free structural feature vector for RealFormFeasibilityNet.
+    Uses manifestly (p, q) <-> (q, p)-symmetric ambient invariants and raw
+    subalgebra Killing-inertia counts with zero feasibility-label leakage.
+    """
     amb_dim = (p + q) * (p + q - 1) // 2
     amb_neg = p * (p - 1) // 2 + q * (q - 1) // 2
     amb_pos = p * q
+    amb_rank = (p + q) // 2
+    p_hi = max(p, q)
+    p_lo = min(p, q)
     return np.array(
         [
-            p / 10.0,
-            q / 10.0,
-            amb_dim / 45.0,
-            amb_pos / 25.0,
-            amb_neg / 45.0,
-            sub_dim / 10.0,
-            k_pos / 10.0,
-            k_neg / 10.0,
-            k_zero / 10.0,
-            float(k_pos <= amb_pos and k_neg <= amb_neg and sub_dim <= amb_dim),
+            p_hi / 5.0,
+            p_lo / 5.0,
+            amb_dim / 15.0,
+            amb_pos / 10.0,
+            amb_neg / 15.0,
+            sub_dim / 6.0,
+            k_pos / 6.0,
+            k_neg / 6.0,
+            k_zero / 6.0,
+            amb_rank / 4.0,
         ],
         dtype=np.float64,
     )
@@ -137,9 +154,9 @@ class CliffordRealFormGenerator(BaseTrainingGenerator[CliffordSubalgebraSample])
     def __init__(
         self,
         *,
-        signatures: Sequence[tuple[int, int]] = ((3, 0), (2, 1), (4, 0), (3, 1), (2, 2)),
+        signatures: Sequence[tuple[int, int]] = ((3, 0), (2, 1), (4, 0), (3, 1), (1, 3), (2, 2)),
         seed: int = 42,
-        device: Optional[torch.device] = None,
+        device: torch.device | None = None,
     ) -> None:
         super().__init__(
             model_family="clifford_real_form",
@@ -160,7 +177,7 @@ class CliffordRealFormGenerator(BaseTrainingGenerator[CliffordSubalgebraSample])
         return self._algebras[sig]
 
     def sample_synthetic(
-        self, batch_size: int, *, difficulty: Optional[float] = None
+        self, batch_size: int, *, difficulty: float | None = None
     ) -> list[CliffordSubalgebraSample]:
         diff = self.curriculum.difficulty if difficulty is None else float(difficulty)
         noise_sigma = 0.04 + 0.16 * diff
@@ -256,14 +273,20 @@ class CliffordRealFormGenerator(BaseTrainingGenerator[CliffordSubalgebraSample])
     def ingest_verified_blobs(self, blob_store: LocalArtifactStore, *, limit: int = 64) -> int:
         return 0  # Clifford real-form records are purely symbolic (no heavy blobs)
 
-    def format_counterexample(self, row: CounterexampleRow) -> Optional[dict[str, Any]]:
-        if row.violation_code not in {"NON_COMPACT_REAL_FORM", "JACOBI_IDENTITY_FAILED", "KILLING_SIGNATURE_MISMATCH"}:
+    def format_counterexample(self, row: CounterexampleRow) -> dict[str, Any] | None:
+        if row.violation_code not in {
+            "NON_COMPACT_REAL_FORM",
+            "JACOBI_IDENTITY_FAILED",
+            "KILLING_SIGNATURE_MISMATCH",
+        }:
             return None
         w = row.witness
         sig = tuple(w.get("clifford_signature", (3, 0))[:2])
         k_sig = tuple(w.get("killing_signature", (2, 1, 0)))
         sub_dim = int(sum(k_sig)) or 3
-        feat = _real_form_feature_vector(int(sig[0]), int(sig[1]), sub_dim, int(k_sig[0]), int(k_sig[1]), int(k_sig[2]))
+        feat = _real_form_feature_vector(
+            int(sig[0]), int(sig[1]), sub_dim, int(k_sig[0]), int(k_sig[1]), int(k_sig[2])
+        )
         return {
             "signature": list(sig),
             "subalgebra_dim": sub_dim,
@@ -289,10 +312,14 @@ class RealFormFeasibilityNet(nn.Module):
 
     def __init__(self, in_dim: int = 10, hidden_dim: int = 32) -> None:
         super().__init__()
+        self.in_dim = in_dim
+        self.hidden_dim = hidden_dim
         self.net = nn.Sequential(
             nn.Linear(in_dim, hidden_dim, dtype=torch.float64),
+            nn.LayerNorm(hidden_dim, dtype=torch.float64),
             nn.SiLU(),
             nn.Linear(hidden_dim, hidden_dim, dtype=torch.float64),
+            nn.LayerNorm(hidden_dim, dtype=torch.float64),
             nn.SiLU(),
             nn.Linear(hidden_dim, 1, dtype=torch.float64),
         )
@@ -303,14 +330,14 @@ class RealFormFeasibilityNet(nn.Module):
 def train_clifford_bivector_and_feasibility(
     generator: CliffordRealFormGenerator,
     *,
-    feas_net: Optional[RealFormFeasibilityNet] = None,
-    biv_layer: Optional[SpinEquivariantBivectorLayer] = None,
+    feas_net: RealFormFeasibilityNet | None = None,
+    biv_layer: SpinEquivariantBivectorLayer | None = None,
     denoiser_sig: tuple[int, int] = (2, 1),
     denoiser_subalgebra: Literal["su2", "sl2r", "so4", "so31"] = "sl2r",
     steps: int = 120,
     batch_size: int = 32,
     lr: float = 1e-2,
-    checkpoint_store: Optional[ContentAddressedCheckpointStore] = None,
+    checkpoint_store: ContentAddressedCheckpointStore | None = None,
 ) -> dict[str, Any]:
     """
     Jointly train:
@@ -330,7 +357,9 @@ def train_clifford_bivector_and_feasibility(
     last_feas_acc = 0.0
     last_biv_loss = 0.0
 
-    for step in range(1, steps + 1):
+    feas_net.train()
+    biv_layer.train()
+    for _step in range(1, steps + 1):
         # 1. Feasibility screen step (mixing synthetic + counterexample hard negatives)
         mb = generator.mix_batch(batch_size, negative_replay_ratio=0.25, positive_replay_ratio=0.0)
         feats = [s.feature_vec for s in mb.synthetic]
@@ -347,7 +376,9 @@ def train_clifford_bivector_and_feasibility(
         loss_f = F_nn.binary_cross_entropy_with_logits(logits, y_f)
         loss_f.backward()
         opt_f.step()
-        last_feas_acc = float(((torch.sigmoid(logits) > 0.5).to(torch.float64) == y_f).float().mean().item())
+        last_feas_acc = float(
+            ((torch.sigmoid(logits) > 0.5).to(torch.float64) == y_f).float().mean().item()
+        )
 
         # 2. Spin-equivariant bivector denoising step (bracket closure + frame fidelity)
         W_noisy, W_tgt, sc_t = generator.sample_denoising_batch(
@@ -367,6 +398,8 @@ def train_clifford_bivector_and_feasibility(
         generator.curriculum.update(loss=last_biv_loss, pass_rate=last_feas_acc)
 
     # Exact post-training Spin(p, q) rotor equivariance audit on biv_layer
+    biv_layer.eval()
+    feas_net.eval()
     with torch.no_grad():
         W_probe, _, _ = generator.sample_denoising_batch(denoiser_sig, denoiser_subalgebra, batch_size=4)
         rotor_theta = torch.linspace(
@@ -386,7 +419,7 @@ def train_clifford_bivector_and_feasibility(
             step=steps,
             metrics={"accuracy": last_feas_acc},
             curriculum=generator.curriculum,
-            arch_config={"in_dim": 10, "hidden_dim": 32},
+            arch_config={"in_dim": feas_net.in_dim, "hidden_dim": feas_net.hidden_dim},
         )
         manifests["bivector_denoiser"] = checkpoint_store.save(
             biv_layer,
@@ -415,6 +448,14 @@ def train_clifford_bivector_and_feasibility(
 # =============================================================================
 
 CONDITION_DIM = 20
+BINARY_CONDITION_INDICES: tuple[int, ...] = (18, 19)
+
+def _parse_ordering_from_label(label: str) -> NeutrinoOrdering:
+    """Parse neutrino mass ordering ('NO' or 'IO') from arbitrary delimited config labels."""
+    tokens = re.split(r"[^A-Z0-9]+", label.upper())
+    if "IO" in tokens or "INVERTED" in tokens:
+        return "IO"
+    return "NO"
 
 class TextureParameterCodec:
     """
@@ -498,7 +539,7 @@ def encode_gut_target_condition(
     target: GUTTargetBenchmarks,
     *,
     include_type_ii: bool = False,
-    device: Optional[torch.device] = None,
+    device: torch.device | None = None,
 ) -> torch.Tensor:
     """Encode a PDG/NuFIT 6.0 GUTTargetBenchmarks into the exact same 20-D condition vector."""
     dev = device or torch.device("cpu")
@@ -548,16 +589,19 @@ def invert_m1_boundary_to_theta(
     extractor: DifferentiableSpin10MassExtractor,
     codec: TextureParameterCodec,
     *,
-    vev_consts: Optional[dict[str, complex]] = None,
-) -> Optional[torch.Tensor]:
+    vev_consts: dict[str, complex] | None = None,
+    max_rel_err: float = 1e-2,
+) -> torch.Tensor | None:
     """
     Exact closed-form inversion of a minimal M1_10_126 GUTYukawaBoundaryExport
     into a canonical BatchedSpin10YukawaTexture parameter vector theta (D_theta,):
       1. Separates 10_S and 126bar_S via exact Georgi-Jarlskog projections
          H_u = (3 M_u + M_nuD)/4, S_u = (M_u - M_nuD)/4, etc.
       2. Autonne-Takagi diagonalizes M_R / k_126R to restore diagonal positive Y_126.
-      3. Fixes scaling gauge on the physical EW VEV unit sphere and packs via `codec`.
-    Returns None if the boundary has significant non-M1 (antisymmetric 120_A) content.
+      3. Verifies M1 proportionality, phase compatibility (real H_d/H_u and S_u/D_R
+         ratios), Type-II compatibility, and post-clamp reconstruction accuracy.
+      4. Fixes scaling gauge on the physical EW VEV unit sphere and packs via `codec`.
+    Returns None if the boundary is not faithfully representable in M1_10_126.
     """
     if codec.mode != "M1_10_126":
         return None
@@ -573,6 +617,9 @@ def invert_m1_boundary_to_theta(
     M_nuD = v_ew * boundary.Y_nu.astype(np.complex128)
     M_R = boundary.M_R_gev.astype(np.complex128)
     M_L = boundary.M_L_gev.astype(np.complex128)
+
+    if not codec.include_type_ii and float(np.linalg.norm(M_L)) > 1e-12:
+        return None
 
     # Reject textures with non-negligible antisymmetric (120_A) part
     for mat in (M_u, M_d, M_e, M_nuD):
@@ -591,6 +638,7 @@ def invert_m1_boundary_to_theta(
         return 0.5 * (R + R.T)
 
     M_u_r, M_d_r, M_e_r, M_nu_r = _rot(M_u), _rot(M_d), _rot(M_e), _rot(M_nuD)
+    M_R_r = _rot(M_R)
     M_L_r = _rot(M_L)
 
     H_u = 0.25 * (3.0 * M_u_r + M_nu_r) / k["k_10u"]
@@ -601,13 +649,34 @@ def invert_m1_boundary_to_theta(
     D_R = np.diag(m_diag.astype(np.complex128))
     norm_DR_sq = float(np.sum(m_diag ** 2))
     norm_Hu_sq = float(np.sum(np.abs(H_u) ** 2))
-    if norm_Hu_sq < 1e-30:
+    if norm_Hu_sq < 1e-30 or norm_DR_sq < 1e-30:
         return None
 
-    # Recover exact scalar ratios relative to v10_u and v_R
-    ratio_10d_over_10u = float(np.real(np.vdot(H_u, H_d) / norm_Hu_sq))
-    ratio_su_over_R = float(np.real(np.vdot(D_R, S_u) / norm_DR_sq))
+    # Recover scalar ratios relative to v10_u and v_R and verify M1 proportionality & phase rules
+    ratio_10d_over_10u_c = complex(np.vdot(H_u, H_d) / norm_Hu_sq)
+    ratio_su_over_R_c = complex(np.vdot(D_R, S_u) / norm_DR_sq)
     ratio_sd_over_R_c = complex(np.vdot(D_R, S_d) / norm_DR_sq)
+
+    ratio_10d_over_10u = float(ratio_10d_over_10u_c.real)
+    ratio_su_over_R = float(ratio_su_over_R_c.real)
+
+    # Check both complex-phase mismatch (H_d/H_u and S_u/D_R must be real in M1)
+    # and matrix non-proportionality (e.g. off-diagonal Y126 or distinct 10_H couplings)
+    norm_Hd = float(np.linalg.norm(H_d))
+    if norm_Hd > 1e-12:
+        res_Hd = float(np.linalg.norm(H_d - ratio_10d_over_10u * H_u)) / norm_Hd
+        if res_Hd > max_rel_err:
+            return None
+    norm_Su = float(np.linalg.norm(S_u))
+    if norm_Su > 1e-12:
+        res_Su = float(np.linalg.norm(S_u - ratio_su_over_R * D_R)) / norm_Su
+        if res_Su > max_rel_err:
+            return None
+    norm_Sd = float(np.linalg.norm(S_d))
+    if norm_Sd > 1e-12:
+        res_Sd = float(np.linalg.norm(S_d - ratio_sd_over_R_c * D_R)) / norm_Sd
+        if res_Sd > max_rel_err:
+            return None
 
     # Choose scale gauge so max|Y10| ~ 0.4 and max|Y126| ~ 0.2, then match exact products
     y10_scale = max(float(np.max(np.abs(H_u))) / (0.85 * v_ew), 1e-8)
@@ -624,7 +693,7 @@ def invert_m1_boundary_to_theta(
     s126_d_mag = abs(s126_d_c)
     s126_d_ph = float(np.angle(s126_d_c)) if s126_d_mag > 1e-14 else 0.0
 
-    # Gauge-fix onto the exact unit EW VEV sphere so BatchedSpin10YukawaTexture preserves all masses identically
+    # Gauge-fix onto the exact unit EW VEV sphere so BatchedSpin10YukawaTexture preserves masses
     ew_norm = math.sqrt(s10_u ** 2 + s10_d ** 2 + s126_u ** 2 + s126_d_mag ** 2)
     if ew_norm > 1e-15:
         s10_u /= ew_norm
@@ -649,13 +718,45 @@ def invert_m1_boundary_to_theta(
         single.v126_u_scale[0] = s126_u
         single.v126_d_scale[0] = s126_d_mag
         single.v126_d_phase[0] = s126_d_ph
-        single.log10_vR[0] = math.log10(v_R)
+        single.log10_vR[0] = math.log10(max(1e-30, v_R))
         if codec.include_type_ii:
             C_L = M_L_r / k["k_126L"]
-            ratio_L_c = complex(np.vdot(D_R, C_L) / norm_DR_sq) * v_R
-            if abs(ratio_L_c) > 1e-15:
-                single.log10_vL[0] = math.log10(max(1e-14, min(1e-6, abs(ratio_L_c))))
-                single.vL_phase[0] = float(np.angle(ratio_L_c))
+            norm_CL = float(np.linalg.norm(C_L))
+            if norm_CL < 1e-18:
+                # Set to BatchedSpin10YukawaTexture's lower clamp floor (-14.0 -> 1e-14 GeV)
+                # so vanishing M_L never inherits the -10.5 constructor default (~0.03 eV).
+                single.log10_vL[0] = -14.0
+                single.vL_phase[0] = 0.0
+            else:
+                ratio_L_over_R_c = complex(np.vdot(D_R, C_L) / norm_DR_sq)
+                res_CL = float(np.linalg.norm(C_L - ratio_L_over_R_c * D_R)) / norm_CL
+                if res_CL > max_rel_err:
+                    return None
+                vL_c = ratio_L_over_R_c * v_R
+                if abs(vL_c) <= 1e-15:
+                    single.log10_vL[0] = -14.0
+                    single.vL_phase[0] = 0.0
+                else:
+                    single.log10_vL[0] = math.log10(max(1e-14, min(1e-6, abs(vL_c))))
+                    single.vL_phase[0] = float(np.angle(vL_c))
+
+        # Post-clamp reconstruction audit: reject if parameter clamps distorted the mass matrices
+        rec_masses = single()
+        checks: list[tuple[np.ndarray, np.ndarray]] = [
+            (M_u_r, rec_masses.M_u[0].cpu().numpy()),
+            (M_d_r, rec_masses.M_d[0].cpu().numpy()),
+            (M_e_r, rec_masses.M_e[0].cpu().numpy()),
+            (M_nu_r, rec_masses.M_nu_D[0].cpu().numpy()),
+            (M_R_r, rec_masses.M_R[0].cpu().numpy()),
+        ]
+        if codec.include_type_ii and float(np.linalg.norm(M_L_r)) > 1e-12:
+            checks.append((M_L_r, rec_masses.M_L[0].cpu().numpy()))
+        for ref_mat, rec_mat in checks:
+            ref_norm = float(np.linalg.norm(ref_mat))
+            if ref_norm > 1e-12:
+                rel = float(np.linalg.norm(rec_mat - ref_mat)) / ref_norm
+                if not math.isfinite(rel) or rel > max_rel_err:
+                    return None
 
     return codec.pack(single)[0]
 
@@ -665,6 +766,19 @@ class YukawaForwardPair:
     condition: np.ndarray    # (20,) encoded flavor + ordering + seesaw condition
     ordering: NeutrinoOrdering
     max_abs_y: float
+
+_HANDLED_VIOLATION_CODES: frozenset[str] = frozenset(
+    {
+        "NON_PERTURBATIVE_YUKAWA",
+        "LEPTOGENESIS_SCALE_TOO_LOW",
+        "LEPTOGENESIS_WRONG_BARYON_SIGN",
+        "LEPTOGENESIS_INSUFFICIENT_ETA_B",
+        "COSMO_DESI_SUM_MNU_EXCEEDED",
+        "COSMO_KAMLAND_ZEN_MBB_EXCLUDED",
+        "HIGH_CHI2_FIT",
+        "RG_LANDAU_POLE_HIT",
+    }
+)
 
 class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
     """
@@ -682,7 +796,7 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
         mode: TextureMode = "M1_10_126",
         include_type_ii: bool = False,
         orderings: Sequence[NeutrinoOrdering] = ("NO", "IO"),
-        max_replay_chi2: Optional[float] = None,
+        max_replay_chi2: float | None = None,
         seed: int = 42,
     ) -> None:
         super().__init__(
@@ -709,7 +823,7 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
         *,
         difficulty: float = 0.0,
         ordering: NeutrinoOrdering = "NO",
-        violation_bias: Optional[str] = None,
+        violation_bias: str | None = None,
     ) -> BatchedSpin10YukawaTexture:
         """Sample a physically structured (or deliberately violating) batched texture."""
         dev = self.device
@@ -729,18 +843,27 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
             # so m_3 << m_1 ~ m_2 (dm2_21 << |dm2_32| with dm2_32 < 0) is well represented.
             if ordering == "IO":
                 base_l126 = torch.tensor([-4.3, -4.1, -1.7], dtype=torch.float64, device=dev)
-                io_spread = torch.tensor([spread * 0.45, spread * 0.45, spread], dtype=torch.float64, device=dev)
+                io_spread = torch.tensor(
+                    [spread * 0.45, spread * 0.45, spread], dtype=torch.float64, device=dev
+                )
                 model.log_y126_diag.copy_(
-                    base_l126.unsqueeze(0) + io_spread.unsqueeze(0) * torch.randn((batch_size, 3), dtype=torch.float64, device=dev, generator=g)
+                    base_l126.unsqueeze(0)
+                    + io_spread.unsqueeze(0)
+                    * torch.randn((batch_size, 3), dtype=torch.float64, device=dev, generator=g)
                 )
             else:
                 base_l126 = torch.tensor([-5.8, -3.6, -1.6], dtype=torch.float64, device=dev)
                 model.log_y126_diag.copy_(
-                    base_l126.unsqueeze(0) + spread * torch.randn((batch_size, 3), dtype=torch.float64, device=dev, generator=g)
+                    base_l126.unsqueeze(0)
+                    + spread * torch.randn((batch_size, 3), dtype=torch.float64, device=dev, generator=g)
                 )
             # Hierarchical symmetric Y10 with random signs & phases
-            base_y10 = torch.tensor([1.5e-4, 5e-3, 0.42, 1.2e-3, 2.5e-3, 2.2e-2], dtype=torch.float64, device=dev)
-            signs = torch.where(torch.rand((batch_size, 6), device=dev, generator=g) < 0.5, -1.0, 1.0).to(torch.float64)
+            base_y10 = torch.tensor(
+                [1.5e-4, 5e-3, 0.42, 1.2e-3, 2.5e-3, 2.2e-2], dtype=torch.float64, device=dev
+            )
+            signs = torch.where(
+                torch.rand((batch_size, 6), device=dev, generator=g) < 0.5, -1.0, 1.0
+            ).to(torch.float64)
             mag = base_y10.unsqueeze(0) * torch.exp(
                 spread * torch.randn((batch_size, 6), dtype=torch.float64, device=dev, generator=g)
             )
@@ -767,7 +890,8 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
             model.v126_d_scale.copy_(torch.abs(ew_u[:, 3]))
             if model.v126_d_phase.requires_grad:
                 model.v126_d_phase.copy_(
-                    (2.0 * math.pi) * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g) - math.pi
+                    (2.0 * math.pi) * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g)
+                    - math.pi
                 )
 
             model.log10_vR.copy_(
@@ -778,70 +902,150 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
                     -10.5 + 0.8 * torch.randn(batch_size, dtype=torch.float64, device=dev, generator=g)
                 )
                 model.vL_phase.copy_(
-                    (2.0 * math.pi) * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g) - math.pi
+                    (2.0 * math.pi) * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g)
+                    - math.pi
                 )
 
             # Targeted hard-negative perturbation matching a PostgreSQL counterexample violation
-            if violation_bias == "NON_PERTURBATIVE_YUKAWA":
-                model.y10_re[:, 2] = 4.2 + torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g) * 2.0
-            elif violation_bias in {"LEPTOGENESIS_SCALE_TOO_LOW", "LEPTOGENESIS_INSUFFICIENT_ETA_B"}:
-                model.log10_vR.copy_(9.5 + 0.6 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g))
-                model.log_y126_diag[:, 0] = -7.5
-            elif violation_bias == "COSMO_DESI_SUM_MNU_EXCEEDED":
-                # Lower v_R pushes light neutrino masses above 0.064 eV
-                model.log10_vR.copy_(10.8 + 0.4 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g))
+            if violation_bias is not None:
+                if violation_bias == "NON_PERTURBATIVE_YUKAWA":
+                    model.y10_re[:, 2] = (
+                        4.2 + torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g) * 2.0
+                    )
+                elif violation_bias in {"LEPTOGENESIS_SCALE_TOO_LOW", "LEPTOGENESIS_INSUFFICIENT_ETA_B"}:
+                    model.log10_vR.copy_(
+                        9.5 + 0.6 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g)
+                    )
+                    model.log_y126_diag[:, 0] = -7.5
+                elif violation_bias == "LEPTOGENESIS_WRONG_BARYON_SIGN":
+                    # CP-conjugate phase branch (opposite baryon asymmetry sign) in strong washout
+                    if model.y10_im.requires_grad:
+                        model.y10_im.copy_(
+                            -torch.abs(model.y10_re)
+                            * (0.35 + 0.45 * torch.rand((batch_size, 6), dtype=torch.float64, device=dev, generator=g))
+                        )
+                    if model.v126_d_phase.requires_grad:
+                        model.v126_d_phase.copy_(
+                            -(0.45 + 0.9 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g))
+                        )
+                    if self.include_type_ii:
+                        model.vL_phase.copy_(-torch.abs(model.vL_phase))
+                elif violation_bias == "COSMO_DESI_SUM_MNU_EXCEEDED":
+                    # Lower v_R pushes light neutrino masses above 0.064 eV
+                    model.log10_vR.copy_(
+                        10.8 + 0.4 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g)
+                    )
+                elif violation_bias == "COSMO_KAMLAND_ZEN_MBB_EXCLUDED":
+                    # Quasi-degenerate heavy light-neutrino spectrum pushing m_bb above KamLAND-Zen bound
+                    model.log10_vR.copy_(
+                        10.2 + 0.5 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g)
+                    )
+                    qd_l126 = torch.tensor([-4.2, -4.1, -3.9], dtype=torch.float64, device=dev)
+                    model.log_y126_diag.copy_(
+                        qd_l126.unsqueeze(0)
+                        + 0.15 * torch.randn((batch_size, 3), dtype=torch.float64, device=dev, generator=g)
+                    )
+                    if self.include_type_ii:
+                        model.log10_vL.copy_(
+                            -9.2 + 0.3 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g)
+                        )
+                elif violation_bias == "HIGH_CHI2_FIT":
+                    # Flattened / inverted fermion mass hierarchy guaranteeing poor flavor chi2
+                    flat_y10 = 0.12 + 0.18 * torch.rand(
+                        (batch_size, 6), dtype=torch.float64, device=dev, generator=g
+                    )
+                    model.y10_re.copy_(flat_y10)
+                    model.log_y126_diag.copy_(
+                        -2.4 + 0.25 * torch.randn((batch_size, 3), dtype=torch.float64, device=dev, generator=g)
+                    )
+                    model.v10_u_scale.copy_(torch.full((batch_size,), 0.65, dtype=torch.float64, device=dev))
+                    model.v10_d_scale.copy_(torch.full((batch_size,), 0.65, dtype=torch.float64, device=dev))
+                elif violation_bias == "RG_LANDAU_POLE_HIT":
+                    # Large O(3) Yukawas triggering a 1-loop/2-loop RG Landau pole below M_GUT
+                    model.y10_re[:, 2] = (
+                        2.8 + 0.9 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g)
+                    )
+                    model.log_y126_diag[:, 2] = (
+                        1.0 + 0.45 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g)
+                    )
+                else:
+                    raise ValueError(f"Unsupported violation_bias: {violation_bias!r}")
 
         return model
 
     def sample_synthetic(
-        self, batch_size: int, *, difficulty: Optional[float] = None
+        self, batch_size: int, *, difficulty: float | None = None
     ) -> list[YukawaForwardPair]:
+        """
+        Sample a synthetic batch balanced across `self.orderings` (e.g. 50/50 NO & IO)
+        so flow normalizers and training batches always observe all active orderings.
+        """
+        if batch_size <= 0 or not self.orderings:
+            return []
         diff = self.curriculum.difficulty if difficulty is None else float(difficulty)
         max_y_cap = math.sqrt(4.0 * math.pi)
+
+        n_ord = len(self.orderings)
+        base_q, rem = divmod(batch_size, n_ord)
+        ord_perm = self.rng.permutation(n_ord)
+        quotas: list[tuple[NeutrinoOrdering, int]] = [
+            (self.orderings[int(idx_o)], base_q + (1 if rank < rem else 0))
+            for rank, idx_o in enumerate(ord_perm)
+        ]
+
         collected: list[YukawaForwardPair] = []
+        for ordering, target_count in quotas:
+            if target_count <= 0:
+                continue
+            ord_collected: list[YukawaForwardPair] = []
+            attempts = 0
+            while len(ord_collected) < target_count and attempts < 4:
+                attempts += 1
+                need = max(8, (target_count - len(ord_collected)) * 2)
+                model = self._sample_random_model(need, difficulty=diff, ordering=ordering)
+                with torch.no_grad():
+                    d = model.build_yukawas_and_vevs()
+                    y10 = d["Y10"]
+                    y126 = d["Y126"]
+                    if y10 is None or y126 is None:
+                        continue
+                    masses = model()
+                    obs = compute_flavor_observables(masses, ordering=ordering)
+                    cond = encode_observables_condition(obs, include_type_ii=self.include_type_ii)
+                    theta = self.codec.pack(model)
 
-        # Oversample slightly to discard any non-perturbative or ill-conditioned seesaw draws
-        attempts = 0
-        while len(collected) < batch_size and attempts < 4:
-            attempts += 1
-            need = max(8, (batch_size - len(collected)) * 2)
-            ordering = self.orderings[int(self.rng.integers(0, len(self.orderings)))]
-            model = self._sample_random_model(need, difficulty=diff, ordering=ordering)
-            with torch.no_grad():
-                d = model.build_yukawas_and_vevs()
-                masses = model()
-                obs = compute_flavor_observables(masses, ordering=ordering)
-                cond = encode_observables_condition(obs, include_type_ii=self.include_type_ii)
-                theta = self.codec.pack(model)
-
-                max_y = torch.maximum(
-                    torch.amax(torch.abs(d["Y10"]), dim=(-2, -1)),
-                    torch.amax(torch.abs(d["Y126"]), dim=(-2, -1)),
-                )
-                valid = (
-                    torch.isfinite(cond).all(dim=-1)
-                    & torch.isfinite(theta).all(dim=-1)
-                    & (max_y <= max_y_cap)
-                    & (obs.dm21_sq_ev2 > 1e-12)
-                    & (obs.dm3l_sq_abs_ev2 > 1e-10)
-                )
-                valid_idx = torch.nonzero(valid, as_tuple=False).squeeze(-1).cpu().tolist()
-                theta_np = theta.cpu().numpy()
-                cond_np = cond.cpu().numpy()
-                max_y_np = max_y.cpu().numpy()
-
-            for idx in valid_idx:
-                collected.append(
-                    YukawaForwardPair(
-                        theta=theta_np[idx],
-                        condition=cond_np[idx],
-                        ordering=ordering,
-                        max_abs_y=float(max_y_np[idx]),
+                    max_y = torch.maximum(
+                        torch.amax(torch.abs(y10), dim=(-2, -1)),
+                        torch.amax(torch.abs(y126), dim=(-2, -1)),
                     )
-                )
-                if len(collected) >= batch_size:
-                    break
+                    valid = (
+                        torch.isfinite(cond).all(dim=-1)
+                        & torch.isfinite(theta).all(dim=-1)
+                        & (max_y <= max_y_cap)
+                        & (obs.dm21_sq_ev2 > 1e-12)
+                        & (obs.dm3l_sq_abs_ev2 > 1e-10)
+                    )
+                    valid_idx = torch.nonzero(valid, as_tuple=False).squeeze(-1).cpu().tolist()
+                    theta_np = theta.cpu().numpy()
+                    cond_np = cond.cpu().numpy()
+                    max_y_np = max_y.cpu().numpy()
 
+                for idx in valid_idx:
+                    ord_collected.append(
+                        YukawaForwardPair(
+                            theta=theta_np[idx],
+                            condition=cond_np[idx],
+                            ordering=ordering,
+                            max_abs_y=float(max_y_np[idx]),
+                        )
+                    )
+                    if len(ord_collected) >= target_count:
+                        break
+            collected.extend(ord_collected)
+
+        if len(collected) > 1:
+            perm = self.rng.permutation(len(collected))
+            collected = [collected[int(i)] for i in perm]
         return collected
 
     def ingest_verified_blobs(
@@ -849,7 +1053,7 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
         blob_store: LocalArtifactStore,
         *,
         limit: int = 64,
-        max_replay_chi2: Optional[float] = None,
+        max_replay_chi2: float | None = None,
     ) -> int:
         """Recover canonical (theta, condition) pairs from stored GUT_YUKAWA_BOUNDARY blobs."""
         from intertwiner.spin10_yukawa_observables import compute_gut_chi2_loss
@@ -864,23 +1068,34 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
             rec = blob_store.get_record(h)
             if rec.blob_kind != "GUT_YUKAWA_BOUNDARY":
                 continue
-            b = blob_store.load_gut_boundary(h, verify_hash=False)
-            theta_t = invert_m1_boundary_to_theta(b, self.extractor, self.codec, vev_consts=self.vev_consts)
+            b = blob_store.load_gut_boundary(h, verify_hash=True)
+            theta_t = invert_m1_boundary_to_theta(
+                b, self.extractor, self.codec, vev_consts=self.vev_consts
+            )
             if theta_t is None:
                 skipped_mode += 1
                 continue
 
-            ordering: NeutrinoOrdering = "IO" if "IO" in b.config_label.upper().replace("|", "_").split("_") else "NO"
+            ordering = _parse_ordering_from_label(b.config_label)
             single = BatchedSpin10YukawaTexture(
-                self.extractor, batch_size=1, mode=self.mode, include_type_ii=self.include_type_ii, v_ew_gev=b.v_ew_gev
+                self.extractor,
+                batch_size=1,
+                mode=self.mode,
+                include_type_ii=self.include_type_ii,
+                v_ew_gev=b.v_ew_gev,
             ).to(self.device)
             self.codec.unpack_into(single, theta_t.unsqueeze(0))
             with torch.no_grad():
                 obs = compute_flavor_observables(single(), ordering=ordering)
                 cond_t = encode_observables_condition(obs, include_type_ii=self.include_type_ii)[0]
                 d = single.build_yukawas_and_vevs()
+                y10 = d["Y10"]
+                y126 = d["Y126"]
+                if y10 is None or y126 is None:
+                    skipped_mode += 1
+                    continue
                 max_y = float(
-                    torch.maximum(torch.max(torch.abs(d["Y10"])), torch.max(torch.abs(d["Y126"]))).item()
+                    torch.maximum(torch.max(torch.abs(y10)), torch.max(torch.abs(y126))).item()
                 )
                 if chi2_cap is not None:
                     tgt = GUTTargetBenchmarks.nufit60(ordering)
@@ -906,22 +1121,12 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
         self.last_skipped_high_chi2_blobs = skipped_chi2
         return ingested
 
-    def format_counterexample(self, row: CounterexampleRow) -> Optional[dict[str, Any]]:
+    def format_counterexample(self, row: CounterexampleRow) -> dict[str, Any] | None:
         """
         Convert a Yukawa/RG/Leptogenesis/Cosmo CounterexampleRow into a hard-negative
         (theta, condition) pair for contrastive margin regularization of the flow prior.
         """
-        relevant = {
-            "NON_PERTURBATIVE_YUKAWA",
-            "LEPTOGENESIS_SCALE_TOO_LOW",
-            "LEPTOGENESIS_WRONG_BARYON_SIGN",
-            "LEPTOGENESIS_INSUFFICIENT_ETA_B",
-            "COSMO_DESI_SUM_MNU_EXCEEDED",
-            "COSMO_KAMLAND_ZEN_MBB_EXCLUDED",
-            "HIGH_CHI2_FIT",
-            "RG_LANDAU_POLE_HIT",
-        }
-        if row.violation_code not in relevant:
+        if row.violation_code not in _HANDLED_VIOLATION_CODES:
             return None
 
         # Use explicit theta if provided in witness, else synthesize localized violating texture
@@ -932,8 +1137,16 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
                 "violation_code": row.violation_code,
             }
 
-        ordering: NeutrinoOrdering = "IO" if row.violation_code == "COSMO_DESI_SUM_MNU_EXCEEDED" else "NO"
-        bad_model = self._sample_random_model(1, difficulty=0.5, violation_bias=row.violation_code)
+        witness_ord = row.witness.get("ordering")
+        if isinstance(witness_ord, str) and witness_ord.upper() in {"NO", "IO"}:
+            ordering: NeutrinoOrdering = "IO" if witness_ord.upper() == "IO" else "NO"
+        elif row.violation_code in {"COSMO_DESI_SUM_MNU_EXCEEDED", "COSMO_KAMLAND_ZEN_MBB_EXCLUDED"}:
+            ordering = "IO"
+        else:
+            ordering = "NO"
+        bad_model = self._sample_random_model(
+            1, difficulty=0.5, ordering=ordering, violation_bias=row.violation_code
+        )
         with torch.no_grad():
             obs = compute_flavor_observables(bad_model(), ordering=ordering)
             cond = encode_observables_condition(obs, include_type_ii=self.include_type_ii)[0]
@@ -960,20 +1173,25 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
 # =============================================================================
 
 class _AffineCouplingBlock(nn.Module):
-    def __init__(self, dim: int, cond_dim: int, hidden_dim: int, mask: torch.Tensor, scale_cap: float = 1.5) -> None:
+    mask: torch.Tensor
+
+    def __init__(
+        self, dim: int, cond_dim: int, hidden_dim: int, mask: torch.Tensor, scale_cap: float = 1.5
+    ) -> None:
         super().__init__()
         self.register_buffer("mask", mask.to(torch.float64))
         self.scale_cap = scale_cap
+        out_linear = nn.Linear(hidden_dim, 2 * dim, dtype=torch.float64)
+        # Identity initialization prevents large initial log-det explosions
+        nn.init.zeros_(out_linear.weight)
+        nn.init.zeros_(out_linear.bias)
         self.net = nn.Sequential(
             nn.Linear(dim + cond_dim, hidden_dim, dtype=torch.float64),
             nn.SiLU(),
             nn.Linear(hidden_dim, hidden_dim, dtype=torch.float64),
             nn.SiLU(),
-            nn.Linear(hidden_dim, 2 * dim, dtype=torch.float64),
+            out_linear,
         )
-        # Identity initialization prevents large initial log-det explosions
-        nn.init.zeros_(self.net[-1].weight)
-        nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, x: torch.Tensor, cond: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x_m = x * self.mask
@@ -1002,6 +1220,11 @@ class ConditionalYukawaFlowPrior(nn.Module):
     observables and NO/IO ordering.
     """
 
+    theta_mean: torch.Tensor
+    theta_std: torch.Tensor
+    cond_mean: torch.Tensor
+    cond_std: torch.Tensor
+
     def __init__(
         self,
         theta_dim: int,
@@ -1020,18 +1243,37 @@ class ConditionalYukawaFlowPrior(nn.Module):
         self.register_buffer("cond_mean", torch.zeros(cond_dim, dtype=torch.float64))
         self.register_buffer("cond_std", torch.ones(cond_dim, dtype=torch.float64))
 
-        blocks = []
+        blocks: list[_AffineCouplingBlock] = []
         for idx in range(n_layers):
             mask = torch.tensor([(i + idx) % 2 for i in range(theta_dim)], dtype=torch.float64)
             blocks.append(_AffineCouplingBlock(theta_dim, cond_dim, hidden_dim, mask))
         self.blocks = nn.ModuleList(blocks)
 
     @torch.no_grad()
-    def fit_normalizers(self, theta: torch.Tensor, cond: torch.Tensor) -> None:
-        self.theta_mean.copy_(theta.mean(dim=0))
-        self.theta_std.copy_(torch.clamp(theta.std(dim=0), min=1e-4))
-        self.cond_mean.copy_(cond.mean(dim=0))
-        self.cond_std.copy_(torch.clamp(cond.std(dim=0), min=1e-4))
+    def fit_normalizers(
+        self,
+        theta: torch.Tensor,
+        cond: torch.Tensor,
+        *,
+        binary_cond_indices: Sequence[int] = BINARY_CONDITION_INDICES,
+    ) -> None:
+        t_mean = theta.mean(dim=0)
+        t_std = theta.std(dim=0)
+        # Never z-score constant columns with a tiny floor (avoids OOD blowup)
+        t_std = torch.where(t_std < 1e-6, torch.ones_like(t_std), t_std)
+        self.theta_mean.copy_(t_mean)
+        self.theta_std.copy_(t_std)
+
+        c_mean = cond.mean(dim=0)
+        c_std = cond.std(dim=0)
+        c_std = torch.where(c_std < 1e-6, torch.ones_like(c_std), c_std)
+        # Keep discrete/binary indicator columns (NO/IO ordering, Type-II flag) un-normalized
+        for idx in binary_cond_indices:
+            if 0 <= idx < self.cond_dim:
+                c_mean[idx] = 0.0
+                c_std[idx] = 1.0
+        self.cond_mean.copy_(c_mean)
+        self.cond_std.copy_(c_std)
 
     def forward_to_latent(self, theta: torch.Tensor, cond: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x = (theta - self.theta_mean) / self.theta_std
@@ -1054,7 +1296,8 @@ class ConditionalYukawaFlowPrior(nn.Module):
     def inverse_from_latent(self, z: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
         c = (cond - self.cond_mean) / self.cond_std
         x = z
-        for blk in reversed(self.blocks):
+        for blk in reversed(list(self.blocks)):
+            assert isinstance(blk, _AffineCouplingBlock)
             x = blk.inverse(x, c)
         return x * self.theta_std + self.theta_mean
 
@@ -1065,7 +1308,7 @@ class ConditionalYukawaFlowPrior(nn.Module):
         n_samples: int,
         *,
         temperature: float = 0.85,
-        generator: Optional[torch.Generator] = None,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """Draw `n_samples` warm-start texture vectors conditioned on `cond` (C,) or (n, C)."""
         dev = self.theta_mean.device
@@ -1080,23 +1323,26 @@ class ConditionalYukawaFlowPrior(nn.Module):
 def train_yukawa_flow_prior(
     generator: Spin10YukawaForwardGenerator,
     *,
-    flow: Optional[ConditionalYukawaFlowPrior] = None,
+    flow: ConditionalYukawaFlowPrior | None = None,
     steps: int = 120,
     batch_size: int = 64,
     lr: float = 3e-3,
     neg_margin_weight: float = 0.25,
-    neg_logp_margin: float = -20.0,
+    neg_logp_margin: float | None = None,
     replay_jitter_std: float = 5e-3,
     hidden_dim: int = 96,
     n_layers: int = 6,
     validate_warm_starts: bool = True,
     n_val_samples: int = 64,
-    checkpoint_store: Optional[ContentAddressedCheckpointStore] = None,
+    checkpoint_store: ContentAddressedCheckpointStore | None = None,
 ) -> tuple[ConditionalYukawaFlowPrior, dict[str, Any]]:
     """
     Train ConditionalYukawaFlowPrior via:
       L = -E_{(theta,c) ~ pos}[log p(theta | c)]
-          + neg_margin_weight * E_{(theta_bad, c_bad) ~ counterexamples}[ReLU(log p(theta_bad | c_bad) - margin)]
+          + neg_margin_weight * E_{(theta_bad, c_bad) ~ counterexamples}[
+                ReLU((log p(theta_bad | c_bad) - margin) / theta_dim)
+            ]
+    where `margin` defaults to `-1.0 * theta_dim` (dimension-normalized per-DOF margin).
     Applies Gaussian dequantization jitter (`replay_jitter_std`) to replayed positive blobs
     to prevent RealNVP collapse onto repeated discrete blob modes.
     """
@@ -1109,26 +1355,34 @@ def train_yukawa_flow_prior(
             n_layers=n_layers,
         ).to(dev)
 
-        # Fit standardization buffers on an initial warm-up draw
+        # Fit standardization buffers on a balanced NO/IO warm-up draw
         init_pairs = generator.sample_synthetic(max(128, batch_size * 2), difficulty=0.25)
         t_init = torch.tensor(np.stack([p.theta for p in init_pairs], axis=0), dtype=torch.float64, device=dev)
-        c_init = torch.tensor(np.stack([p.condition for p in init_pairs], axis=0), dtype=torch.float64, device=dev)
+        c_init = torch.tensor(
+            np.stack([p.condition for p in init_pairs], axis=0), dtype=torch.float64, device=dev
+        )
         flow.fit_normalizers(t_init, c_init)
     else:
         flow = flow.to(dev)
 
+    effective_neg_margin = (
+        -1.0 * float(flow.theta_dim) if neg_logp_margin is None else float(neg_logp_margin)
+    )
     opt = torch.optim.AdamW(flow.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.05)
     t_gen = torch.Generator(device=dev).manual_seed(generator.seed + 505)
     nll_history: list[float] = []
     last_neg_pen = 0.0
 
-    for step in range(1, steps + 1):
+    flow.train()
+    for _step in range(1, steps + 1):
         mb = generator.mix_batch(batch_size, negative_replay_ratio=0.25, positive_replay_ratio=0.15)
         n_syn = len(mb.synthetic)
         pos_all = mb.synthetic + mb.verified_positives
         t_pos = torch.tensor(np.stack([p.theta for p in pos_all], axis=0), dtype=torch.float64, device=dev)
-        c_pos = torch.tensor(np.stack([p.condition for p in pos_all], axis=0), dtype=torch.float64, device=dev)
+        c_pos = torch.tensor(
+            np.stack([p.condition for p in pos_all], axis=0), dtype=torch.float64, device=dev
+        )
 
         # Gaussian dequantization jitter on replayed positive blobs prevents RealNVP delta collapse
         if replay_jitter_std > 0.0 and len(mb.verified_positives) > 0:
@@ -1152,17 +1406,21 @@ def train_yukawa_flow_prior(
         loss_neg = torch.tensor(0.0, dtype=torch.float64, device=dev)
         if mb.counterexamples:
             t_neg = torch.tensor(
-                np.stack([np.asarray(n.payload["theta"], dtype=np.float64) for n in mb.counterexamples], axis=0),
+                np.stack(
+                    [np.asarray(n.payload["theta"], dtype=np.float64) for n in mb.counterexamples], axis=0
+                ),
                 dtype=torch.float64,
                 device=dev,
             )
             c_neg = torch.tensor(
-                np.stack([np.asarray(n.payload["condition"], dtype=np.float64) for n in mb.counterexamples], axis=0),
+                np.stack(
+                    [np.asarray(n.payload["condition"], dtype=np.float64) for n in mb.counterexamples], axis=0
+                ),
                 dtype=torch.float64,
                 device=dev,
             )
             logp_neg = flow.log_prob(t_neg, c_neg)
-            loss_neg = torch.mean(F_nn.relu(logp_neg - neg_logp_margin))
+            loss_neg = torch.mean(F_nn.relu((logp_neg - effective_neg_margin) / float(flow.theta_dim)))
 
         loss = loss_nll + neg_margin_weight * loss_neg
         loss.backward()
@@ -1175,18 +1433,20 @@ def train_yukawa_flow_prior(
         nll_history.append(nll_val)
         generator.curriculum.update(loss=nll_val, pass_rate=1.0 if last_neg_pen < 1.0 else 0.5)
 
-    initial_nll = float(np.mean(nll_history[: min(5, len(nll_history))]))
-    final_nll = float(np.mean(nll_history[-min(10, len(nll_history)) :]))
+    initial_nll = float(np.mean(nll_history[: min(5, len(nll_history))])) if nll_history else 0.0
+    final_nll = float(np.mean(nll_history[-min(10, len(nll_history)) :])) if nll_history else 0.0
 
     # Post-training warm-start validation across NO & IO targets vs random initialization
+    flow.eval()
     warm_val: dict[str, dict[str, float]] = {}
     if validate_warm_starts and n_val_samples >= 4:
         from intertwiner.spin10_yukawa_observables import compute_gut_chi2_loss
 
         pert_limit = math.sqrt(4.0 * math.pi)
+        val_orderings: tuple[NeutrinoOrdering, ...] = ("NO", "IO")
         with torch.no_grad():
-            for ord_name in ("NO", "IO"):
-                tgt = GUTTargetBenchmarks.nufit60(ord_name)  # type: ignore[arg-type]
+            for ord_name in val_orderings:
+                tgt = GUTTargetBenchmarks.nufit60(ord_name)
                 m_flow = warm_start_batched_texture(
                     flow,
                     generator.extractor,
@@ -1199,12 +1459,15 @@ def train_yukawa_flow_prior(
                     seed=generator.seed + (17 if ord_name == "NO" else 31),
                 )
                 d_f = m_flow.build_yukawas_and_vevs()
-                obs_f = compute_flavor_observables(m_flow(), ordering=ord_name)  # type: ignore[arg-type]
+                y10_f = d_f["Y10"]
+                y126_f = d_f["Y126"]
+                assert y10_f is not None and y126_f is not None
+                obs_f = compute_flavor_observables(m_flow(), ordering=ord_name)
                 chi2_f, _ = compute_gut_chi2_loss(obs_f, tgt, yukawas=d_f, reg_weight=0.0)
                 finite_f = chi2_f[torch.isfinite(chi2_f)]
                 max_y_f = torch.maximum(
-                    torch.amax(torch.abs(d_f["Y10"]), dim=(-2, -1)),
-                    torch.amax(torch.abs(d_f["Y126"]), dim=(-2, -1)),
+                    torch.amax(torch.abs(y10_f), dim=(-2, -1)),
+                    torch.amax(torch.abs(y126_f), dim=(-2, -1)),
                 )
                 theta_f = generator.codec.pack(m_flow)
                 pdist = torch.pdist(theta_f)
@@ -1218,29 +1481,37 @@ def train_yukawa_flow_prior(
                     seed=generator.seed + (71 if ord_name == "NO" else 89),
                 ).to(dev)
                 d_r = m_rand.build_yukawas_and_vevs()
-                obs_r = compute_flavor_observables(m_rand(), ordering=ord_name)  # type: ignore[arg-type]
+                obs_r = compute_flavor_observables(m_rand(), ordering=ord_name)
                 chi2_r, _ = compute_gut_chi2_loss(obs_r, tgt, yukawas=d_r, reg_weight=0.0)
                 finite_r = chi2_r[torch.isfinite(chi2_r)]
 
-                # Hybrid top-B selection from B flow + B random candidates (never regresses below random)
-                both_chi2 = torch.cat([chi2_f, chi2_r], dim=0)
-                both_chi2_clean = torch.where(torch.isfinite(both_chi2), both_chi2, torch.full_like(both_chi2, 1e30))
-                top_vals, _ = torch.topk(both_chi2_clean, k=n_val_samples, largest=False)
+                # Fair equal-budget 50/50 hybrid draw (B/2 flow + B/2 random = B total candidates)
+                n_half = n_val_samples // 2
+                hybrid_chi2 = torch.cat([chi2_f[:n_half], chi2_r[: n_val_samples - n_half]], dim=0)
+                finite_h = hybrid_chi2[torch.isfinite(hybrid_chi2)]
 
                 warm_val[ord_name] = {
                     "median_chi2_gut": float(torch.median(finite_f).item()) if finite_f.numel() else float("inf"),
                     "best_chi2_gut": float(torch.min(finite_f).item()) if finite_f.numel() else float("inf"),
-                    "hybrid_median_chi2_gut": float(torch.median(top_vals).item()),
-                    "hybrid_best_chi2_gut": float(torch.min(top_vals).item()),
-                    "random_median_chi2_gut": float(torch.median(finite_r).item()) if finite_r.numel() else float("inf"),
-                    "random_best_chi2_gut": float(torch.min(finite_r).item()) if finite_r.numel() else float("inf"),
+                    "hybrid_median_chi2_gut": (
+                        float(torch.median(finite_h).item()) if finite_h.numel() else float("inf")
+                    ),
+                    "hybrid_best_chi2_gut": (
+                        float(torch.min(finite_h).item()) if finite_h.numel() else float("inf")
+                    ),
+                    "random_median_chi2_gut": (
+                        float(torch.median(finite_r).item()) if finite_r.numel() else float("inf")
+                    ),
+                    "random_best_chi2_gut": (
+                        float(torch.min(finite_r).item()) if finite_r.numel() else float("inf")
+                    ),
                     "perturbative_frac": float((max_y_f < pert_limit).to(torch.float64).mean().item()),
                     "sample_pairwise_l2_std": float(pdist.std().item()) if pdist.numel() > 1 else 0.0,
                 }
 
     skipped_mode_blobs = int(getattr(generator, "last_skipped_mode_blobs", 0))
     skipped_high_chi2_blobs = int(getattr(generator, "last_skipped_high_chi2_blobs", 0))
-    manifest: Optional[CheckpointManifest] = None
+    manifest: CheckpointManifest | None = None
     if checkpoint_store is not None:
         save_metrics: dict[str, float] = {
             "initial_nll": initial_nll,
@@ -1249,13 +1520,18 @@ def train_yukawa_flow_prior(
             "skipped_mode_blobs": float(skipped_mode_blobs),
             "skipped_high_chi2_blobs": float(skipped_high_chi2_blobs),
         }
-        for ord_name, vm in warm_val.items():
-            save_metrics[f"val_{ord_name}_best_chi2"] = vm["best_chi2_gut"]
-            save_metrics[f"val_{ord_name}_median_chi2"] = vm["median_chi2_gut"]
-            save_metrics[f"val_{ord_name}_hybrid_best_chi2"] = vm["hybrid_best_chi2_gut"]
-            save_metrics[f"val_{ord_name}_hybrid_median_chi2"] = vm["hybrid_median_chi2_gut"]
-            save_metrics[f"val_{ord_name}_pert_frac"] = vm["perturbative_frac"]
-            save_metrics[f"val_{ord_name}_l2_std"] = vm["sample_pairwise_l2_std"]
+        for ord_key, vm in warm_val.items():
+            for suffix, key in (
+                ("best_chi2", "best_chi2_gut"),
+                ("median_chi2", "median_chi2_gut"),
+                ("hybrid_best_chi2", "hybrid_best_chi2_gut"),
+                ("hybrid_median_chi2", "hybrid_median_chi2_gut"),
+                ("pert_frac", "perturbative_frac"),
+                ("l2_std", "sample_pairwise_l2_std"),
+            ):
+                val_f = vm[key]
+                if math.isfinite(val_f):
+                    save_metrics[f"val_{ord_key}_{suffix}"] = val_f
         manifest = checkpoint_store.save(
             flow,
             model_family=generator.model_family,
@@ -1264,10 +1540,10 @@ def train_yukawa_flow_prior(
             metrics=save_metrics,
             curriculum=generator.curriculum,
             arch_config={
-                "theta_dim": generator.codec.dim,
-                "cond_dim": CONDITION_DIM,
-                "hidden_dim": hidden_dim,
-                "n_layers": n_layers,
+                "theta_dim": flow.theta_dim,
+                "cond_dim": flow.cond_dim,
+                "hidden_dim": flow.hidden_dim,
+                "n_layers": flow.n_layers,
                 "mode": generator.mode,
                 "include_type_ii": generator.include_type_ii,
             },
@@ -1315,14 +1591,20 @@ def warm_start_batched_texture(
     cond = encode_gut_target_condition(target, include_type_ii=include_type_ii, device=dev)
     gen = torch.Generator(device=dev).manual_seed(seed + 77)
 
-    with torch.no_grad():
-        theta_base = codec.pack(model)
-        theta_flow = flow.sample(cond, n_samples=n_flow, temperature=temperature, generator=gen)
-        # Keep flow draws finite before unpacking
-        finite_mask = torch.isfinite(theta_flow).all(dim=-1)
-        merged = theta_base.clone()
-        merged[:n_flow] = torch.where(finite_mask.unsqueeze(-1), theta_flow, theta_base[:n_flow])
-        codec.unpack_into(model, merged)
+    was_training = flow.training
+    flow.eval()
+    try:
+        with torch.no_grad():
+            theta_base = codec.pack(model)
+            theta_flow = flow.sample(cond, n_samples=n_flow, temperature=temperature, generator=gen)
+            # Keep flow draws finite before unpacking
+            finite_mask = torch.isfinite(theta_flow).all(dim=-1)
+            merged = theta_base.clone()
+            merged[:n_flow] = torch.where(finite_mask.unsqueeze(-1), theta_flow, theta_base[:n_flow])
+            codec.unpack_into(model, merged)
+    finally:
+        if was_training:
+            flow.train()
 
     return model
 
@@ -1445,13 +1727,14 @@ if __name__ == "__main__":
         ckpt_store.load_into(flow_reloaded, man.checkpoint_hash, device=dev, verify_hash=True)
 
         # Warm-start a NO and an IO BatchedSpin10YukawaTexture directly from the reloaded prior
-        for ordering in ("NO", "IO"):
-            tgt = GUTTargetBenchmarks.nufit60(ordering)  # type: ignore[arg-type]
+        test_orderings: tuple[NeutrinoOrdering, ...] = ("NO", "IO")
+        for ordering in test_orderings:
+            tgt = GUTTargetBenchmarks.nufit60(ordering)
             warm_m = warm_start_batched_texture(
                 flow_reloaded, extractor, tgt, batch_size=8, mode="M1_10_126", seed=11
             )
             with torch.no_grad():
-                obs_w = compute_flavor_observables(warm_m(), ordering=ordering)  # type: ignore[arg-type]
+                obs_w = compute_flavor_observables(warm_m(), ordering=ordering)
             assert torch.isfinite(obs_w.m_u_gev).all() and torch.isfinite(obs_w.pmns_sin2_12).all()
 
         print(

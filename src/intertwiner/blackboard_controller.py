@@ -2,19 +2,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
+import logging
 import math
 import random
-import uuid
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import Any, Literal, Optional, Protocol, Sequence
+from typing import Any, Literal, Protocol
 
 import numpy as np
 import torch
 
-from intertwiner.blackboard_ast import ExactRational
 from intertwiner.blackboard_worker import (
     ArtifactKind,
     BlackboardGateway,
@@ -43,9 +42,16 @@ from intertwiner.gap_sla_branching import (
 from intertwiner.gap_sla_chain import ChainStepSpec, SymmetryBreakingChainSpec
 from intertwiner.jet_sindy_poincare import analyze_jet_trajectories
 
+logger = logging.getLogger(__name__)
+
+psycopg: Any
+dict_row: Any
 try:
-    import psycopg  # type: ignore[import-untyped]
-    from psycopg.rows import dict_row  # type: ignore[import-untyped]
+    import psycopg as _psycopg
+    from psycopg.rows import dict_row as _dict_row
+
+    psycopg = _psycopg
+    dict_row = _dict_row
 except ImportError:
     psycopg = None
     dict_row = None
@@ -114,15 +120,16 @@ class SearchMemory:
             "rg_sindy": ArmStats(),
         }
     )
-    # Maps canonical_hash -> (arm_name, already_scored_state)
+    # Maps canonical_hash -> arm_name, per-pull weight, and highest scored epistemic state
     submitted_by_arm: dict[str, ArmName] = field(default_factory=dict)
-    scored_hashes: set[str] = field(default_factory=set)
+    submitted_weight_by_hash: dict[str, float] = field(default_factory=dict)
+    scored_state_by_hash: dict[str, EpistemicState] = field(default_factory=dict)
+    pending_niche_by_hash: dict[str, tuple[Any, ...]] = field(default_factory=dict)
     scored_collisions: set[str] = field(default_factory=set)
-    # MAP-Elites structural novelty niches
+    # MAP-Elites structural novelty niches (recorded only AFTER verification passes)
     discovered_niches: set[tuple[Any, ...]] = field(default_factory=set)
-    # Tabu set of refuted hashes & structural signatures
+    # Tabu set of refuted hashes
     refuted_hashes: set[str] = field(default_factory=set)
-    tabu_signatures: set[str] = field(default_factory=set)
     # Adaptive numerical hyperparameters refined by counterexamples
     rg_flow_dt: float = 0.25
     rg_lattice_L: int = 6
@@ -147,17 +154,22 @@ class BlackboardStore(Protocol):
     async def fetch_artifacts(
         self,
         *,
-        kinds: Optional[Sequence[ArtifactKind]] = None,
-        states: Optional[Sequence[EpistemicState]] = None,
+        kinds: Sequence[ArtifactKind] | None = None,
+        states: Sequence[EpistemicState] | None = None,
         limit: int = 100,
     ) -> list[BlackboardArtifactRow]: ...
+
+    async def fetch_artifacts_by_hashes(
+        self,
+        hashes: Sequence[str],
+    ) -> dict[str, BlackboardArtifactRow]: ...
 
     async def fetch_cross_model_matches(self, limit: int = 50) -> list[CrossModelMatchRow]: ...
 
     async def claim_counterexamples(
         self,
         *,
-        producers: Optional[Sequence[ProducerName]] = None,
+        producers: Sequence[ProducerName] | None = None,
         limit: int = 32,
         mark_consumed: bool = True,
         after_id: int = 0,
@@ -174,8 +186,8 @@ class BlackboardStore(Protocol):
         ood_regime_tag: str,
         invariance_class: Literal["STRICT_INVARIANT", "EQUIVARIANT_TENSOR", "GAUGE_FIXED_REP"],
         parent_hashes: Sequence[str] = (),
-        residual_l2: Optional[float] = None,
-        precision_floor: Optional[float] = None,
+        residual_l2: float | None = None,
+        precision_floor: float | None = None,
     ) -> str: ...
 
 class PostgresBlackboardStore:
@@ -190,8 +202,8 @@ class PostgresBlackboardStore:
     async def fetch_artifacts(
         self,
         *,
-        kinds: Optional[Sequence[ArtifactKind]] = None,
-        states: Optional[Sequence[EpistemicState]] = None,
+        kinds: Sequence[ArtifactKind] | None = None,
+        states: Sequence[EpistemicState] | None = None,
         limit: int = 100,
     ) -> list[BlackboardArtifactRow]:
         clauses: list[str] = []
@@ -231,6 +243,37 @@ class PostgresBlackboardStore:
             for r in rows
         ]
 
+    async def fetch_artifacts_by_hashes(
+        self,
+        hashes: Sequence[str],
+    ) -> dict[str, BlackboardArtifactRow]:
+        unique_hashes = sorted({h.strip() for h in hashes if h})
+        if not unique_hashes:
+            return {}
+        async with await psycopg.AsyncConnection.connect(self.dsn) as conn:
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    SELECT canonical_hash, artifact_kind, producer_module,
+                           epistemic_state, ood_regime_tag, payload
+                      FROM blackboard_artifacts
+                     WHERE canonical_hash = ANY(%s)
+                    """,
+                    (unique_hashes,),
+                )
+                rows = await cur.fetchall()
+        return {
+            r["canonical_hash"].strip(): BlackboardArtifactRow(
+                canonical_hash=r["canonical_hash"].strip(),
+                artifact_kind=r["artifact_kind"],
+                producer_module=r["producer_module"],
+                epistemic_state=r["epistemic_state"],
+                ood_regime_tag=r["ood_regime_tag"],
+                payload=r["payload"],
+            )
+            for r in rows
+        }
+
     async def fetch_cross_model_matches(self, limit: int = 50) -> list[CrossModelMatchRow]:
         async with await psycopg.AsyncConnection.connect(self.dsn) as conn:
             async with conn.cursor(row_factory=dict_row) as cur:
@@ -257,7 +300,7 @@ class PostgresBlackboardStore:
     async def claim_counterexamples(
         self,
         *,
-        producers: Optional[Sequence[ProducerName]] = None,
+        producers: Sequence[ProducerName] | None = None,
         limit: int = 32,
         mark_consumed: bool = True,
         after_id: int = 0,
@@ -295,7 +338,10 @@ class PostgresBlackboardStore:
                 for r in rows
             ]
 
-        params: list[Any] = [list(producers), limit] if producers else [limit]
+        params: list[Any] = [after_id]
+        if producers:
+            params.append(list(producers))
+        params.append(limit)
 
         async with await psycopg.AsyncConnection.connect(self.dsn) as conn:
             async with conn.transaction():
@@ -306,8 +352,9 @@ class PostgresBlackboardStore:
                             SELECT feedback_id
                               FROM counterexample_feedback
                              WHERE NOT consumed_by_training
+                               AND feedback_id > %s
                                {filter_sql}
-                             ORDER BY created_at ASC
+                             ORDER BY feedback_id ASC
                              LIMIT %s
                                FOR UPDATE SKIP LOCKED
                         )
@@ -344,8 +391,8 @@ class PostgresBlackboardStore:
         ood_regime_tag: str,
         invariance_class: Literal["STRICT_INVARIANT", "EQUIVARIANT_TENSOR", "GAUGE_FIXED_REP"],
         parent_hashes: Sequence[str] = (),
-        residual_l2: Optional[float] = None,
-        precision_floor: Optional[float] = None,
+        residual_l2: float | None = None,
+        precision_floor: float | None = None,
     ) -> str:
         return await self.gateway.submit_artifact(
             artifact_kind=artifact_kind,
@@ -366,7 +413,7 @@ class InMemoryBlackboardStore:
     and invoking VerificationGateDispatcher synchronously on every submit().
     """
 
-    def __init__(self, dispatcher: Optional[VerificationGateDispatcher] = None) -> None:
+    def __init__(self, dispatcher: VerificationGateDispatcher | None = None) -> None:
         self.dispatcher = dispatcher or VerificationGateDispatcher()
         self.artifacts: dict[str, BlackboardArtifactRow] = {}
         self.parents: dict[str, list[str]] = {}
@@ -377,8 +424,8 @@ class InMemoryBlackboardStore:
     async def fetch_artifacts(
         self,
         *,
-        kinds: Optional[Sequence[ArtifactKind]] = None,
-        states: Optional[Sequence[EpistemicState]] = None,
+        kinds: Sequence[ArtifactKind] | None = None,
+        states: Sequence[EpistemicState] | None = None,
         limit: int = 100,
     ) -> list[BlackboardArtifactRow]:
         out = [
@@ -388,6 +435,12 @@ class InMemoryBlackboardStore:
             and (not states or row.epistemic_state in states)
         ]
         return out[:limit]
+
+    async def fetch_artifacts_by_hashes(
+        self,
+        hashes: Sequence[str],
+    ) -> dict[str, BlackboardArtifactRow]:
+        return {h: self.artifacts[h] for h in hashes if h in self.artifacts}
 
     async def fetch_cross_model_matches(self, limit: int = 50) -> list[CrossModelMatchRow]:
         matches: list[CrossModelMatchRow] = []
@@ -413,7 +466,7 @@ class InMemoryBlackboardStore:
     async def claim_counterexamples(
         self,
         *,
-        producers: Optional[Sequence[ProducerName]] = None,
+        producers: Sequence[ProducerName] | None = None,
         limit: int = 32,
         mark_consumed: bool = True,
         after_id: int = 0,
@@ -444,8 +497,8 @@ class InMemoryBlackboardStore:
         ood_regime_tag: str,
         invariance_class: Literal["STRICT_INVARIANT", "EQUIVARIANT_TENSOR", "GAUGE_FIXED_REP"],
         parent_hashes: Sequence[str] = (),
-        residual_l2: Optional[float] = None,
-        precision_floor: Optional[float] = None,
+        residual_l2: float | None = None,
+        precision_floor: float | None = None,
     ) -> str:
         c_hash = canonical_payload_hash(artifact_kind, payload)
         if c_hash in self.artifacts:
@@ -493,8 +546,9 @@ class InMemoryBlackboardStore:
                 ood_regime_tag=ood_regime_tag,
                 payload=payload,
             )
+            # Attribute derived_exprs to the artifact's actual producer_module (matching Postgres view)
             for expr in gate_res.derived_exprs:
-                self.expr_index.setdefault(expr.expr_hash, []).append((c_hash, "verifier"))
+                self.expr_index.setdefault(expr.expr_hash, []).append((c_hash, producer_module))
         elif gate_res.verdict == "FAIL" and gate_res.counterexample_witness is not None:
             self.artifacts[c_hash] = BlackboardArtifactRow(
                 canonical_hash=c_hash,
@@ -504,15 +558,12 @@ class InMemoryBlackboardStore:
                 ood_regime_tag=ood_regime_tag,
                 payload=payload,
             )
-            viol = str(
-                gate_res.counterexample_witness.get("violation")
-                or (
-                    gate_res.counterexample_witness.get("failures", [{}])[0].get("violation")
-                    if isinstance(gate_res.counterexample_witness.get("failures"), list)
-                    and gate_res.counterexample_witness.get("failures")
-                    else "VERIFICATION_FAILED"
-                )
-            )
+            raw_viol = gate_res.counterexample_witness.get("violation")
+            if not raw_viol:
+                fails_list = gate_res.counterexample_witness.get("failures")
+                if isinstance(fails_list, list) and fails_list and isinstance(fails_list[0], dict):
+                    raw_viol = fails_list[0].get("violation")
+            viol = str(raw_viol) if raw_viol else "VERIFICATION_FAILED"
             fb = CounterexampleRow(
                 feedback_id=self._next_fb_id,
                 target_hash=c_hash,
@@ -532,15 +583,15 @@ class InMemoryBlackboardStore:
 class ProposalEngine:
     """Generates executable physics hypotheses backed by the 9-module local stack."""
 
-    def __init__(self, *, seed: int = 42, device: Optional[torch.device] = None) -> None:
+    def __init__(self, *, seed: int = 42, device: torch.device | None = None) -> None:
         self.rng = random.Random(seed)
         self.np_rng = np.random.default_rng(seed)
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
         # Lazy-initialized Spin(10) Yukawa/Higgs engine (reused across rounds)
-        self._spin10_basis: Optional[Spin10YukawaBasis] = None
-        self._spin10_sm: Optional[Spin10SMMassAnalyzer] = None
-        self._adjoint_45_library: Optional[dict[str, list[Fraction]]] = None
+        self._spin10_basis: Spin10YukawaBasis | None = None
+        self._spin10_sm: Spin10SMMassAnalyzer | None = None
+        self._adjoint_45_library: dict[str, list[Fraction]] | None = None
 
         # Structured catalog of candidate coset embeddings & symmetry-breaking chains
         self._coset_catalog: list[dict[str, Any]] = [
@@ -670,11 +721,12 @@ class ProposalEngine:
         self,
         memory: SearchMemory,
         *,
-        repair: Optional[RepairTicket] = None,
+        repair: RepairTicket | None = None,
     ) -> tuple[ArtifactKind, dict[str, Any], ProducerName, str]:
-        # Deterministic repair for anomalous AlgebraicSpec counterexamples
+        # Deterministic repair for anomalous AlgebraicSpec / SymmetryChain counterexamples
         if repair is not None and repair.violation_code in {
             "ANOMALY_CANCELLATION_FAILED",
+            "STAGE_ANOMALY_CANCELLATION_FAILED",
             "NONZERO_ANOMALY_CUBIC_GAUGE",
             "NONZERO_ANOMALY_MIXED_GRAV",
             "NONZERO_WITTEN_SU2_PARITY",
@@ -694,35 +746,51 @@ class ProposalEngine:
                 ).model_dump(mode="json")
                 return "ALGEBRAIC_SPEC", repaired, "clifford_gatr", "repair_su5_anomaly_free"
 
-            # Safe fallback: automatically anomaly-free Spin(10) 16 standalone AlgebraicSpec
-            safe_d5 = {
-                "clifford_signature": [10, 0, 0],
-                "cartan_type": "D5",
-                "subgroup_cartan": None,
-                "symbols": [{"name": "psi_16", "domain": "clifford_blade"}],
-                "invariant_basis": [],
-                "anomaly_cubic_gauge": {"p": 0, "q": 1},
-                "anomaly_mixed_grav": {"p": 0, "q": 1},
-                "witten_su2_parity": 0,
-            }
-            return "ALGEBRAIC_SPEC", safe_d5, "clifford_gatr", "repair_lift_to_d5_anomaly_free"
+            # Safe fallback: automatically anomaly-free Spin(10) -> SU(5) x U(1)_chi 16 coset
+            repaired_d5 = CosetAlgebraicSpec(
+                canonical_hash="pending",
+                cartan_type="D5",
+                subgroup_cartan="A4 + U1",
+                embedding=CosetEmbeddingSpec(mode="regular_levi", omit_bourbaki_roots=[5]),
+                chiral_spectrum=[
+                    ChiralMultiplet(parent_irrep=[0, 0, 0, 1, 0], multiplicity=1),
+                ],
+            ).model_dump(mode="json")
+            return "ALGEBRAIC_SPEC", repaired_d5, "clifford_gatr", "repair_lift_to_d5_anomaly_free"
 
-        # Normal exploration over catalog + root-omission mutations
+        # Normal exploration over catalog with generation-multiplicity scaling on repeat cycles
+        # so content-address deduplication does not poison UCB1 with duplicate 0.0-reward pulls.
+        cycle_idx = self._coset_cursor // len(self._coset_catalog)
         entry = self._coset_catalog[self._coset_cursor % len(self._coset_catalog)]
         self._coset_cursor += 1
+        gen_scale = cycle_idx + 1
 
         if entry["kind"] == "ALGEBRAIC_SPEC_STANDALONE":
-            return "ALGEBRAIC_SPEC", dict(entry["payload"]), "clifford_gatr", entry["tag"]
+            payload_copy = dict(entry["payload"])
+            if cycle_idx > 0:
+                payload_copy["symbols"] = [
+                    *payload_copy.get("symbols", []),
+                    {"name": f"a_su2_gen_{gen_scale}", "domain": "real"},
+                ]
+            return "ALGEBRAIC_SPEC", payload_copy, "clifford_gatr", f"{entry['tag']}_g{gen_scale}"
+
+        scaled_spectrum = [
+            ChiralMultiplet(
+                parent_irrep=list(m.parent_irrep),
+                multiplicity=m.multiplicity * gen_scale,
+            )
+            for m in entry["chiral_spectrum"]
+        ]
 
         if entry["kind"] == "SYMMETRY_CHAIN":
             spec = SymmetryBreakingChainSpec(
                 canonical_hash="pending",
                 uv_cartan_type=entry["uv_cartan_type"],
                 steps=entry["steps"],
-                chiral_spectrum=entry["chiral_spectrum"],
+                chiral_spectrum=scaled_spectrum,
                 normalize_u1_primitive=True,
             ).model_dump(mode="json")
-            return "SYMMETRY_CHAIN", spec, "clifford_gatr", entry["tag"]
+            return "SYMMETRY_CHAIN", spec, "clifford_gatr", f"{entry['tag']}_g{gen_scale}"
 
         spec = CosetAlgebraicSpec(
             canonical_hash="pending",
@@ -731,9 +799,9 @@ class ProposalEngine:
             embedding=CosetEmbeddingSpec(
                 mode="regular_levi", omit_bourbaki_roots=list(entry["omit_roots"])
             ),
-            chiral_spectrum=list(entry["chiral_spectrum"]),
+            chiral_spectrum=scaled_spectrum,
         ).model_dump(mode="json")
-        return "ALGEBRAIC_SPEC", spec, "clifford_gatr", entry["tag"]
+        return "ALGEBRAIC_SPEC", spec, "clifford_gatr", f"{entry['tag']}_g{gen_scale}"
 
     # -------------------------------------------------------------------------
     # Proposal Track B: Spin(10) Higgs VEV Textures -> BridgeMorphism
@@ -743,7 +811,7 @@ class ProposalEngine:
         memory: SearchMemory,
         verified_parents: Sequence[BlackboardArtifactRow],
         *,
-        repair: Optional[RepairTicket] = None,
+        repair: RepairTicket | None = None,
     ) -> tuple[dict[str, Any], list[str], str, tuple[Any, ...]]:
         basis, sm_ana, adj_lib = self._ensure_spin10()
 
@@ -758,7 +826,7 @@ class ProposalEngine:
 
         if repair is not None:
             # Repair broken bridge by reverting to canonical SM-preserving Delta_R + 45_Y
-            tpl = {"name": "repair_SO10_to_SM", "yuk": ["Delta_R_126"], "adj": ["U1_Y"]}
+            tpl: dict[str, Any] = {"name": "repair_SO10_to_SM", "yuk": ["Delta_R_126"], "adj": ["U1_Y"]}
         elif self._higgs_cursor < len(self._higgs_templates):
             tpl = self._higgs_templates[self._higgs_cursor]
             self._higgs_cursor += 1
@@ -795,9 +863,10 @@ class ProposalEngine:
         ]
         src_hash = alg_parents[0] if alg_parents else "uv_spin10_cl10_0"
 
+        stage_name = str(tpl["name"])
         higgs_rep = analyze_higgs_breaking_pattern(
             basis,
-            stage_name=tpl["name"],
+            stage_name=stage_name,
             yukawa_vev_matrices=yuk_mats,
             adjoint_45_vevs=adj_vevs,
             source_hash=src_hash,
@@ -811,7 +880,7 @@ class ProposalEngine:
             higgs_rep.is_net_chiral,
         )
         parent_hashes = [src_hash] if alg_parents else []
-        return higgs_rep.bridge.model_dump(mode="json"), parent_hashes, f"higgs_{tpl['name']}", niche
+        return higgs_rep.bridge.model_dump(mode="json"), parent_hashes, f"higgs_{stage_name}", niche
 
     # -------------------------------------------------------------------------
     # Proposal Track C: Equivariant Lattice RG -> Jet-Space SINDy Discovery
@@ -821,16 +890,25 @@ class ProposalEngine:
         memory: SearchMemory,
         verified_parents: Sequence[BlackboardArtifactRow],
         *,
-        repair: Optional[RepairTicket] = None,
+        repair: RepairTicket | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], list[str], str, tuple[Any, ...]]:
         """
         Run a multi-basin SU(2) simplicial RG or Z2 QEC Tanner experiment conditioned
         on verified AlgebraicSpec parents, then pass trajectories straight into
         jet_sindy_poincare.analyze_jet_trajectories.
         """
-        if repair is not None and repair.violation_code == "INVARIANT_DRIFT_EXCEEDED":
-            memory.rg_flow_dt = max(0.08, memory.rg_flow_dt * 0.65)
-            memory.sindy_poly_degree = min(3, memory.sindy_poly_degree + 1)
+        if repair is not None:
+            if repair.violation_code == "INVARIANT_DRIFT_EXCEEDED":
+                memory.rg_flow_dt = max(0.08, memory.rg_flow_dt * 0.65)
+                memory.sindy_poly_degree = min(3, memory.sindy_poly_degree + 1)
+            elif repair.violation_code == "JACOBI_IDENTITY_FAILED":
+                # Tighten STLSQ sparsity threshold to suppress spurious bracket terms
+                memory.sindy_threshold = min(5e-2, memory.sindy_threshold * 2.0)
+                memory.rg_flow_dt = max(0.08, memory.rg_flow_dt * 0.8)
+            elif repair.violation_code == "NON_COMPACT_REAL_FORM":
+                # Refine lattice step size and keep compact SU(2) regime well-conditioned
+                memory.rg_flow_dt = max(0.08, memory.rg_flow_dt * 0.75)
+                memory.sindy_threshold = max(1e-4, memory.sindy_threshold * 0.5)
 
         # Look for a verified A1 (SU(2)) AlgebraicSpec on the blackboard
         a1_parent = next(
@@ -931,6 +1009,19 @@ class ControllerRoundSummary:
     cross_model_matches: int
     discovered_niches_total: int
 
+_EPISTEMIC_REWARD: dict[EpistemicState, float] = {
+    "CONJECTURED": 0.0,
+    "NUMERICAL_PASS": 0.45,
+    "SYMBOLIC_PASS": 0.75,
+    "FORMALLY_PROVEN": 1.0,
+    "REFUTED": -0.5,
+}
+_PASS_STATES: frozenset[EpistemicState] = frozenset({
+    "NUMERICAL_PASS",
+    "SYMBOLIC_PASS",
+    "FORMALLY_PROVEN",
+})
+
 class OuterSearchController:
     """
     Lightweight outer hypothesis scheduler over PostgreSQL (or InMemoryBlackboardStore).
@@ -944,7 +1035,7 @@ class OuterSearchController:
         *,
         exploration_c: float = 1.35,
         seed: int = 42,
-        device: Optional[torch.device] = None,
+        device: torch.device | None = None,
     ) -> None:
         self.store = store
         self.exploration_c = exploration_c
@@ -953,60 +1044,92 @@ class OuterSearchController:
 
     async def ingest_blackboard_signals(self) -> tuple[list[BlackboardArtifactRow], int, int]:
         """
-        Pull latest artifacts, score newly settled proposals for UCB1,
-        reward cross-model ExprAST matches, and compile unconsumed counterexamples.
+        Pull latest artifacts, score newly settled or upgraded proposals for UCB1,
+        reward genuine cross-arm ExprAST matches, and compile unconsumed counterexamples.
         """
         all_rows = await self.store.fetch_artifacts(limit=250)
-        verified = [
-            r
-            for r in all_rows
-            if r.epistemic_state in ("NUMERICAL_PASS", "SYMBOLIC_PASS", "FORMALLY_PROVEN")
-        ]
+        verified = [r for r in all_rows if r.epistemic_state in _PASS_STATES]
         by_hash = {r.canonical_hash: r for r in all_rows}
 
-        # 1. Score newly settled artifacts submitted by this controller
-        for c_hash, arm_name in list(self.memory.submitted_by_arm.items()):
-            if c_hash in self.memory.scored_hashes:
-                continue
-            row = by_hash.get(c_hash)
-            if row is None or row.epistemic_state == "CONJECTURED":
-                continue
-
-            arm = self.memory.arms[arm_name]
-            if row.epistemic_state == "FORMALLY_PROVEN":
-                arm.reward_sum += 2.0
-                arm.passes += 1
-            elif row.epistemic_state == "SYMBOLIC_PASS":
-                arm.reward_sum += 1.25
-                arm.passes += 1
-            elif row.epistemic_state == "NUMERICAL_PASS":
-                arm.reward_sum += 0.75
-                arm.passes += 1
-            elif row.epistemic_state == "REFUTED":
-                arm.reward_sum -= 0.5
-                arm.fails += 1
-                self.memory.refuted_hashes.add(c_hash)
-
-            self.memory.scored_hashes.add(c_hash)
-
-        # 2. Bonus reward for verified cross-module ExprAST collisions
-        matches = await self.store.fetch_cross_model_matches(limit=50)
-        for m in matches:
-            if m.expr_hash in self.memory.scored_collisions:
-                continue
-            self.memory.scored_collisions.add(m.expr_hash)
-            for ah in m.artifact_hashes:
-                arm_name = self.memory.submitted_by_arm.get(ah)
-                if arm_name is not None:
-                    self.memory.arms[arm_name].reward_sum += 2.5
-
-        # 3. Read new counterexample_feedback rows without marking consumed_by_training=TRUE
-        #    (so `intertwiner train` still ingests them for neural replay)
+        # Read new counterexample_feedback rows without marking consumed_by_training=TRUE
+        # (so `intertwiner train` still ingests them for neural replay)
         feedback_batch = await self.store.claim_counterexamples(
             limit=32,
             mark_consumed=False,
             after_id=self.memory.last_seen_feedback_id,
         )
+
+        # Fetch any submitted or failed hashes that fell outside the recent 250-row window
+        missing_hashes = [
+            h
+            for h in (
+                *self.memory.submitted_by_arm.keys(),
+                *(fb.target_hash for fb in feedback_batch),
+            )
+            if h not in by_hash
+        ]
+        if missing_hashes:
+            extra_rows = await self.store.fetch_artifacts_by_hashes(missing_hashes)
+            by_hash.update(extra_rows)
+
+        # 1. Score newly settled or epistemically upgraded/refuted artifacts (per-pull weighted)
+        for c_hash, arm_name in list(self.memory.submitted_by_arm.items()):
+            row = by_hash.get(c_hash)
+            if row is None or row.epistemic_state == "CONJECTURED":
+                continue
+
+            prev_state = self.memory.scored_state_by_hash.get(c_hash)
+            if prev_state == row.epistemic_state:
+                continue
+
+            weight = self.memory.submitted_weight_by_hash.get(c_hash, 1.0)
+            prev_reward = _EPISTEMIC_REWARD.get(prev_state, 0.0) if prev_state is not None else 0.0
+            new_reward = _EPISTEMIC_REWARD.get(row.epistemic_state, 0.0)
+            arm = self.memory.arms[arm_name]
+            arm.reward_sum += weight * (new_reward - prev_reward)
+
+            was_pass = prev_state in _PASS_STATES
+            is_pass = row.epistemic_state in _PASS_STATES
+            was_refuted = prev_state == "REFUTED"
+            is_refuted = row.epistemic_state == "REFUTED"
+
+            if is_pass and not was_pass:
+                arm.passes += 1
+                # Award MAP-Elites novelty bonus ONLY after verification passes
+                pending_niche = self.memory.pending_niche_by_hash.pop(c_hash, None)
+                if pending_niche is not None and pending_niche not in self.memory.discovered_niches:
+                    self.memory.discovered_niches.add(pending_niche)
+                    arm.reward_sum += 0.25 * weight
+            elif is_refuted and not was_refuted:
+                if was_pass and arm.passes > 0:
+                    arm.passes -= 1
+                arm.fails += 1
+                self.memory.refuted_hashes.add(c_hash)
+                self.memory.pending_niche_by_hash.pop(c_hash, None)
+
+            self.memory.scored_state_by_hash[c_hash] = row.epistemic_state
+
+        # 2. Bounded bonus reward for genuine cross-arm ExprAST collisions
+        #    (prevents a single multi-artifact arm like rg_sindy from farming self-collisions)
+        matches = await self.store.fetch_cross_model_matches(limit=50)
+        for m in matches:
+            if m.expr_hash in self.memory.scored_collisions:
+                continue
+            participating_arms: set[ArmName] = set()
+            has_external = False
+            for ah in m.artifact_hashes:
+                matched_arm = self.memory.submitted_by_arm.get(ah)
+                if matched_arm is not None:
+                    participating_arms.add(matched_arm)
+                else:
+                    has_external = True
+            # Require at least 2 distinct arms, or 1 controller arm matching an external producer
+            if len(participating_arms) >= 2 or (len(participating_arms) == 1 and has_external):
+                self.memory.scored_collisions.add(m.expr_hash)
+                for p_arm in participating_arms:
+                    self.memory.arms[p_arm].reward_sum += 0.5
+
+        # 3. Compile repair tickets from newly observed counterexamples
         new_fb_count = 0
         for fb in feedback_batch:
             if fb.feedback_id in self.memory.seen_feedback_ids:
@@ -1024,8 +1147,8 @@ class OuterSearchController:
         return verified, new_fb_count, len(matches)
 
     def _compile_repair_ticket(
-        self, fb: CounterexampleRow, failed_row: Optional[BlackboardArtifactRow]
-    ) -> Optional[RepairTicket]:
+        self, fb: CounterexampleRow, failed_row: BlackboardArtifactRow | None
+    ) -> RepairTicket | None:
         """Translate a structured VerificationCertificate witness into a concrete repair action."""
         code = fb.violation_code
         payload = failed_row.payload if failed_row is not None else {}
@@ -1068,7 +1191,7 @@ class OuterSearchController:
 
         return None
 
-    def _select_arm(self) -> tuple[ArmName, Optional[RepairTicket]]:
+    def _select_arm(self) -> tuple[ArmName, RepairTicket | None]:
         if self.memory.repair_queue and self.memory.consecutive_repairs < 2:
             ticket = self.memory.repair_queue.popleft()
             self.memory.consecutive_repairs += 1
@@ -1103,15 +1226,16 @@ class OuterSearchController:
                 invariance_class="STRICT_INVARIANT",
             )
             self.memory.submitted_by_arm[h] = "coset_chain"
+            self.memory.submitted_weight_by_hash[h] = 1.0
             submitted.append(h)
 
         elif arm_name == "higgs_vev":
-            bridge_payload, parent_hashes, tag, niche = self.proposer.build_higgs_vev_proposal(
-                self.memory, verified, repair=repair
+            bridge_payload, parent_hashes, tag, niche = await asyncio.to_thread(
+                self.proposer.build_higgs_vev_proposal,
+                self.memory,
+                verified,
+                repair=repair,
             )
-            if niche not in self.memory.discovered_niches:
-                self.memory.discovered_niches.add(niche)
-                self.memory.arms["higgs_vev"].reward_sum += 0.5  # Novelty bonus
             h = await self.store.submit(
                 artifact_kind="BRIDGE_MORPHISM",
                 payload=bridge_payload,
@@ -1123,16 +1247,17 @@ class OuterSearchController:
                 parent_hashes=parent_hashes,
             )
             self.memory.submitted_by_arm[h] = "higgs_vev"
+            self.memory.submitted_weight_by_hash[h] = 1.0
+            self.memory.pending_niche_by_hash[h] = niche
             submitted.append(h)
 
         else:  # arm_name == "rg_sindy"
-            cplx_payload, dyn_payload, parent_hashes, tag, niche = (
-                self.proposer.build_rg_and_sindy_experiment(self.memory, verified, repair=repair)
+            cplx_payload, dyn_payload, parent_hashes, tag, niche = await asyncio.to_thread(
+                self.proposer.build_rg_and_sindy_experiment,
+                self.memory,
+                verified,
+                repair=repair,
             )
-            if niche not in self.memory.discovered_niches:
-                self.memory.discovered_niches.add(niche)
-                self.memory.arms["rg_sindy"].reward_sum += 0.5
-
             h_cplx = await self.store.submit(
                 artifact_kind="DISCRETE_COMPLEX",
                 payload=cplx_payload,
@@ -1143,10 +1268,11 @@ class OuterSearchController:
                 invariance_class="STRICT_INVARIANT",
                 parent_hashes=parent_hashes,
             )
-            dyn_payload["source_complex_hash"] = h_cplx
+            # Construct a fresh payload dict with h_cplx before hashing/submission (no post-dump mutation)
+            dyn_payload_bound = {**dyn_payload, "source_complex_hash": h_cplx}
             h_dyn = await self.store.submit(
                 artifact_kind="DYNAMICAL_INVARIANT",
-                payload=dyn_payload,
+                payload=dyn_payload_bound,
                 producer_module="jet_sindy",
                 model_version="jet_sindy_poincare_v1",
                 precision_mode="fp64",
@@ -1155,8 +1281,12 @@ class OuterSearchController:
                 parent_hashes=[h_cplx, *parent_hashes],
                 precision_floor=1e-4,
             )
+            # Split per-pull weight (0.5 + 0.5 = 1.0) so rg_sindy does not earn 2x UCB1 reward
             self.memory.submitted_by_arm[h_cplx] = "rg_sindy"
             self.memory.submitted_by_arm[h_dyn] = "rg_sindy"
+            self.memory.submitted_weight_by_hash[h_cplx] = 0.5
+            self.memory.submitted_weight_by_hash[h_dyn] = 0.5
+            self.memory.pending_niche_by_hash[h_dyn] = niche
             submitted.extend([h_cplx, h_dyn])
 
         return ControllerRoundSummary(
@@ -1169,18 +1299,20 @@ class OuterSearchController:
             discovered_niches_total=len(self.memory.discovered_niches),
         )
 
-    async def run(self, *, max_rounds: Optional[int] = None, sleep_sec: float = 0.0) -> list[ControllerRoundSummary]:
+    async def run(self, *, max_rounds: int | None = None, sleep_sec: float = 0.0) -> list[ControllerRoundSummary]:
         summaries: list[ControllerRoundSummary] = []
         r = 1
         while max_rounds is None or r <= max_rounds:
             summary = await self.run_one_round(r)
             summaries.append(summary)
-            print(
-                f"[Round {r:02d}] arm={summary.selected_arm:11s} "
-                f"| repair={str(summary.was_repair):5s} "
-                f"| submitted={len(summary.submitted_hashes)} "
-                f"| fb_in={summary.counterexamples_ingested} "
-                f"| niches={summary.discovered_niches_total}"
+            logger.info(
+                "[Round %02d] arm=%-11s | repair=%-5s | submitted=%d | fb_in=%d | niches=%d",
+                r,
+                summary.selected_arm,
+                str(summary.was_repair),
+                len(summary.submitted_hashes),
+                summary.counterexamples_ingested,
+                summary.discovered_niches_total,
             )
             if sleep_sec > 0.0:
                 await asyncio.sleep(sleep_sec)

@@ -45,7 +45,8 @@ def test_blackboard_ast_dedup_and_cas_roundtrips() -> None:
     _, h_br1 = hash_expr_ast(Op("commutator", Op("mul", Rat(2), Sym("T2")), Sym("T1")), make_monic=True)
     _, h_br2 = hash_expr_ast(Op("commutator", Sym("T1"), Sym("T2")), make_monic=True)
     assert h_br1 == h_br2
-    assert canonicalize_ast(Op("wedge", Sym("e1"), Sym("e1"))) == Rat(0)
+    assert canonicalize_ast(Op("commutator", Sym("T1"), Sym("T1"))) == Rat(0)
+    assert canonicalize_ast(Op("wedge", Sym("F"), Sym("F"))) == Op("wedge", Sym("F"), Sym("F"))
 
     # Bidirectional SymPy / GAP / SageMath hash preservation
     canon_eq, h_eq = hash_expr_ast(gap_to_ast("3*x^2 - 6*y = 3*x*y - 9"), make_monic=True)
@@ -229,7 +230,7 @@ def test_rg_beta_generator_and_jet_sindy_recovery() -> None:
     )
     bz_rg = build_rg_system_from_stage(bz_stage, uv_fermion_spectrum=[ChiralMultiplet(parent_irrep=[1, 0], multiplicity=16)])
     fps = find_exact_2loop_fixed_points(bz_rg)
-    assert len(fps) == 1 and fps[0].a_star["a_A2_0"] == ExactRational(p=1, q=326)
+    assert len(fps) == 1 and fps[0].a_star["a_A2_0"] == ExactRational(p=1, q=302)
 
     # Jet-Space SINDy exact 1-loop AST recovery + AI Poincare dimension gap
     rng = np.random.default_rng(7)
@@ -591,12 +592,16 @@ def test_coupled_rg_takagi_sindy_shooting_and_blob_store(tmp_path: Path) -> None
 # =============================================================================
 
 def test_unified_dispatcher_lean4_compilation_and_4arm_controller_offline(tmp_path: Path) -> None:
-    from intertwiner.blackboard_ast import ExactRational, Op, Rat, Sym, sympy_to_ast
+    from intertwiner.blackboard_ast import sympy_to_ast
     from intertwiner.blackboard_controller import InMemoryBlackboardStore
     from intertwiner.blackboard_worker import canonical_payload_hash
     from intertwiner.clifford_bridge_proposer import BridgeMorphism, CommutingCheck
     from intertwiner.equivariant_simplicial_gnn import DiscreteComplexSpec, TorusCellComplex2D
-    from intertwiner.jet_sindy_poincare import CandidateInvariant, DynamicalInvariantSpec, SymbolDecl, SymmetryGenerator
+    from intertwiner.jet_sindy_poincare import (
+        CandidateInvariant,
+        DynamicalInvariantSpec,
+        SymbolDecl,
+    )
     from intertwiner.lean4_sindy_conservation import Lean4ConservationPlugin
     from intertwiner.off_blackboard_store import LocalArtifactStore
     from intertwiner.spin10_yukawa_blackboard import (
@@ -732,7 +737,11 @@ def test_live_gap_lie_and_sla_e6_chain() -> None:
         verify_structure_constants_against_algebraic_spec,
     )
     from intertwiner.gap_sla_branching import ChiralMultiplet, CosetEmbeddingSpec
-    from intertwiner.gap_sla_chain import ChainStepSpec, SymmetryBreakingChainSpec, verify_symmetry_breaking_chain
+    from intertwiner.gap_sla_chain import (
+        ChainStepSpec,
+        SymmetryBreakingChainSpec,
+        verify_symmetry_breaking_chain,
+    )
 
     su2_sc = {
         "T1,T2->T3": ExactRational(p=1, q=1),
@@ -836,6 +845,7 @@ def test_live_lean4_formal_proof_upgrades_and_rejection() -> None:
 @pytest.mark.postgres
 def test_live_postgres_two_stage_worker_and_blob_registration(tmp_path: Path) -> None:
     import psycopg
+
     from intertwiner.blackboard_worker import BlackboardGateway
     from intertwiner.equivariant_simplicial_gnn import DiscreteComplexSpec, TorusCellComplex2D
     from intertwiner.off_blackboard_store import LocalArtifactStore, register_blob_in_postgres

@@ -79,7 +79,7 @@ def test_replay_buffer_curriculum_and_checkpoint_integrity(tmp_path: Path) -> No
         nn.Linear(8, 2, dtype=torch.float64),
     )
     cstore.load_into(m2, man1.checkpoint_hash, verify_hash=True)
-    for p1, p2 in zip(m1.parameters(), m2.parameters()):
+    for p1, p2 in zip(m1.parameters(), m2.parameters(), strict=True):
         assert torch.equal(p1, p2)
 
     # Tamper with stored weights -> CheckpointIntegrityError
@@ -412,6 +412,7 @@ def test_cli_train_all_and_resume_json(tmp_path: Path, capsys: pytest.CaptureFix
 @pytest.mark.postgres
 def test_live_postgres_claim_feedback_for_training() -> None:
     import psycopg
+
     from intertwiner.blackboard_worker import BlackboardGateway
     from intertwiner.clifford_bridge_proposer import BridgeMorphism, CommutingCheck
     from intertwiner.training_generators_base import claim_feedback_from_postgres

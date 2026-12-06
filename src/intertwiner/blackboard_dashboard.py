@@ -4,17 +4,21 @@ import argparse
 import asyncio
 import json
 import math
+import re
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
+from fractions import Fraction
 from pathlib import Path
-from typing import Any, Literal, Optional, Sequence
+from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 import numpy as np
 
 from intertwiner.blackboard_ast import ExprAST, ast_to_gap
-from intertwiner.off_blackboard_store import LocalArtifactStore
+from intertwiner.off_blackboard_store import BlobIntegrityError, LocalArtifactStore
 from intertwiner.rg_gauge_yukawa_blackboard import (
     LowEnergyMZBenchmarks,
     score_mz_observables,
@@ -43,12 +47,62 @@ from intertwiner.spin10_unification_proton import (
 from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 from intertwiner.spin10_yukawa_observables import GUTTargetBenchmarks, NeutrinoOrdering
 
+psycopg: Any
+dict_row: Any
 try:
-    import psycopg  # type: ignore[import-untyped]
-    from psycopg.rows import dict_row  # type: ignore[import-untyped]
+    import psycopg as _psycopg
+    from psycopg.rows import dict_row as _dict_row
+
+    psycopg = _psycopg
+    dict_row = _dict_row
 except ImportError:
     psycopg = None
     dict_row = None
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b-\x1f\x7f]")
+_KV_PASSWORD_RE = re.compile(
+    r"(?i)\b(password\s*=\s*)(?:'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|\S+)"
+)
+
+def _strip_ansi(text: str) -> str:
+    """Strip ANSI escape sequences and non-printable control characters from untrusted strings."""
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+def _redact_dsn(dsn: str) -> str:
+    """Redact passwords from both URI (postgresql://user:pass@host/db) and libpq key=value DSNs."""
+    if "://" in dsn:
+        try:
+            parts = urlsplit(dsn)
+            host_part = parts.hostname or ""
+            if parts.port is not None:
+                host_part = f"{host_part}:{parts.port}"
+            if parts.username:
+                netloc = f"{parts.username}:***@{host_part}" if parts.password is not None else f"{parts.username}@{host_part}"
+            else:
+                netloc = host_part
+            return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+        except ValueError:
+            pass
+    return _KV_PASSWORD_RE.sub(r"\1***", dsn)
+
+def _first_not_none(*vals: float | None) -> float | None:
+    for v in vals:
+        if v is not None:
+            return v
+    return None
+
+def _finite_or_inf(val: float | None) -> float:
+    return val if (val is not None and math.isfinite(val)) else float("inf")
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf) with None for strict RFC 8259 JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
 
 # =============================================================================
 # 1. Dashboard Report Dataclasses & Status Classifiers
@@ -61,23 +115,23 @@ class YukawaFitRow:
     epistemic_state: str
     model_version: str
     ood_regime_tag: str
-    chi2_gut: Optional[float]
-    chi2_mz: Optional[float]
-    max_abs_y: Optional[float]
-    type_ii_frac: Optional[float]
-    log10_mr1: Optional[float]
-    sum_mnu_mev: Optional[float]
-    m_bb_mev: Optional[float]
-    delta_cp_deg: Optional[float]
-    min_lambda: Optional[float]
+    chi2_gut: float | None
+    chi2_mz: float | None
+    max_abs_y: float | None
+    type_ii_frac: float | None
+    log10_mr1: float | None
+    sum_mnu_mev: float | None
+    m_bb_mev: float | None
+    delta_cp_deg: float | None
+    min_lambda: float | None
     linked_blobs: int
     # Unification, proton decay, flavored leptogenesis & cosmo/0nu2beta fields
-    log10_m_i_gev: Optional[float] = None
-    log10_m_gut_gev: Optional[float] = None
-    log10_tau_p_yr: Optional[float] = None
+    log10_m_i_gev: float | None = None
+    log10_m_gut_gev: float | None = None
+    log10_tau_p_yr: float | None = None
     proton_status: str = "-"
-    eta_b_x1e10: Optional[float] = None
-    lepto_regime: Optional[int] = None
+    eta_b_x1e10: float | None = None
+    lepto_regime: int | None = None
     desi_status: str = "-"
     mbb_status: str = "-"
 
@@ -97,8 +151,8 @@ class DashboardSnapshot:
     cross_model_matches: list[dict[str, Any]]
     blob_summary: dict[str, Any]
 
-def _ast_rat_float(sym_dict: dict[str, Any], key: str) -> Optional[float]:
-    """Decode a canonical {'op': 'rat', 'value': {'p': ..., 'q': ...}} ExprAST entry."""
+def _ast_rat_float(sym_dict: dict[str, Any], key: str) -> float | None:
+    """Decode a canonical {'op': 'rat', 'value': {'p': ..., 'q': ...}} ExprAST entry safely."""
     entry = sym_dict.get(key)
     if not isinstance(entry, dict) or entry.get("op") != "rat":
         return None
@@ -108,23 +162,30 @@ def _ast_rat_float(sym_dict: dict[str, Any], key: str) -> Optional[float]:
     p, q = val.get("p"), val.get("q", 1)
     if p is None or not q:
         return None
-    return float(p) / float(q)
+    try:
+        out = float(Fraction(int(p), int(q)))
+    except (OverflowError, ZeroDivisionError, ValueError, TypeError):
+        return None
+    return out if math.isfinite(out) else None
 
-def _classify_proton_tag(log10_tau_yr: Optional[float]) -> str:
+_LOG10_SUPER_K = math.log10(SUPER_K_TAU_E_PI0_YR)
+_LOG10_HYPER_K_10YR = math.log10(HYPER_K_10YR_TAU_E_PI0_YR)
+_LOG10_HYPER_K_20YR = math.log10(HYPER_K_20YR_TAU_E_PI0_YR)
+
+def _classify_proton_tag(log10_tau_yr: float | None) -> str:
     if log10_tau_yr is None or not math.isfinite(log10_tau_yr):
         return "-"
-    tau = 10.0 ** log10_tau_yr
-    if tau < SUPER_K_TAU_E_PI0_YR:
+    if log10_tau_yr < _LOG10_SUPER_K:
         return "SK-EX"
-    if tau <= HYPER_K_10YR_TAU_E_PI0_YR:
+    if log10_tau_yr <= _LOG10_HYPER_K_10YR:
         return "HK10"
-    if tau <= HYPER_K_20YR_TAU_E_PI0_YR:
+    if log10_tau_yr <= _LOG10_HYPER_K_20YR:
         return "HK20"
     return ">HK20"
 
 def _classify_desi_tag(
-    sum_mnu_mev: Optional[float],
-    ordering: Optional[str] = None,
+    sum_mnu_mev: float | None,
+    ordering: str | None = None,
 ) -> str:
     if sum_mnu_mev is None or not math.isfinite(sum_mnu_mev):
         return "-"
@@ -143,7 +204,7 @@ def _classify_desi_tag(
         return "w0wa"
     return "EXCL"
 
-def _classify_mbb_tag(m_bb_mev: Optional[float]) -> str:
+def _classify_mbb_tag(m_bb_mev: float | None) -> str:
     if m_bb_mev is None or not math.isfinite(m_bb_mev):
         return "-"
     if m_bb_mev > KAMLAND_ZEN_800_HIGH_MEV:
@@ -163,7 +224,7 @@ def _fmt_bytes(n: int) -> str:
         val /= 1024.0
     return f"{n} B"
 
-def _fmt_num(val: Optional[float], fmt: str = ".2f", fallback: str = "-") -> str:
+def _fmt_num(val: float | None, fmt: str = ".2f", fallback: str = "-") -> str:
     if val is None or not math.isfinite(val):
         return fallback
     return format(val, fmt)
@@ -172,52 +233,88 @@ def _render_table(
     headers: Sequence[str], rows: Sequence[Sequence[str]], right_align: set[int] | None = None
 ) -> str:
     right = right_align or set()
-    widths = [len(h) for h in headers]
-    for r in rows:
+    clean_headers = [_strip_ansi(h) for h in headers]
+    clean_rows = [[_strip_ansi(c) for c in r] for r in rows]
+    widths = [len(h) for h in clean_headers]
+    for r in clean_rows:
         for i, cell in enumerate(r):
             widths[i] = max(widths[i], len(cell))
 
     def _fmt_row(cells: Sequence[str]) -> str:
         parts = [
             cells[i].rjust(widths[i]) if i in right else cells[i].ljust(widths[i])
-            for i in range(len(headers))
+            for i in range(len(clean_headers))
         ]
         return " | ".join(parts)
 
     sep = "-+-".join("-" * w for w in widths)
-    lines = [_fmt_row(headers), sep]
-    if not rows:
+    lines = [_fmt_row(clean_headers), sep]
+    if not clean_rows:
         lines.append("(none)")
     else:
-        lines.extend(_fmt_row(r) for r in rows)
+        lines.extend(_fmt_row(r) for r in clean_rows)
     return "\n".join(lines)
 
 def _compute_no_vs_io_verdict(
     no_fits: Sequence[YukawaFitRow], io_fits: Sequence[YukawaFitRow]
 ) -> dict[str, Any]:
-    def _best_score(row: YukawaFitRow) -> float:
-        if row.chi2_mz is not None and math.isfinite(row.chi2_mz):
-            return row.chi2_mz
-        if row.chi2_gut is not None and math.isfinite(row.chi2_gut):
-            return row.chi2_gut
-        return float("inf")
+    """Compare NO vs IO strictly on the same energy scale (chi2_mz vs chi2_mz, or chi2_gut vs chi2_gut)."""
+    no_mz = [r for r in no_fits if r.chi2_mz is not None and math.isfinite(r.chi2_mz)]
+    io_mz = [r for r in io_fits if r.chi2_mz is not None and math.isfinite(r.chi2_mz)]
+    no_gut = [r for r in no_fits if r.chi2_gut is not None and math.isfinite(r.chi2_gut)]
+    io_gut = [r for r in io_fits if r.chi2_gut is not None and math.isfinite(r.chi2_gut)]
 
-    best_no = min(no_fits, key=_best_score) if no_fits else None
-    best_io = min(io_fits, key=_best_score) if io_fits else None
+    comparison_scale: Literal["MZ", "GUT"] | None = None
+    best_no: YukawaFitRow | None = None
+    best_io: YukawaFitRow | None = None
+    s_no: float | None = None
+    s_io: float | None = None
 
-    s_no = _best_score(best_no) if best_no is not None else None
-    s_io = _best_score(best_io) if best_io is not None else None
+    if no_mz and io_mz:
+        comparison_scale = "MZ"
+        best_no = min(no_mz, key=lambda r: _finite_or_inf(r.chi2_mz))
+        best_io = min(io_mz, key=lambda r: _finite_or_inf(r.chi2_mz))
+        s_no = best_no.chi2_mz
+        s_io = best_io.chi2_mz
+    elif no_gut and io_gut:
+        comparison_scale = "GUT"
+        best_no = min(no_gut, key=lambda r: _finite_or_inf(r.chi2_gut))
+        best_io = min(io_gut, key=lambda r: _finite_or_inf(r.chi2_gut))
+        s_no = best_no.chi2_gut
+        s_io = best_io.chi2_gut
+    else:
+        # Single-ordering or incomparable scales (one has only MZ, the other only GUT)
+        if no_mz:
+            best_no = min(no_mz, key=lambda r: _finite_or_inf(r.chi2_mz))
+            s_no = best_no.chi2_mz
+        elif no_gut:
+            best_no = min(no_gut, key=lambda r: _finite_or_inf(r.chi2_gut))
+            s_no = best_no.chi2_gut
+        if io_mz:
+            best_io = min(io_mz, key=lambda r: _finite_or_inf(r.chi2_mz))
+            s_io = best_io.chi2_mz
+        elif io_gut:
+            best_io = min(io_gut, key=lambda r: _finite_or_inf(r.chi2_gut))
+            s_io = best_io.chi2_gut
 
-    delta_io_minus_no: Optional[float] = None
+    delta_io_minus_no: float | None = None
     preferred = "INSUFFICIENT_DATA"
-    if s_no is not None and s_io is not None and math.isfinite(s_no) and math.isfinite(s_io):
+    if (
+        comparison_scale is not None
+        and s_no is not None
+        and s_io is not None
+        and math.isfinite(s_no)
+        and math.isfinite(s_io)
+    ):
         delta_io_minus_no = s_io - s_no
         if abs(delta_io_minus_no) < 1.0:
-            preferred = "TIE (|dchi2| < 1)"
+            preferred = f"TIE ({comparison_scale}, |dchi2| < 1)"
         elif delta_io_minus_no > 0:
-            preferred = f"NO favored by dchi2 = +{delta_io_minus_no:.2f}"
+            preferred = f"NO favored ({comparison_scale}, dchi2 = +{delta_io_minus_no:.2f})"
         else:
-            preferred = f"IO favored by dchi2 = +{-delta_io_minus_no:.2f}"
+            preferred = f"IO favored ({comparison_scale}, dchi2 = +{-delta_io_minus_no:.2f})"
+    elif s_no is not None and s_io is not None:
+        preferred = "INCOMPARABLE_SCALES (MZ vs GUT)"
     elif s_no is not None and math.isfinite(s_no):
         preferred = "NO_ONLY"
     elif s_io is not None and math.isfinite(s_io):
@@ -226,6 +323,7 @@ def _compute_no_vs_io_verdict(
     return {
         "no_count": len(no_fits),
         "io_count": len(io_fits),
+        "comparison_scale": comparison_scale,
         "best_no_hash": best_no.artifact_hash if best_no else None,
         "best_no_chi2": s_no,
         "best_io_hash": best_io.artifact_hash if best_io else None,
@@ -252,6 +350,7 @@ def _compute_pheno_rollup(
             "desi_dr2_pass": sum(1 for r in rows if r.desi_status == "DESI"),
             "planck_pass": sum(1 for r in rows if r.desi_status in ("DESI", "LENS", "PLK18")),
             "klz_pass": sum(1 for r in rows if r.mbb_status in ("KLZ-B", "LEG1k", "<LEG1k")),
+            "legend1k_testable": sum(1 for r in rows if r.mbb_status == "LEG1k"),
         }
 
     return {"NO": _tally(no_fits), "IO": _tally(io_fits)}
@@ -299,14 +398,20 @@ async def collect_postgres_snapshot(
             )
             unconsumed_fb = {r["violation_code"]: int(r["cnt"]) for r in await cur.fetchall()}
 
-            await cur.execute("SELECT to_regclass('public.artifact_blobs') IS NOT NULL AS has_blobs")
-            has_blobs = bool((await cur.fetchone())["has_blobs"])
+            await cur.execute("SELECT to_regclass('artifact_blobs') IS NOT NULL AS has_blobs")
+            has_blobs_row = await cur.fetchone()
+            has_blobs = bool(has_blobs_row["has_blobs"]) if has_blobs_row is not None else False
 
-            # 4. Top NO vs IO Spin(10) Yukawa fits (joining UV bridge + child RG_FLOW_LIFT + blobs)
+            # 4. Top NO vs IO Spin(10) Yukawa fits (joining UV bridge + verified child RG_FLOW_LIFT + blobs)
             state_filter = (
                 ""
                 if include_refuted
                 else "AND uv.epistemic_state IN ('NUMERICAL_PASS', 'SYMBOLIC_PASS', 'FORMALLY_PROVEN')"
+            )
+            rg_state_filter = (
+                ""
+                if include_refuted
+                else "AND r.epistemic_state IN ('NUMERICAL_PASS', 'SYMBOLIC_PASS', 'FORMALLY_PROVEN')"
             )
             blob_join_sql = (
                 """
@@ -340,6 +445,7 @@ async def collect_postgres_snapshot(
                        WHERE r.artifact_kind = 'BRIDGE_MORPHISM'
                          AND r.payload->>'morphism_kind' = 'RG_FLOW_LIFT'
                          AND r.payload->>'source_hash' = uv.canonical_hash
+                         {rg_state_filter}
                        ORDER BY r.residual_l2 ASC NULLS LAST, r.updated_at DESC
                        LIMIT 1
                   ) rg ON TRUE
@@ -348,22 +454,21 @@ async def collect_postgres_snapshot(
                    AND uv.payload->'symbol_dictionary' ? 'Yukawa_Chi2_Total'
                    {state_filter}
                  ORDER BY COALESCE(rg.residual_l2, uv.residual_l2) ASC NULLS LAST
-                 LIMIT %s
-                """,
-                (max(40, top_k * 6),),
+                """
             )
             raw_fits = await cur.fetchall()
 
-            no_fits: list[YukawaFitRow] = []
-            io_fits: list[YukawaFitRow] = []
+            all_no_fits: list[YukawaFitRow] = []
+            all_io_fits: list[YukawaFitRow] = []
 
             for r in raw_fits:
                 uv_dict = r["uv_payload"].get("symbol_dictionary", {})
                 rg_dict = (r["rg_payload"] or {}).get("symbol_dictionary", {})
 
-                ord_val = _ast_rat_float(uv_dict, "Yukawa_Neutrino_Ordering")
-                if ord_val is None:
-                    ord_val = _ast_rat_float(rg_dict, "RG_Neutrino_Ordering")
+                ord_val = _first_not_none(
+                    _ast_rat_float(uv_dict, "Yukawa_Neutrino_Ordering"),
+                    _ast_rat_float(rg_dict, "RG_Neutrino_Ordering"),
+                )
                 if ord_val is not None:
                     ordering: NeutrinoOrdering = "IO" if ord_val < 0 else "NO"
                 else:
@@ -372,19 +477,22 @@ async def collect_postgres_snapshot(
 
                 chi2_gut = _ast_rat_float(uv_dict, "Yukawa_Chi2_Total")
                 if chi2_gut is None and r["uv_residual_l2"] is not None:
-                    chi2_gut = float(r["uv_residual_l2"])
+                    v_gut = float(r["uv_residual_l2"])
+                    chi2_gut = v_gut if math.isfinite(v_gut) else None
                 chi2_mz = _ast_rat_float(rg_dict, "RG_MZ_Chi2_Total")
                 if chi2_mz is None and r["rg_residual_l2"] is not None:
-                    chi2_mz = float(r["rg_residual_l2"])
+                    v_mz = float(r["rg_residual_l2"])
+                    chi2_mz = v_mz if math.isfinite(v_mz) else None
 
-                sum_mnu_mev = _ast_rat_float(rg_dict, "Cosmo_Sum_Mnu_meV")
-                if sum_mnu_mev is None:
-                    sum_mnu_mev = _ast_rat_float(uv_dict, "Yukawa_Sum_Mnu_meV")
+                sum_mnu_mev = _first_not_none(
+                    _ast_rat_float(rg_dict, "Cosmo_Sum_Mnu_meV"),
+                    _ast_rat_float(uv_dict, "Yukawa_Sum_Mnu_meV"),
+                )
 
-                m_bb_mev = (
-                    _ast_rat_float(rg_dict, "Cosmo_M_BetaBeta_meV")
-                    or _ast_rat_float(rg_dict, "RG_IR_M_BetaBeta_meV")
-                    or _ast_rat_float(uv_dict, "Yukawa_M_BetaBeta_meV")
+                m_bb_mev = _first_not_none(
+                    _ast_rat_float(rg_dict, "Cosmo_M_BetaBeta_meV"),
+                    _ast_rat_float(rg_dict, "RG_IR_M_BetaBeta_meV"),
+                    _ast_rat_float(uv_dict, "Yukawa_M_BetaBeta_meV"),
                 )
 
                 log10_mi = _ast_rat_float(rg_dict, "GUT_Log10_M_I_GeV")
@@ -403,8 +511,10 @@ async def collect_postgres_snapshot(
                     chi2_mz=chi2_mz,
                     max_abs_y=_ast_rat_float(uv_dict, "Yukawa_Max_Abs_Coupling"),
                     type_ii_frac=_ast_rat_float(uv_dict, "Yukawa_TypeII_Fraction"),
-                    log10_mr1=_ast_rat_float(rg_dict, "Lepto_Log10_MR1_GeV")
-                    or _ast_rat_float(uv_dict, "Yukawa_Log10_MR1_GeV"),
+                    log10_mr1=_first_not_none(
+                        _ast_rat_float(rg_dict, "Lepto_Log10_MR1_GeV"),
+                        _ast_rat_float(uv_dict, "Yukawa_Log10_MR1_GeV"),
+                    ),
                     sum_mnu_mev=sum_mnu_mev,
                     m_bb_mev=m_bb_mev,
                     delta_cp_deg=_ast_rat_float(uv_dict, "Yukawa_PMNS_DeltaCP_Deg"),
@@ -419,16 +529,20 @@ async def collect_postgres_snapshot(
                     desi_status=_classify_desi_tag(sum_mnu_mev, ordering=ordering),
                     mbb_status=_classify_mbb_tag(m_bb_mev),
                 )
-                (io_fits if ordering == "IO" else no_fits).append(fit_row)
+                (all_io_fits if ordering == "IO" else all_no_fits).append(fit_row)
 
             def _fit_sort_key(row: YukawaFitRow) -> tuple[int, float, float]:
                 rank = {"FORMALLY_PROVEN": 0, "SYMBOLIC_PASS": 1, "NUMERICAL_PASS": 2, "CONJECTURED": 3, "REFUTED": 4}
-                c_mz = row.chi2_mz if row.chi2_mz is not None else float("inf")
-                c_gut = row.chi2_gut if row.chi2_gut is not None else float("inf")
-                return (rank.get(row.epistemic_state, 9), c_mz, c_gut)
+                return (
+                    rank.get(row.epistemic_state, 9),
+                    _finite_or_inf(row.chi2_mz),
+                    _finite_or_inf(row.chi2_gut),
+                )
 
-            no_fits = sorted(no_fits, key=_fit_sort_key)[:top_k]
-            io_fits = sorted(io_fits, key=_fit_sort_key)[:top_k]
+            all_no_fits = sorted(all_no_fits, key=_fit_sort_key)
+            all_io_fits = sorted(all_io_fits, key=_fit_sort_key)
+            no_fits = all_no_fits[:top_k]
+            io_fits = all_io_fits[:top_k]
 
             # 5. Recent verification_certificates
             await cur.execute(
@@ -515,19 +629,20 @@ async def collect_postgres_snapshot(
                      )
                     """
                 )
-                blob_summary["unlinked_blobs"] = int((await cur.fetchone())["orphan_cnt"])
+                orphan_row = await cur.fetchone()
+                blob_summary["unlinked_blobs"] = int(orphan_row["orphan_cnt"]) if orphan_row is not None else 0
 
     return DashboardSnapshot(
         mode="postgres",
-        source_label=dsn.split("@")[-1] if "@" in dsn else dsn,
+        source_label=_redact_dsn(dsn),
         generated_at_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         artifact_matrix=artifact_matrix,
         job_queue_counts=job_queue_counts,
         unconsumed_feedback_by_code=unconsumed_fb,
         no_fits=no_fits,
         io_fits=io_fits,
-        no_vs_io_verdict=_compute_no_vs_io_verdict(no_fits, io_fits),
-        pheno_gate_rollup=_compute_pheno_rollup(no_fits, io_fits),
+        no_vs_io_verdict=_compute_no_vs_io_verdict(all_no_fits, all_io_fits),
+        pheno_gate_rollup=_compute_pheno_rollup(all_no_fits, all_io_fits),
         recent_certificates=recent_certs,
         cross_model_matches=cross_matches,
         blob_summary=blob_summary,
@@ -545,9 +660,10 @@ def _infer_chain_from_label(
     label: str, default_chain: IntermediateChain = "PS_422"
 ) -> IntermediateChain:
     u = label.upper()
-    for ch in ("PS_422D", "LR_3221D", "PS_422", "LR_3221"):
+    chains: tuple[IntermediateChain, ...] = ("PS_422D", "LR_3221D", "PS_422", "LR_3221")
+    for ch in chains:
         if ch in u:
-            return ch  # type: ignore[return-value]
+            return ch
     return default_chain
 
 def _score_gut_boundary_offline(
@@ -596,12 +712,15 @@ def _score_gut_boundary_offline(
     dm3l_sq = float((mnu[2] ** 2 - mnu[0] ** 2) if ordering == "NO" else (mnu[2] ** 2 - mnu[1] ** 2))
 
     def _log_pull(pred: Sequence[float], ref: Sequence[float], rel: Sequence[float]) -> float:
-        return sum(((math.log(max(float(p), 1e-30)) - math.log(t)) / s) ** 2 for p, t, s in zip(pred, ref, rel))
+        return sum(
+            ((math.log(max(float(p), 1e-30)) - math.log(t)) / s) ** 2
+            for p, t, s in zip(pred, ref, rel, strict=True)
+        )
 
     chi2 = (
-        _log_pull(mu, tgt.m_u_gev, tgt.rel_err_u)
-        + _log_pull(md, tgt.m_d_gev, tgt.rel_err_d)
-        + _log_pull(me, tgt.m_e_gev, tgt.rel_err_e)
+        _log_pull([float(x) for x in mu], tgt.m_u_gev, tgt.rel_err_u)
+        + _log_pull([float(x) for x in md], tgt.m_d_gev, tgt.rel_err_d)
+        + _log_pull([float(x) for x in me], tgt.m_e_gev, tgt.rel_err_e)
         + ((ckm["s12"] - tgt.ckm_s12) / tgt.err_ckm_s12) ** 2
         + ((ckm["s23"] - tgt.ckm_s23) / tgt.err_ckm_s23) ** 2
         + ((ckm["s13"] - tgt.ckm_s13) / tgt.err_ckm_s13) ** 2
@@ -645,8 +764,9 @@ def collect_offline_blob_snapshot(
     by_kind: dict[str, dict[str, int]] = {}
     total_bytes = 0
     corrupt_count = 0
-    no_fits: list[YukawaFitRow] = []
-    io_fits: list[YukawaFitRow] = []
+    eval_error_count = 0
+    all_no_fits: list[YukawaFitRow] = []
+    all_io_fits: list[YukawaFitRow] = []
     rg_cert_summaries: list[dict[str, Any]] = []
 
     # Cache 2-loop unification solutions per intermediate chain across blobs
@@ -676,8 +796,8 @@ def collect_offline_blob_snapshot(
                 pdecay = compute_proton_decay_e_pi0(unif, boundary=b)
                 log10_taup = math.log10(max(pdecay.tau_e_pi0_yr, 1.0))
 
-                eta_b_10: Optional[float] = None
-                lepto_reg: Optional[int] = None
+                eta_b_10: float | None = None
+                lepto_reg: int | None = None
                 if b.M_R_gev.shape == (3, 3) and b.Y_nu.shape == (3, 3) and float(np.linalg.norm(b.M_R_gev)) > 0:
                     lepto = evaluate_flavored_leptogenesis(b, solver_mode="boltzmann_ode")
                     eta_b_10 = lepto.eta_B_total * 1e10
@@ -712,7 +832,7 @@ def collect_offline_blob_snapshot(
                     desi_status=_classify_desi_tag(sum_mnu_mev, ordering=ordering),
                     mbb_status=_classify_mbb_tag(m_bb_mev),
                 )
-                (io_fits if ordering == "IO" else no_fits).append(row)
+                (all_io_fits if ordering == "IO" else all_no_fits).append(row)
 
             elif rec.blob_kind == "COUPLED_RG_RESULT":
                 rg = store.load_coupled_rg_result(h, verify_hash=verify_blobs)
@@ -721,13 +841,24 @@ def collect_offline_blob_snapshot(
                 if "dm3l_sq_ev2" not in obs and "dm31_sq_ev2" in obs:
                     obs = {**obs, "ordering": ordering_rg, "dm3l_sq_ev2": obs["dm31_sq_ev2"]}
                 chi2_mz, _ = score_mz_observables(obs, LowEnergyMZBenchmarks.nufit60(ordering_rg))
-                min_lam = min(s.lam for s in rg.states)
-                sum_mnu_mev = 1e3 * sum(float(x) for x in obs.get("m_nu_ev", []))
-                m_bb_mev = 1e3 * float(obs.get("m_betabeta_ev", 0.0))
+                min_lam: float | None = min((s.lam for s in rg.states), default=None)
+
+                m_nu_raw = obs.get("m_nu_ev")
+                sum_mnu_mev_rg: float | None = (
+                    1e3 * sum(float(x) for x in m_nu_raw) if m_nu_raw else None
+                )
+                m_bb_raw = obs.get("m_betabeta_ev")
+                m_bb_mev_rg: float | None = (
+                    1e3 * float(m_bb_raw) if m_bb_raw is not None else None
+                )
+                delta_cp_raw = obs.get("pmns_delta_deg")
+                delta_cp_rg: float | None = (
+                    float(delta_cp_raw) if delta_cp_raw is not None else None
+                )
 
                 # Evaluate flavored leptogenesis from the lowest 3-RHN RG state if present
-                eta_b_10_rg: Optional[float] = None
-                lepto_reg_rg: Optional[int] = None
+                eta_b_10_rg: float | None = None
+                lepto_reg_rg: int | None = None
                 three_rhn = [s for s in rg.states if s.n_active_rhn == 3]
                 if three_rhn:
                     st3 = three_rhn[-1]
@@ -741,36 +872,37 @@ def collect_offline_blob_snapshot(
                     eta_b_10_rg = lepto_rg.eta_B_total * 1e10
                     lepto_reg_rg = {"1_flavor": 1, "2_flavor": 2, "3_flavor": 3}[lepto_rg.flavor_regime]
 
-                unif_rg = _get_unif(default_chain)
-                pdecay_rg = compute_proton_decay_e_pi0(unif_rg)
-                log10_taup_rg = math.log10(max(pdecay_rg.tau_e_pi0_yr, 1.0))
+                # Do not mix unrelated default_chain M_I / tau_p with a standalone RG blob's M_GUT
+                log10_mgut_rg: float | None = (
+                    math.log10(max(rg.states[0].mu_gev, 1.0)) if rg.states else None
+                )
 
                 row = YukawaFitRow(
                     artifact_hash=h,
                     ordering=ordering_rg,
                     epistemic_state="OFFLINE_RG2" if rg.loop_order == 2 else "OFFLINE_RG1",
                     model_version=f"coupled_rg_{rg.loop_order}L",
-                    ood_regime_tag=f"rhn={len(rg.thresholds)}|{ordering_rg}|{default_chain}",
+                    ood_regime_tag=f"rhn={len(rg.thresholds)}|{ordering_rg}",
                     chi2_gut=None,
                     chi2_mz=chi2_mz,
                     max_abs_y=None,
                     type_ii_frac=None,
                     log10_mr1=None,
-                    sum_mnu_mev=sum_mnu_mev,
-                    m_bb_mev=m_bb_mev,
-                    delta_cp_deg=float(obs.get("pmns_delta_deg", 0.0)),
+                    sum_mnu_mev=sum_mnu_mev_rg,
+                    m_bb_mev=m_bb_mev_rg,
+                    delta_cp_deg=delta_cp_rg,
                     min_lambda=min_lam,
                     linked_blobs=1,
-                    log10_m_i_gev=unif_rg.log10_m_i_gev,
-                    log10_m_gut_gev=math.log10(max(rg.states[0].mu_gev, 1.0)) if rg.states else unif_rg.log10_m_gut_gev,
-                    log10_tau_p_yr=log10_taup_rg,
-                    proton_status=_classify_proton_tag(log10_taup_rg),
+                    log10_m_i_gev=None,
+                    log10_m_gut_gev=log10_mgut_rg,
+                    log10_tau_p_yr=None,
+                    proton_status="-",
                     eta_b_x1e10=eta_b_10_rg,
                     lepto_regime=lepto_reg_rg,
-                    desi_status=_classify_desi_tag(sum_mnu_mev, ordering=ordering_rg),
-                    mbb_status=_classify_mbb_tag(m_bb_mev),
+                    desi_status=_classify_desi_tag(sum_mnu_mev_rg, ordering=ordering_rg),
+                    mbb_status=_classify_mbb_tag(m_bb_mev_rg),
                 )
-                (io_fits if ordering_rg == "IO" else no_fits).append(row)
+                (all_io_fits if ordering_rg == "IO" else all_no_fits).append(row)
                 rg_cert_summaries.append({
                     "cert_id": len(rg_cert_summaries) + 1,
                     "target_hash": h,
@@ -785,7 +917,7 @@ def collect_offline_blob_snapshot(
 
             elif rec.blob_kind == "JET_TRAJECTORY_ENSEMBLE" and verify_blobs:
                 store.load_jet_trajectories(h, verify_hash=True)
-        except Exception as exc:
+        except BlobIntegrityError as exc:
             corrupt_count += 1
             rg_cert_summaries.append({
                 "cert_id": len(rg_cert_summaries) + 1,
@@ -798,15 +930,27 @@ def collect_offline_blob_snapshot(
                 "axiom_count": 0,
                 "elapsed_ms": None,
             })
+        except Exception as exc:
+            eval_error_count += 1
+            rg_cert_summaries.append({
+                "cert_id": len(rg_cert_summaries) + 1,
+                "target_hash": h,
+                "artifact_kind": rec.blob_kind,
+                "ood_regime_tag": str(exc)[:40],
+                "engine": "OFFLINE_EVAL",
+                "verdict": "FAIL",
+                "granted_state": "EVAL_ERROR",
+                "axiom_count": 0,
+                "elapsed_ms": None,
+            })
 
     def _off_sort(row: YukawaFitRow) -> tuple[float, float]:
-        return (
-            row.chi2_mz if row.chi2_mz is not None else float("inf"),
-            row.chi2_gut if row.chi2_gut is not None else float("inf"),
-        )
+        return (_finite_or_inf(row.chi2_mz), _finite_or_inf(row.chi2_gut))
 
-    no_fits = sorted(no_fits, key=_off_sort)[:top_k]
-    io_fits = sorted(io_fits, key=_off_sort)[:top_k]
+    all_no_fits = sorted(all_no_fits, key=_off_sort)
+    all_io_fits = sorted(all_io_fits, key=_off_sort)
+    no_fits = all_no_fits[:top_k]
+    io_fits = all_io_fits[:top_k]
 
     return DashboardSnapshot(
         mode="offline_blobs",
@@ -817,8 +961,8 @@ def collect_offline_blob_snapshot(
         unconsumed_feedback_by_code={},
         no_fits=no_fits,
         io_fits=io_fits,
-        no_vs_io_verdict=_compute_no_vs_io_verdict(no_fits, io_fits),
-        pheno_gate_rollup=_compute_pheno_rollup(no_fits, io_fits),
+        no_vs_io_verdict=_compute_no_vs_io_verdict(all_no_fits, all_io_fits),
+        pheno_gate_rollup=_compute_pheno_rollup(all_no_fits, all_io_fits),
         recent_certificates=rg_cert_summaries[: max(12, top_k)],
         cross_model_matches=[],
         blob_summary={
@@ -828,6 +972,7 @@ def collect_offline_blob_snapshot(
             "unlinked_blobs": 0,
             "verified_sha256": verify_blobs,
             "corrupt_count": corrupt_count,
+            "eval_error_count": eval_error_count,
         },
     )
 
@@ -842,7 +987,7 @@ def render_dashboard_text(snap: DashboardSnapshot) -> str:
     out.append(
         f" SYMBOLIC PHYSICS BLACKBOARD DASHBOARD  |  mode={snap.mode}  |  {snap.generated_at_utc}"
     )
-    out.append(f" source: {snap.source_label}")
+    out.append(f" source: {_strip_ansi(snap.source_label)}")
     out.append(bar)
 
     # 1. Artifact / Epistemic Status Summary
@@ -986,11 +1131,12 @@ def _run_self_demo() -> None:
 
     with tempfile.TemporaryDirectory(prefix="bb_dash_demo_") as tmpdir:
         store = LocalArtifactStore(tmpdir)
-        for ordering, label, perturb in [
+        orderings: list[tuple[NeutrinoOrdering, str, float]] = [
             ("NO", "M1|NO|TypeI|PS_422", 1.00),
             ("IO", "M3|IO|TypeI+II|PS_422D", 1.04),
-        ]:
-            tgt = GUTTargetBenchmarks.nufit60(ordering)  # type: ignore[arg-type]
+        ]
+        for ordering, label, perturb in orderings:
+            tgt = GUTTargetBenchmarks.nufit60(ordering)
             U_p = _pdg_pmns(tgt)
             if ordering == "NO":
                 m_pdg = [0.002, math.sqrt(0.002**2 + tgt.dm21_sq_ev2), math.sqrt(0.002**2 + tgt.dm3l_sq_ev2)]
@@ -1017,7 +1163,7 @@ def _run_self_demo() -> None:
             )
             store.put_gut_boundary(b)
             rt = verify_gut_boundary_at_mz(
-                b, ordering=ordering, loop_order=2, points_per_segment=15, max_mz_chi2_accept=1e6  # type: ignore[arg-type]
+                b, ordering=ordering, loop_order=2, points_per_segment=15, max_mz_chi2_accept=1e6
             )
             store.put_coupled_rg_result(rt.rg_result)
             store.put_jet_trajectories(list(rt.jet_samples))
@@ -1027,9 +1173,9 @@ def _run_self_demo() -> None:
         assert snap.blob_summary["corrupt_count"] == 0
         print(render_dashboard_text(snap))
 
-async def _run_cli(args: argparse.Namespace) -> None:
+async def run_dashboard_cli(args: argparse.Namespace) -> None:
     if not args.dsn and not args.blob_dir:
-        _run_self_demo()
+        await asyncio.to_thread(_run_self_demo)
         return
 
     while True:
@@ -1038,7 +1184,8 @@ async def _run_cli(args: argparse.Namespace) -> None:
                 args.dsn, top_k=args.top, include_refuted=args.include_refuted
             )
         else:
-            snap = collect_offline_blob_snapshot(
+            snap = await asyncio.to_thread(
+                collect_offline_blob_snapshot,
                 args.blob_dir,
                 top_k=args.top,
                 verify_blobs=args.verify_blobs,
@@ -1048,13 +1195,15 @@ async def _run_cli(args: argparse.Namespace) -> None:
         if args.watch > 0 and not args.json:
             sys.stdout.write("\033[2J\033[H")
         if args.json:
-            print(json.dumps(asdict(snap), indent=2, default=str))
+            print(json.dumps(_sanitize_json(asdict(snap)), indent=2, default=str, allow_nan=False))
         else:
             print(render_dashboard_text(snap))
 
         if args.watch <= 0:
             break
         await asyncio.sleep(args.watch)
+
+_run_cli = run_dashboard_cli
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(

@@ -4,33 +4,33 @@ import argparse
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import os
 import shutil
+import signal
+import threading
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Optional, Sequence
+from typing import Any, Literal
 
-from pydantic import BaseModel
+import sympy as sp
+from pydantic import BaseModel, ValidationError
 
 # --- Local 9-module mathematical-physics stack ---
-from intertwiner.blackboard_ast import ExprAST, canonicalize_ast, hash_expr_ast
-from intertwiner.clifford_bridge_proposer import BridgeMorphism, CliffordBivectorAlgebra
-from intertwiner.clifford_spinor_bridge import (
-    CliffordSpinorRepresentation,
-    analyze_spinor_embedding,
-    propose_chiral_clifford_bridge,
-)
+from intertwiner.blackboard_ast import ExactRational, ExprAST, ast_to_sympy, canonicalize_ast, hash_expr_ast
+from intertwiner.clifford_bridge_proposer import BridgeMorphism
 from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis, analyze_higgs_breaking_pattern
 from intertwiner.equivariant_simplicial_gnn import (
     DiscreteComplexSpec,
-    SparseMatrixCSR,
     compute_wl_complex_hash,
 )
 from intertwiner.gap_lie_verifier import (
     AlgebraicSpecRef,
     DynamicalSpecRef,
+    compute_jacobiator,
     normalize_structure_constants,
     run_gap_lie_analysis,
     verify_structure_constants_against_algebraic_spec,
@@ -43,11 +43,20 @@ from intertwiner.gap_sla_chain import (
 from intertwiner.jet_sindy_poincare import DynamicalInvariantSpec
 from intertwiner.rg_beta_generator import build_rg_system_from_stage, find_exact_2loop_fixed_points
 
+logger = logging.getLogger(__name__)
+
 # Optional PostgreSQL driver (allows offline dry-run self-test without psycopg installed)
+psycopg: Any
+dict_row: Any
+Jsonb: Any
 try:
-    import psycopg  # type: ignore[import-untyped]
-    from psycopg.rows import dict_row  # type: ignore[import-untyped]
-    from psycopg.types.json import Jsonb  # type: ignore[import-untyped]
+    import psycopg as _psycopg
+    from psycopg.rows import dict_row as _dict_row
+    from psycopg.types.json import Jsonb as _Jsonb
+
+    psycopg = _psycopg
+    dict_row = _dict_row
+    Jsonb = _Jsonb
 except ImportError:
     psycopg = None
     dict_row = None
@@ -93,16 +102,31 @@ class GateEvaluationResult:
     target_hash: str
     verifier_engine: VerifierEngine
     verdict: Verdict
-    granted_state: Optional[EpistemicState]
+    granted_state: EpistemicState | None
     checked_axioms: list[str]
     proof_or_log_hash: str
-    counterexample_witness: Optional[dict[str, Any]]
+    counterexample_witness: dict[str, Any] | None
     elapsed_ms: int
     derived_exprs: tuple[IndexedExpr, ...] = ()
 
 def canonical_payload_hash(artifact_kind: ArtifactKind, payload: dict[str, Any]) -> str:
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    raw = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode("utf-8")
     return hashlib.sha256(f"bb:v1:{artifact_kind}:".encode("ascii") + raw).hexdigest()
+
+def _sanitize_for_hash(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else f"nonfinite:{obj}"
+    if isinstance(obj, dict):
+        return {k: _sanitize_for_hash(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_for_hash(v) for v in obj]
+    return obj
+
+def _safe_json_sha256(obj: Any) -> str:
+    raw = json.dumps(_sanitize_for_hash(obj), sort_keys=True, default=str, allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 def extract_indexed_exprs(
     artifact_kind: ArtifactKind, payload: dict[str, Any]
@@ -163,11 +187,14 @@ class VerificationGateDispatcher:
         self.drift_tol = drift_tol
         self.enable_spinor_screen = enable_spinor_screen
         self._has_gap = shutil.which(gap_binary) is not None
-        self._spin10_basis: Optional[Spin10YukawaBasis] = None
+        self._spin10_basis: Spin10YukawaBasis | None = None
+        self._spin10_lock = threading.Lock()
 
     def _get_spin10_basis(self) -> Spin10YukawaBasis:
         if self._spin10_basis is None:
-            self._spin10_basis = Spin10YukawaBasis()
+            with self._spin10_lock:
+                if self._spin10_basis is None:
+                    self._spin10_basis = Spin10YukawaBasis()
         return self._spin10_basis
 
     def evaluate(
@@ -177,7 +204,7 @@ class VerificationGateDispatcher:
         artifact_kind: ArtifactKind,
         payload: dict[str, Any],
         parents: Sequence[dict[str, Any]] = (),
-        precision_floor: Optional[float] = None,
+        precision_floor: float | None = None,
     ) -> GateEvaluationResult:
         t0 = time.perf_counter()
 
@@ -217,7 +244,20 @@ class VerificationGateDispatcher:
     ) -> GateEvaluationResult:
         # Check whether this AlgebraicSpec carries a coset embedding for GAP SLA
         if "embedding" in payload and payload.get("subgroup_cartan"):
-            spec = CosetAlgebraicSpec.model_validate({**payload, "canonical_hash": target_hash})
+            try:
+                spec = CosetAlgebraicSpec.model_validate({**payload, "canonical_hash": target_hash})
+            except (ValidationError, ValueError, TypeError) as exc:
+                witness = {"violation": "INVALID_ALGEBRAIC_SPEC", "error": str(exc)}
+                return GateEvaluationResult(
+                    target_hash=target_hash,
+                    verifier_engine="GAP_SLA",
+                    verdict="FAIL",
+                    granted_state=None,
+                    checked_axioms=["ALGEBRAIC_SPEC_SCHEMA"],
+                    proof_or_log_hash=_safe_json_sha256(witness),
+                    counterexample_witness=witness,
+                    elapsed_ms=0,
+                )
             if not self._has_gap:
                 return GateEvaluationResult(
                     target_hash=target_hash,
@@ -243,40 +283,64 @@ class VerificationGateDispatcher:
                 elapsed_ms=0,
             )
 
-        # Standalone AlgebraicSpec without coset embedding: validate ASTs & exact anomaly fields
+        # Standalone AlgebraicSpec without coset embedding: fail closed on missing/malformed
+        # anomaly fields and never rubber-stamp self-declared JSON as SYMBOLIC_PASS.
         failures: list[dict[str, Any]] = []
         for field_name in ("anomaly_cubic_gauge", "anomaly_mixed_grav"):
-            if field_name in payload and payload[field_name].get("p", 0) != 0:
-                failures.append({"violation": f"NONZERO_{field_name.upper()}", "value": payload[field_name]})
-        if payload.get("witten_su2_parity", 0) != 0:
-            failures.append({"violation": "NONZERO_WITTEN_SU2_PARITY", "value": payload["witten_su2_parity"]})
+            if field_name not in payload or not isinstance(payload[field_name], dict):
+                failures.append({"violation": f"MISSING_{field_name.upper()}"})
+                continue
+            val = payload[field_name]
+            p_val = val.get("p")
+            q_val = val.get("q")
+            if not isinstance(p_val, int) or isinstance(p_val, bool) or not isinstance(q_val, int) or isinstance(q_val, bool) or q_val == 0:
+                failures.append({"violation": f"MALFORMED_{field_name.upper()}", "value": val})
+            elif p_val != 0:
+                failures.append({"violation": f"NONZERO_{field_name.upper()}", "value": val})
+
+        if "witten_su2_parity" not in payload:
+            failures.append({"violation": "MISSING_WITTEN_SU2_PARITY"})
+        else:
+            w_val = payload["witten_su2_parity"]
+            if not isinstance(w_val, int) or isinstance(w_val, bool):
+                failures.append({"violation": "MALFORMED_WITTEN_SU2_PARITY", "value": w_val})
+            elif w_val != 0:
+                failures.append({"violation": "NONZERO_WITTEN_SU2_PARITY", "value": w_val})
 
         for poly in payload.get("invariant_basis", []):
             try:
                 canonicalize_ast(ExprAST.model_validate(poly["expr"]), make_monic=True)
-            except Exception as exc:
-                failures.append({"violation": "INVALID_INVARIANT_AST", "label": poly.get("label"), "error": str(exc)})
+            except (ValidationError, ValueError, TypeError, KeyError) as exc:
+                failures.append(
+                    {"violation": "INVALID_INVARIANT_AST", "label": poly.get("label"), "error": str(exc)}
+                )
 
-        log_hash = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+        log_hash = _safe_json_sha256(payload)
         if failures:
             return GateEvaluationResult(
                 target_hash=target_hash,
                 verifier_engine="SYMPY",
                 verdict="FAIL",
                 granted_state=None,
-                checked_axioms=["AST_CANONICALIZATION", "ANOMALY_FIELDS_ZERO"],
+                checked_axioms=["AST_CANONICALIZATION", "ANOMALY_FIELDS_PRESENT_AND_ZERO"],
                 proof_or_log_hash=log_hash,
                 counterexample_witness={"violation": failures[0]["violation"], "failures": failures},
                 elapsed_ms=0,
             )
+
+        # Without a coset embedding / explicit representation spectrum to verify symbolically,
+        # we cannot grant SYMBOLIC_PASS based on self-declared JSON fields alone.
         return GateEvaluationResult(
             target_hash=target_hash,
             verifier_engine="SYMPY",
-            verdict="PASS",
-            granted_state="SYMBOLIC_PASS",
-            checked_axioms=["AST_CANONICALIZATION", "ANOMALY_FIELDS_ZERO"],
+            verdict="UNDECIDED",
+            granted_state=None,
+            checked_axioms=["AST_CANONICALIZATION", "ANOMALY_FIELDS_PRESENT_AND_ZERO"],
             proof_or_log_hash=log_hash,
-            counterexample_witness=None,
+            counterexample_witness={
+                "violation": "UNVERIFIED_STANDALONE_ALGEBRAIC_SPEC",
+                "reason": "Standalone ALGEBRAIC_SPEC lacks coset embedding or representation spectrum for symbolic verification.",
+            },
             elapsed_ms=0,
         )
 
@@ -286,7 +350,21 @@ class VerificationGateDispatcher:
     def _verify_symmetry_chain(
         self, target_hash: str, payload: dict[str, Any]
     ) -> GateEvaluationResult:
-        spec = SymmetryBreakingChainSpec.model_validate({**payload, "canonical_hash": target_hash})
+        try:
+            spec = SymmetryBreakingChainSpec.model_validate({**payload, "canonical_hash": target_hash})
+        except (ValidationError, ValueError, TypeError) as exc:
+            witness = {"violation": "INVALID_SYMMETRY_CHAIN_SPEC", "error": str(exc)}
+            return GateEvaluationResult(
+                target_hash=target_hash,
+                verifier_engine="GAP_SLA_CHAIN",
+                verdict="FAIL",
+                granted_state=None,
+                checked_axioms=["SYMMETRY_CHAIN_SCHEMA"],
+                proof_or_log_hash=_safe_json_sha256(witness),
+                counterexample_witness=witness,
+                elapsed_ms=0,
+            )
+
         if not self._has_gap:
             return GateEvaluationResult(
                 target_hash=target_hash,
@@ -304,19 +382,27 @@ class VerificationGateDispatcher:
         )
         derived_exprs: list[IndexedExpr] = []
         if cert.verdict == "PASS" and analysis is not None and analysis.stages:
-            # Automatically synthesize exact 1-loop/2-loop beta ExprASTs for cross-model matching
-            ir_stage = analysis.stages[-1]
-            rg_sys = build_rg_system_from_stage(ir_stage, uv_fermion_spectrum=spec.chiral_spectrum)
-            _ = find_exact_2loop_fixed_points(rg_sys)
-            for name in rg_sys.coupling_names:
-                derived_exprs.append(
-                    IndexedExpr(
-                        expr_hash=rg_sys.beta_hashes_2loop[name],
-                        role="beta_2loop",
-                        label=f"{ir_stage.step_name}:{name}",
-                        is_monic=False,
-                        canonical_ast=rg_sys.beta_asts_2loop[name].model_dump(mode="json"),
+            # Automatically synthesize exact 1-loop/2-loop beta ExprASTs for cross-model matching.
+            # Guard secondary RG calculation so it cannot crash valid SYMMETRY_CHAIN cert persistence.
+            try:
+                ir_stage = analysis.stages[-1]
+                rg_sys = build_rg_system_from_stage(ir_stage, uv_fermion_spectrum=spec.chiral_spectrum)
+                _ = find_exact_2loop_fixed_points(rg_sys)
+                for name in rg_sys.coupling_names:
+                    derived_exprs.append(
+                        IndexedExpr(
+                            expr_hash=rg_sys.beta_hashes_2loop[name],
+                            role="beta_2loop",
+                            label=f"{ir_stage.step_name}:{name}",
+                            is_monic=False,
+                            canonical_ast=rg_sys.beta_asts_2loop[name].model_dump(mode="json"),
+                        )
                     )
+            except Exception as exc:
+                logger.warning(
+                    "Secondary RG beta derivation failed for verified SYMMETRY_CHAIN %s: %s",
+                    target_hash[:12],
+                    exc,
                 )
 
         return GateEvaluationResult(
@@ -337,14 +423,31 @@ class VerificationGateDispatcher:
     def _verify_discrete_complex(
         self, target_hash: str, payload: dict[str, Any]
     ) -> GateEvaluationResult:
-        spec = DiscreteComplexSpec.model_validate(payload)
+        try:
+            spec = DiscreteComplexSpec.model_validate(payload)
+        except (ValidationError, ValueError, TypeError) as exc:
+            witness = {"violation": "INVALID_DISCRETE_COMPLEX_SPEC", "error": str(exc)}
+            return GateEvaluationResult(
+                target_hash=target_hash,
+                verifier_engine="CHAIN_COMPLEX",
+                verdict="FAIL",
+                granted_state=None,
+                checked_axioms=["DISCRETE_COMPLEX_SCHEMA"],
+                proof_or_log_hash=_safe_json_sha256(witness),
+                counterexample_witness=witness,
+                elapsed_ms=0,
+            )
+
         failures: list[dict[str, Any]] = []
         axioms = ["BOUNDARY_SQUARED_ZERO", "WL_CANONICAL_GRAPH_HASH", "RG_TRAJECTORY_FINITE"]
 
-        # 1. Exact chain-complex identity d_{k-1} @ d_k == 0 for every consecutive pair
+        # 1. Exact chain-complex identity d_{k-1} @ d_k == 0 for every consecutive pair.
+        #    Fail closed if boundary_ops is empty or lacks consecutive pairs.
         dims = sorted(spec.boundary_ops.keys())
+        checked_pairs = 0
         for k in dims:
             if (k - 1) in spec.boundary_ops:
+                checked_pairs += 1
                 d_prev = spec.boundary_ops[k - 1]
                 d_cur = spec.boundary_ops[k]
                 if not d_prev.matmul_is_zero(d_cur):
@@ -352,8 +455,13 @@ class VerificationGateDispatcher:
                         "violation": "BOUNDARY_SQUARED_NONZERO",
                         "dimensions": [k - 1, k],
                     })
+        if checked_pairs == 0:
+            failures.append({
+                "violation": "MISSING_BOUNDARY_OPS",
+                "available_dims": dims,
+            })
 
-        # 2. Verify permutation-invariant WL graph hash matches boundary operators
+        # 2. Verify permutation-invariant WL graph hash matches boundary operators (require d1, d2)
         if 1 in spec.boundary_ops and 2 in spec.boundary_ops:
             recomputed_wl = compute_wl_complex_hash(spec.boundary_ops[1], spec.boundary_ops[2])
             if recomputed_wl != spec.canonical_graph_hash:
@@ -362,6 +470,11 @@ class VerificationGateDispatcher:
                     "declared": spec.canonical_graph_hash,
                     "recomputed": recomputed_wl,
                 })
+        else:
+            failures.append({
+                "violation": "MISSING_WL_BOUNDARY_PAIR",
+                "available_dims": dims,
+            })
 
         # 3. Validate RG trajectory finiteness & consistent symbol keys
         if spec.rg_trajectory:
@@ -409,38 +522,75 @@ class VerificationGateDispatcher:
         payload: dict[str, Any],
         *,
         parents: Sequence[dict[str, Any]] = (),
-        precision_floor: Optional[float] = None,
+        precision_floor: float | None = None,
     ) -> GateEvaluationResult:
-        spec = DynamicalInvariantSpec.model_validate(payload)
-        drift_limit = precision_floor if precision_floor is not None else self.drift_tol
-        failures: list[dict[str, Any]] = []
-        axioms = ["INVARIANT_DRIFT_BOUND", "INVARIANT_AST_CANONICAL"]
-
-        # 1. Check conserved invariant drift bounds & AST validity
-        for idx, inv in enumerate(spec.conserved_invariants):
-            if not math.isfinite(inv.max_drift_dh_dt) or inv.max_drift_dh_dt > drift_limit:
-                failures.append({
-                    "violation": "INVARIANT_DRIFT_EXCEEDED",
-                    "invariant_index": idx,
-                    "max_drift_dh_dt": inv.max_drift_dh_dt,
-                    "limit": drift_limit,
-                })
-            canonicalize_ast(inv.expr, make_monic=True)
-
-        if failures:
-            log_hash = hashlib.sha256(json.dumps(failures, sort_keys=True).encode("utf-8")).hexdigest()
+        try:
+            spec = DynamicalInvariantSpec.model_validate(payload)
+        except (ValidationError, ValueError, TypeError) as exc:
+            witness = {"violation": "INVALID_DYNAMICAL_INVARIANT_SPEC", "error": str(exc)}
             return GateEvaluationResult(
                 target_hash=target_hash,
-                verifier_engine="FP64_INTEGRATOR",
+                verifier_engine="SYMPY",
+                verdict="FAIL",
+                granted_state=None,
+                checked_axioms=["DYNAMICAL_INVARIANT_SCHEMA"],
+                proof_or_log_hash=_safe_json_sha256(witness),
+                counterexample_witness=witness,
+                elapsed_ms=0,
+            )
+
+        drift_limit = precision_floor if precision_floor is not None else self.drift_tol
+        failures: list[dict[str, Any]] = []
+        axioms = ["INVARIANT_AST_CANONICAL"]
+
+        if not spec.conserved_invariants and not spec.structure_constants:
+            empty_witness: dict[str, Any] = {"violation": "EMPTY_DYNAMICAL_INVARIANT"}
+            return GateEvaluationResult(
+                target_hash=target_hash,
+                verifier_engine="SYMPY",
                 verdict="FAIL",
                 granted_state=None,
                 checked_axioms=axioms,
-                proof_or_log_hash=log_hash,
+                proof_or_log_hash=_safe_json_sha256(empty_witness),
+                counterexample_witness=empty_witness,
+                elapsed_ms=0,
+            )
+
+        # 1. Check conserved invariant drift bounds & AST validity
+        for idx, inv in enumerate(spec.conserved_invariants):
+            if (
+                not math.isfinite(inv.max_drift_dh_dt)
+                or inv.max_drift_dh_dt < 0.0
+                or inv.max_drift_dh_dt > drift_limit
+            ):
+                failures.append({
+                    "violation": "INVARIANT_DRIFT_EXCEEDED",
+                    "invariant_index": idx,
+                    "max_drift_dh_dt": inv.max_drift_dh_dt if math.isfinite(inv.max_drift_dh_dt) else str(inv.max_drift_dh_dt),
+                    "limit": drift_limit,
+                })
+            try:
+                canonicalize_ast(inv.expr, make_monic=True)
+            except (ValidationError, ValueError, TypeError, RecursionError) as exc:
+                failures.append({
+                    "violation": "INVALID_INVARIANT_AST",
+                    "invariant_index": idx,
+                    "error": str(exc),
+                })
+
+        if failures:
+            return GateEvaluationResult(
+                target_hash=target_hash,
+                verifier_engine="SYMPY",
+                verdict="FAIL",
+                granted_state=None,
+                checked_axioms=axioms + ["INVARIANT_DRIFT_BOUND"],
+                proof_or_log_hash=_safe_json_sha256(failures),
                 counterexample_witness={"violation": failures[0]["violation"], "failures": failures},
                 elapsed_ms=0,
             )
 
-        # 2. If emergent structure_constants exist, gate via GAP Lie verifier!
+        # 2. If emergent structure_constants exist, gate via exact Jacobi + GAP Lie verifier!
         if spec.structure_constants:
             gen_names = [g.name for g in spec.symmetry_generators] or None
             names, tensor, antisym_w = normalize_structure_constants(
@@ -453,9 +603,7 @@ class VerificationGateDispatcher:
                     verdict="FAIL",
                     granted_state=None,
                     checked_axioms=axioms + ["LIE_ANTISYMMETRY"],
-                    proof_or_log_hash=hashlib.sha256(
-                        json.dumps(antisym_w, sort_keys=True).encode("utf-8")
-                    ).hexdigest(),
+                    proof_or_log_hash=_safe_json_sha256(antisym_w),
                     counterexample_witness=antisym_w,
                     elapsed_ms=0,
                 )
@@ -489,15 +637,14 @@ class VerificationGateDispatcher:
                     elapsed_ms=0,
                 )
 
-            # Standalone Jacobi check even without an AlgebraicSpec parent
-            from intertwiner.gap_lie_verifier import compute_jacobiator
+            # Exact rational Jacobi check in Python even without an AlgebraicSpec parent
             dim = len(names)
             for i in range(1, dim + 1):
                 for j in range(i + 1, dim + 1):
                     for k in range(j + 1, dim + 1):
                         jac = compute_jacobiator(tensor, dim, i, j, k)
                         if jac:
-                            witness = {
+                            jac_witness: dict[str, Any] = {
                                 "violation": "JACOBI_IDENTITY_FAILED",
                                 "failing_generators": [names[i - 1], names[j - 1], names[k - 1]],
                                 "jacobiator_nonzero_components": {
@@ -510,10 +657,8 @@ class VerificationGateDispatcher:
                                 verdict="FAIL",
                                 granted_state=None,
                                 checked_axioms=axioms + ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"],
-                                proof_or_log_hash=hashlib.sha256(
-                                    json.dumps(witness, sort_keys=True).encode("utf-8")
-                                ).hexdigest(),
-                                counterexample_witness=witness,
+                                proof_or_log_hash=_safe_json_sha256(jac_witness),
+                                counterexample_witness=jac_witness,
                                 elapsed_ms=0,
                             )
 
@@ -522,6 +667,38 @@ class VerificationGateDispatcher:
                     dim, tensor, gap_binary=self.gap_binary, timeout_sec=self.gap_timeout_sec
                 )
                 log_hash = hashlib.sha256(gap_an.raw_json.encode("utf-8")).hexdigest()
+                if not gap_an.jacobi_ok:
+                    gap_jac_witness: dict[str, Any] = {
+                        "violation": "JACOBI_IDENTITY_FAILED",
+                        "jacobi_counterexample": list(gap_an.jacobi_counterexample)
+                        if gap_an.jacobi_counterexample is not None
+                        else None,
+                    }
+                    return GateEvaluationResult(
+                        target_hash=target_hash,
+                        verifier_engine="GAP",
+                        verdict="FAIL",
+                        granted_state=None,
+                        checked_axioms=axioms + ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"],
+                        proof_or_log_hash=log_hash,
+                        counterexample_witness=gap_jac_witness,
+                        elapsed_ms=0,
+                    )
+                if gap_an.semisimple_type_failed:
+                    witness = {
+                        "violation": "SEMISIMPLE_TYPE_IDENTIFICATION_FAILED",
+                        "semisimple_type_raw": gap_an.semisimple_type_raw,
+                    }
+                    return GateEvaluationResult(
+                        target_hash=target_hash,
+                        verifier_engine="GAP",
+                        verdict="UNDECIDED",
+                        granted_state=None,
+                        checked_axioms=axioms + ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY", "KILLING_FORM_SIGNATURE"],
+                        proof_or_log_hash=log_hash,
+                        counterexample_witness=witness,
+                        elapsed_ms=0,
+                    )
                 return GateEvaluationResult(
                     target_hash=target_hash,
                     verifier_engine="GAP",
@@ -533,16 +710,122 @@ class VerificationGateDispatcher:
                     elapsed_ms=0,
                 )
 
-        # Pure numerical invariant verification (no structure_constants or GAP absent)
-        log_hash = hashlib.sha256(f"fp64_dyn:{target_hash}".encode("ascii")).hexdigest()
+            # GAP absent, but exact rational antisymmetry & Jacobi identity passed
+            return GateEvaluationResult(
+                target_hash=target_hash,
+                verifier_engine="SYMPY",
+                verdict="PASS",
+                granted_state="SYMBOLIC_PASS",
+                checked_axioms=axioms + ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"],
+                proof_or_log_hash=hashlib.sha256(f"sympy_lie:{target_hash}".encode("ascii")).hexdigest(),
+                counterexample_witness=None,
+                elapsed_ms=0,
+            )
+
+        # 3. Verify conserved_invariants against vector_field_ast when provided
+        if spec.vector_field_ast:
+            try:
+                vf_sym: dict[sp.Symbol, sp.Expr] = {
+                    sp.Symbol(k): ast_to_sympy(v) for k, v in spec.vector_field_ast.items()
+                }
+                all_exact_zero = True
+                max_probe_drift = 0.0
+                sym_list = sorted(vf_sym.keys(), key=lambda s: s.name)
+                probe_pts = [
+                    {s: 0.37 + 0.13 * (i + 1) + 0.07 * p for i, s in enumerate(sym_list)}
+                    for p in range(5)
+                ]
+                for idx, inv in enumerate(spec.conserved_invariants):
+                    h_expr = ast_to_sympy(inv.expr)
+                    lie_deriv = sp.Integer(0)
+                    for sym_var, f_expr in vf_sym.items():
+                        lie_deriv += sp.diff(h_expr, sym_var) * f_expr
+                    simplified = sp.simplify(lie_deriv)
+                    if simplified != 0:
+                        all_exact_zero = False
+                        for pt in probe_pts:
+                            val = complex(simplified.evalf(subs=pt))
+                            if not (math.isfinite(val.real) and math.isfinite(val.imag)):
+                                failures.append({
+                                    "violation": "LIE_DERIVATIVE_NONFINITE",
+                                    "invariant_index": idx,
+                                })
+                                break
+                            max_probe_drift = max(max_probe_drift, abs(val))
+                if failures:
+                    return GateEvaluationResult(
+                        target_hash=target_hash,
+                        verifier_engine="SYMPY",
+                        verdict="FAIL",
+                        granted_state=None,
+                        checked_axioms=axioms + ["SYMBOLIC_LIE_DERIVATIVE"],
+                        proof_or_log_hash=_safe_json_sha256(failures),
+                        counterexample_witness={"violation": failures[0]["violation"], "failures": failures},
+                        elapsed_ms=0,
+                    )
+                if all_exact_zero:
+                    return GateEvaluationResult(
+                        target_hash=target_hash,
+                        verifier_engine="SYMPY",
+                        verdict="PASS",
+                        granted_state="SYMBOLIC_PASS",
+                        checked_axioms=axioms + ["SYMBOLIC_LIE_DERIVATIVE_ZERO"],
+                        proof_or_log_hash=hashlib.sha256(f"sympy_lie_zero:{target_hash}".encode("ascii")).hexdigest(),
+                        counterexample_witness=None,
+                        elapsed_ms=0,
+                    )
+                if max_probe_drift <= drift_limit:
+                    return GateEvaluationResult(
+                        target_hash=target_hash,
+                        verifier_engine="FP64_INTEGRATOR",
+                        verdict="PASS",
+                        granted_state="NUMERICAL_PASS",
+                        checked_axioms=axioms + ["NUMERICAL_LIE_DERIVATIVE_BOUND"],
+                        proof_or_log_hash=hashlib.sha256(f"num_lie:{target_hash}:{max_probe_drift:.3e}".encode("ascii")).hexdigest(),
+                        counterexample_witness=None,
+                        elapsed_ms=0,
+                    )
+                drift_witness: dict[str, Any] = {
+                    "violation": "INVARIANT_DRIFT_EXCEEDED",
+                    "computed_lie_derivative_norm": max_probe_drift,
+                    "limit": drift_limit,
+                }
+                return GateEvaluationResult(
+                    target_hash=target_hash,
+                    verifier_engine="FP64_INTEGRATOR",
+                    verdict="FAIL",
+                    granted_state=None,
+                    checked_axioms=axioms + ["NUMERICAL_LIE_DERIVATIVE_BOUND"],
+                    proof_or_log_hash=_safe_json_sha256(drift_witness),
+                    counterexample_witness=drift_witness,
+                    elapsed_ms=0,
+                )
+            except Exception as exc:
+                witness = {"violation": "LIE_DERIVATIVE_VERIFICATION_ERROR", "error": str(exc)}
+                return GateEvaluationResult(
+                    target_hash=target_hash,
+                    verifier_engine="SYMPY",
+                    verdict="FAIL",
+                    granted_state=None,
+                    checked_axioms=axioms + ["SYMBOLIC_LIE_DERIVATIVE"],
+                    proof_or_log_hash=_safe_json_sha256(witness),
+                    counterexample_witness=witness,
+                    elapsed_ms=0,
+                )
+
+        # No structure_constants and no vector_field_ast: never trust self-reported max_drift_dh_dt!
+        witness = {
+            "violation": "UNVERIFIED_DRIFT_NO_VECTOR_FIELD",
+            "reason": "Cannot verify max_drift_dh_dt without vector_field_ast or structure_constants.",
+        }
         return GateEvaluationResult(
             target_hash=target_hash,
-            verifier_engine="FP64_INTEGRATOR",
-            verdict="PASS",
-            granted_state="NUMERICAL_PASS",
+            verifier_engine="SYMPY",
+            verdict="UNDECIDED",
+            granted_state=None,
             checked_axioms=axioms,
-            proof_or_log_hash=log_hash,
-            counterexample_witness=None,
+            proof_or_log_hash=_safe_json_sha256(witness),
+            counterexample_witness=witness,
             elapsed_ms=0,
         )
 
@@ -556,9 +839,23 @@ class VerificationGateDispatcher:
         *,
         parents: Sequence[dict[str, Any]] = (),
     ) -> GateEvaluationResult:
-        bridge = BridgeMorphism.model_validate(payload)
+        try:
+            bridge = BridgeMorphism.model_validate(payload)
+        except (ValidationError, ValueError, TypeError) as exc:
+            witness = {"violation": "INVALID_BRIDGE_MORPHISM_SPEC", "error": str(exc)}
+            return GateEvaluationResult(
+                target_hash=target_hash,
+                verifier_engine="SYMPY",
+                verdict="FAIL",
+                granted_state=None,
+                checked_axioms=["BRIDGE_MORPHISM_SCHEMA"],
+                proof_or_log_hash=_safe_json_sha256(witness),
+                counterexample_witness=witness,
+                elapsed_ms=0,
+            )
+
         failures: list[dict[str, Any]] = []
-        axioms = ["BRIDGE_COMMUTING_CHECKS", "BRIDGE_AST_CANONICAL"]
+        axioms = ["BRIDGE_COMMUTING_CHECKS", "BRIDGE_AST_CANONICAL", "BRIDGE_VALIDITY_CONSTRAINTS"]
 
         # 1. Reject bridges referencing any REFUTED parent artifact
         for p in parents:
@@ -568,35 +865,89 @@ class VerificationGateDispatcher:
                     "endpoint_hash": p["canonical_hash"],
                 })
 
-        # 2. Validate every commuting_check and canonicalize symbol_dictionary ASTs
+        # 2. Require non-empty bridge content (never pass an empty shell)
+        if not bridge.commuting_checks and not bridge.symbol_dictionary:
+            failures.append({"violation": "EMPTY_BRIDGE_MORPHISM"})
+
+        # 3. Validate every commuting_check (guard NaN/Inf and negative norms)
         for chk in bridge.commuting_checks:
-            if (not chk.exact_symbolic_match) or chk.discrepancy_norm > 1e-7:
+            norm_ok = math.isfinite(chk.discrepancy_norm) and 0.0 <= chk.discrepancy_norm <= 1e-7
+            if (not chk.exact_symbolic_match) or (not norm_ok):
                 failures.append({
                     "violation": "COMMUTING_DIAGRAM_DISCREPANCY",
                     "source_op": chk.source_op,
                     "target_op": chk.target_op,
-                    "discrepancy_norm": chk.discrepancy_norm,
+                    "discrepancy_norm": chk.discrepancy_norm
+                    if math.isfinite(chk.discrepancy_norm)
+                    else str(chk.discrepancy_norm),
                 })
-        for lbl, ast_obj in bridge.symbol_dictionary.items():
-            canonicalize_ast(ast_obj, make_monic=False)
 
-        # 3. Verify Cl(10,0) spinor & charge-conjugation invariants when targeting Spin(10)
+        # 4. Canonicalize and validate all symbol_dictionary & validity_constraints ASTs
+        rational_vals: dict[str, float] = {}
+        for lbl, ast_obj in bridge.symbol_dictionary.items():
+            try:
+                canon = canonicalize_ast(ast_obj, make_monic=False)
+                if canon.op == "rat" and isinstance(canon.value, ExactRational):
+                    q_val = canon.value.q
+                    if q_val == 0:
+                        failures.append({"violation": "ZERO_DENOMINATOR_SYMBOL", "symbol": lbl})
+                    else:
+                        f_val = float(canon.value.p) / float(q_val)
+                        if not math.isfinite(f_val):
+                            failures.append({"violation": "NONFINITE_SYMBOL_VALUE", "symbol": lbl})
+                        else:
+                            rational_vals[lbl] = f_val
+            except (ValidationError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+                failures.append({"violation": "INVALID_BRIDGE_SYMBOL_AST", "symbol": lbl, "error": str(exc)})
+
+        for c_idx, c_ast in enumerate(bridge.validity_constraints):
+            try:
+                canonicalize_ast(c_ast, make_monic=False)
+            except (ValidationError, ValueError, TypeError, RecursionError) as exc:
+                failures.append({"violation": "INVALID_VALIDITY_CONSTRAINT_AST", "index": c_idx, "error": str(exc)})
+
+        # 5. Inspect actual payload symbols for Spin(10) / Clifford / Yukawa invariants
+        #    (never trigger via naive hash substrings or check only a verifier-local singleton).
         engine: VerifierEngine = "SYMPY"
-        if self.enable_spinor_screen and (
-            "cl_10_0" in bridge.target_hash.lower()
-            or "spin10" in bridge.source_hash.lower()
-            or "so10" in bridge.target_hash.lower()
-        ):
+        spin10_markers = any(
+            k.startswith(("Cl_", "Yukawa_", "Spin10_", "Higgs_", "Unbroken_", "U1_Center_"))
+            or k in ("unbroken_dim", "u1_center_dim")
+            for k in bridge.symbol_dictionary
+        )
+        if self.enable_spinor_screen and spin10_markers:
             engine = "PYTORCH_SPINOR"
-            axioms.append("SPIN10_CHARGE_CONJUGATION_AND_YUKAWA_BASIS")
+            axioms.append("SPIN10_PAYLOAD_INVARIANT_SCREEN")
+            # Validate Spin(10) algebraic bounds on actual payload values
+            for dim_key in ("Unbroken_Dim", "unbroken_dim"):
+                if dim_key in rational_vals and not (0.0 <= rational_vals[dim_key] <= 45.0):
+                    failures.append({
+                        "violation": "SPIN10_UNBROKEN_DIM_OUT_OF_RANGE",
+                        "symbol": dim_key,
+                        "value": rational_vals[dim_key],
+                    })
+            for u1_key in ("U1_Center_Dim", "u1_center_dim"):
+                if u1_key in rational_vals and not (0.0 <= rational_vals[u1_key] <= 5.0):
+                    failures.append({
+                        "violation": "SPIN10_U1_RANK_OUT_OF_RANGE",
+                        "symbol": u1_key,
+                        "value": rational_vals[u1_key],
+                    })
+            if "Yukawa_Chi2_Total" in rational_vals and rational_vals["Yukawa_Chi2_Total"] < 0.0:
+                failures.append({
+                    "violation": "NEGATIVE_YUKAWA_CHI2",
+                    "value": rational_vals["Yukawa_Chi2_Total"],
+                })
+            if "Yukawa_Max_Abs_Coupling" in rational_vals and rational_vals["Yukawa_Max_Abs_Coupling"] < 0.0:
+                failures.append({
+                    "violation": "NEGATIVE_YUKAWA_COUPLING",
+                    "value": rational_vals["Yukawa_Max_Abs_Coupling"],
+                })
             basis = self._get_spin10_basis()
             cc_ax = basis.cc.verify_axioms()
             if max(cc_ax.values()) > 1e-12:
                 failures.append({"violation": "SPIN10_C_AXIOM_ERROR", "residuals": cc_ax})
 
-        log_hash = hashlib.sha256(
-            json.dumps(bridge.model_dump(mode="json"), sort_keys=True).encode("utf-8")
-        ).hexdigest()
+        log_hash = _safe_json_sha256(bridge.model_dump(mode="json"))
 
         if failures:
             return GateEvaluationResult(
@@ -610,11 +961,13 @@ class VerificationGateDispatcher:
                 elapsed_ms=0,
             )
 
+        # Bridge commuting_checks are producer-reported unless independently re-proved in
+        # Stage-2 Lean 4; grant NUMERICAL_PASS (never rubber-stamp as SYMBOLIC_PASS).
         return GateEvaluationResult(
             target_hash=target_hash,
             verifier_engine=engine,
             verdict="PASS",
-            granted_state="SYMBOLIC_PASS",
+            granted_state="NUMERICAL_PASS",
             checked_axioms=axioms,
             proof_or_log_hash=log_hash,
             counterexample_witness=None,
@@ -644,8 +997,8 @@ class BlackboardGateway:
         ood_regime_tag: str,
         invariance_class: Literal["STRICT_INVARIANT", "EQUIVARIANT_TENSOR", "GAUGE_FIXED_REP"],
         parent_hashes: Sequence[str] = (),
-        residual_l2: Optional[float] = None,
-        precision_floor: Optional[float] = None,
+        residual_l2: float | None = None,
+        precision_floor: float | None = None,
     ) -> str:
         payload = (
             payload_obj.model_dump(mode="json")
@@ -713,27 +1066,116 @@ class BlackboardGateway:
 
 class AsyncBlackboardWorker:
     """
-    Lightweight PostgreSQL verification-gate daemon:
-      - Claims jobs atomically via FOR UPDATE SKIP LOCKED.
-      - Runs CPU/GAP/PyTorch verification inside asyncio.to_thread.
-      - Inserts immutable verification_certificates (DB triggers upgrade state & route witnesses).
-      - Uses LISTEN blackboard_jobs for instant wakeup with fallback polling.
+    Production PostgreSQL verification-gate daemon:
+      - Claims jobs atomically via FOR UPDATE SKIP LOCKED filtered by `allowed_gates`.
+      - Reclaims stale RUNNING jobs whose locks exceeded `stale_lock_timeout_sec`.
+      - Runs CPU/GAP/PyTorch/Lean verification inside asyncio.to_thread.
+      - Persists immutable verification_certificates inside guarded transactions.
+      - Uses LISTEN blackboard_jobs (`listen_conn.notifies`) with reconnect & graceful shutdown.
     """
 
     def __init__(
         self,
         dsn: str,
-        dispatcher: Optional[VerificationGateDispatcher] = None,
+        dispatcher: VerificationGateDispatcher | None = None,
         *,
-        worker_id: Optional[str] = None,
+        worker_id: str | None = None,
         poll_interval_sec: float = 2.0,
+        stale_lock_timeout_sec: float = 300.0,
+        allowed_gates: Sequence[str] = ("AUTO",),
+        reconnect_backoff_sec: float = 2.0,
     ) -> None:
         if psycopg is None:
-            raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) to run AsyncBlackboardWorker.")
+            raise ImportError(
+                "Install psycopg v3 (`pip install 'psycopg[binary]'`) to run AsyncBlackboardWorker."
+            )
         self.dsn = dsn
         self.dispatcher = dispatcher or VerificationGateDispatcher()
         self.worker_id = worker_id or f"gate-worker-{os.getpid()}"
-        self.poll_interval_sec = poll_interval_sec
+        self.poll_interval_sec = max(0.1, float(poll_interval_sec))
+        self.stale_lock_timeout_sec = max(10.0, float(stale_lock_timeout_sec))
+        self.allowed_gates: tuple[str, ...] = tuple(allowed_gates) if allowed_gates else ("AUTO",)
+        self.reconnect_backoff_sec = max(0.5, float(reconnect_backoff_sec))
+        self._stop_event: asyncio.Event | None = None
+
+    def request_stop(self) -> None:
+        if self._stop_event is not None:
+            self._stop_event.set()
+
+    async def _reclaim_stale_jobs(self, conn: Any) -> int:
+        """Reclaim jobs stuck in RUNNING past stale_lock_timeout_sec."""
+        async with conn.transaction():
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE verification_jobs
+                       SET status = CASE WHEN attempts < max_attempts THEN 'PENDING' ELSE 'FAILED' END,
+                           error_text = COALESCE(error_text, 'Reclaimed stale RUNNING job lock'),
+                           available_at = now(),
+                           finished_at = CASE WHEN attempts < max_attempts THEN NULL ELSE now() END
+                     WHERE status = 'RUNNING'
+                       AND locked_at < now() - (%s || ' seconds')::INTERVAL
+                    """,
+                    (str(self.stale_lock_timeout_sec),),
+                )
+                reclaimed = int(cur.rowcount or 0)
+        if reclaimed > 0:
+            logger.warning("[%s] Reclaimed %d stale RUNNING verification job(s).", self.worker_id, reclaimed)
+        return reclaimed
+
+    async def _evaluate_artifact(
+        self,
+        *,
+        artifact: dict[str, Any],
+        parents: Sequence[dict[str, Any]],
+        requested_gate: str,
+    ) -> GateEvaluationResult:
+        """Run the dispatcher off the event loop. Subclasses may override to pass extra kwargs."""
+        _ = requested_gate
+        return await asyncio.to_thread(
+            self.dispatcher.evaluate,
+            canonical_hash=str(artifact["canonical_hash"]).strip(),
+            artifact_kind=artifact["artifact_kind"],
+            payload=artifact["payload"],
+            parents=parents,
+            precision_floor=artifact["precision_floor"],
+        )
+
+    async def _on_certificate_persisted(
+        self,
+        cur: Any,
+        *,
+        job: dict[str, Any],
+        artifact: dict[str, Any],
+        gate_res: GateEvaluationResult,
+    ) -> None:
+        """Hook called inside the certificate persistence transaction after marking the job DONE."""
+        _ = (cur, job, artifact, gate_res)
+
+    async def _mark_job_failed_or_retry(
+        self, conn: Any, job: dict[str, Any], error_text: str, *, force_failed: bool = False
+    ) -> None:
+        retryable = (not force_failed) and int(job["attempts"]) < int(job["max_attempts"])
+        backoff_sec = min(300, 5 * (2 ** int(job["attempts"])))
+        async with conn.transaction():
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE verification_jobs
+                       SET status = %s,
+                           error_text = %s,
+                           available_at = now() + (%s || ' seconds')::INTERVAL,
+                           finished_at = CASE WHEN %s THEN NULL ELSE now() END
+                     WHERE job_id = %s
+                    """,
+                    (
+                        "PENDING" if retryable else "FAILED",
+                        error_text[:2000],
+                        str(backoff_sec),
+                        retryable,
+                        job["job_id"],
+                    ),
+                )
 
     async def process_one_job(self, conn: Any) -> bool:
         """Claim and execute a single verification job. Returns True if a job was processed."""
@@ -746,6 +1188,7 @@ class AsyncBlackboardWorker:
                           FROM verification_jobs
                          WHERE status = 'PENDING'
                            AND available_at <= now()
+                           AND requested_gate = ANY(%s)
                          ORDER BY priority DESC, available_at ASC
                          LIMIT 1
                            FOR UPDATE SKIP LOCKED
@@ -757,9 +1200,10 @@ class AsyncBlackboardWorker:
                            attempts = attempts + 1
                       FROM next_job
                      WHERE j.job_id = next_job.job_id
-                    RETURNING j.job_id, j.target_hash, j.attempts, j.max_attempts
+                    RETURNING j.job_id, j.target_hash, j.requested_gate,
+                              j.attempts, j.max_attempts
                     """,
-                    (self.worker_id,),
+                    (list(self.allowed_gates), self.worker_id),
                 )
                 job = await cur.fetchone()
                 if job is None:
@@ -775,6 +1219,33 @@ class AsyncBlackboardWorker:
                 )
                 artifact = await cur.fetchone()
 
+                if artifact is None:
+                    await cur.execute(
+                        """
+                        UPDATE verification_jobs
+                           SET status = 'FAILED',
+                               error_text = 'Target artifact not found in blackboard_artifacts',
+                               finished_at = now()
+                         WHERE job_id = %s
+                        """,
+                        (job["job_id"],),
+                    )
+                    return True
+
+                # Skip already-terminal artifacts cleanly so duplicate jobs do not churn
+                if artifact["epistemic_state"] in ("FORMALLY_PROVEN", "REFUTED"):
+                    await cur.execute(
+                        """
+                        UPDATE verification_jobs
+                           SET status = 'DONE',
+                               error_text = NULL,
+                               finished_at = now()
+                         WHERE job_id = %s
+                        """,
+                        (job["job_id"],),
+                    )
+                    return True
+
                 await cur.execute(
                     """
                     SELECT a.canonical_hash, a.artifact_kind, a.epistemic_state, a.payload
@@ -788,100 +1259,152 @@ class AsyncBlackboardWorker:
 
         # Execute verification gate off the async event loop
         try:
-            gate_res = await asyncio.to_thread(
-                self.dispatcher.evaluate,
-                canonical_hash=artifact["canonical_hash"],
-                artifact_kind=artifact["artifact_kind"],
-                payload=artifact["payload"],
+            gate_res = await self._evaluate_artifact(
+                artifact=artifact,
                 parents=parents,
-                precision_floor=artifact["precision_floor"],
+                requested_gate=str(job["requested_gate"]),
             )
         except Exception as exc:
+            logger.exception("[%s] Verification failed for job %s: %s", self.worker_id, job["job_id"], exc)
+            await self._mark_job_failed_or_retry(conn, job, str(exc))
+            return True
+
+        # Persist immutable certificate inside a guarded transaction so DB errors never
+        # leave the job permanently stuck in RUNNING.
+        try:
             async with conn.transaction():
                 async with conn.cursor() as cur:
-                    retryable = job["attempts"] < job["max_attempts"]
-                    backoff_sec = 5 * (2 ** job["attempts"])
+                    await cur.execute(
+                        """
+                        INSERT INTO verification_certificates (
+                            target_hash, verifier_engine, verdict, granted_state,
+                            checked_axioms, proof_or_log_hash, counterexample_witness, elapsed_ms
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            gate_res.target_hash,
+                            gate_res.verifier_engine,
+                            gate_res.verdict,
+                            gate_res.granted_state,
+                            gate_res.checked_axioms,
+                            gate_res.proof_or_log_hash,
+                            Jsonb(gate_res.counterexample_witness)
+                            if gate_res.counterexample_witness is not None
+                            else None,
+                            gate_res.elapsed_ms,
+                        ),
+                    )
+                    for expr in gate_res.derived_exprs:
+                        await cur.execute(
+                            """
+                            INSERT INTO expr_ast_index (
+                                expr_hash, artifact_hash, role, label, is_monic, canonical_ast
+                            ) VALUES (%s, %s, %s, %s, %s, %s)
+                            ON CONFLICT DO NOTHING
+                            """,
+                            (
+                                expr.expr_hash,
+                                gate_res.target_hash,
+                                expr.role,
+                                expr.label,
+                                expr.is_monic,
+                                Jsonb(expr.canonical_ast),
+                            ),
+                        )
                     await cur.execute(
                         """
                         UPDATE verification_jobs
-                           SET status = %s,
-                               error_text = %s,
-                               available_at = now() + (%s || ' seconds')::INTERVAL,
-                               finished_at = CASE WHEN %s THEN NULL ELSE now() END
+                           SET status = 'DONE', finished_at = now(), error_text = NULL
                          WHERE job_id = %s
                         """,
-                        ("PENDING" if retryable else "FAILED", str(exc), str(backoff_sec), retryable, job["job_id"]),
+                        (job["job_id"],),
                     )
-            return True
-
-        # Persist immutable certificate (triggers epistemic_state update & counterexample routing)
-        async with conn.transaction():
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    INSERT INTO verification_certificates (
-                        target_hash, verifier_engine, verdict, granted_state,
-                        checked_axioms, proof_or_log_hash, counterexample_witness, elapsed_ms
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        gate_res.target_hash,
-                        gate_res.verifier_engine,
-                        gate_res.verdict,
-                        gate_res.granted_state,
-                        gate_res.checked_axioms,
-                        gate_res.proof_or_log_hash,
-                        Jsonb(gate_res.counterexample_witness) if gate_res.counterexample_witness is not None else None,
-                        gate_res.elapsed_ms,
-                    ),
-                )
-                for expr in gate_res.derived_exprs:
-                    await cur.execute(
-                        """
-                        INSERT INTO expr_ast_index (
-                            expr_hash, artifact_hash, role, label, is_monic, canonical_ast
-                        ) VALUES (%s, %s, %s, %s, %s, %s)
-                        ON CONFLICT DO NOTHING
-                        """,
-                        (
-                            expr.expr_hash,
-                            gate_res.target_hash,
-                            expr.role,
-                            expr.label,
-                            expr.is_monic,
-                            Jsonb(expr.canonical_ast),
-                        ),
+                    await self._on_certificate_persisted(
+                        cur, job=job, artifact=artifact, gate_res=gate_res
                     )
-                await cur.execute(
-                    """
-                    UPDATE verification_jobs
-                       SET status = 'DONE', finished_at = now(), error_text = NULL
-                     WHERE job_id = %s
-                    """,
-                    (job["job_id"],),
+        except Exception as exc:
+            logger.exception(
+                "[%s] Certificate persistence failed for job %s: %s", self.worker_id, job["job_id"], exc
+            )
+            try:
+                await self._mark_job_failed_or_retry(conn, job, f"DB persistence error: {exc}")
+            except Exception as rec_exc:
+                logger.error(
+                    "[%s] Could not release RUNNING lock for job %s: %s",
+                    self.worker_id,
+                    job["job_id"],
+                    rec_exc,
                 )
         return True
 
     async def run_forever(self) -> None:
-        """Listen on PostgreSQL NOTIFY channel and drain jobs continuously."""
-        listen_conn = await psycopg.AsyncConnection.connect(self.dsn, autocommit=True)
-        work_conn = await psycopg.AsyncConnection.connect(self.dsn)
-        try:
-            await listen_conn.execute("LISTEN blackboard_jobs;")
-            print(f"[{self.worker_id}] Listening for verification jobs on PostgreSQL...")
-            while True:
-                while await self.process_one_job(work_conn):
-                    pass
-                # Wait for NOTIFY or timeout fallback poll
-                try:
-                    async for _ in asyncio.timeout(self.poll_interval_sec):  # type: ignore[attr-defined]
+        """Event-driven PostgreSQL LISTEN/NOTIFY loop with stale-lock reaping, reconnect & shutdown."""
+        stop_event = asyncio.Event()
+        self._stop_event = stop_event
+
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except (NotImplementedError, RuntimeError):
+                pass
+
+        backoff = self.reconnect_backoff_sec
+        while not stop_event.is_set():
+            listen_conn = None
+            work_conn = None
+            try:
+                listen_conn = await psycopg.AsyncConnection.connect(self.dsn, autocommit=True)
+                work_conn = await psycopg.AsyncConnection.connect(self.dsn)
+                await listen_conn.execute("LISTEN blackboard_jobs;")
+                logger.info(
+                    "[%s] Listening for verification jobs (gates=%s) on PostgreSQL...",
+                    self.worker_id,
+                    ",".join(self.allowed_gates),
+                )
+                backoff = self.reconnect_backoff_sec
+                last_reap = 0.0
+
+                while not stop_event.is_set():
+                    now_mono = time.monotonic()
+                    if now_mono - last_reap >= max(10.0, self.stale_lock_timeout_sec / 4.0):
+                        await self._reclaim_stale_jobs(work_conn)
+                        last_reap = now_mono
+
+                    while not stop_event.is_set() and await self.process_one_job(work_conn):
+                        pass
+                    if stop_event.is_set():
                         break
-                except Exception:
+
+                    async for _ in listen_conn.notifies(timeout=self.poll_interval_sec, stop_after=1):
+                        break
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                if stop_event.is_set():
+                    break
+                logger.warning(
+                    "[%s] PostgreSQL connection error (%s); reconnecting in %.1fs...",
+                    self.worker_id,
+                    exc,
+                    backoff,
+                )
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+                except TimeoutError:
                     pass
-                await asyncio.sleep(self.poll_interval_sec)
-        finally:
-            await work_conn.close()
-            await listen_conn.close()
+                backoff = min(30.0, backoff * 2.0)
+            finally:
+                if work_conn is not None:
+                    try:
+                        await work_conn.close()
+                    except Exception:
+                        pass
+                if listen_conn is not None:
+                    try:
+                        await listen_conn.close()
+                    except Exception:
+                        pass
 
 # =============================================================================
 # 4. Offline Dry-Run Verification Suite (Exercises All 5 Gates Without Postgres)

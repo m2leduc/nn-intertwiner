@@ -36,8 +36,11 @@ jobs:
       - name: Ruff lint check
         run: ruff check src tests
 
+      - name: Mypy type check
+        run: mypy src/intertwiner
+
       - name: Run full offline pytest suite
-        run: pytest -v tests/test_full_stack_integration.py
+        run: pytest -v
 
   live-verification-gates:
     name: Live Gates (PostgreSQL 16 + GAP/SLA + Lean 4)
@@ -99,5 +102,5 @@ jobs:
         run: intertwiner init-db --dsn "$BLACKBOARD_TEST_DSN"
 
       - name: Run full live pytest suite (GAP + Lean 4 + PostgreSQL)
-        run: pytest -v --run-live tests/test_full_stack_integration.py
+        run: pytest -v --run-live
 

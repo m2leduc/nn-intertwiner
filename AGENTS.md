@@ -55,7 +55,29 @@ Any change touching physics, Lie algebra, or numerical modules must preserve the
 
 ---
 
-## 4. Mandatory Validation Gate Before Completion
+## 4. Python Coding & Typing Standards (Copy-Paste Ready)
+
+Use these conventions for all generated or modified Python code (matches `pyproject.toml` `ruff` + `mypy` gates):
+
+- **Target & Typing (`Python >= 3.11`):**
+  - Start modules with `from __future__ import annotations` when using forward references; never reference unimported types (`Any`, `Literal`, etc.).
+  - Use PEP 604 unions (`X | None`, `int | float`) instead of `Optional[X]` / `Union[X, Y]`, and builtin generics (`list[T]`, `dict[K, V]`, `tuple[...]`) instead of `typing.List`/`Dict`/`Tuple`.
+  - Import abstract containers from `collections.abc` (`Sequence`, `Mapping`, `Callable`, `Iterable`), not `typing`.
+  - Annotate all function signatures, class attributes, and empty containers (`items: list[str] = []`) so `mypy` passes with 0 errors. Never leave stale `# type: ignore` comments (`warn_unused_ignores = true`).
+- **Lint Hygiene (`ruff` `E, F, I, W, UP, B`, `line-length = 110`):**
+  - Keep imports sorted (stdlib / third-party / local) with zero unused imports (`F401`) and no f-strings without placeholders (`F541`).
+  - Always pass `strict=True` to `zip(...)` (`B905`).
+  - Never capture loop variables in lambdas/closures (`B023`); bind defaults (`lambda r, c, v=v: ...`).
+  - Never use mutable default arguments (`B006`) or bare/overly broad `except Exception:` that swallows integrity/OOM errors.
+- **Numerical, ML & Serialization Safety:**
+  - Never serialize `NaN`/`Infinity` (`json.dumps(..., allow_nan=False)`) and always guard `math.isfinite(...)` before sorting, hashing, or rational quantization.
+  - Check falsy-zero values explicitly with `is not None` (never `val or default` for floats/ints like `0.0` or `--steps 0`).
+  - Use local RNGs (`np.random.default_rng(seed)`, `torch.Generator`) instead of mutating global RNG state; call `.eval()` during inference/validation; load PyTorch checkpoints with `weights_only=True`.
+  - Prefer `logging` over `print()` in library/CLI modules; never run blocking sync I/O or heavy PyTorch/ODE loops directly on an `asyncio` event loop (use `asyncio.to_thread`).
+
+---
+
+## 5. Mandatory Validation Gate Before Completion
 
 Before declaring any task or PR complete, run and pass **all** of the following checks from the repository root:
 
