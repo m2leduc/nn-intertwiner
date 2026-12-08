@@ -56,7 +56,9 @@ class BridgeMorphism(BaseModel):
 
 def hash_bridge_morphism(bridge: BridgeMorphism) -> str:
     payload = bridge.model_dump(mode="json")
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    raw = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode("utf-8")
     return hashlib.sha256(b"bridge:v1:" + raw).hexdigest()
 
 # =============================================================================
@@ -239,6 +241,9 @@ class SpinEquivariantBivectorLayer(nn.Module):
     Guarantees f(Ad_R X) == Ad_R f(X) to FP64 machine precision for all R in Spin(p, q).
     """
 
+    _S_t: torch.Tensor
+    _grade0_diag_t: torch.Tensor
+
     def __init__(self, alg: CliffordBivectorAlgebra, c_in: int, c_out: int) -> None:
         super().__init__()
         self.alg = alg
@@ -253,17 +258,21 @@ class SpinEquivariantBivectorLayer(nn.Module):
             nn.Linear(max(8, c_out), c_out, dtype=torch.float64, device=alg.device),
             nn.Tanh(),
         )
+        self.register_buffer("_S_t", alg.S_t, persistent=False)
+        self.register_buffer("_grade0_diag_t", alg.grade0_diag_t, persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        dev = self.lin.device
+        x_t = x.to(device=dev, dtype=torch.float64)
         # Linear channel mix: equivariant
-        y_lin = torch.einsum("oi,...im->...om", self.lin, x)
+        y_lin = torch.einsum("oi,...im->...om", self.lin, x_t)
         # Grade-0 scalar Gram matrix <X, X>_0: strictly Spin(p, q)-invariant
-        gram = torch.einsum("...im,...jm,m->...ij", x, x, self.alg.grade0_diag_t)
-        gates = self.gate_mlp(gram.reshape(*x.shape[:-2], self.c_in * self.c_in)).unsqueeze(-1)
+        gram = torch.einsum("...im,...jm,m->...ij", x_t, x_t, self._grade0_diag_t)
+        gates = self.gate_mlp(gram.reshape(*x_t.shape[:-2], self.c_in * self.c_in)).unsqueeze(-1)
         # Equivariant bilinear Clifford commutator product
-        u = torch.einsum("oi,...im->...om", self.u_proj, x)
-        v = torch.einsum("oi,...im->...om", self.v_proj, x)
-        comm = self.alg.bivector_bracket(u, v)
+        u = torch.einsum("oi,...im->...om", self.u_proj, x_t)
+        v = torch.einsum("oi,...im->...om", self.v_proj, x_t)
+        comm = torch.einsum("...a,...b,abc->...c", u, v, self._S_t)
         return y_lin + gates * comm
 
 # =============================================================================
@@ -309,6 +318,19 @@ def find_clifford_bivector_embedding(
     m = alg.m
     dev = alg.device
 
+    if d == 0:
+        return CliffordEmbeddingResult(
+            signature=(alg.p, alg.q, 0),
+            generator_names=(),
+            W_float=np.zeros((0, m), dtype=np.float64),
+            W_rational=None,
+            homomorphism_loss_float=0.0,
+            exact_symbolic_verified=False,
+            bracket_checks=[],
+            centralizer_dim=m,
+            coset_complement_dim=m,
+        )
+
     if d > m:
         return CliffordEmbeddingResult(
             signature=(alg.p, alg.q, 0),
@@ -351,6 +373,72 @@ def find_clifford_bivector_embedding(
         f_pairs = f_t[pair_a, pair_b, :]                                   # (P, d)
         rhs = torch.einsum("pc,...cm->...pm", f_pairs, W_batch)            # (..., P, m)
         return lhs - rhs
+
+    # Identify generators whose independent positive rescaling W_k -> lambda_k W_k is
+    # an exact Lie-algebra automorphism (e.g. d=1 U(1), central U(1)s, or nilpotent E in [H,E]=2E).
+    free_scale_gens: list[int] = []
+    for k in range(d):
+        is_free = True
+        for (a1, b1, c1), val in tensor_1based.items():
+            if val == 0:
+                continue
+            net = (
+                (1 if (a1 - 1) == k else 0)
+                + (1 if (b1 - 1) == k else 0)
+                - (1 if (c1 - 1) == k else 0)
+            )
+            if net != 0:
+                is_free = False
+                break
+        if is_free:
+            free_scale_gens.append(k)
+
+    def _normalize_free_scales(W_arr: np.ndarray) -> np.ndarray:
+        if not free_scale_gens or not np.all(np.isfinite(W_arr)):
+            return W_arr
+        W_out = W_arr.copy()
+        for k in free_scale_gens:
+            row = W_out[k]
+            max_abs = float(np.max(np.abs(row))) if row.size > 0 else 0.0
+            if max_abs > 1e-12:
+                dom_idx = int(np.argmax(np.abs(row)))
+                sgn = -1.0 if row[dom_idx] < 0.0 else 1.0
+                W_out[k] = row / (sgn * max_abs)
+        return W_out
+
+    def _try_snap_exact(W_arr: np.ndarray) -> list[list[Fraction]] | None:
+        if not np.all(np.isfinite(W_arr)):
+            return None
+        try:
+            snapped = [
+                [
+                    Fraction(0)
+                    if abs(float(W_arr[a, idx])) < rat_tol
+                    else ExactRational.from_float(
+                        float(W_arr[a, idx]), tol=rat_tol, max_denominator=120
+                    ).to_fraction()
+                    for idx in range(m)
+                ]
+                for a in range(d)
+            ]
+        except ValueError:
+            return None
+        W_rat_np = np.array([[float(x) for x in row] for row in snapped], dtype=np.float64)
+        svals_rat = np.linalg.svd(W_rat_np, compute_uv=False)
+        if svals_rat.size != d or float(svals_rat[-1]) <= 0.1:
+            return None
+        for a in range(d):
+            for b in range(a + 1, d):
+                lhs_q = alg.exact_rational_bracket(snapped[a], snapped[b])
+                rhs_q = [Fraction(0)] * m
+                for c in range(d):
+                    fc = tensor_1based.get((a + 1, b + 1, c + 1), Fraction(0))
+                    if fc != 0:
+                        for idx in range(m):
+                            rhs_q[idx] += fc * snapped[c][idx]
+                if lhs_q != rhs_q:
+                    return None
+        return snapped
 
     # --- Stage 1: Batched Multi-Start Adam ---
     W_init = torch.randn(
@@ -397,21 +485,46 @@ def find_clifford_bivector_embedding(
         tot.backward()
         return tot
 
-    lbfgs.step(_lbfgs_closure)
+    try:
+        lbfgs.step(_lbfgs_closure)
+    except RuntimeError:
+        pass
 
     with torch.no_grad():
         W_polished = W_single.detach().clone()
-        hom_loss_val = float(torch.sqrt(torch.sum(_hom_residual(W_polished) ** 2)).item())
-        min_sv = float(torch.linalg.svdvals(W_polished)[-1].item())
+        if not torch.isfinite(W_polished).all():
+            W_polished = W_best_init.clone()
+        if torch.isfinite(W_polished).all():
+            hom_loss_val = float(torch.sqrt(torch.sum(_hom_residual(W_polished) ** 2)).item())
+            min_sv = float(torch.linalg.svdvals(W_polished)[-1].item())
+        else:
+            hom_loss_val = float("inf")
+            min_sv = 0.0
+        if not math.isfinite(hom_loss_val):
+            hom_loss_val = float("inf")
 
     # --- Stage 3: Spin(p, q) Rotor Alignment for Canonical Rational Sparsity ---
     if hom_loss_val < hom_tol and min_sv > 0.1:
+        free_set = set(free_scale_gens)
+        non_free_idx = [k for k in range(d) if k not in free_set]
+
+        def _scale_invariant_rows(W_mat: torch.Tensor) -> torch.Tensor:
+            if not free_scale_gens:
+                return W_mat
+            rows_out = [
+                W_mat[k] / torch.sqrt(torch.sum(W_mat[k] * W_mat[k]) + 1e-12)
+                if k in free_set
+                else W_mat[k]
+                for k in range(d)
+            ]
+            return torch.stack(rows_out, dim=0)
+
         theta = nn.Parameter(torch.zeros(m, dtype=torch.float64, device=dev))
         opt_r = torch.optim.Adam([theta], lr=0.05)
         for _ in range(rotor_align_steps):
             opt_r.zero_grad(set_to_none=True)
             Ad = alg.spin_adjoint_matrix(theta)
-            W_rot = W_polished @ Ad.T
+            W_rot = _scale_invariant_rows(W_polished @ Ad.T)
             l1_smooth = torch.sum(torch.sqrt(W_rot * W_rot + 1e-10))
             # Mild damping on hyperbolic boost angles keeps non-compact frames finite
             boost_reg = 1e-4 * torch.sum((theta * alg.boost_mask_t) ** 2)
@@ -426,21 +539,31 @@ def find_clifford_bivector_embedding(
         def _rotor_closure() -> torch.Tensor:
             lbfgs_r.zero_grad(set_to_none=True)
             Ad = alg.spin_adjoint_matrix(theta)
-            W_rot = W_polished @ Ad.T
+            W_rot = _scale_invariant_rows(W_polished @ Ad.T)
             loss_r = torch.sum(torch.sqrt(W_rot * W_rot + 1e-12)) + 1e-5 * torch.sum(
                 (theta * alg.boost_mask_t) ** 2
             )
             loss_r.backward()
             return loss_r
 
-        lbfgs_r.step(_rotor_closure)
+        try:
+            lbfgs_r.step(_rotor_closure)
+        except RuntimeError:
+            pass
 
         # Smooth boost-only Frobenius balancing to eliminate continuous Cartan/boost scale drift
         # (e.g. E -> lambda E, F -> lambda^{-1} F in sl(2,R) -> Cl(2,1) where boost_reg pulls lambda != 1).
-        # Compact rotations preserve ||W||_F^2, while hyperbolic boosts minimize ||W||_F^2 smoothly at lambda = 1.
+        # Skip boost balancing when W_sparse (after free-scale normalization) already snaps cleanly.
         with torch.no_grad():
             W_sparse = (W_polished @ alg.spin_adjoint_matrix(theta).T).detach()
-        if alg.q > 0 and alg.p > 0:
+            if not torch.isfinite(W_sparse).all():
+                W_sparse = W_polished.clone()
+            if free_scale_gens:
+                W_sparse = torch.tensor(
+                    _normalize_free_scales(W_sparse.cpu().numpy()), dtype=torch.float64, device=dev
+                )
+            sparse_snaps = _try_snap_exact(W_sparse.cpu().numpy()) is not None
+        if alg.q > 0 and alg.p > 0 and not sparse_snaps and non_free_idx:
             theta_b = nn.Parameter(torch.zeros(m, dtype=torch.float64, device=dev))
             lbfgs_bal = torch.optim.LBFGS(
                 [theta_b],
@@ -455,38 +578,95 @@ def find_clifford_bivector_embedding(
                 lbfgs_bal.zero_grad(set_to_none=True)
                 Ad_b = alg.spin_adjoint_matrix(theta_b * alg.boost_mask_t)
                 W_bal = W_sparse @ Ad_b.T
-                loss_b = torch.sum(W_bal * W_bal)
+                W_bal_nf = W_bal[non_free_idx]
+                loss_b = torch.sum(W_bal_nf * W_bal_nf)
                 loss_b.backward()
                 return loss_b
 
-            lbfgs_bal.step(_boost_balance_closure)
+            try:
+                lbfgs_bal.step(_boost_balance_closure)
+            except RuntimeError:
+                pass
             with torch.no_grad():
                 W_bal_cand = (
                     W_sparse @ alg.spin_adjoint_matrix(theta_b * alg.boost_mask_t).T
                 ).detach()
-                bal_hom = float(torch.sqrt(torch.sum(_hom_residual(W_bal_cand) ** 2)).item())
-                bal_svals = torch.linalg.svdvals(W_bal_cand)
-                if (
-                    bal_hom <= max(hom_tol, 10.0 * hom_loss_val)
-                    and float(bal_svals[-1].item()) > 0.1
-                    and float(bal_svals[0].item()) < 1e3
-                ):
-                    W_sparse = W_bal_cand
+                if torch.isfinite(W_bal_cand).all():
+                    if free_scale_gens:
+                        W_bal_cand = torch.tensor(
+                            _normalize_free_scales(W_bal_cand.cpu().numpy()), dtype=torch.float64, device=dev
+                        )
+                    bal_hom = float(torch.sqrt(torch.sum(_hom_residual(W_bal_cand) ** 2)).item())
+                    bal_svals = torch.linalg.svdvals(W_bal_cand)
+                    if (
+                        math.isfinite(bal_hom)
+                        and bal_hom <= max(hom_tol, 10.0 * hom_loss_val)
+                        and float(bal_svals[-1].item()) > 0.1
+                        and float(bal_svals[0].item()) < 1e3
+                    ):
+                        W_sparse = W_bal_cand
+
+            # Compact-only L1 alignment after boost balancing aligns remaining spatial axes
+            # without disturbing the balanced boost norm (e.g. H -> [0, 2, 0] in Cl(2, 1)).
+            compact_mask = 1.0 - alg.boost_mask_t
+            if float(torch.sum(compact_mask).item()) > 0.0 and _try_snap_exact(W_sparse.cpu().numpy()) is None:
+                theta_c = nn.Parameter(torch.zeros(m, dtype=torch.float64, device=dev))
+                lbfgs_c = torch.optim.LBFGS(
+                    [theta_c], lr=1.0, max_iter=40, line_search_fn="strong_wolfe"
+                )
+
+                def _compact_closure() -> torch.Tensor:
+                    lbfgs_c.zero_grad(set_to_none=True)
+                    Ad_c = alg.spin_adjoint_matrix(theta_c * compact_mask)
+                    W_c = _scale_invariant_rows(W_sparse @ Ad_c.T)
+                    loss_c = torch.sum(torch.sqrt(W_c * W_c + 1e-12))
+                    loss_c.backward()
+                    return loss_c
+
+                try:
+                    lbfgs_c.step(_compact_closure)
+                except RuntimeError:
+                    pass
+                with torch.no_grad():
+                    W_c_cand = (W_sparse @ alg.spin_adjoint_matrix(theta_c * compact_mask).T).detach()
+                    if torch.isfinite(W_c_cand).all():
+                        if free_scale_gens:
+                            W_c_cand = torch.tensor(
+                                _normalize_free_scales(W_c_cand.cpu().numpy()), dtype=torch.float64, device=dev
+                            )
+                        c_hom = float(torch.sqrt(torch.sum(_hom_residual(W_c_cand) ** 2)).item())
+                        c_svals = torch.linalg.svdvals(W_c_cand)
+                        if math.isfinite(c_hom) and c_hom <= max(hom_tol, 10.0 * hom_loss_val) and float(c_svals[-1].item()) > 0.1:
+                            W_sparse = W_c_cand
 
         with torch.no_grad():
             W_aligned = W_sparse
-            aligned_hom = float(torch.sqrt(torch.sum(_hom_residual(W_aligned) ** 2)).item())
-            aligned_svals = torch.linalg.svdvals(W_aligned)
-            aligned_min_sv = float(aligned_svals[-1].item())
-            aligned_max_sv = float(aligned_svals[0].item())
-            if (
-                aligned_hom <= max(hom_tol, 10.0 * hom_loss_val)
-                and aligned_min_sv > 0.1
-                and aligned_max_sv < 1e3
-            ):
-                W_polished = W_aligned
-                hom_loss_val = aligned_hom
-                min_sv = aligned_min_sv
+            if torch.isfinite(W_aligned).all():
+                aligned_hom = float(torch.sqrt(torch.sum(_hom_residual(W_aligned) ** 2)).item())
+                aligned_svals = torch.linalg.svdvals(W_aligned)
+                aligned_min_sv = float(aligned_svals[-1].item())
+                aligned_max_sv = float(aligned_svals[0].item())
+                if (
+                    math.isfinite(aligned_hom)
+                    and aligned_hom <= max(hom_tol, 10.0 * hom_loss_val)
+                    and aligned_min_sv > 0.1
+                    and aligned_max_sv < 1e3
+                ):
+                    W_polished = W_aligned
+                    hom_loss_val = aligned_hom
+                    min_sv = aligned_min_sv
+
+    # Apply exact free-scale normalization on abelian / nilpotent generators before snapping
+    if hom_loss_val < hom_tol and min_sv > 0.1 and free_scale_gens:
+        W_norm_np = _normalize_free_scales(W_polished.cpu().numpy())
+        W_norm_t = torch.tensor(W_norm_np, dtype=torch.float64, device=dev)
+        with torch.no_grad():
+            norm_hom = float(torch.sqrt(torch.sum(_hom_residual(W_norm_t) ** 2)).item())
+            norm_min_sv = float(torch.linalg.svdvals(W_norm_t)[-1].item())
+            if math.isfinite(norm_hom) and norm_hom <= max(hom_tol, 10.0 * hom_loss_val) and norm_min_sv > 0.1:
+                W_polished = W_norm_t
+                hom_loss_val = norm_hom
+                min_sv = norm_min_sv
 
     W_np = W_polished.cpu().numpy()
 
@@ -494,25 +674,7 @@ def find_clifford_bivector_embedding(
     W_rat: list[list[Fraction]] | None = None
     exact_ok = False
     if hom_loss_val < hom_tol and min_sv > 0.1:
-        try:
-            snapped = [
-                [
-                    Fraction(0)
-                    if abs(float(W_np[a, idx])) < rat_tol
-                    else ExactRational.from_float(
-                        float(W_np[a, idx]), tol=rat_tol, max_denominator=120
-                    ).to_fraction()
-                    for idx in range(m)
-                ]
-                for a in range(d)
-            ]
-            # Verify full rank of the snapped rational embedding itself
-            W_rat_np = np.array([[float(x) for x in row] for row in snapped], dtype=np.float64)
-            svals_rat = np.linalg.svd(W_rat_np, compute_uv=False)
-            if svals_rat.size == d and float(svals_rat[-1]) > 0.1:
-                W_rat = snapped
-        except ValueError:
-            W_rat = None
+        W_rat = _try_snap_exact(W_np)
 
     checks: list[CommutingCheck] = []
     all_brackets_exact = (W_rat is not None) and (min_sv > 0.1)
@@ -523,6 +685,7 @@ def find_clifford_bivector_embedding(
             lhs_f = alg.bivector_bracket(W_polished[a], W_polished[b])
             rhs_f = torch.einsum("c,cm->m", f_t[a, b, :], W_polished)
             disc_f = float(torch.linalg.norm(lhs_f - rhs_f).item())
+            safe_disc = disc_f if math.isfinite(disc_f) else 1e12
 
             exact_pair = False
             if W_rat is not None:
@@ -541,7 +704,7 @@ def find_clifford_bivector_embedding(
                 CommutingCheck(
                     source_op=f"[{generator_names[a]}, {generator_names[b]}]",
                     target_op=f"[Phi({generator_names[a]}), Phi({generator_names[b]})]_Cl({alg.p},{alg.q})",
-                    discrepancy_norm=0.0 if exact_pair else disc_f,
+                    discrepancy_norm=0.0 if exact_pair else safe_disc,
                     exact_symbolic_match=exact_pair,
                 )
             )
@@ -636,7 +799,10 @@ def synthesize_clifford_casimirs(
     ]
 
     # Build monomial matrix and prune linearly dependent invariants via exact RREF
-    inv_dicts = [_poly_to_monomial_dict(e, syms) for e in inv_exprs]
+    try:
+        inv_dicts = [_poly_to_monomial_dict(e, syms) for e in inv_exprs]
+    except sp.PolynomialError:
+        return InvariantBridgeSynthesis(tuple(strict_scalars), False, None, None, None, {}, [])
     all_monoms = sorted({m_exp for d_m in inv_dicts for m_exp in d_m})
     if not all_monoms:
         return InvariantBridgeSynthesis(tuple(strict_scalars), False, None, None, None, {}, [])
@@ -670,7 +836,11 @@ def synthesize_clifford_casimirs(
             if lh == 0:
                 cols_a.append(sp.zeros(n_indep, 1))
                 continue
-            lh_dict = _poly_to_monomial_dict(lh, syms)
+            try:
+                lh_dict = _poly_to_monomial_dict(lh, syms)
+            except sp.PolynomialError:
+                closed_on_invariants = False
+                break
             if not set(lh_dict.keys()).issubset(set(all_monoms)):
                 closed_on_invariants = False
                 break
@@ -961,7 +1131,11 @@ def scan_candidate_clifford_signatures(
     reports.sort(
         key=lambda r: (
             0 if r.accepted else 1,
-            r.embedding.homomorphism_loss_float,
+            (
+                r.embedding.homomorphism_loss_float
+                if math.isfinite(r.embedding.homomorphism_loss_float)
+                else float("inf")
+            ),
             r.embedding.coset_complement_dim,
         )
     )

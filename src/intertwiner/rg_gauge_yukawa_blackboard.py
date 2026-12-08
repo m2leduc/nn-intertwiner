@@ -312,21 +312,36 @@ def compute_state_invariants_and_derivatives(
 
     return vals, derivs
 
-def coupled_rg_to_jet_trajectories(
+def coupled_rg_to_segmented_jet_trajectories(
     rg_res: CoupledRGResult,
     *,
     subset: ObservableSubset = "loop_traces",
     v_ew_gev: float = 174.104,
     include_a_nu: bool = True,
-) -> tuple[list[RGFlowSample], list[JetSpaceSample]]:
+    max_mu_gev: float | None = None,
+) -> list[tuple[list[RGFlowSample], list[JetSpaceSample]]]:
     """
-    Convert a CoupledRGResult into RGFlowSample (for DiscreteComplexSpec) and
-    exact analytical JetSpaceSample trajectories (for jet_sindy_poincare.py).
+    Convert a CoupledRGResult into smooth constant-n_active_rhn segments of
+    (RGFlowSample, JetSpaceSample). When ``max_mu_gev`` is provided (e.g. the
+    intermediate matching scale M_I in two-stage unification), states above
+    ``max_mu_gev`` are excluded so SM+nuSM betas are never applied to Stage-1
+    PS/LR states.
     """
-    rg_samples: list[RGFlowSample] = []
-    jet_samples: list[JetSpaceSample] = []
+    segments: list[tuple[list[RGFlowSample], list[JetSpaceSample]]] = []
+    cur_rg: list[RGFlowSample] = []
+    cur_jet: list[JetSpaceSample] = []
+    cur_n_rhn: int | None = None
 
     for st in rg_res.states:
+        if max_mu_gev is not None and st.mu_gev > max_mu_gev * (1.0 + 1e-12):
+            continue
+        if cur_n_rhn is not None and st.n_active_rhn != cur_n_rhn:
+            if cur_rg:
+                segments.append((cur_rg, cur_jet))
+            cur_rg = []
+            cur_jet = []
+        cur_n_rhn = st.n_active_rhn
+
         vals, derivs = compute_state_invariants_and_derivatives(
             st, loop_order=rg_res.loop_order, subset=subset, v_ew_gev=v_ew_gev
         )
@@ -334,20 +349,41 @@ def coupled_rg_to_jet_trajectories(
             vals.pop("a_nu", None)
             derivs.pop("a_nu", None)
 
-        rg_samples.append(
+        cur_rg.append(
             RGFlowSample(
                 scale_log_mu=st.scale_log_mu,
                 couplings=vals,
                 beta_estimates=derivs,
             )
         )
-        jet_samples.append(
+        cur_jet.append(
             JetSpaceSample(
                 scale_log_mu=st.scale_log_mu,
                 jet_order=1,
                 jets={k: [vals[k], derivs[k]] for k in vals},
             )
         )
+    if cur_rg:
+        segments.append((cur_rg, cur_jet))
+    return segments
+
+def coupled_rg_to_jet_trajectories(
+    rg_res: CoupledRGResult,
+    *,
+    subset: ObservableSubset = "loop_traces",
+    v_ew_gev: float = 174.104,
+    include_a_nu: bool = True,
+    max_mu_gev: float | None = None,
+) -> tuple[list[RGFlowSample], list[JetSpaceSample]]:
+    """
+    Convert a CoupledRGResult into RGFlowSample (for DiscreteComplexSpec) and
+    exact analytical JetSpaceSample trajectories (for jet_sindy_poincare.py).
+    """
+    segments = coupled_rg_to_segmented_jet_trajectories(
+        rg_res, subset=subset, v_ew_gev=v_ew_gev, include_a_nu=include_a_nu, max_mu_gev=max_mu_gev
+    )
+    rg_samples = [s for seg_rg, _ in segments for s in seg_rg]
+    jet_samples = [s for _, seg_j in segments for s in seg_j]
     return rg_samples, jet_samples
 
 # =============================================================================
@@ -438,6 +474,7 @@ class UVToIRRoundTripReport:
     accepted: bool
     unification: TwoStageUnificationResult | None = None
     proton_decay: ProtonDecayReport | None = None
+    jet_segments: tuple[tuple[JetSpaceSample, ...], ...] = ()
 
 def extract_ordered_observables(
     state: CoupledRGState,
@@ -505,13 +542,19 @@ def score_mz_observables(
     )
 
     c_gauge = 0.0
+    c_lam = 0.0
+    if include_gauge_quartic:
+        missing_gq = [k for k in ("g1", "g2", "g3", "lam") if k not in obs_mz]
+        if missing_gq:
+            raise KeyError(
+                f"score_mz_observables(include_gauge_quartic=True) missing required keys: {missing_gq}"
+            )
     if all(k in obs_mz for k in ("g1", "g2", "g3")):
         c_gauge = (
             ((float(obs_mz["g1"]) - mz_target.g1_mz) / mz_target.err_g1_mz) ** 2
             + ((float(obs_mz["g2"]) - mz_target.g2_mz) / mz_target.err_g2_mz) ** 2
             + ((float(obs_mz["g3"]) - mz_target.g3_mz) / mz_target.err_g3_mz) ** 2
         )
-    c_lam = 0.0
     if "lam" in obs_mz:
         c_lam = ((float(obs_mz["lam"]) - mz_target.lam_mz) / mz_target.err_lam_mz) ** 2
 
@@ -536,7 +579,7 @@ def verify_gut_boundary_at_mz(
     ordering: NeutrinoOrdering = "NO",
     mz_target: LowEnergyMZBenchmarks | None = None,
     mu_gut_gev: float = 2.0e16,
-    g_gut: tuple[float, float, float] = (0.5877, 0.5177, 0.5172),
+    g_gut: tuple[float, float, float] = (0.58071, 0.52302, 0.52400),
     lam_gut: float = 0.0,
     loop_order: Literal[1, 2] = 2,
     points_per_segment: int = 50,
@@ -597,26 +640,43 @@ def verify_gut_boundary_at_mz(
     rg_res = dataclasses.replace(rg_res, final_observables=obs_ir)
 
     chi2_mz, brk = score_mz_observables(obs_ir, tgt)
-    min_lam_st = min(rg_res.states, key=lambda s: s.lam)
-    max_cont = max((ev.matching_continuity_err for ev in rg_res.thresholds), default=0.0)
-    rg_samples, jet_samples = coupled_rg_to_jet_trajectories(
-        rg_res, subset=jet_subset, v_ew_gev=boundary.v_ew_gev
+    min_lam_st = min(
+        rg_res.states,
+        key=lambda s: s.lam if math.isfinite(s.lam) else float("-inf"),
     )
+    max_cont = max((ev.matching_continuity_err for ev in rg_res.thresholds), default=0.0)
+    sm_max_mu = unif_res.m_i_gev if unif_res is not None else None
+    seg_pairs = coupled_rg_to_segmented_jet_trajectories(
+        rg_res, subset=jet_subset, v_ew_gev=boundary.v_ew_gev, max_mu_gev=sm_max_mu
+    )
+    rg_samples = [s for seg_rg, _ in seg_pairs for s in seg_rg]
+    jet_samples = [s for _, seg_j in seg_pairs for s in seg_j]
+    jet_segments = tuple(tuple(seg_j) for _, seg_j in seg_pairs)
 
     # Non-tautological physical ordering check:
     # Given ascending neutrino masses s0 <= s1 <= s2, genuine NO has the small
     # solar gap at the bottom (s1^2 - s0^2 < s2^2 - s1^2), whereas genuine IO
     # has the small solar gap at the top (s2^2 - s1^2 < s1^2 - s0^2).
-    m_asc = sorted(float(x) for x in obs_ir["m_nu_ev"])
-    gap_low = m_asc[1] ** 2 - m_asc[0] ** 2
-    gap_high = m_asc[2] ** 2 - m_asc[1] ** 2
-    if ordering == "NO":
-        ord_sign_ok = (gap_high > gap_low) and (gap_low > 0.0)
-        ord_disc = 0.0 if ord_sign_ok else max(0.0, gap_low - gap_high)
+    m_raw = [float(x) for x in obs_ir["m_nu_ev"]]
+    m_fin = all(math.isfinite(x) for x in m_raw)
+    if m_fin:
+        m_asc = sorted(m_raw)
+        gap_low = m_asc[1] ** 2 - m_asc[0] ** 2
+        gap_high = m_asc[2] ** 2 - m_asc[1] ** 2
+        if ordering == "NO":
+            ord_sign_ok = (gap_high > gap_low) and (gap_low > 0.0)
+            ord_disc = 0.0 if ord_sign_ok else max(gap_low - gap_high, 1e-6)
+        else:
+            ord_sign_ok = (gap_low > gap_high) and (gap_high > 0.0)
+            ord_disc = 0.0 if ord_sign_ok else max(gap_high - gap_low, 1e-6)
     else:
-        ord_sign_ok = (gap_low > gap_high) and (gap_high > 0.0)
-        ord_disc = 0.0 if ord_sign_ok else max(0.0, gap_high - gap_low)
+        ord_sign_ok = False
+        ord_disc = 1e12
 
+    cont_fin = math.isfinite(max_cont)
+    cont_ok = cont_fin and (max_cont < 1e-11)
+    lam_fin = math.isfinite(min_lam_st.lam)
+    lam_ok = lam_fin and (min_lam_st.lam >= min_higgs_lambda_bound)
     chi2_finite = math.isfinite(chi2_mz)
     checks = [
         CommutingCheck(
@@ -628,8 +688,8 @@ def verify_gut_boundary_at_mz(
         CommutingCheck(
             source_op="coupled_rg_rhn_threshold_continuity",
             target_op="max |W_eff(M_Rk^+) - W_eff(M_Rk^-)| < 1e-11",
-            discrepancy_norm=0.0 if max_cont < 1e-11 else max_cont,
-            exact_symbolic_match=(max_cont < 1e-11),
+            discrepancy_norm=0.0 if cont_ok else (max_cont if cont_fin else 1e12),
+            exact_symbolic_match=cont_ok,
         ),
         CommutingCheck(
             source_op="coupled_rg_neutrino_ordering_sign",
@@ -641,9 +701,9 @@ def verify_gut_boundary_at_mz(
             source_op="coupled_rg_higgs_stability_bound",
             target_op=f"min_mu lambda(mu) >= {min_higgs_lambda_bound:.3f}",
             discrepancy_norm=0.0
-            if min_lam_st.lam >= min_higgs_lambda_bound
-            else (min_higgs_lambda_bound - min_lam_st.lam),
-            exact_symbolic_match=(math.isfinite(min_lam_st.lam) and min_lam_st.lam >= min_higgs_lambda_bound),
+            if lam_ok
+            else ((min_higgs_lambda_bound - min_lam_st.lam) if lam_fin else 1e12),
+            exact_symbolic_match=lam_ok,
         ),
         CommutingCheck(
             source_op="coupled_rg_mz_chi2_gate",
@@ -704,6 +764,7 @@ def verify_gut_boundary_at_mz(
         accepted=all(c.exact_symbolic_match for c in checks),
         unification=unif_res,
         proton_decay=pdecay_res,
+        jet_segments=jet_segments,
     )
 
 def refine_gut_targets_from_ir(
@@ -753,10 +814,14 @@ def refine_gut_targets_from_ir(
     )
     dm3l_signed_new = dm3l_mag_new if ordering == "NO" else -dm3l_mag_new
 
-    # Preserve sign of ckm_J relative to target (never silently discard CP sign)
+    # Preserve sign of ckm_J relative to target (never silently discard CP sign,
+    # and fall back to current target if UV J vanished to avoid locking at 0).
     j_sign = 1.0 if tgt_mz.ckm_J >= 0.0 else -1.0
+    uv_j_mag = abs(float(obs_uv["ckm_J"]))
+    if uv_j_mag < 1e-12:
+        uv_j_mag = max(abs(current_gut_targets.ckm_J), 1e-12)
     ckm_j_new = j_sign * _damped_scale(
-        abs(float(obs_uv["ckm_J"])),
+        uv_j_mag,
         max(abs(float(obs_ir["ckm_J"])), 1e-12),
         abs(tgt_mz.ckm_J),
     )
@@ -766,9 +831,9 @@ def refine_gut_targets_from_ir(
         y_u=new_yu,  # type: ignore[arg-type]
         y_d=new_yd,  # type: ignore[arg-type]
         y_e=new_ye,  # type: ignore[arg-type]
-        ckm_s12=_damped_scale(obs_uv["ckm_s12"], obs_ir["ckm_s12"], tgt_mz.ckm_s12),
-        ckm_s23=_damped_scale(obs_uv["ckm_s23"], obs_ir["ckm_s23"], tgt_mz.ckm_s23),
-        ckm_s13=_damped_scale(obs_uv["ckm_s13"], obs_ir["ckm_s13"], tgt_mz.ckm_s13),
+        ckm_s12=min(0.99, _damped_scale(obs_uv["ckm_s12"], obs_ir["ckm_s12"], tgt_mz.ckm_s12)),
+        ckm_s23=min(0.99, _damped_scale(obs_uv["ckm_s23"], obs_ir["ckm_s23"], tgt_mz.ckm_s23)),
+        ckm_s13=min(0.99, _damped_scale(obs_uv["ckm_s13"], obs_ir["ckm_s13"], tgt_mz.ckm_s13)),
         ckm_J=ckm_j_new,
         dm21_sq_ev2=_damped_scale(obs_uv["dm21_sq_ev2"], obs_ir["dm21_sq_ev2"], tgt_mz.dm21_sq_ev2),
         dm3l_sq_ev2=dm3l_signed_new,
@@ -831,7 +896,7 @@ if __name__ == "__main__":
         config_label="M1_10_126|TypeI|delta_pred",
         v_ew_gev=174.104,
         Y_u=np.diag([4.5e-6, 2.2e-3, 0.42]).astype(np.complex128),
-        Y_d=V_ckm @ np.diag([1.0e-5, 2.0e-4, 9.6e-3]).astype(np.complex128),
+        Y_d=V_ckm.conj() @ np.diag([1.0e-5, 2.0e-4, 9.6e-3]).astype(np.complex128),
         Y_e=np.diag([2.9e-6, 6.0e-4, 1.03e-2]).astype(np.complex128),
         Y_nu=np.array([
             [1e-4, 4e-3, 1.2e-2 * np.exp(0.6j)],

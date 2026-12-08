@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -405,6 +406,55 @@ def test_cli_train_all_and_resume_json(tmp_path: Path, capsys: pytest.CaptureFix
     assert resumed["target"] == "sindy"
     assert "amortized_poincare" in resumed["results"]["sindy"]["manifests"]
 
+
+def test_cli_resume_skips_legacy_clifford_feasibility_checkpoint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import torch.nn as nn
+
+    from intertwiner.cli import main as cli_main
+    from intertwiner.training_generators_base import ContentAddressedCheckpointStore
+
+    class _LegacyFeasNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.net = nn.Sequential(
+                nn.Linear(10, 32, dtype=torch.float64),
+                nn.SiLU(),
+                nn.Linear(32, 32, dtype=torch.float64),
+                nn.SiLU(),
+                nn.Linear(32, 1, dtype=torch.float64),
+            )
+
+    ckpt_dir = tmp_path / "ckpts_legacy"
+    cstore = ContentAddressedCheckpointStore(ckpt_dir)
+    legacy_man = cstore.save(
+        _LegacyFeasNet(),
+        model_family="clifford_feasibility",
+        producer_module="clifford_gatr",
+        step=5,
+        metrics={"accuracy": 0.5},
+        arch_config={"in_dim": 10, "hidden_dim": 32},
+    )
+
+    cli_main([
+        "train",
+        "clifford",
+        "--ckpt-dir", str(ckpt_dir),
+        "--steps", "3",
+        "--batch-size", "4",
+        "--device", "cpu",
+        "--resume",
+        "--json",
+    ])
+    out = json.loads(capsys.readouterr().out)
+    assert "feasibility" in out["results"]["clifford"]["manifests"]
+
+    new_hash = cstore.get_latest_hash("clifford_feasibility")
+    assert new_hash is not None and new_hash != legacy_man.checkpoint_hash
+    new_meta = cstore.load_metadata(new_hash)
+    assert new_meta["arch_config"].get("use_layernorm") is True
+
 # =============================================================================
 # 6. Optional Live PostgreSQL Counterexample Replay Claim Test (--run-live)
 # =============================================================================
@@ -422,9 +472,12 @@ def test_live_postgres_claim_feedback_for_training() -> None:
 
     async def _run_pg_replay() -> None:
         gw = BlackboardGateway(dsn)
+        # Artifacts are content-addressed (INSERT ... ON CONFLICT DO NOTHING), so a fixed payload is a
+        # no-op on any re-run against a persistent DB: its feedback row was already consumed. A unique
+        # target_hash makes every run produce a fresh artifact and a fresh feedback row.
         bad_bridge = BridgeMorphism(
             source_hash="uv_spin10_cl10_0",
-            target_hash="pg_train_replay_nonpert",
+            target_hash=f"pg_train_replay_nonpert_{uuid.uuid4().hex}",
             morphism_kind="IR_SYMMETRY_ENHANCEMENT",
             symbol_dictionary={},
             commuting_checks=[

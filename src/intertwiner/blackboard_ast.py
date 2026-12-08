@@ -135,8 +135,13 @@ def rat_ast_bounded(
     max_denom: int = 10**6,
     bound: float = 1e12,
     allow_nonfinite: bool = False,
+    zero_tol: float = 1e-15,
 ) -> ExprAST:
-    """Convert a float to a bounded ExactRational ExprAST with explicit non-finite policy."""
+    """
+    Convert a float to a bounded ExactRational ExprAST with explicit non-finite policy.
+    Automatically scales denominator precision for small nonzero floats (< 1/max_denom)
+    so physical scales like eta_B ~ 6e-10 are not silently snapped to 0.
+    """
     fval = float(val)
     if not math.isfinite(fval):
         if allow_nonfinite:
@@ -144,7 +149,13 @@ def rat_ast_bounded(
         raise ValueError(f"Non-finite float cannot be quantized to ExprAST: {val!r}")
     if bound > 0.0:
         fval = max(-bound, min(bound, fval))
+    if abs(fval) <= zero_tol:
+        return Rat(0)
     frac = Fraction(fval).limit_denominator(max_denom)
+    if frac == 0 and abs(fval) < 1.0 / max_denom:
+        scale_exp = math.ceil(-math.log10(abs(fval)))
+        scaled_den = min(10 ** (scale_exp + 4), 10**18)
+        frac = Fraction(fval).limit_denominator(scaled_den)
     return ExprAST(op="rat", value=ExactRational.from_fraction(frac))
 
 # =============================================================================
@@ -406,7 +417,7 @@ def canonicalize_ast(node: ExprAST, *, make_monic: bool = True) -> ExprAST:
         if node.op in ANTISYMMETRIC_OPS:
             k0, k1 = _sort_key(stripped[0]), _sort_key(stripped[1])
             if k0 == k1:
-                return Rat(0)  # [A, A] = 0, A ^ A = 0
+                return Rat(0)  # [A, A] = 0
             if k0 > k1:
                 stripped = [stripped[1], stripped[0]]
                 total_coeff = -total_coeff
@@ -455,6 +466,8 @@ _SYMPY_FN_TO_OP: dict[Any, AstOp] = {
 def ast_to_sympy(node: ExprAST, *, noncommutative: bool = False) -> sp.Basic:
     op = node.op
     if op == "sym":
+        if node.value == "I":
+            return sp.I
         return sp.Symbol(str(node.value), commutative=not noncommutative)
     if op == "rat":
         assert isinstance(node.value, ExactRational)

@@ -218,7 +218,8 @@ def compute_flavored_cp_asymmetries(
             pref_t2 = 3.0 * m_R[i] / (16.0 * math.pi * (v_ew_gev ** 2) * diag_HR[i])
             for alpha in range(3):
                 contr_t2 = np.conj(h[alpha, i]) * np.dot(np.conj(h[:, i]), M_L_mass_star[alpha, :])
-                eps_mat[i, alpha] += float(pref_t2 * np.imag(contr_t2))
+                t2_raw = float(pref_t2 * np.imag(contr_t2))
+                eps_mat[i, alpha] += t2_raw / math.hypot(1.0, t2_raw)
 
     # Hierarchical EFT cross-check for N_1 (integrating out N_2, N_3 into W_heavy)
     W_heavy_star = (
@@ -314,7 +315,7 @@ def _bdp_efficiency_analytic(
         kap_plus = n_bar * (1.0 - 0.5 * arg_p)
     else:
         kap_plus = (2.0 / (K_pos * z_B)) * (1.0 - math.exp(-min(arg_p, 700.0)))
-    kap_minus = -n_bar * math.exp(-min(0.25 * math.pi * K_pos, 700.0))
+    kap_minus = -n_bar * math.exp(-min((3.0 / 16.0) * math.pi * K_pos, 700.0))
     return max(0.0, kap_plus + kap_minus)
 
 def select_flavor_regime(m_r1_gev: float) -> FlavorRegime:
@@ -486,6 +487,7 @@ def evaluate_flavored_leptogenesis(
     Y_e_eval = boundary.Y_e
     Y_nu_eval = boundary.Y_nu
     M_R_eval = boundary.M_R_gev
+    M_L_eval = boundary.M_L_gev
     m_nu_ev_ref: list[float] | None = None
 
     if rg_result is not None:
@@ -497,6 +499,7 @@ def evaluate_flavored_leptogenesis(
             Y_e_eval = st.Y_e
             Y_nu_eval = st.Y_nu
             M_R_eval = st.M_R
+            M_L_eval = -(boundary.v_ew_gev ** 2) * st.W_nu
 
     cp = compute_flavored_cp_asymmetries(
         Y_e_eval,
@@ -504,7 +507,7 @@ def evaluate_flavored_leptogenesis(
         M_R_eval,
         v_ew_gev=boundary.v_ew_gev,
         m_nu_light_ev=m_nu_ev_ref,
-        M_L_gev=boundary.M_L_gev,
+        M_L_gev=M_L_eval,
     )
 
     regime = regime_override or select_flavor_regime(cp.m_R_gev[0])
@@ -546,14 +549,19 @@ def evaluate_flavored_leptogenesis(
         lbl2, eps2_v, K2_v, C2_mat = _regime_projection(
             reg_2, cp.eps_2_by_flavor, cp.K_2_by_flavor, include_higgs_asymmetry=include_higgs_asymmetry
         )
-        N2_raw = np.array([
-            -eps2_v[a]
-            * _bdp_efficiency_analytic(abs(C2_mat[a, a]) * K2_v[a], initial_abundance=initial_abundance)
-            for a in range(len(lbl2))
-        ], dtype=np.float64)
+        _, _, K1_reg2_v, _ = _regime_projection(
+            reg_2, cp.eps_1_by_flavor, cp.K_1_by_flavor, include_higgs_asymmetry=include_higgs_asymmetry
+        )
 
         # Smooth washout separation factor: 1.0 for M_2 >= 3*M_1, smoothly reduced as M_2 -> M_1
+        # As sep_factor -> 0, N_1 and N_2 wash out simultaneously (K2_eff -> K2 + K1).
         sep_factor = min(1.0, max(0.0, (cp.m_R_gev[1] - cp.m_R_gev[0]) / max(2.0 * cp.m_R_gev[0], 1e-30)))
+        K2_eff_v = K2_v + (1.0 - sep_factor) * K1_reg2_v
+        N2_raw = np.array([
+            -eps2_v[a]
+            * _bdp_efficiency_analytic(abs(C2_mat[a, a]) * K2_eff_v[a], initial_abundance=initial_abundance)
+            for a in range(len(lbl2))
+        ], dtype=np.float64)
 
         # Map N2_raw from reg_2 into 3-flavor (e, mu, tau) components for decoherence at M_1
         K2_e, K2_mu, K2_tau = cp.K_2_by_flavor["e"], cp.K_2_by_flavor["mu"], cp.K_2_by_flavor["tau"]
@@ -587,11 +595,16 @@ def evaluate_flavored_leptogenesis(
             n2_surv = n2_tot * ((1.0 - p_12) + p_12 * atten)
             eta_B_n2 = float(ETA_B_CONVERSION * n2_surv)
         elif regime == "2_flavor":
+            h_emu = cp.h_dirac_mass_basis[:2, :]
+            h1_emu_sq = max(float(np.real(np.vdot(h_emu[:, 0], h_emu[:, 0]))), 1e-300)
+            h2_emu_sq = max(float(np.real(np.vdot(h_emu[:, 1], h_emu[:, 1]))), 1e-300)
+            p_12_emu = min(1.0, (abs(complex(np.vdot(h_emu[:, 0], h_emu[:, 1]))) ** 2) / (h1_emu_sq * h2_emu_sq))
             n2_emu = n2_flav["e"] + n2_flav["mu"]
             n2_tau = n2_flav["tau"]
             k1_emu = cp.K_1_by_flavor["e"] + cp.K_1_by_flavor["mu"]
             k1_tau = cp.K_1_by_flavor["tau"]
-            surv_emu = n2_emu * math.exp(-min(sep_factor * 3.0 * math.pi * k1_emu / 8.0, 700.0))
+            atten_emu = math.exp(-min(sep_factor * 3.0 * math.pi * k1_emu / 8.0, 700.0))
+            surv_emu = n2_emu * ((1.0 - p_12_emu) + p_12_emu * atten_emu)
             surv_tau = n2_tau * math.exp(-min(sep_factor * 3.0 * math.pi * k1_tau / 8.0, 700.0))
             eta_B_n2 = float(ETA_B_CONVERSION * (surv_emu + surv_tau))
         else:
@@ -676,8 +689,10 @@ def evaluate_cosmology_and_0nubb(
         M_nu_ev = boundary.M_nu_light_ev
         if float(np.max(np.abs(M_nu_ev))) < 1e-25 and float(np.linalg.norm(boundary.M_R_gev)) > 0:
             M_nu_D = boundary.v_ew_gev * boundary.Y_nu
-            X = np.linalg.solve(boundary.M_R_gev + 1e-6 * np.eye(3), M_nu_D.T)
-            M_nu_gev = boundary.M_L_gev - M_nu_D @ X
+            U_r, s_r, Vh_r = np.linalg.svd(boundary.M_R_gev.astype(np.complex128))
+            s_inv = s_r / (s_r * s_r + 1e-12)
+            M_R_inv = (Vh_r.conj().T * s_inv[np.newaxis, :]) @ U_r.conj().T
+            M_nu_gev = boundary.M_L_gev - M_nu_D @ M_R_inv @ M_nu_D.T
             M_nu_ev = 1e9 * 0.5 * (M_nu_gev + M_nu_gev.T)
 
         Ue_desc, _, _ = np.linalg.svd(boundary.Y_e)
@@ -764,21 +779,25 @@ def build_leptogenesis_cosmo_bridge_checks(
     checks: list[CommutingCheck] = []
 
     # 1. Leptogenesis baryon-asymmetry sign gate (eta_B > 0)
+    ratio = lepto.eta_B_ratio
+    ratio_fin = math.isfinite(ratio)
     if cfg.enforce_leptogenesis_sign:
+        sign_ok = ratio_fin and lepto.has_correct_sign
         checks.append(
             CommutingCheck(
                 source_op="leptogenesis_eta_b_sign_gate",
                 target_op="eta_B > 0 (matter over antimatter)",
-                discrepancy_norm=0.0 if lepto.has_correct_sign else abs(lepto.eta_B_ratio),
-                exact_symbolic_match=lepto.has_correct_sign,
+                discrepancy_norm=0.0 if sign_ok else (abs(ratio) if ratio_fin else 1e12),
+                exact_symbolic_match=sign_ok,
             )
         )
 
     # 2. Leptogenesis magnitude gate (eta_B within [min_ratio, max_ratio] * 6.12e-10)
     if cfg.enforce_leptogenesis_magnitude:
-        ratio = lepto.eta_B_ratio
-        mag_ok = cfg.eta_b_min_ratio <= ratio <= cfg.eta_b_max_ratio
-        if ratio < cfg.eta_b_min_ratio:
+        mag_ok = ratio_fin and (cfg.eta_b_min_ratio <= ratio <= cfg.eta_b_max_ratio)
+        if not ratio_fin:
+            disc = 1e12
+        elif ratio < cfg.eta_b_min_ratio:
             disc = cfg.eta_b_min_ratio - ratio
         elif ratio > cfg.eta_b_max_ratio:
             disc = ratio - cfg.eta_b_max_ratio
@@ -795,7 +814,8 @@ def build_leptogenesis_cosmo_bridge_checks(
 
     # 3. Cosmological sum(m_nu) gates: active policy (DESI DR2 / lensing / Planck / w0wa)
     lim_ev = SUM_MNU_POLICY_LIMITS_EV[cfg.sum_mnu_policy]
-    pol_ok = cosmo.sum_m_nu_ev <= lim_ev
+    sum_fin = math.isfinite(cosmo.sum_m_nu_ev)
+    pol_ok = sum_fin and (cosmo.sum_m_nu_ev <= lim_ev)
     op_name = (
         "cosmo_desi_sum_mnu_gate"
         if cfg.sum_mnu_policy in ("desi_dr2_lcdm", "desi_dr2_lensing", "desi_dr2_w0wa")
@@ -805,60 +825,65 @@ def build_leptogenesis_cosmo_bridge_checks(
         CommutingCheck(
             source_op=op_name,
             target_op=f"sum(m_nu) <= {lim_ev:.3f} eV ({cfg.sum_mnu_policy})",
-            discrepancy_norm=0.0 if pol_ok else (cosmo.sum_m_nu_ev - lim_ev),
+            discrepancy_norm=0.0 if pol_ok else ((cosmo.sum_m_nu_ev - lim_ev) if sum_fin else 1e12),
             exact_symbolic_match=pol_ok,
         )
     )
 
     # Always include conservative Planck 2018 0.120 eV baseline check if policy is tighter
     if cfg.sum_mnu_policy != "planck_2018":
+        planck_ok = sum_fin and cosmo.passes_planck_2018
         checks.append(
             CommutingCheck(
                 source_op="cosmo_planck_sum_mnu_gate",
                 target_op=f"sum(m_nu) <= {PLANCK_2018_LCDM_SUM_MNU_EV:.3f} eV (Planck 2018)",
                 discrepancy_norm=0.0
-                if cosmo.passes_planck_2018
-                else (cosmo.sum_m_nu_ev - PLANCK_2018_LCDM_SUM_MNU_EV),
-                exact_symbolic_match=cosmo.passes_planck_2018,
+                if planck_ok
+                else ((cosmo.sum_m_nu_ev - PLANCK_2018_LCDM_SUM_MNU_EV) if sum_fin else 1e12),
+                exact_symbolic_match=planck_ok,
             )
         )
 
     # 4. 0nu2beta KamLAND-Zen 800 & LEGEND-200 gates
+    mbb_fin = math.isfinite(cosmo.m_betabeta_mev)
     klz_lim = KAMLAND_ZEN_800_LOW_MEV if cfg.enforce_kamland_zen_strict else KAMLAND_ZEN_800_HIGH_MEV
-    klz_ok = cosmo.m_betabeta_mev <= klz_lim
+    klz_ok = mbb_fin and (cosmo.m_betabeta_mev <= klz_lim)
     checks.append(
         CommutingCheck(
             source_op="cosmo_kamland_zen_mbb_gate",
             target_op=f"m_bb <= {klz_lim:.1f} meV (KamLAND-Zen 800)",
-            discrepancy_norm=0.0 if klz_ok else (cosmo.m_betabeta_mev - klz_lim),
+            discrepancy_norm=0.0 if klz_ok else ((cosmo.m_betabeta_mev - klz_lim) if mbb_fin else 1e12),
             exact_symbolic_match=klz_ok,
         )
     )
+    l200_ok = mbb_fin and cosmo.passes_legend_200_conservative
     checks.append(
         CommutingCheck(
             source_op="cosmo_legend_200_mbb_gate",
             target_op=f"m_bb <= {LEGEND_200_HIGH_MEV:.1f} meV (LEGEND-200)",
             discrepancy_norm=0.0
-            if cosmo.passes_legend_200_conservative
-            else (cosmo.m_betabeta_mev - LEGEND_200_HIGH_MEV),
-            exact_symbolic_match=cosmo.passes_legend_200_conservative,
+            if l200_ok
+            else ((cosmo.m_betabeta_mev - LEGEND_200_HIGH_MEV) if mbb_fin else 1e12),
+            exact_symbolic_match=l200_ok,
         )
     )
 
     regime_int = {"1_flavor": 1, "2_flavor": 2, "3_flavor": 3}[lepto.flavor_regime]
     max_abs_eps1 = max(abs(v) for v in lepto.cp_report.eps_1_by_flavor.values())
+    mr1_raw = lepto.cp_report.m_R_gev[0]
+    log10_mr1 = math.log10(max(mr1_raw, 1.0)) if math.isfinite(mr1_raw) else float("nan")
 
     sym_dict: dict[str, ExprAST] = {
         "Lepto_Flavor_Regime": Rat(regime_int),
-        "Lepto_Log10_MR1_GeV": rat_ast_bounded(math.log10(max(lepto.cp_report.m_R_gev[0], 1.0)), max_denom=1000),
-        "Lepto_Eta_B_x1e10": rat_ast_bounded(lepto.eta_B_total * 1e10, max_denom=1000),
-        "Lepto_Eta_B_N1_x1e10": rat_ast_bounded(lepto.eta_B_n1 * 1e10, max_denom=1000),
-        "Lepto_Eta_B_N2_x1e10": rat_ast_bounded(lepto.eta_B_n2_est * 1e10, max_denom=1000),
-        "Lepto_Max_Abs_Eps1_x1e6": rat_ast_bounded(max_abs_eps1 * 1e6, max_denom=1000),
-        "Lepto_K1_Total": rat_ast_bounded(lepto.cp_report.K_1_total, max_denom=100),
-        "Cosmo_Sum_Mnu_meV": rat_ast_bounded(cosmo.sum_m_nu_ev * 1e3, max_denom=1000),
-        "Cosmo_M_Lightest_meV": rat_ast_bounded(cosmo.m_lightest_ev * 1e3, max_denom=1000),
-        "Cosmo_M_BetaBeta_meV": rat_ast_bounded(cosmo.m_betabeta_mev, max_denom=1000),
+        "Lepto_Log10_MR1_GeV": rat_ast_bounded(log10_mr1, max_denom=1000, allow_nonfinite=True),
+        "Lepto_Eta_B_x1e10": rat_ast_bounded(lepto.eta_B_total * 1e10, max_denom=1000, allow_nonfinite=True),
+        "Lepto_Eta_B_N1_x1e10": rat_ast_bounded(lepto.eta_B_n1 * 1e10, max_denom=1000, allow_nonfinite=True),
+        "Lepto_Eta_B_N2_x1e10": rat_ast_bounded(lepto.eta_B_n2_est * 1e10, max_denom=1000, allow_nonfinite=True),
+        "Lepto_Max_Abs_Eps1_x1e6": rat_ast_bounded(max_abs_eps1 * 1e6, max_denom=1000, allow_nonfinite=True),
+        "Lepto_K1_Total": rat_ast_bounded(lepto.cp_report.K_1_total, max_denom=100, allow_nonfinite=True),
+        "Cosmo_Sum_Mnu_meV": rat_ast_bounded(cosmo.sum_m_nu_ev * 1e3, max_denom=1000, allow_nonfinite=True),
+        "Cosmo_M_Lightest_meV": rat_ast_bounded(cosmo.m_lightest_ev * 1e3, max_denom=1000, allow_nonfinite=True),
+        "Cosmo_M_BetaBeta_meV": rat_ast_bounded(cosmo.m_betabeta_mev, max_denom=1000, allow_nonfinite=True),
     }
     return checks, sym_dict
 

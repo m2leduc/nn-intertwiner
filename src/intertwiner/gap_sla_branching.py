@@ -47,10 +47,24 @@ class ReductiveIrrep(BaseModel):
     dynkin_labels: list[int]
     u1_charges: list[ExactRational] = Field(default_factory=list)
 
+    @field_validator("dynkin_labels")
+    @classmethod
+    def _validate_nonneg_dynkin(cls, value: list[int]) -> list[int]:
+        if any(x < 0 for x in value):
+            raise ValueError(f"Dynkin labels must be non-negative, got {value}.")
+        return value
+
 class ReductiveBranchingRule(BaseModel):
     """Expected decomposition of one parent G-irrep under H = K (+) u(1)^t."""
     parent_irrep: list[int]  # Bourbaki Dynkin labels of G
     children: list[tuple[ReductiveIrrep, int]]  # (child_irrep, multiplicity)
+
+    @field_validator("parent_irrep")
+    @classmethod
+    def _validate_nonneg_parent(cls, value: list[int]) -> list[int]:
+        if any(x < 0 for x in value):
+            raise ValueError(f"Parent Dynkin labels must be non-negative, got {value}.")
+        return value
 
     @field_validator("children")
     @classmethod
@@ -69,6 +83,13 @@ class ChiralMultiplet(BaseModel):
     """Left-handed Weyl fermion multiplet in parent G to test for H-anomalies."""
     parent_irrep: list[int]
     multiplicity: int = 1
+
+    @field_validator("parent_irrep")
+    @classmethod
+    def _validate_nonneg_parent(cls, value: list[int]) -> list[int]:
+        if any(x < 0 for x in value):
+            raise ValueError(f"Parent Dynkin labels must be non-negative, got {value}.")
+        return value
 
     @field_validator("multiplicity")
     @classmethod
@@ -432,20 +453,23 @@ def _canonicalize_step_factor_order(
     if n_factors <= 1:
         return child_factors, dynkin_indices, proj_mat, child_b_mats, branching_map
 
-    perm = sorted(
-        range(n_factors),
-        key=lambda i: (-child_factors[i][1], child_factors[i][0], i),
-    )
-    if perm == list(range(n_factors)):
-        return child_factors, dynkin_indices, proj_mat, child_b_mats, branching_map
-
-    # Compute row slices of proj_mat for each semisimple factor
+    # Compute row slices of proj_mat for each semisimple factor before sorting
     offsets: list[tuple[int, int]] = []
     cur = 0
     for _fam, rk in child_factors:
         offsets.append((cur, cur + rk))
         cur += rk
     rk_total = cur
+
+    # Tie-break identical factor types deterministically by descending parent Bourbaki projection rows
+    def _factor_sort_key(idx: int) -> tuple[int, str, tuple[tuple[Fraction, ...], ...], int]:
+        lo, hi = offsets[idx]
+        neg_rows = tuple(tuple(-x for x in row) for row in proj_mat[lo:hi])
+        return (-child_factors[idx][1], child_factors[idx][0], neg_rows, idx)
+
+    perm = sorted(range(n_factors), key=_factor_sort_key)
+    if perm == list(range(n_factors)):
+        return child_factors, dynkin_indices, proj_mat, child_b_mats, branching_map
 
     new_factors = tuple(child_factors[i] for i in perm)
     new_d_idx = (
@@ -495,11 +519,20 @@ def build_gap_sla_step_script(
     parent_code = f"{fam}{rk}"
     escaped_path = validate_and_escape_gap_path(out_json_path)
 
-    # Validate target_semisimple_factors tokens strictly
-    validated_targets: list[str] = []
+    # Validate & canonicalize target_semisimple_factors (C2->B2, D3->A3, B1/C1->A1)
+    # in (-rank, family) order matching _canonicalize_step_factor_order.
+    parsed_targets: list[tuple[str, int]] = []
     for tok in target_semisimple_factors:
         tfam, trk = parse_simple_cartan(tok)
-        validated_targets.append(f"{tfam}{trk}")
+        if tfam in {"B", "C"} and trk == 1:
+            tfam, trk = "A", 1
+        elif tfam == "C" and trk == 2:
+            tfam, trk = "B", 2
+        elif tfam == "D" and trk == 3:
+            tfam, trk = "A", 3
+        parsed_targets.append((tfam, trk))
+    parsed_targets.sort(key=lambda t: (-t[1], t[0]))
+    validated_targets = [f"{tf}{tr}" for tf, tr in parsed_targets]
 
     # Validate parent highest weights strictly (no silent truncation)
     unique_hws: list[tuple[int, ...]] = []
@@ -511,6 +544,10 @@ def build_gap_sla_step_script(
                 f"expected rank {rk} for {parent_code}."
             )
         hw_tup = tuple(int(x) for x in hw)
+        if any(x < 0 for x in hw_tup):
+            raise ValueError(
+                f"Parent highest weight {list(hw_tup)} contains negative Dynkin labels."
+            )
         if hw_tup not in seen_hws:
             seen_hws.add(hw_tup)
             unique_hws.append(hw_tup)
@@ -524,6 +561,12 @@ def build_gap_sla_step_script(
         "SetPrintFormattingStatus(out, false);;",
         "WriteRat := function(stream, r)",
         '  AppendTo(stream, "[", NumeratorRat(r), ",", DenominatorRat(r), "]");',
+        "end;;",
+        "CorootMetricMat := function(B)",
+        "  local n, max_sq;",
+        "  n := Length(B);",
+        "  max_sq := Maximum(List([1..n], k -> B[k][k]));",
+        "  return List([1..n], r -> List([1..n], c -> 2 * max_sq * B[r][c] / (B[r][r] * B[c][c])));",
         "end;;",
     ]
 
@@ -555,6 +598,9 @@ def build_gap_sla_step_script(
             "K := Subalgebra(L, gens_K);;",
             "H_K := Subalgebra(K, List(keep_gap, i -> cg_L[3][i]));;",
             "SetCartanSubalgebra(K, H_K);;",
+            "h_basis_L := Basis(H_L, cg_L[3]);;",
+            "B_L := BilinearFormMat(R_L);;",
+            "G_coroot_L := CorootMetricMat(B_L);;",
         ])
     else:
         lines.extend([
@@ -565,6 +611,9 @@ def build_gap_sla_step_script(
             "enum_L := Concatenation(ct_L.enumeration);;",
             "cg_L := CanonicalGenerators(R_L);;",
             "H_L := CartanSubalgebra(L);;",
+            "h_basis_L := Basis(H_L, cg_L[3]);;",
+            "B_L := BilinearFormMat(R_L);;",
+            "G_coroot_L := CorootMetricMat(B_L);;",
         ])
         if embedding.sla_subalg_index is not None:
             idx = int(embedding.sla_subalg_index)
@@ -598,30 +647,60 @@ def build_gap_sla_step_script(
                 "od;;",
                 "if Length(matches) = 0 then",
                 '  AppendTo(out, "{\\"ok\\":false,\\"error\\":\\"SUBALGEBRA_NOT_FOUND_IN_SLA_DB\\"}");',
-                "  CloseStream(out);; QUIT;",
+                "  CloseStream(out);; QuitGap(0);",
                 "fi;;",
             ])
             if embedding.expected_embedding_indices is not None:
-                want_d = ", ".join(
-                    f"{x.p}/{x.q}" for x in embedding.expected_embedding_indices
+                if len(embedding.expected_embedding_indices) != len(validated_targets):
+                    raise ValueError(
+                        f"expected_embedding_indices length {len(embedding.expected_embedding_indices)} "
+                        f"!= number of target simple factors {len(validated_targets)}."
+                    )
+                want_pairs = ", ".join(
+                    f'["{t}", {x.p}/{x.q}]'
+                    for t, x in zip(validated_targets, embedding.expected_embedding_indices, strict=True)
                 )
                 lines.extend([
-                    f"want_d_idx := SortedList([{want_d}]);;",
-                    "idx_matches := Filtered(matches, cand -> SortedList(DynkinIndex(cand, L)) = want_d_idx);;",
+                    f"want_pairs := SortedList([{want_pairs}]);;",
+                    "idx_matches := [];;",
+                    "for cand in matches do",
+                    "  R_c := RootSystem(cand);;",
+                    "  ct_c := CartanType(CartanMatrix(R_c));;",
+                    "  cg_c := CanonicalGenerators(R_c);;",
+                    "  B_c := BilinearFormMat(R_c);;",
+                    "  P_c := List(cg_c[3], hk -> Coefficients(h_basis_L, hk));;",
+                    "  if ForAll(P_c, row -> row <> fail) then",
+                    "    got_pairs := [];;",
+                    "    for a in [1..Length(ct_c.types)] do",
+                    "      en_c := ct_c.enumeration[a];;",
+                    "      B_ca := List(en_c, r -> List(en_c, c -> B_c[r][c]));;",
+                    "      G_ca := CorootMetricMat(B_ca);;",
+                    "      p_c := P_c[en_c[1]];;",
+                    "      j_ca := (p_c * (G_coroot_L * p_c)) / G_ca[1][1];;",
+                    "      Add(got_pairs, [CanonFactor(ct_c.types[a]), j_ca]);;",
+                    "    od;;",
+                    "    Sort(got_pairs);;",
+                    "    if got_pairs = want_pairs then Add(idx_matches, cand); fi;;",
+                    "  fi;;",
+                    "od;;",
                     "if Length(idx_matches) = 0 then",
                     '  AppendTo(out, "{\\"ok\\":false,\\"error\\":\\"SUBALGEBRA_DYNKIN_INDEX_NOT_FOUND_IN_SLA_DB\\"}");',
-                    "  CloseStream(out);; QUIT;",
+                    "  CloseStream(out);; QuitGap(0);",
                     "fi;;",
                     "matches := idx_matches;;",
                 ])
+            lines.extend([
+                "if Length(matches) > 1 then",
+                '  AppendTo(out, "{\\"ok\\":false,\\"error\\":\\"AMBIGUOUS_SUBALGEBRA_IN_SLA_DB\\",\\"match_count\\":", Length(matches), "}");',
+                "  CloseStream(out);; QuitGap(0);",
+                "fi;;",
+            ])
             lines.append("K := matches[1];;")
 
     # Extract K's CartanType, BilinearFormMat, centralizing u(1)^t torus cc,
     # resolve ProjectionMatrix orientation unambiguously via coroots, and
-    # canonically orient D_n (n >= 4) spinor fork nodes.
+    # canonically orient D_4 triality / D_{n>=5} spinor fork nodes.
     lines.extend([
-        "h_basis_L := Basis(H_L, cg_L[3]);;",
-        "B_L := BilinearFormMat(R_L);;",
         "Z_K := Intersection(H_L, LieCentralizer(L, K));;",
         "cc := BasisVectors(Basis(Z_K));;",
         "n_u1 := Length(cc);;",
@@ -632,27 +711,44 @@ def build_gap_sla_step_script(
         "cg_K := CanonicalGenerators(R_K);;",
         "B_K := BilinearFormMat(R_K);;",
         "ss_type_K := SemiSimpleType(K);;",
-        "d_idx := DynkinIndex(K, L);;",
+        "if ss_type_K = fail then",
+        '  AppendTo(out, "{\\"ok\\":false,\\"error\\":\\"SEMISIMPLE_TYPE_IDENTIFICATION_FAILED\\"}");',
+        "  CloseStream(out);; QuitGap(0);",
+        "fi;;",
         "P_sla := ProjectionMatrix(L, K);;",
         "P_coroot := List(cg_K[3], hk -> Coefficients(h_basis_L, hk));;",
-        "if ForAll(P_coroot, row -> row <> fail) then",
-        "  if P_sla = P_coroot then",
-        "    P_raw := P_sla;;",
-        "  elif TransposedMat(P_sla) = P_coroot then",
-        "    P_raw := TransposedMat(P_sla);;",
-        "  elif Length(P_sla) <> rk_K and Length(P_sla[1]) = rk_K then",
-        "    P_raw := TransposedMat(P_sla);;",
-        "  else",
-        "    P_raw := P_coroot;;",
-        "  fi;;",
-        "elif Length(P_sla) <> rk_K and Length(P_sla[1]) = rk_K then",
+        "if not ForAll(P_coroot, row -> row <> fail) then",
+        '  AppendTo(out, "{\\"ok\\":false,\\"error\\":\\"CARTAN_SUBALGEBRA_NOT_ALIGNED\\"}");',
+        "  CloseStream(out);; QuitGap(0);",
+        "fi;;",
+        "if P_sla = P_coroot then",
+        "  P_raw := P_sla;;",
+        "elif TransposedMat(P_sla) = P_coroot then",
         "  P_raw := TransposedMat(P_sla);;",
         "else",
-        "  P_raw := P_sla;;",
+        "  P_raw := P_coroot;;",
         "fi;;",
-        "# Canonicalize D_n (n >= 4) spinor fork pair {n-1, n} using parent Bourbaki projection order",
+        "# Compute exact per-factor Dynkin embedding indices directly in enum_K_blocks order",
+        "d_idx := [];;",
+        "for a in [1..Length(enum_K_blocks)] do",
+        "  en := enum_K_blocks[a];;",
+        "  B_Ka := List(en, r -> List(en, c -> B_K[r][c]));;",
+        "  G_Ka := CorootMetricMat(B_Ka);;",
+        "  p_row := P_raw[en[1]];;",
+        "  Add(d_idx, (p_row * (G_coroot_L * p_row)) / G_Ka[1][1]);;",
+        "od;;",
+        "# Canonicalize D_4 triality {1, 3, 4} and D_n (n >= 5) spinor fork {n-1, n}",
         "for a in [1..Length(ct_K.types)] do",
-        '  if ct_K.types[a][1] = "D" and ct_K.types[a][2] >= 4 then',
+        '  if ct_K.types[a][1] = "D" and ct_K.types[a][2] = 4 then',
+        "    en_a := enum_K_blocks[a];;",
+        "    tri_nodes := [en_a[1], en_a[3], en_a[4]];;",
+        "    Sort(tri_nodes, function(u, v)",
+        "      return List(enum_L, c_idx -> P_raw[u][c_idx]) > List(enum_L, c_idx -> P_raw[v][c_idx]);",
+        "    end);;",
+        "    en_a[1] := tri_nodes[1];;",
+        "    en_a[3] := tri_nodes[2];;",
+        "    en_a[4] := tri_nodes[3];;",
+        '  elif ct_K.types[a][1] = "D" and ct_K.types[a][2] >= 5 then',
         "    rk_a := ct_K.types[a][2];;",
         "    en_a := enum_K_blocks[a];;",
         "    row_1 := List(enum_L, c_idx -> P_raw[en_a[rk_a - 1]][c_idx]);;",
@@ -850,6 +946,7 @@ def run_gap_sla_step(
         proc = subprocess.run(
             [resolved_bin, "-q", "-b", "--quitonbreak", str(script_path)],
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             timeout=timeout_sec,
             check=False,
@@ -1284,12 +1381,14 @@ def verify_coset_branching_and_anomalies(
         "SLA_SUBALGEBRA_CARTAN_MATCH",
         "SLA_PROJECTION_AND_BRANCHING",
     ]
-    if spec.chiral_spectrum:
+    if spec.chiral_spectrum and require_anomaly_free:
         checked_axioms.extend([
             "GAUGE_CUBIC_ANOMALY_FREE",
             "MIXED_GRAV_U1_ANOMALY_FREE",
             "WITTEN_Z2_GLOBAL_ANOMALY_FREE",
         ])
+    elif spec.chiral_spectrum:
+        checked_axioms.append("DECLARED_ANOMALY_CONSISTENCY")
 
     all_hws = [r.parent_irrep for r in spec.branching_rules] + [
         m.parent_irrep for m in spec.chiral_spectrum
@@ -1309,7 +1408,7 @@ def verify_coset_branching_and_anomalies(
             VerificationCertificate(
                 target_hash=spec.canonical_hash,
                 verdict="TIMEOUT",
-                checked_axioms=checked_axioms,
+                checked_axioms=[],
                 proof_or_log_hash=hashlib.sha256(
                     f"sla_timeout:{spec.canonical_hash}:{timeout_sec}".encode()
                 ).hexdigest(),
@@ -1351,15 +1450,23 @@ def verify_coset_branching_and_anomalies(
 
     # 1. Verify subgroup Cartan type and U(1) centralizer rank
     exp_simple, exp_u1 = canonicalize_cartan_spec(spec.subgroup_cartan)
-    got_simple, _ = canonicalize_cartan_spec(analysis.subgroup_semisimple_type_raw)
-    if got_simple != exp_simple or analysis.u1_dim != exp_u1:
+    try:
+        got_simple, _ = canonicalize_cartan_spec(analysis.subgroup_semisimple_type_raw)
+    except ValueError as exc:
         failures.append({
-            "violation": "SUBGROUP_CARTAN_MISMATCH",
-            "expected_simple_factors": list(exp_simple),
-            "expected_u1_dim": exp_u1,
-            "discovered_simple_factors": list(got_simple),
-            "discovered_u1_dim": analysis.u1_dim,
+            "violation": "SEMISIMPLE_TYPE_IDENTIFICATION_FAILED",
+            "raw": analysis.subgroup_semisimple_type_raw,
+            "error": str(exc),
         })
+    else:
+        if got_simple != exp_simple or analysis.u1_dim != exp_u1:
+            failures.append({
+                "violation": "SUBGROUP_CARTAN_MISMATCH",
+                "expected_simple_factors": list(exp_simple),
+                "expected_u1_dim": exp_u1,
+                "discovered_simple_factors": list(got_simple),
+                "discovered_u1_dim": analysis.u1_dim,
+            })
 
     # 2. Verify optional Dynkin embedding indices
     if spec.embedding.expected_embedding_indices is not None:
@@ -1445,6 +1552,18 @@ def verify_coset_branching_and_anomalies(
                 "declared_witten_su2_parity": spec.witten_su2_parity,
                 "discovered_witten_su2_parity": discovered_witten,
                 "witten_z2_by_factor": dict(anomaly_report.witten_z2_by_factor),
+            })
+    elif require_anomaly_free:
+        if (
+            spec.anomaly_cubic_gauge.p != 0
+            or spec.anomaly_mixed_grav.p != 0
+            or spec.witten_su2_parity != 0
+        ):
+            failures.append({
+                "violation": "NONZERO_DECLARED_ANOMALY_EMPTY_SPECTRUM",
+                "declared_anomaly_cubic_gauge": str(spec.anomaly_cubic_gauge.to_fraction()),
+                "declared_anomaly_mixed_grav": str(spec.anomaly_mixed_grav.to_fraction()),
+                "declared_witten_su2_parity": spec.witten_su2_parity,
             })
 
     if failures:

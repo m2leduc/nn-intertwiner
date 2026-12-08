@@ -123,8 +123,12 @@ def matmul_q(
     ]
 
 def matvec_q(A: Sequence[Sequence[Fraction]], v: Sequence[Fraction]) -> list[Fraction]:
+    n_v = len(v)
+    for r_idx, row in enumerate(A):
+        if len(row) != n_v:
+            raise ValueError(f"matvec_q row {r_idx} length {len(row)} != vector length {n_v}.")
     return [
-        sum((A[i][j] * v[j] for j in range(len(v))), Fraction(0))
+        sum((A[i][j] * v[j] for j in range(n_v)), Fraction(0))
         for i in range(len(A))
     ]
 
@@ -192,12 +196,19 @@ def orthogonalize_and_scale_new_u1_rows(
         for i in range(dt):
             for j in range(i):
                 denom = bilinear_inner_q(rows[j], rows[j], uv_coroot_metric)
-                if denom == 0:
-                    raise ValueError("Degenerate U(1) generator with zero Killing norm.")
+                if denom <= 0:
+                    raise ValueError("Degenerate U(1) generator with non-positive Killing norm.")
                 coeff = bilinear_inner_q(rows[i], rows[j], uv_coroot_metric) / denom
                 if coeff != 0:
                     rows[i] = [rows[i][c] - coeff * rows[j][c] for c in range(len(rows[i]))]
                     T[i] = [T[i][c] - coeff * T[j][c] for c in range(dt)]
+
+    # Verify every U(1) generator (including dt==1 and the final row) has positive Killing norm
+    for i in range(dt):
+        if bilinear_inner_q(rows[i], rows[i], uv_coroot_metric) <= 0:
+            raise ValueError(
+                f"Degenerate or linearly dependent U(1) generator at index {i} (non-positive Killing norm)."
+            )
 
     if scale_factors is not None:
         if len(scale_factors) != dt:
@@ -393,13 +404,14 @@ def verify_symmetry_breaking_chain(
     provenance is explicitly recorded on both the certificate and ChainAnalysis.
     """
     used_override = step_results_override is not None
+    checks_anomalies = bool(spec.chiral_spectrum) and any(st.require_anomaly_free for st in spec.steps)
     checked_axioms = [
         "CHAIN_SUBALGEBRA_CARTAN_MATCH",
         "PROJECTION_MATRIX_COMPOSITION_CONSISTENCY",
         *(["U1_KILLING_ORTHOGONALITY"] if spec.orthogonalize_multi_u1 else []),
         "U1_CENTRALIZES_SEMISIMPLE_COROOTS",
         "DIMENSION_CONSERVATION",
-        *(["MULTI_STAGE_ANOMALY_CANCELLATION"] if spec.chiral_spectrum else []),
+        *(["MULTI_STAGE_ANOMALY_CANCELLATION"] if checks_anomalies else []),
         *(["PROVENANCE_STEP_RESULTS_OVERRIDE"] if used_override else []),
     ]
 
@@ -492,7 +504,7 @@ def verify_symmetry_breaking_chain(
                     VerificationCertificate(
                         target_hash=spec.canonical_hash,
                         verdict="TIMEOUT",
-                        checked_axioms=checked_axioms,
+                        checked_axioms=[],
                         proof_or_log_hash=hashlib.sha256(
                             f"chain_timeout:{spec.canonical_hash}:{s_idx}".encode()
                         ).hexdigest(),
@@ -538,7 +550,16 @@ def verify_symmetry_breaking_chain(
 
         # 1. Verify subgroup Cartan type and U(1) centralizer count for this step
         exp_simple, exp_u1 = canonicalize_cartan_spec(step.target_subgroup_cartan)
-        got_simple, _ = canonicalize_cartan_spec(step_res.subgroup_semisimple_type_raw)
+        try:
+            got_simple, _ = canonicalize_cartan_spec(step_res.subgroup_semisimple_type_raw)
+        except ValueError as exc:
+            failures.append({
+                "step": step.step_name,
+                "violation": "SEMISIMPLE_TYPE_IDENTIFICATION_FAILED",
+                "raw": step_res.subgroup_semisimple_type_raw,
+                "error": str(exc),
+            })
+            break
         if got_simple != exp_simple or step_res.child_u1_dim != exp_u1:
             failures.append({
                 "step": step.step_name,
@@ -548,6 +569,7 @@ def verify_symmetry_breaking_chain(
                 "discovered_simple_factors": list(got_simple),
                 "discovered_u1_dim": step_res.child_u1_dim,
             })
+            break
 
         if step.embedding.expected_embedding_indices is not None:
             exp_idx = tuple(x.to_fraction() for x in step.embedding.expected_embedding_indices)
@@ -575,13 +597,21 @@ def verify_symmetry_breaking_chain(
             if step.u1_scale_factors is not None
             else None
         )
-        _, u1_transform_T = orthogonalize_and_scale_new_u1_rows(
-            raw_new_u1_uv_rows,
-            uv_coroot_metric,
-            orthogonalize=spec.orthogonalize_multi_u1,
-            scale_factors=user_scales,
-            normalize_primitive=spec.normalize_u1_primitive,
-        )
+        try:
+            _, u1_transform_T = orthogonalize_and_scale_new_u1_rows(
+                raw_new_u1_uv_rows,
+                uv_coroot_metric,
+                orthogonalize=spec.orthogonalize_multi_u1,
+                scale_factors=user_scales,
+                normalize_primitive=spec.normalize_u1_primitive,
+            )
+        except ValueError as exc:
+            failures.append({
+                "step": step.step_name,
+                "violation": "U1_ORTHOGONALIZATION_OR_SCALE_ERROR",
+                "error": str(exc),
+            })
+            break
         transformed_local_p_u1 = matmul_q(u1_transform_T, local_p_u1) if dt > 0 else []
 
         P_hat = build_lifted_step_matrix(
@@ -597,7 +627,13 @@ def verify_symmetry_breaking_chain(
         parent_cum_j = active_dynkin_indices[a]
         child_cum_js = [parent_cum_j * j_loc for j_loc in step_res.dynkin_embedding_indices]
         if len(child_cum_js) != len(step_res.child_simple_factors):
-            child_cum_js = [parent_cum_j for _ in step_res.child_simple_factors]
+            failures.append({
+                "step": step.step_name,
+                "violation": "DYNKIN_INDEX_COUNT_MISMATCH",
+                "expected_factor_count": len(step_res.child_simple_factors),
+                "discovered_index_count": len(step_res.dynkin_embedding_indices),
+            })
+            break
 
         active_factors = (
             active_factors[:a] + list(step_res.child_simple_factors) + active_factors[a + 1 :]
@@ -610,11 +646,15 @@ def verify_symmetry_breaking_chain(
             + list(step_res.child_bilinear_mats)
             + active_bilinear_mats[a + 1 :]
         )
-        step_u1_names = (
-            list(step.u1_labels)
-            if len(step.u1_labels) == dt
-            else [f"U1_s{s_idx}_{u}" for u in range(dt)]
-        )
+        if step.u1_labels and len(step.u1_labels) != dt:
+            failures.append({
+                "step": step.step_name,
+                "violation": "U1_LABEL_COUNT_MISMATCH",
+                "expected_u1_dim": dt,
+                "provided_u1_labels": list(step.u1_labels),
+            })
+            break
+        step_u1_names = list(step.u1_labels) if step.u1_labels else [f"U1_s{s_idx}_{u}" for u in range(dt)]
         # Reject duplicate U(1) labels within this step or colliding with earlier stages
         existing_set = set(u1_labels)
         seen_step: set[str] = set()
@@ -644,6 +684,13 @@ def verify_symmetry_breaking_chain(
             if i != j
         )
         is_u1_central = all(val == 0 for row in u1_k_cross for val in row)
+        if any(u1_gram[i][i] <= 0 for i in range(len(u1_gram))):
+            failures.append({
+                "step": step.step_name,
+                "violation": "DEGENERATE_U1_GENERATOR",
+                "u1_labels": list(u1_labels),
+                "u1_diag_norms": [str(u1_gram[i][i]) for i in range(len(u1_gram))],
+            })
 
         if spec.orthogonalize_multi_u1 and not is_u1_orth:
             failures.append({
@@ -665,16 +712,33 @@ def verify_symmetry_breaking_chain(
 
         # 4. Compose branching rules inductively & verify dimension (+ Levi HW projection)
         next_branchings: dict[tuple[int, ...], list[BranchingTerm]] = {}
+        branch_step_failed = False
         for uv_hw, prev_terms in current_branchings.items():
-            composed_terms = compose_branching_terms(
-                prev_terms, a, step_res.branching_by_parent_hw, u1_transform_T
-            )
+            try:
+                composed_terms = compose_branching_terms(
+                    prev_terms, a, step_res.branching_by_parent_hw, u1_transform_T
+                )
+            except KeyError as exc:
+                failures.append({
+                    "step": step.step_name,
+                    "violation": "MISSING_CHILD_BRANCHING_ENTRY",
+                    "uv_irrep": list(uv_hw),
+                    "missing_factor_hw": str(exc),
+                })
+                branch_step_failed = True
+                break
             next_branchings[uv_hw] = composed_terms
 
             # Dimension conservation check against UV irrep dimension
             expected_dim = uv_parent_dims.get(uv_hw)
             got_dim = sum(t.total_dim * t.multiplicity for t in composed_terms)
-            if expected_dim is not None and got_dim != expected_dim:
+            if expected_dim is None:
+                failures.append({
+                    "step": step.step_name,
+                    "violation": "MISSING_UV_PARENT_DIM",
+                    "uv_irrep": list(uv_hw),
+                })
+            elif got_dim != expected_dim:
                 failures.append({
                     "step": step.step_name,
                     "violation": "DIMENSION_CONSERVATION_FAILED",
@@ -704,6 +768,9 @@ def verify_symmetry_breaking_chain(
                             "projected_dynkin": list(proj_k_ints),
                             "projected_u1": [str(q) for q in proj_u1],
                         })
+
+        if branch_step_failed:
+            break
 
         current_branchings = next_branchings
 

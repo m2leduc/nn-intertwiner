@@ -645,6 +645,7 @@ class HiggsBreakingReport:
     bridge: BridgeMorphism
     bridge_hash: str
     accepted: bool
+    witten_su2_parity: int = 0
 
 def analyze_higgs_breaking_pattern(
     basis: Spin10YukawaBasis,
@@ -675,10 +676,17 @@ def analyze_higgs_breaking_pattern(
     real_constraints: list[np.ndarray] = []
 
     # 1. Yukawa Higgs VEV stabilizer constraints: rho_+(X)^T M_k + M_k rho_+(X) = 0
+    #    Normalize each non-zero VEV to unit Frobenius norm so multi-scale VEVs
+    #    (e.g. 1e14 GeV Delta_R alongside 174 GeV EW or 1e-10 GeV Delta_L) are never dropped.
     for M_t in yukawa_vev_matrices:
         M_np = M_t.detach().cpu().numpy()
-        # act[alpha, i, j] = (sig_plus[alpha]^T @ M + M @ sig_plus[alpha])_{ij}
-        act = np.einsum("aki,kj->aij", sig_plus, M_np) + np.einsum("ik,akj->aij", M_np, sig_plus)
+        if not np.all(np.isfinite(M_np)):
+            raise ValueError("yukawa_vev_matrices contains non-finite entries.")
+        m_norm = float(np.linalg.norm(M_np))
+        if m_norm <= 1e-300:
+            continue
+        M_unit = M_np / m_norm
+        act = np.einsum("aki,kj->aij", sig_plus, M_unit) + np.einsum("ik,akj->aij", M_unit, sig_plus)
         flat = act.reshape(alg.m, 256).T  # (256, 45) complex
         real_constraints.append(flat.real)
         real_constraints.append(flat.imag)
@@ -691,6 +699,8 @@ def analyze_higgs_breaking_pattern(
             A_arr = A_raw
         else:
             A_arr = np.array([complex(x) if isinstance(x, complex) else float(x) for x in A_raw])
+        if not np.all(np.isfinite(A_arr)):
+            raise ValueError("adjoint_45_vevs contains non-finite entries.")
         if np.iscomplexobj(A_arr):
             max_imag = float(np.max(np.abs(A_arr.imag))) if A_arr.size > 0 else 0.0
             if max_imag > tol:
@@ -703,8 +713,12 @@ def analyze_higgs_breaking_pattern(
             A_vec = A_arr.astype(np.float64)
         if A_vec.shape != (alg.m,):
             raise ValueError(f"Expected adjoint_45_vev of shape ({alg.m},), got {A_vec.shape}.")
-        # [B_alpha, A]^gamma = sum_beta S[alpha, beta, gamma] * A[beta]
-        comm_mat = np.einsum("abc,b->ca", S_np, A_vec)  # (45, 45) real
+        a_norm = float(np.linalg.norm(A_vec))
+        if a_norm <= 1e-300:
+            continue
+        A_unit = A_vec / a_norm
+        # [B_alpha, A_unit]^gamma = sum_beta S[alpha, beta, gamma] * A_unit[beta]
+        comm_mat = np.einsum("abc,b->ca", S_np, A_unit)  # (45, 45) real
         real_constraints.append(comm_mat)
 
     if not real_constraints:
@@ -727,7 +741,7 @@ def analyze_higgs_breaking_pattern(
     f_unb = np.zeros((d_unb, d_unb, d_unb), dtype=np.float64)
     if d_unb > 0:
         # Compute f_unb[a, b, c] = <[W_a, W_b], W_c> in R^45
-        br_all = np.einsum("ai,bj,ijk->abk", W_unb, W_unb, S_np)  # (d, d, 45)
+        br_all = np.einsum("ai,bj,ijk->abk", W_unb, W_unb, S_np, optimize=True)  # (d, d, 45)
         f_unb = np.einsum("abk,ck->abc", br_all, W_unb)           # (d, d, d)
         recon = np.einsum("abc,ck->abk", f_unb, W_unb)
         closure_res = float(np.max(np.abs(br_all - recon)))
@@ -833,6 +847,7 @@ def analyze_higgs_breaking_pattern(
         bridge=bridge,
         bridge_hash=hash_bridge_morphism(bridge),
         accepted=accepted,
+        witten_su2_parity=decomp.witten_su2_parity,
     )
 
 # =============================================================================

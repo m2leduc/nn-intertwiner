@@ -102,10 +102,9 @@ class UnifiedAsyncBlackboardWorker(AsyncBlackboardWorker):
         resolved_dispatcher = dispatcher or UnifiedGateDispatcher()
         if auto_enqueue_lean4 and resolved_dispatcher.auto_promote_to_lean4:
             logger.warning(
-                "Disabling inline auto_promote_to_lean4 on dispatcher because auto_enqueue_lean4=True "
-                "preserves separate Stage-1 and Stage-2 certificates."
+                "Suppressing inline auto_promote_to_lean4 during worker evaluation because "
+                "auto_enqueue_lean4=True preserves separate Stage-1 and Stage-2 certificates."
             )
-            resolved_dispatcher.auto_promote_to_lean4 = False
 
         super().__init__(
             dsn=dsn,
@@ -135,6 +134,7 @@ class UnifiedAsyncBlackboardWorker(AsyncBlackboardWorker):
                 precision_floor=artifact["precision_floor"],
                 requested_gate=requested_gate,
                 current_epistemic_state=str(artifact["epistemic_state"]),
+                inline_lean4=(False if self.auto_enqueue_lean4 else None),
             )
 
         return await asyncio.to_thread(_run_eval)
@@ -147,30 +147,55 @@ class UnifiedAsyncBlackboardWorker(AsyncBlackboardWorker):
         artifact: dict[str, Any],
         gate_res: GateEvaluationResult,
     ) -> None:
+        kind = artifact["artifact_kind"]
+        if kind == "BRIDGE_MORPHISM":
+            payload = artifact.get("payload")
+            has_constraints = (
+                isinstance(payload, dict)
+                and isinstance(payload.get("validity_constraints"), list)
+                and len(payload["validity_constraints"]) > 0
+            )
+            state_ok = (
+                gate_res.granted_state in ("NUMERICAL_PASS", "SYMBOLIC_PASS")
+                and has_constraints
+            )
+        else:
+            state_ok = gate_res.granted_state == "SYMBOLIC_PASS"
+
         if (
             self.auto_enqueue_lean4
             and self._lean4_available
             and job["requested_gate"] == "AUTO"
             and gate_res.verdict == "PASS"
-            and gate_res.granted_state == "SYMBOLIC_PASS"
-            and artifact["artifact_kind"] in LEAN4_ELIGIBLE_KINDS
+            and state_ok
+            and kind in LEAN4_ELIGIBLE_KINDS
         ):
             await cur.execute(
                 """
                 INSERT INTO verification_jobs (target_hash, requested_gate, priority)
-                VALUES (%s, 'LEAN4', 90)
+                SELECT %s, 'LEAN4', 90
+                 WHERE NOT EXISTS (
+                     SELECT 1
+                       FROM verification_certificates c
+                      WHERE c.target_hash = %s
+                        AND c.verifier_engine = 'LEAN4'
+                 )
                 ON CONFLICT DO NOTHING
                 """,
-                (gate_res.target_hash,),
+                (gate_res.target_hash, gate_res.target_hash),
             )
-            await cur.execute("SELECT pg_notify('blackboard_jobs', %s);", (gate_res.target_hash,))
+            if (cur.rowcount or 0) > 0:
+                await cur.execute("SELECT pg_notify('blackboard_jobs', %s);", (gate_res.target_hash,))
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description="Unified Symbolic + Lean 4 + Yukawa Blackboard Worker")
     parser.add_argument("--dsn", type=str, required=True, help="PostgreSQL DSN")
     parser.add_argument("--gap-bin", type=str, default="gap", help="Path to GAP binary")
     parser.add_argument("--lean-bin", type=str, default="lean", help="Path to Lean 4 binary")
     parser.add_argument("--lake-dir", type=str, default=None, help="Optional Lake project directory")
+    parser.add_argument("--poll-interval", type=float, default=2.0, help="Queue poll interval in seconds")
+    parser.add_argument("--stale-lock-timeout", type=float, default=300.0, help="Stale RUNNING lock timeout in seconds")
     parser.add_argument("--no-auto-lean4", action="store_true", help="Disable auto-queuing LEAN4 promotions")
     args = parser.parse_args()
 
@@ -182,6 +207,8 @@ if __name__ == "__main__":
     worker = UnifiedAsyncBlackboardWorker(
         dsn=args.dsn,
         dispatcher=dispatcher,
+        poll_interval_sec=args.poll_interval,
+        stale_lock_timeout_sec=args.stale_lock_timeout,
         auto_enqueue_lean4=(not args.no_auto_lean4),
     )
     asyncio.run(worker.run_forever())

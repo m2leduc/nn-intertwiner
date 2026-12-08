@@ -166,6 +166,8 @@ class CliffordSpinorRepresentation:
             W_t = W.to(device=self.device, dtype=torch.complex128)
         else:
             W_arr = np.array([[float(x) for x in row] for row in W], dtype=np.float64)
+            if W_arr.size == 0:
+                W_arr = np.zeros((0, self.alg.m), dtype=np.float64)
             W_t = torch.tensor(W_arr, dtype=torch.complex128, device=self.device)
         sig = self.sector_sigmas(sector)
         return torch.einsum("da,aij->dij", W_t, sig)
@@ -231,6 +233,10 @@ class SpinEquivariantSpinorBilinearLayer(nn.Module):
         exactly as B -> Ad_R B for ALL signatures (p, q).
     """
 
+    _sig_sec: torch.Tensor
+    _grade0_diag: torch.Tensor
+    _A_sig_sec: torch.Tensor | None
+
     def __init__(
         self,
         spinor_rep: CliffordSpinorRepresentation,
@@ -251,6 +257,23 @@ class SpinEquivariantSpinorBilinearLayer(nn.Module):
             torch.randn(c_spin_out, c_biv_in, c_spin_in, dtype=torch.complex128, device=dev)
             * (1.0 / math.sqrt(max(1, c_biv_in * c_spin_in)))
         )
+        sig_sec = spinor_rep.sector_sigmas(sector)
+        self.register_buffer("_sig_sec", sig_sec, persistent=False)
+        self.register_buffer(
+            "_grade0_diag",
+            spinor_rep.alg.grade0_diag_t.to(device=dev, dtype=torch.complex128),
+            persistent=False,
+        )
+        if sector == "Dirac" or not spinor_rep.is_even_dim:
+            A_sec = spinor_rep.dirac_A_t
+            A_sig: torch.Tensor | None = torch.einsum("ij,ajk->aik", A_sec, spinor_rep.sigmas_t)
+        elif spinor_rep.weyl_A_preserves_chirality:
+            idx = spinor_rep.s_plus_idx if sector == "S+" else spinor_rep.s_minus_idx
+            A_sec = spinor_rep.dirac_A_t[idx][:, idx]
+            A_sig = torch.einsum("ij,ajk->aik", A_sec, sig_sec)
+        else:
+            A_sig = None
+        self.register_buffer("_A_sig_sec", A_sig, persistent=False)
 
     def forward_spinor(self, psi: torch.Tensor, bivectors: torch.Tensor) -> torch.Tensor:
         """
@@ -258,11 +281,13 @@ class SpinEquivariantSpinorBilinearLayer(nn.Module):
         bivectors: (..., C_biv_in, m)      float64 or complex128
         returns:   (..., C_spin_out, dim_s) complex128
         """
-        sig = self.rep.sector_sigmas(self.sector)  # (m, D, D)
-        y_lin = torch.einsum("oi,...id->...od", self.w_lin, psi)
+        dev = self.w_lin.device
+        psi_c = psi.to(device=dev, dtype=torch.complex128)
+        biv_c = bivectors.to(device=dev, dtype=torch.complex128)
+        y_lin = torch.einsum("oi,...id->...od", self.w_lin, psi_c)
         # B_op[..., b, d, e] = sum_a B[..., b, a] * Sigma[a, d, e]
-        B_op = torch.einsum("...ba,ade->...bde", bivectors.to(torch.complex128), sig)
-        acted = torch.einsum("...bde,...ie->...bid", B_op, psi)
+        B_op = torch.einsum("...ba,ade->...bde", biv_c, self._sig_sec)
+        acted = torch.einsum("...bde,...ie->...bid", B_op, psi_c)
         y_act = torch.einsum("obi,...bid->...od", self.w_act, acted)
         return y_lin + y_act
 
@@ -273,26 +298,16 @@ class SpinEquivariantSpinorBilinearLayer(nn.Module):
         (multiply by -i to obtain real-valued bivector expectation values).
         For even q, supports sector='S+'/'S-' directly; for odd q, use sector='Dirac'.
         """
-        if self.sector != "Dirac" and not self.rep.weyl_A_preserves_chirality:
+        if self._A_sig_sec is None:
             raise ValueError(
                 f"Cl({self.rep.p},{self.rep.q}) has odd q; Dirac intertwiner A mixes S+ and S-. "
                 "Use sector='Dirac' for covariant spinor_to_bivector bilinears."
             )
-        if self.sector == "Dirac" or not self.rep.is_even_dim:
-            A_sec = self.rep.dirac_A_t
-            sig = self.rep.sigmas_t
-        elif self.sector == "S+":
-            idx = self.rep.s_plus_idx
-            A_sec = self.rep.dirac_A_t[idx][:, idx]
-            sig = self.rep.sigmas_plus_t
-        else:
-            idx = self.rep.s_minus_idx
-            A_sec = self.rep.dirac_A_t[idx][:, idx]
-            sig = self.rep.sigmas_minus_t
-
-        A_sig = torch.einsum("ij,ajk->aik", A_sec, sig)  # (m, D, D)
-        raw = torch.einsum("...i,aij,...j->...a", psi_1.conj(), A_sig, psi_2)
-        return raw * self.rep.alg.grade0_diag_t.to(torch.complex128)
+        dev = self._A_sig_sec.device
+        p1 = psi_1.to(device=dev, dtype=torch.complex128)
+        p2 = psi_2.to(device=dev, dtype=torch.complex128)
+        raw = torch.einsum("...i,aij,...j->...a", p1.conj(), self._A_sig_sec, p2)
+        return raw * self._grade0_diag
 
 # =============================================================================
 # 3. Schur Commutant Irrep Decomposition, Chirality & All-Channel Anomaly Engine
@@ -409,6 +424,93 @@ def _classify_irrep_reality(rho_sub: np.ndarray) -> IrrepReality:
     c_real = float(np.real(np.trace(JJstar)) / rho_sub.shape[1])
     return "real" if c_real > 0 else "pseudoreal"
 
+def _decompose_compact_semisimple_ideals(f_ss: np.ndarray) -> list[np.ndarray]:
+    """
+    Decompose a compact semisimple Lie algebra (in a Killing-orthonormal basis)
+    into its simple ideals in O(d_ss^3) time via a generic Cartan subalgebra
+    and connected components of the root non-orthogonality graph.
+    """
+    d_ss = f_ss.shape[0]
+    if d_ss < 3:
+        return []
+    if d_ss == 3:
+        return [np.eye(3, dtype=np.float64)]
+
+    ad_ss = np.transpose(f_ss, (0, 2, 1))  # (d_ss, d_ss, d_ss), real skew-symmetric
+    rng_w = np.random.default_rng(7)
+    H_cartan: np.ndarray | None = None
+    root_vecs: list[np.ndarray] = []
+    root_eigvecs: list[np.ndarray] = []
+
+    for _ in range(8):
+        x = rng_w.normal(size=d_ss)
+        A_x = np.tensordot(x, ad_ss, axes=(0, 0))
+        H_x = 0.5j * (A_x - A_x.T)
+        evals, evecs = np.linalg.eigh(H_x)
+        scale = max(float(np.max(np.abs(evals))), 1.0)
+        zero_mask = np.abs(evals) < 1e-7 * scale
+        n_zero = int(np.sum(zero_mask))
+        if n_zero == 0 or n_zero == d_ss:
+            continue
+        nz_idx = np.flatnonzero(~zero_mask)
+        nz_evals = evals[nz_idx]
+        if len(nz_evals) > 1 and float(np.min(np.diff(nz_evals))) < 1e-6 * scale:
+            continue
+        _, s_a, Vt_a = np.linalg.svd(A_x, full_matrices=True)
+        s_a_ref = max(float(s_a[0]), 1.0)
+        rank_a = int(np.sum(s_a > 1e-7 * s_a_ref))
+        H_cand = Vt_a[rank_a:].T  # (d_ss, r) real orthonormal Cartan basis
+        if H_cand.shape[1] != n_zero:
+            continue
+        ad_h = np.einsum("pr,pij->rij", H_cand, ad_ss)  # (r, d_ss, d_ss)
+        h_comm = np.einsum("rij,js->ris", ad_h, H_cand)
+        if float(np.max(np.abs(h_comm))) > 1e-6 * scale:
+            continue
+        H_cartan = H_cand
+        root_vecs = []
+        root_eigvecs = []
+        for idx_nz in nz_idx:
+            v = evecs[:, idx_nz]
+            alpha_vec = np.real(np.einsum("i,kij,j->k", v.conj(), 1.0j * ad_h, v, optimize=True))
+            root_vecs.append(alpha_vec)
+            root_eigvecs.append(v)
+        break
+
+    if H_cartan is None or not root_vecs:
+        return [np.eye(d_ss, dtype=np.float64)]
+
+    R_mat = np.stack(root_vecs, axis=0)
+    dots = R_mat @ R_mat.T
+    r_scale = max(float(np.max(np.abs(dots))), 1.0)
+    n_roots = len(root_vecs)
+    visited = np.zeros(n_roots, dtype=bool)
+    ideals: list[np.ndarray] = []
+    for start in range(n_roots):
+        if visited[start]:
+            continue
+        comp: list[int] = []
+        queue = [start]
+        visited[start] = True
+        while queue:
+            cur = queue.pop()
+            comp.append(cur)
+            nbrs = np.flatnonzero((~visited) & (np.abs(dots[cur]) > 1e-7 * r_scale))
+            for nb in nbrs:
+                visited[int(nb)] = True
+                queue.append(int(nb))
+        vecs: list[np.ndarray] = []
+        for idx_c in comp:
+            vecs.append(H_cartan @ root_vecs[idx_c])
+            v = root_eigvecs[idx_c]
+            vecs.append(v.real)
+            vecs.append(v.imag)
+        M_comp = np.column_stack(vecs)
+        U_c, s_c, _ = np.linalg.svd(M_comp, full_matrices=False)
+        s_c_ref = max(float(s_c[0]), 1.0)
+        dim_m = int(np.sum(s_c > 1e-7 * s_c_ref))
+        ideals.append(U_c[:, :dim_m])
+    return ideals
+
 def _compute_witten_su2_parity(
     rho_np: np.ndarray,
     f_np: np.ndarray,
@@ -424,11 +526,24 @@ def _compute_witten_su2_parity(
     if not is_unitary or d < 3:
         return 0
 
-    # Killing form K_{ab} = Tr(ad(e_a) ad(e_b)) = sum_{c,e} f^c_{ae} f^e_{bc}
-    K_mat = np.einsum("aec,bce->ab", f_np, f_np)
-    K_mat = 0.5 * (K_mat + K_mat.T)
-    k_evals, k_evecs = np.linalg.eigh(K_mat)
-    k_scale = max(float(np.max(np.abs(k_evals))), 1.0)
+    # Project strictly onto the derived subalgebra [g, g] = im(M_br) first so central
+    # U(1) generators can never contaminate semisimple Killing eigenvectors on
+    # non-orthogonal reductive bases (e.g. e_1 = T_1 + c*Z).
+    M_br = f_np.reshape(d * d, d).T  # (d, d^2), columns are [e_a, e_b] in e_c basis
+    U_der, s_der, _ = np.linalg.svd(M_br, full_matrices=False)
+    if s_der.size == 0 or float(s_der[0]) <= 1e-12:
+        return 0
+    r_der = int(np.sum(s_der > 1e-9 * float(s_der[0])))
+    if r_der < 3:
+        return 0
+    Q_der = U_der[:, :r_der]  # (d, r_der) orthonormal columns spanning [g, g]
+    f_der = np.einsum("ap,bq,abc,cr->pqr", Q_der, Q_der, f_np, Q_der, optimize=True)
+
+    # Killing form strictly inside [g, g]: K_{pq} = Tr(ad(q_p) ad(q_q))
+    K_der = np.einsum("psr,qrs->pq", f_der, f_der)
+    K_der = 0.5 * (K_der + K_der.T)
+    k_evals, k_evecs = np.linalg.eigh(K_der)
+    k_scale = max(float(np.max(np.abs(k_evals))), 1e-30)
     # Compact semisimple part has strictly negative Killing eigenvalues
     neg_idx = np.flatnonzero(k_evals < -1e-7 * k_scale)
     d_ss = len(neg_idx)
@@ -436,35 +551,13 @@ def _compute_witten_su2_parity(
         return 0
 
     # Transform to Killing-orthonormal basis of the compact semisimple ideal: g_{ab} = -K_{ab} = delta_{ab}
-    # Columns of B_ss express orthonormal semisimple generators in terms of original generators
-    B_ss = k_evecs[:, neg_idx] / np.sqrt(-k_evals[neg_idx])[None, :]  # (d, d_ss)
-    # Inverse projection from original basis to orthonormal semisimple basis: P_ss = (-K_ss)^{1/2} V^T
-    P_ss = np.sqrt(-k_evals[neg_idx])[:, None] * k_evecs[:, neg_idx].T  # (d_ss, d)
+    B_der_ss = k_evecs[:, neg_idx] / np.sqrt(-k_evals[neg_idx])[None, :]  # (r_der, d_ss)
+    P_der_ss = np.sqrt(-k_evals[neg_idx])[:, None] * k_evecs[:, neg_idx].T  # (d_ss, r_der)
+    B_ss = Q_der @ B_der_ss  # (d, d_ss) in original generator coordinates
 
     # Structure constants in orthonormal semisimple basis: f_ss[p, q, r]
-    f_ss = np.einsum("ap,bq,abc,rc->pqr", B_ss, B_ss, f_np, P_ss)
-    # Adjoint representation ad_ss[p, r, q] = f_ss[p, q, r]
-    ad_ss = np.transpose(f_ss, (0, 2, 1)).astype(np.complex128)  # (d_ss, d_ss, d_ss)
-
-    # Decompose adjoint representation into simple ideals via commutant
-    comm_ad = _commutant_nullspace(ad_ss, eig_tol=1e-9)
-    rng_w = np.random.default_rng(7)
-    if comm_ad.shape[0] <= 1:
-        ideals = [np.eye(d_ss, dtype=np.float64)]
-    else:
-        w = rng_w.normal(size=comm_ad.shape[0])
-        X = np.tensordot(w, comm_ad.real, axes=(0, 0))
-        H_ad = 0.5 * (X + X.T)
-        e_ad, v_ad = np.linalg.eigh(H_ad)
-        sp_ad = max(float(e_ad[-1] - e_ad[0]), 1.0)
-        ideals = []
-        s = 0
-        while s < d_ss:
-            e = s
-            while e + 1 < d_ss and abs(e_ad[e + 1] - e_ad[s]) < 1e-6 * sp_ad:
-                e += 1
-            ideals.append(v_ad[:, s : e + 1])
-            s = e + 1
+    f_ss = np.einsum("ap,bq,abc,rc->pqr", B_der_ss, B_der_ss, f_der, P_der_ss, optimize=True)
+    ideals = _decompose_compact_semisimple_ideals(f_ss)
 
     # Lift original spinor generators into Killing-orthonormal semisimple generators
     rho_ss = np.einsum("ap,aij->pij", B_ss, rho_np)  # (d_ss, D_s, D_s)
@@ -638,7 +731,7 @@ def decompose_and_analyze_spinor_rep(
     for P_i in subspaces:
         proj = P_i @ P_i.conj().T
         I_full = np.eye(D_s, dtype=np.complex128)
-        leak = np.einsum("ij,ajk,kl->ail", I_full - proj, rho_np, P_i)
+        leak = np.einsum("ij,ajk,kl->ail", I_full - proj, rho_np, P_i, optimize=True)
         max_inv_err = max(max_inv_err, float(np.max(np.abs(leak))))
     schur_complete = (total_dim == D_s) and (max_inv_err < 1e-6 * rho_scale)
     if not schur_complete:
@@ -653,7 +746,7 @@ def decompose_and_analyze_spinor_rep(
 
     for P_i in subspaces:
         d_i = int(P_i.shape[1])
-        rho_i = np.einsum("ji,ajk,kl->ail", P_i.conj(), rho_np, P_i)
+        rho_i = np.einsum("ji,ajk,kl->ail", P_i.conj(), rho_np, P_i, optimize=True)
         sub_comm = _commutant_nullspace(rho_i, eig_tol=1e-9)
         is_irred = (sub_comm.shape[0] == 1) and schur_complete
         reality = _classify_irrep_reality(rho_i)
@@ -663,8 +756,13 @@ def decompose_and_analyze_spinor_rep(
         for z_name, c_vec in central_ops:
             rho_z = np.tensordot(c_vec, rho_i, axes=(0, 0))
             T_sub = -1.0j * rho_z
-            q_val = float(np.real(np.trace(T_sub)) / d_i)
-            u1_charges[z_name] = _snap_rational_clean(q_val)
+            q_complex = complex(np.trace(T_sub) / d_i)
+            # Compact U(1) generators have real T_sub; non-compact boost central generators
+            # have purely imaginary T_sub (real rho_z eigenvalue = -Im(T_sub)).
+            if abs(q_complex.real) <= 1e-9 and abs(q_complex.imag) > 1e-9:
+                u1_charges[z_name] = _snap_rational_clean(float(-q_complex.imag))
+            else:
+                u1_charges[z_name] = _snap_rational_clean(float(q_complex.real))
 
         # Basis-invariant quadratic Casimir trace norm: Tr(G_rep^+ G_sub)
         G_sub = np.einsum("aij,bij->ab", rho_i.conj(), rho_i)
@@ -775,7 +873,7 @@ def analyze_spinor_embedding(
 
     # Check Weyl chirality commutativity on full Dirac space (even n)
     weyl_err = 0.0
-    if spinor_rep.gamma_chi_t is not None:
+    if d > 0 and spinor_rep.gamma_chi_t is not None:
         rho_dirac_t = spinor_rep.lift_bivectors(W_bivectors, sector="Dirac")
         chi_c = spinor_rep.gamma_chi_t @ rho_dirac_t - rho_dirac_t @ spinor_rep.gamma_chi_t
         weyl_err = float(torch.max(torch.abs(chi_c)).item())

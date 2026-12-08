@@ -661,33 +661,47 @@ def compute_proton_decay_e_pi0(
     A_SL = A_SL_sm * A_int
     A_SR = A_SR_sm * A_int
 
-    # Extract flavor rotation overlaps from fitted boundary if provided (default PDG |V_ud|=0.9742)
+    # Extract exact SO(10) chiral-flip flavor amplitudes (V_f^dag U_g^*)_{11} from
+    # fitted boundary if provided (default minimal symmetric limit with |V_ud|=0.9742).
     v_ud = 0.9742
-    v_ue_l = 1.0
-    v_ue_r = 1.0
-    v_de_l = v_ud
-    if boundary is not None:
+    c_SR = (1.0 + v_ud ** 2) / (m_x_ratio ** 2)
+    c_SL = 1.0 / (m_x_ratio ** 2) + (v_ud ** 2) / (m_xprime_ratio ** 2)
+    if (
+        boundary is not None
+        and float(np.linalg.norm(boundary.Y_u)) > 0.0
+        and float(np.linalg.norm(boundary.Y_d)) > 0.0
+        and float(np.linalg.norm(boundary.Y_e)) > 0.0
+    ):
         Uu, _, Vhu = np.linalg.svd(boundary.Y_u)
-        Ud, _, _ = np.linalg.svd(boundary.Y_d)
+        Ud, _, Vhd = np.linalg.svd(boundary.Y_d)
         Ue, _, Vhe = np.linalg.svd(boundary.Y_e)
         Uu_a, Ud_a, Ue_a = Uu[:, ::-1], Ud[:, ::-1], Ue[:, ::-1]
         Vu_a = Vhu.conj().T[:, ::-1]
+        Vd_a = Vhd.conj().T[:, ::-1]
         Ve_a = Vhe.conj().T[:, ::-1]
 
         V_ckm = Uu_a.T @ Ud_a.conj()
         v_ud_calc = float(np.abs(V_ckm[0, 0]))
         if 0.5 < v_ud_calc <= 1.0:
             v_ud = v_ud_calc
-            v_ue_l = float(np.abs((Uu_a.T @ Ue_a.conj())[0, 0]))
-            v_ue_r = float(np.abs((Vu_a.conj().T @ Ve_a)[0, 0]))
-            v_de_l = float(np.abs((Ud_a.T @ Ue_a.conj())[0, 0]))
 
-    # Spin(10) leptoquark Wilson coefficients (normalizing by g_GUT^2 / M_GUT^2)
-    # including the exact Fierz factor of 2 converting vector currents to scalar
-    # lattice matrix element W_0 (reduces to c_SR = (1 + |V_ud|^2)/r_X^2 and
-    # c_SL = 1/r_X^2 + 1/r_X'^2 in the symmetric flavor-aligned limit):
-    c_SR = (v_ue_r * v_ue_l + v_ud * v_de_l) / (m_x_ratio ** 2)
-    c_SL = v_ue_l / (m_x_ratio ** 2) + v_ue_r / (m_xprime_ratio ** 2)
+        # Complex chiral-flip overlaps preserving relative CP phases before abs():
+        #   O_SR ~ (V_u^dag U_u^*)_{11}(V_e^dag U_d^*)_{11} + (V_u^dag U_d^*)_{11}(V_e^dag U_u^*)_{11}
+        #   O_SL ~ (V_u^dag U_u^*)_{11}(V_d^dag U_e^*)_{11}/r_X^2
+        #        + (V_d^dag U_u^*)_{11}(V_u^dag U_e^*)_{11}/r_X'^2
+        vu_uu = complex((Vu_a.conj().T @ Uu_a.conj())[0, 0])
+        vu_ud = complex((Vu_a.conj().T @ Ud_a.conj())[0, 0])
+        vu_ue = complex((Vu_a.conj().T @ Ue_a.conj())[0, 0])
+        vd_uu = complex((Vd_a.conj().T @ Uu_a.conj())[0, 0])
+        vd_ue = complex((Vd_a.conj().T @ Ue_a.conj())[0, 0])
+        ve_uu = complex((Ve_a.conj().T @ Uu_a.conj())[0, 0])
+        ve_ud = complex((Ve_a.conj().T @ Ud_a.conj())[0, 0])
+
+        c_SR = abs(vu_uu * ve_ud + vu_ud * ve_uu) / (m_x_ratio ** 2)
+        c_SL = abs(
+            (vu_uu * vd_ue) / (m_x_ratio ** 2)
+            + (vd_uu * vu_ue) / (m_xprime_ratio ** 2)
+        )
 
     kin = (M_PROTON_GEV / (32.0 * math.pi)) * ((1.0 - (M_PI0_GEV / M_PROTON_GEV) ** 2) ** 2)
     g2_over_m2 = (4.0 * math.pi * unif.alpha_gut) / (unif.m_gut_gev ** 2)
@@ -757,7 +771,8 @@ def _intermediate_yukawa_step_rk4(
     loop_order: Literal[1, 2],
     n_points: int,
     include_msbar_matching: bool,
-) -> tuple[list[CoupledRGState], np.ndarray]:
+    blowup_cap: float = 12.0,
+) -> tuple[list[CoupledRGState], np.ndarray, bool]:
     """
     Evolve (alpha_inv_int, Y_u, Y_d, Y_e, Y_nu, M_R, W_nu) from M_GUT -> M_I
     using exact intermediate-stage 2-loop gauge RGEs and intermediate-group
@@ -796,13 +811,13 @@ def _intermediate_yukawa_step_rk4(
             g_q = -(45.0 / 4.0) * g4_2 - 2.25 * g2L_2 - 2.25 * g2R_2
             g_l = g_q
             g_mr = -(45.0 / 4.0) * g4_2 - 4.5 * g2R_2
-            g_w = -3.0 * g2L_2
+            g_w = -(45.0 / 4.0) * g4_2 - 3.0 * g2L_2
         else:
             g3_2, g2L_2, g2R_2, gBL_2 = float(g_sq[0]), float(g_sq[1]), float(g_sq[2]), float(g_sq[3])
             g_q = -8.0 * g3_2 - 2.25 * g2L_2 - 2.25 * g2R_2 - 0.25 * gBL_2
             g_l = -2.25 * g2L_2 - 2.25 * g2R_2 - 2.25 * gBL_2
             g_mr = -4.5 * g2R_2 - 2.25 * gBL_2
-            g_w = -3.0 * g2L_2
+            g_w = -3.0 * g2L_2 - 2.25 * gBL_2
 
         # 2HDM bidoublet 1-loop Yukawa self-interactions (+0.5 cross-term, separate T_u/T_d)
         dYu = INV_16PI2 * ((1.5 * Hu + 0.5 * Hd + (T_u + g_q) * I3) @ Yu)
@@ -819,10 +834,10 @@ def _intermediate_yukawa_step_rk4(
             if MR.shape[0] > 0
             else np.zeros_like(MR)
         )
-        # Weyl L-R U(3)_L-covariant Weinberg operator RGE above M_I
+        # Weyl L-R U(3)_L-covariant 2HDM Weinberg operator RGE above M_I (+0.5 He, +0.5 Hnu)
         dWnu = INV_16PI2 * (
             (g_w + 2.0 * T_u) * Wnu
-            - 1.5 * (He @ Wnu + Wnu @ He.T)
+            + 0.5 * (He @ Wnu + Wnu @ He.T)
             + 0.5 * (Hnu @ Wnu + Wnu @ Hnu.T)
         )
         return da_inv, dYu, dYd, dYe, dYnu, dMR, dWnu
@@ -842,6 +857,23 @@ def _intermediate_yukawa_step_rk4(
     MR, Wnu = state_0.M_R.copy(), state_0.W_nu.copy()
     states = [_to_state(t0, a_cur, Yu, Yd, Ye, Ynu, MR, Wnu)]
 
+    def _is_blowup(a_v: np.ndarray, u_m: np.ndarray, d_m: np.ndarray, e_m: np.ndarray, n_m: np.ndarray) -> bool:
+        if not (
+            np.all(np.isfinite(a_v))
+            and np.all(np.isfinite(u_m))
+            and np.all(np.isfinite(d_m))
+            and np.all(np.isfinite(e_m))
+            and np.all(np.isfinite(n_m))
+        ):
+            return True
+        if float(np.min(a_v)) <= 0.0:
+            return True
+        max_g = float(np.max(np.sqrt((4.0 * math.pi) / a_v)))
+        max_y = max(float(np.max(np.abs(u_m))), float(np.max(np.abs(d_m))), float(np.max(np.abs(e_m))))
+        if n_m.size > 0:
+            max_y = max(max_y, float(np.max(np.abs(n_m))))
+        return max(max_g, max_y) > blowup_cap
+
     sub = 6
     for idx in range(len(t_grid) - 1):
         h = (float(t_grid[idx + 1]) - float(t_grid[idx])) / sub
@@ -850,13 +882,16 @@ def _intermediate_yukawa_step_rk4(
             k2 = _int_rhs(*(v + 0.5 * h * dv for v, dv in zip((a_cur, Yu, Yd, Ye, Ynu, MR, Wnu), k1, strict=True)))
             k3 = _int_rhs(*(v + 0.5 * h * dv for v, dv in zip((a_cur, Yu, Yd, Ye, Ynu, MR, Wnu), k2, strict=True)))
             k4 = _int_rhs(*(v + h * dv for v, dv in zip((a_cur, Yu, Yd, Ye, Ynu, MR, Wnu), k3, strict=True)))
-            a_cur, Yu, Yd, Ye, Ynu, MR, Wnu = tuple(
+            nxt = tuple(
                 v + (h / 6.0) * (d1 + 2.0 * d2 + 2.0 * d3 + d4)
                 for v, d1, d2, d3, d4 in zip((a_cur, Yu, Yd, Ye, Ynu, MR, Wnu), k1, k2, k3, k4, strict=True)
             )
+            if _is_blowup(nxt[0], nxt[1], nxt[2], nxt[3], nxt[4]):
+                return states, a_cur, True
+            a_cur, Yu, Yd, Ye, Ynu, MR, Wnu = nxt
         states.append(_to_state(float(t_grid[idx + 1]), a_cur, Yu, Yd, Ye, Ynu, MR, Wnu))
 
-    return states, a_cur
+    return states, a_cur, False
 
 def run_two_stage_coupled_gut_to_ir_rg(
     boundary: GUTYukawaBoundaryExport,
@@ -917,7 +952,7 @@ def run_two_stage_coupled_gut_to_ir_rg(
     a_int_gut = _match_gut_to_intermediate(
         chain, unif.alpha_gut_inv, include_msbar_matching=include_msbar_matching
     )
-    upper_states, _ = _intermediate_yukawa_step_rk4(
+    upper_states, _, hit_landau = _intermediate_yukawa_step_rk4(
         chain,
         a_int_gut,
         int_sys.b_np,
@@ -929,44 +964,58 @@ def run_two_stage_coupled_gut_to_ir_rg(
         include_msbar_matching=include_msbar_matching,
     )
 
-    # Lock exact matched SM gauge couplings at M_I^- before Stage 2
-    cur_state = dataclasses.replace(
-        upper_states[-1],
-        g1=unif.g_sm_at_mi[0],
-        g2=unif.g_sm_at_mi[1],
-        g3=unif.g_sm_at_mi[2],
-        lam=lam_mi,
-    )
-    all_states: list[CoupledRGState] = list(upper_states[:-1]) + [cur_state]
     thresholds: list[ThresholdDecouplingEvent] = []
-    hit_landau = False
+    if hit_landau:
+        all_states: list[CoupledRGState] = list(upper_states)
+        cur_state = upper_states[-1]
+    else:
+        # Lock exact matched SM gauge couplings at M_I^- before Stage 2
+        cur_state = dataclasses.replace(
+            upper_states[-1],
+            g1=unif.g_sm_at_mi[0],
+            g2=unif.g_sm_at_mi[1],
+            g3=unif.g_sm_at_mi[2],
+            lam=lam_mi,
+        )
+        all_states = list(upper_states[:-1]) + [cur_state]
 
-    # Decouple any RHNs heavier than M_I at the matching scale
-    while decouple_rhns and cur_state.n_active_rhn > 0:
-        svals = np.linalg.svd(cur_state.M_R, compute_uv=False)
-        if float(svals[0]) >= cur_state.mu_gev:
+        def _decouple_above_scale(
+            st: CoupledRGState, *, cap_to_state_scale: bool = False
+        ) -> CoupledRGState:
+            while decouple_rhns and st.n_active_rhn > 0:
+                svals = np.linalg.svd(st.M_R, compute_uv=False)
+                if float(svals[0]) >= st.mu_gev * (1.0 - 1e-12):
+                    st, ev = _decouple_heaviest_rhn(st)
+                    if cap_to_state_scale and ev.threshold_mu_gev > st.mu_gev:
+                        ev = dataclasses.replace(ev, threshold_mu_gev=st.mu_gev)
+                    thresholds.append(ev)
+                else:
+                    break
+            return st
+
+        # Decouple any RHNs heavier than (or degenerate with) M_I at the matching scale
+        cur_state = _decouple_above_scale(cur_state, cap_to_state_scale=True)
+        all_states[-1] = cur_state
+
+        # Stage 2: M_I -> M_Z via exact 2-loop SM + nuSM engine from rg_gauge_yukawa.py
+        while True:
+            seg_states, hit_rhn, hit_landau = _integrate_segment_fp64(
+                cur_state,
+                t_mz,
+                n_points=points_per_segment,
+                loop_order=loop_order,
+                stop_at_heaviest_rhn=decouple_rhns,
+            )
+            all_states.extend(seg_states[1:] if len(seg_states) > 1 else [])
+            cur_state = seg_states[-1]
+            if hit_landau or not hit_rhn:
+                break
             cur_state, ev = _decouple_heaviest_rhn(cur_state)
             thresholds.append(ev)
-        else:
-            break
-
-    # Stage 2: M_I -> M_Z via exact 2-loop SM + nuSM engine from rg_gauge_yukawa.py
-    while True:
-        seg_states, hit_rhn, hit_landau = _integrate_segment_fp64(
-            cur_state,
-            t_mz,
-            n_points=points_per_segment,
-            loop_order=loop_order,
-            stop_at_heaviest_rhn=decouple_rhns,
-        )
-        all_states.extend(seg_states[1:] if len(seg_states) > 1 else [])
-        cur_state = seg_states[-1]
-        if hit_landau or not hit_rhn:
-            break
-        cur_state, ev = _decouple_heaviest_rhn(cur_state)
-        thresholds.append(ev)
-        if cur_state.scale_log_mu <= t_mz + 1e-12:
-            break
+            cur_state = _decouple_above_scale(cur_state)
+            if cur_state.scale_log_mu <= t_mz + 1e-12:
+                all_states[-1] = cur_state
+                break
 
     t_grid = np.array([s.scale_log_mu for s in all_states], dtype=np.float64)
     # Type-II M_L was initialized into W_nu(M_GUT) = -M_L/v^2 and RG-evolved; pass M_L_gev=None
@@ -1101,7 +1150,7 @@ if __name__ == "__main__":
         config_label="M1_10_126|NO|TypeI|PS_422",
         v_ew_gev=174.104,
         Y_u=np.diag([4.5e-6, 2.2e-3, 0.42]).astype(np.complex128),
-        Y_d=V_ckm @ np.diag([1.0e-5, 2.0e-4, 9.6e-3]).astype(np.complex128),
+        Y_d=V_ckm @ np.diag([1.0e-5, 2.0e-4, 5.7e-3]).astype(np.complex128),
         Y_e=np.diag([2.9e-6, 6.0e-4, 1.03e-2]).astype(np.complex128),
         Y_nu=np.array([
             [1e-4, 4e-3, 1.2e-2 * np.exp(0.6j)],

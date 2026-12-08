@@ -14,8 +14,8 @@ CREATE TYPE blob_kind_enum AS ENUM (
 CREATE TABLE artifact_blobs (
     blob_hash      CHAR(64)       PRIMARY KEY CHECK (blob_hash ~ '^[0-9a-f]{64}$'),
     blob_kind      blob_kind_enum NOT NULL,
-    storage_format TEXT           NOT NULL CHECK (storage_format IN ('npz', 'parquet')),
-    rel_path       TEXT           NOT NULL UNIQUE CHECK (rel_path !~ '(^/|\.\.)'),
+    storage_format TEXT           NOT NULL CHECK (storage_format IN ('npz', 'parquet', 'pt')),
+    rel_path       TEXT           NOT NULL UNIQUE CHECK (rel_path !~ '(^/|(^|/)\.\.(/|$)|\\)'),
     byte_size      BIGINT         NOT NULL CHECK (byte_size >= 0),
     metadata       JSONB          NOT NULL DEFAULT '{}'::JSONB,
     created_at     TIMESTAMPTZ    NOT NULL DEFAULT now()

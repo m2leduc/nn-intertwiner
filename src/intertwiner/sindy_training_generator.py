@@ -296,29 +296,38 @@ def extract_invariant_pruner_features(
     h_scale = max(float(np.mean(np.abs(h))), float(np.std(h)), 1e-12)
     rate_ref = 1.0 / dt_span
 
+    # Trim the 2 one-sided 4th-order boundary FD points on each end (5.9x noise gain)
+    # when evaluating FD-derived drift and Lie-orthogonality magnitudes.
+    sl = slice(2, -2) if len(dh) >= 8 else slice(None)
+    dh_int = dh[sl]
+    gn_int = gn[sl]
+    fn_int = fn[sl]
+
     # Normalized Lie-derivative orthogonality cosine: |grad h . F| / (||grad h|| ||F||)
-    gf_scale = gn * fn + eps
-    orth = np.abs(dh) / gf_scale
+    gf_scale = gn_int * fn_int + eps
+    orth = np.abs(dh_int) / gf_scale
     rms_orth = float(np.sqrt(np.mean(orth * orth)))
     max_orth = float(np.max(orth))
 
-    # Relative temporal drifts
-    rel_dh = np.abs(dh) / (h_scale * rate_ref + eps)
+    # Relative temporal drifts (interior FD + window-averaged endpoint change)
+    rel_dh = np.abs(dh_int) / (h_scale * rate_ref + eps)
     max_rel_drift = float(np.max(rel_dh))
     rms_rel_drift = float(np.sqrt(np.mean(rel_dh * rel_dh)))
-    cum_rel_change = abs(float(h[-1] - h[0])) / (h_scale + eps)
+    win = max(1, len(h) // 8)
+    cum_delta = abs(float(np.mean(h[-win:]) - np.mean(h[:win])))
+    cum_rel_change = cum_delta / (h_scale + eps)
     range_rel_change = float(np.max(h) - np.min(h)) / (h_scale + eps)
 
     # Temporal coherence separates systematic physics mismatch from zero-mean noise
-    rms_dh = float(np.sqrt(np.mean(dh * dh))) + eps
-    signed_coherence = abs(float(np.mean(dh))) / rms_dh
+    rms_dh = float(np.sqrt(np.mean(dh_int * dh_int))) + eps
+    signed_coherence = abs(float(np.mean(dh_int))) / rms_dh
 
-    if len(dh) >= 4:
-        dh_c = dh - float(np.mean(dh))
+    if len(dh_int) >= 4:
+        dh_c = dh_int - float(np.mean(dh_int))
         denom_ac = float(np.sum(dh_c[:-1] ** 2)) + eps
         autocorr_lag1 = float(np.clip(np.sum(dh_c[:-1] * dh_c[1:]) / denom_ac, -1.0, 1.0))
         # High-frequency roughness ratio (large for white noise, small for smooth 2-loop drift)
-        d2_dh = np.diff(dh, n=2)
+        d2_dh = np.diff(dh_int, n=2)
         roughness = float(np.sqrt(np.mean(d2_dh * d2_dh))) / (2.0 * rms_dh)
     else:
         autocorr_lag1 = 0.0
@@ -328,10 +337,10 @@ def extract_invariant_pruner_features(
     monotonicity = abs(float(np.sum(deltas_h))) / (float(np.sum(np.abs(deltas_h))) + eps)
 
     # Correlation & log-log power slope of |dh/dt| against flow speed ||F||
-    abs_dh = np.abs(dh)
-    if float(np.std(abs_dh)) > 1e-15 and float(np.std(fn)) > 1e-15:
-        corr_df = abs(float(np.corrcoef(abs_dh, fn)[0, 1]))
-        lx = np.log(fn + 1e-15)
+    abs_dh = np.abs(dh_int)
+    if float(np.std(abs_dh)) > 1e-15 and float(np.std(fn_int)) > 1e-15:
+        corr_df = abs(float(np.corrcoef(abs_dh, fn_int)[0, 1]))
+        lx = np.log(fn_int + 1e-15)
         ly = np.log(abs_dh + 1e-15)
         lx_c = lx - float(np.mean(lx))
         slope = float(np.clip(np.sum(lx_c * (ly - float(np.mean(ly)))) / (np.sum(lx_c * lx_c) + 1e-12), -6.0, 6.0))
@@ -339,13 +348,23 @@ def extract_invariant_pruner_features(
         corr_df = 0.0
         slope = 0.0
 
-    h_over_grad = h_scale / (float(np.mean(gn)) + 1e-12)
-    # Monotonic secular-drift SNR: |h(T) - h(0)| / (std(dh) * dt_span / sqrt(T))
-    # Separates smooth O(a^3) 2-loop drift (>> 10) from zero-mean numerical jitter (O(1))
-    dh_std = float(np.std(dh))
-    secular_drift_snr = abs(float(h[-1] - h[0])) / (
-        dh_std * dt_span / math.sqrt(max(1, len(dh))) + eps
-    )
+    # Zero-differentiation lag-1 autocorrelation of h(t) - mean(h):
+    # ~0 for exact invariants under white noise vs ~+0.95..1.0 for smooth drift/oscillation.
+    if len(h) >= 4:
+        h_c = h - float(np.mean(h))
+        h_var_sum = float(np.sum(h_c[:-1] ** 2))
+        if h_var_sum > 1e-24 * (h_scale ** 2) * len(h):
+            h_autocorr_lag1 = float(np.clip(np.sum(h_c[:-1] * h_c[1:]) / (h_var_sum + eps), -1.0, 1.0))
+        else:
+            h_autocorr_lag1 = 0.0
+        sigma_h_noise = float(np.std(deltas_h)) / math.sqrt(2.0)
+    else:
+        h_autocorr_lag1 = 0.0
+        sigma_h_noise = float(np.std(h))
+
+    # Windowed secular-drift SNR using first-difference noise estimator (no FD noise blow-up):
+    # O(1) for exact invariants vs >> 10 for smooth O(a^3) 2-loop drift.
+    secular_drift_snr = cum_delta / (sigma_h_noise * math.sqrt(2.0 / win) + eps)
 
     def _sl10(val: float) -> float:
         return float(np.clip(math.log10(max(val, 1e-16)), -16.0, 6.0))
@@ -363,7 +382,7 @@ def extract_invariant_pruner_features(
             monotonicity,
             corr_df,
             slope / 6.0,
-            _sl10(h_over_grad) / 6.0,
+            h_autocorr_lag1,
             math.log10(max(1, complexity_nodes)),
             1.0 if is_laurent else 0.0,
             _sl10(secular_drift_snr) / 4.0,
@@ -550,8 +569,14 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
         self.rng = np.random.default_rng(seed)
 
     @staticmethod
-    def _henon_heiles_ftle(q0: np.ndarray, p0: np.ndarray, t_end: float = 80.0, dt: float = 0.05) -> float:
-        """Fast finite-time maximal Lyapunov exponent via symplectic tangent propagation."""
+    def _henon_heiles_ftle(
+        q0: np.ndarray,
+        p0: np.ndarray,
+        t_burn: float = 40.0,
+        t_meas: float = 60.0,
+        dt: float = 0.05,
+    ) -> float:
+        """Fast post-transient finite-time maximal Lyapunov exponent via symplectic tangent propagation."""
         q = q0.copy()
         p = p0.copy()
         dq = np.array([1.0, 0.0], dtype=np.float64)
@@ -560,7 +585,8 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
         dq /= norm0
         dp /= norm0
         log_sum = 0.0
-        n_steps = max(1, int(t_end / dt))
+        n_burn = max(0, int(t_burn / dt))
+        n_meas = max(1, int(t_meas / dt))
         renorm_every = 20
 
         def _grad_v(qv: np.ndarray) -> np.ndarray:
@@ -574,7 +600,7 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
 
         a = -_grad_v(q)
         da = -_hess_v_dot(q, dq)
-        for s in range(1, n_steps + 1):
+        for s in range(1, n_burn + n_meas + 1):
             p = p + 0.5 * dt * a
             dp = dp + 0.5 * dt * da
             q = q + dt * p
@@ -587,10 +613,11 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
                 nrm = math.sqrt(float(np.dot(dq, dq) + np.dot(dp, dp)))
                 if not math.isfinite(nrm) or nrm <= 1e-30:
                     return 0.0
-                log_sum += math.log(nrm)
+                if s > n_burn:
+                    log_sum += math.log(nrm)
                 dq /= nrm
                 dp /= nrm
-        return log_sum / (n_steps * dt)
+        return log_sum / (n_meas * dt)
 
     def generate_family_sample(
         self,
@@ -866,18 +893,25 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
                 ang = float(rng.uniform(0.0, 2.0 * math.pi))
                 q_cand = np.array([q1, q2], dtype=np.float64)
                 p_cand = np.array([p_mag * math.cos(ang), p_mag * math.sin(ang)], dtype=np.float64)
-                ftle = self._henon_heiles_ftle(q_cand, p_cand, t_end=60.0, dt=0.05)
+                ftle = self._henon_heiles_ftle(q_cand, p_cand, t_burn=40.0, t_meas=60.0, dt=0.05)
                 if ftle > best_ftle:
                     best_ftle = ftle
                     best_ic = (q_cand, p_cand)
-                if ftle >= 0.03:
+                if ftle >= 0.045:
                     break
             assert best_ic is not None
             q0_hh, p0_hh = best_ic
-            t, X, dX = _verlet_integrate(_hh_grad_v, q0_hh, p0_hh, (0.0, 80.0), n_pts, substeps=20)
+            # Dense sampling on (0, 80) resolves the 3D chaotic energy shell for local kNN PCA
+            n_pts_hh = max(192, n_pts)
+            t, X, dX = _verlet_integrate(_hh_grad_v, q0_hh, p0_hh, (0.0, 80.0), n_pts_hh, substeps=12)
             syms = ("q1", "q2", "p1", "p2")
             d_int = 3
             X_n, dX_n = self._add_noise(t, X, dX, nl)
+
+            # Use FD-resolved (0, 18) window for BOTH invariant_items and term_items
+            n_pts_short = max(96, n_pts)
+            t_s, X_s, dX_s = _verlet_integrate(_hh_grad_v, q0_hh, p0_hh, (0.0, 18.0), n_pts_short, substeps=12)
+            X_sn, dX_sn = self._add_noise(t_s, X_s, dX_s, nl)
             inv_items.append(_eval_invariant_item(
                 "H_henon_heiles", True, "exact_hamiltonian",
                 lambda A: 0.5 * (A[:, 2] ** 2 + A[:, 3] ** 2 + A[:, 0] ** 2 + A[:, 1] ** 2)
@@ -888,18 +922,15 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
                     A[:, 2],
                     A[:, 3],
                 ]),
-                X_n, dX_n, t, complexity_nodes=12,
+                X_sn, dX_sn, t_s, complexity_nodes=12,
             ))
             # CEGAR hard negative: uncoupled H_1
             inv_items.append(_eval_invariant_item(
                 "H1_adiabatic_hh", False, "cegar_adiabatic_hh",
                 lambda A: 0.5 * (A[:, 2] ** 2 + A[:, 0] ** 2),
                 lambda A: np.column_stack([A[:, 0], np.zeros(len(A)), A[:, 2], np.zeros(len(A))]),
-                X_n, dX_n, t, complexity_nodes=12,
+                X_sn, dX_sn, t_s, complexity_nodes=12,
             ))
-            # For SINDy term fitting on Hénon-Heiles, use a shorter window where FD is resolved
-            t_s, X_s, dX_s = _verlet_integrate(_hh_grad_v, q0_hh, p0_hh, (0.0, 18.0), n_pts, substeps=12)
-            X_sn, dX_sn = self._add_noise(t_s, X_s, dX_s, nl)
             # Degree-1 + degree-2 SINDy support for D=4:
             # Lib: 0:1, 1:q1, 2:q2, 3:p1, 4:p2, 5:q1^2, 6:q1q2, 7:q1p1, 8:q1p2, 9:q2^2, ...
             # q1'=p1 (0,3); q2'=p2 (1,4); p1'=-q1-2q1q2 (2,1),(2,6); p2'=-q2-q1^2+q2^2 (3,2),(3,5),(3,9)
@@ -951,7 +982,9 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
             w2_vec = ws * ws
             q0 = rng.uniform(0.5, 1.2, size=3) * rng.choice([-1.0, 1.0], size=3)
             p0 = rng.uniform(0.5, 1.2, size=3) * rng.choice([-1.0, 1.0], size=3)
-            t, X, dX = _verlet_integrate(lambda q: w2_vec * q, q0, p0, (0.0, 50.0), n_pts, substeps=12)
+            # Dense sampling on (0, 50) resolves both the 3-torus manifold and 4th-order FD (dt <= 0.21)
+            n_pts_osc6 = max(240, n_pts)
+            t, X, dX = _verlet_integrate(lambda q: w2_vec * q, q0, p0, (0.0, 50.0), n_pts_osc6, substeps=12)
             syms = ("q1", "q2", "q3", "p1", "p2", "p3")
             d_int = 3
             X_n, dX_n = self._add_noise(t, X, dX, nl)
@@ -1043,7 +1076,7 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
         relative: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         """
-        Add measurement noise to X and estimate noisy time derivatives via 2nd-order
+        Add measurement noise to X and estimate noisy time derivatives via 4th-order
         central finite differences (`_estimate_fd_derivatives`), faithfully capturing
         O(sigma / dt) derivative noise amplification rather than perturbing oracle dX.
         """
@@ -1125,7 +1158,8 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
             )
             if not (np.all(np.isfinite(X)) and np.all(np.isfinite(dX))):
                 continue
-            true_dim = int(rec.metadata.get("true_intrinsic_dim", 1))
+            raw_dim = int(rec.metadata.get("true_intrinsic_dim", 1))
+            true_dim = max(1, min(len(syms), raw_dim))
             self.replay.add_positive(
                 sample_id=f"jet_blob:{h}",
                 payload={
@@ -1156,9 +1190,17 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
 
         # If caller attached explicit precomputed invariant features, preserve them verbatim
         if "invariant_features" in row.witness:
+            try:
+                feat_arr = np.asarray(row.witness["invariant_features"], dtype=np.float64)
+            except (TypeError, ValueError):
+                return None
+            if feat_arr.ndim != 1 or feat_arr.shape[0] != INVARIANT_FEATURE_DIM:
+                return None
+            if not np.all(np.isfinite(feat_arr)):
+                return None
             return {
                 "violation_code": row.violation_code,
-                "invariant_features": row.witness["invariant_features"],
+                "invariant_features": feat_arr.tolist(),
                 "cegar_tag": f"pg_{row.violation_code.lower()}",
             }
 
@@ -1338,6 +1380,9 @@ class AmortizedAIPoincareEstimator(nn.Module):
             if isinstance(last_lin, nn.Linear):
                 last_lin.weight.mul_(0.1)
                 last_lin.bias.zero_()
+            gate_lin = self.nbr_gate[-1]
+            if isinstance(gate_lin, nn.Linear):
+                gate_lin.bias.fill_(2.0)
 
     def encode_context(self, geom_feats: torch.Tensor) -> torch.Tensor:
         return self.geom_encoder(geom_feats)
@@ -1373,21 +1418,25 @@ class AmortizedAIPoincareEstimator(nn.Module):
         if P >= 8 and x_tilde.ndim == 2:
             # O(D)-equivariant local Wiener-PCA tangent-plane projection on x_tilde itself:
             # preserves tangent directions (S_j^2 >> k*sigma^2) while shrinking normal noise!
-            sq = torch.sum(x_tilde * x_tilde, dim=-1, keepdim=True)
-            d2 = torch.clamp(sq + sq.T - 2.0 * (x_tilde @ x_tilde.T), min=0.0)
-            k_nbr = min(10, P)
-            _, top_idx = torch.topk(d2, k=k_nbr, dim=-1, largest=False)
-            nbrs = x_tilde[top_idx]                                      # (P, k, max_dim)
-            mu = nbrs.mean(dim=1, keepdim=True)                          # (P, 1, max_dim)
-            centered = nbrs - mu                                         # (P, k, max_dim)
-            _, S, Vh = torch.linalg.svd(centered, full_matrices=False)   # S: (P, k_min), Vh: (P, k_min, max_dim)
-            ev = S * S
-            noise_floor = float(k_nbr - 1) * (sigma * sigma)             # (P, 1)
-            shrink_w = torch.clamp(ev - noise_floor, min=0.0) / torch.clamp(ev, min=1e-12)
-            dx = (x_tilde - mu.squeeze(1)).unsqueeze(1)                  # (P, 1, max_dim)
-            proj_coeff = torch.bmm(dx, Vh.transpose(1, 2)).squeeze(1)    # (P, k_min)
-            x_pca = mu.squeeze(1) + torch.bmm((shrink_w * proj_coeff).unsqueeze(1), Vh).squeeze(1)
-            delta_nbr = (x_pca - x_tilde) * mask
+            # Detach inside no_grad() so zero-padded columns never cause 0/0 SVD backward NaNs.
+            with torch.no_grad():
+                x_det = x_tilde.detach()
+                sig_det = sigma.detach()
+                sq = torch.sum(x_det * x_det, dim=-1, keepdim=True)
+                d2 = torch.clamp(sq + sq.T - 2.0 * (x_det @ x_det.T), min=0.0)
+                k_nbr = min(6, P)
+                _, top_idx = torch.topk(d2, k=k_nbr, dim=-1, largest=False)
+                nbrs = x_det[top_idx]                                        # (P, k, max_dim)
+                mu = nbrs.mean(dim=1, keepdim=True)                          # (P, 1, max_dim)
+                centered = nbrs - mu                                         # (P, k, max_dim)
+                _, S, Vh = torch.linalg.svd(centered, full_matrices=False)   # S: (P, k_min), Vh: (P, k_min, max_dim)
+                ev = S * S
+                noise_floor = float(k_nbr - 1) * (sig_det * sig_det)         # (P, 1)
+                shrink_w = torch.clamp(ev - noise_floor, min=0.0) / torch.clamp(ev, min=1e-12)
+                dx = (x_det - mu.squeeze(1)).unsqueeze(1)                    # (P, 1, max_dim)
+                proj_coeff = torch.bmm(dx, Vh.transpose(1, 2)).squeeze(1)    # (P, k_min)
+                x_pca = mu.squeeze(1) + torch.bmm((shrink_w * proj_coeff).unsqueeze(1), Vh).squeeze(1)
+                delta_nbr = (x_pca - x_det) * mask.detach()
         else:
             delta_nbr = torch.zeros_like(x_tilde)
 
@@ -1485,27 +1534,39 @@ class SINDyPrunerNet(nn.Module):
 
     @torch.no_grad()
     def predict_invariant_exact_prob(self, feats: np.ndarray | torch.Tensor) -> np.ndarray:
-        dev = next(self.parameters()).device
-        t = (
-            feats.to(device=dev, dtype=torch.float64)
-            if isinstance(feats, torch.Tensor)
-            else torch.tensor(feats, dtype=torch.float64, device=dev)
-        )
-        if t.ndim == 1:
-            t = t.unsqueeze(0)
-        return torch.sigmoid(self.invariant_logits(t)).cpu().numpy()
+        was_training = self.training
+        self.eval()
+        try:
+            dev = next(self.parameters()).device
+            t = (
+                feats.to(device=dev, dtype=torch.float64)
+                if isinstance(feats, torch.Tensor)
+                else torch.tensor(feats, dtype=torch.float64, device=dev)
+            )
+            if t.ndim == 1:
+                t = t.unsqueeze(0)
+            return torch.sigmoid(self.invariant_logits(t)).cpu().numpy()
+        finally:
+            if was_training:
+                self.train()
 
     @torch.no_grad()
     def predict_term_keep_prob(self, feats: np.ndarray | torch.Tensor) -> np.ndarray:
-        dev = next(self.parameters()).device
-        t = (
-            feats.to(device=dev, dtype=torch.float64)
-            if isinstance(feats, torch.Tensor)
-            else torch.tensor(feats, dtype=torch.float64, device=dev)
-        )
-        if t.ndim == 1:
-            t = t.unsqueeze(0)
-        return torch.sigmoid(self.term_logits(t)).cpu().numpy()
+        was_training = self.training
+        self.eval()
+        try:
+            dev = next(self.parameters()).device
+            t = (
+                feats.to(device=dev, dtype=torch.float64)
+                if isinstance(feats, torch.Tensor)
+                else torch.tensor(feats, dtype=torch.float64, device=dev)
+            )
+            if t.ndim == 1:
+                t = t.unsqueeze(0)
+            return torch.sigmoid(self.term_logits(t)).cpu().numpy()
+        finally:
+            if was_training:
+                self.train()
 
 # =============================================================================
 # 6. Joint Training Loop (Amortized AI Poincare + CEGAR SINDy Pruner)
@@ -1705,44 +1766,90 @@ def train_sindy_and_amortized_poincare(
     val_gen = SINDyTrajectoryGenerator(
         families=generator.families, n_points=generator.n_points, seed=generator.seed + 7919, device=dev
     )
+    val_draws = 3
     val_dim_errs: list[float] = []
+    val_denoise_losses: list[float] = []
     val_inv_correct: list[float] = []
+    val_cegar_2l_fps: list[float] = []
     val_term_correct: list[float] = []
+    val_tp = 0.0
+    val_fp = 0.0
+    val_fn = 0.0
+    val_t_gen = torch.Generator(device=dev).manual_seed(generator.seed + 9187)
+
+    def _eval_val_denoise(tr_s: SINDyTrajectorySample) -> float:
+        with torch.no_grad():
+            X_c_pad, m_np, _, _ = standardize_and_pad_trajectory(tr_s.X_clean, max_dim=p_net.max_dim)
+            geom_np = compute_multiscale_pca_spectrum(tr_s.X_noisy, max_dim=p_net.max_dim)
+            geom_v = torch.tensor(geom_np, dtype=torch.float64, device=dev).unsqueeze(0)
+            ctx_v = p_net.encode_context(geom_v)
+            x_c = torch.tensor(X_c_pad[: min(48, len(X_c_pad))], dtype=torch.float64, device=dev)
+            m_b = torch.tensor(m_np, dtype=torch.float64, device=dev).unsqueeze(0).expand_as(x_c)
+            P = x_c.shape[0]
+            sig_v = 0.08
+            ls_v = torch.full((P, 1), math.log(sig_v), dtype=torch.float64, device=dev)
+            eps_v = torch.randn(x_c.shape, dtype=torch.float64, device=dev, generator=val_t_gen) * m_b
+            x_hat_v = p_net.denoise(x_c + sig_v * eps_v, m_b, ls_v, ctx_v.expand(P, -1))
+            denom = torch.clamp(m_b.sum(dim=-1), min=1.0)
+            return float(torch.mean(torch.sum(((x_hat_v - x_c) / sig_v) ** 2, dim=-1) / denom).item())
+
     for fam in generator.families:
         val_nl = 2e-4 if "rg" in fam else 1e-3
-        tr_v = val_gen.generate_family_sample(fam, noise_level=val_nl)
-        est_v = p_net.estimate_trajectory_manifold(tr_v.X_noisy, device=dev)
-        val_dim_errs.append(abs(float(est_v["intrinsic_dim_est"]) - float(tr_v.true_intrinsic_dim)))
-        for item in tr_v.invariant_items:
-            prob_i = float(s_net.predict_invariant_exact_prob(item.features)[0])
-            val_inv_correct.append(1.0 if (prob_i > 0.5) == item.is_exact else 0.0)
-        for t_it in tr_v.term_items:
-            prob_t = float(s_net.predict_term_keep_prob(t_it.features)[0])
-            val_term_correct.append(1.0 if (prob_t > 0.5) == t_it.is_true_term else 0.0)
+        for _ in range(val_draws):
+            tr_v = val_gen.generate_family_sample(fam, noise_level=val_nl)
+            est_v = p_net.estimate_trajectory_manifold(tr_v.X_noisy, device=dev)
+            val_dim_errs.append(abs(float(est_v["intrinsic_dim_est"]) - float(tr_v.true_intrinsic_dim)))
+            val_denoise_losses.append(_eval_val_denoise(tr_v))
+            for item in tr_v.invariant_items:
+                prob_i = float(s_net.predict_invariant_exact_prob(item.features)[0])
+                pred_i = prob_i > 0.5
+                val_inv_correct.append(1.0 if pred_i == item.is_exact else 0.0)
+                if (not item.is_exact) and ("2loop" in item.cegar_tag):
+                    val_cegar_2l_fps.append(1.0 if pred_i else 0.0)
+            for t_it in tr_v.term_items:
+                prob_t = float(s_net.predict_term_keep_prob(t_it.features)[0])
+                pred_t = prob_t > 0.5
+                val_term_correct.append(1.0 if pred_t == t_it.is_true_term else 0.0)
+                if pred_t and t_it.is_true_term:
+                    val_tp += 1.0
+                elif pred_t and not t_it.is_true_term:
+                    val_fp += 1.0
+                elif (not pred_t) and t_it.is_true_term:
+                    val_fn += 1.0
 
     unseen_dim_errs: list[float] = []
+    unseen_inv_correct: list[float] = []
+    unseen_term_correct: list[float] = []
     unseen_fams = [f for f in HELD_OUT_FAMILIES if f not in generator.families]
     for fam in unseen_fams:
-        tr_u = val_gen.generate_family_sample(fam, noise_level=1e-3)
-        est_u = p_net.estimate_trajectory_manifold(tr_u.X_noisy, device=dev)
-        unseen_dim_errs.append(abs(float(est_u["intrinsic_dim_est"]) - float(tr_u.true_intrinsic_dim)))
+        for _ in range(val_draws):
+            tr_u = val_gen.generate_family_sample(fam, noise_level=1e-3)
+            est_u = p_net.estimate_trajectory_manifold(tr_u.X_noisy, device=dev)
+            unseen_dim_errs.append(abs(float(est_u["intrinsic_dim_est"]) - float(tr_u.true_intrinsic_dim)))
+            for item in tr_u.invariant_items:
+                prob_i = float(s_net.predict_invariant_exact_prob(item.features)[0])
+                unseen_inv_correct.append(1.0 if (prob_i > 0.5) == item.is_exact else 0.0)
+            for t_it in tr_u.term_items:
+                prob_t = float(s_net.predict_term_keep_prob(t_it.features)[0])
+                unseen_term_correct.append(1.0 if (prob_t > 0.5) == t_it.is_true_term else 0.0)
 
-    val_dim_mae = float(np.mean(val_dim_errs)) if val_dim_errs else float(np.mean(dim_mae_hist[-10:]))
-    val_inv_acc = float(np.mean(val_inv_correct)) if val_inv_correct else (
-        float(np.mean(inv_acc_hist[-10:])) if inv_acc_hist else 0.0
-    )
-    val_term_acc = float(np.mean(val_term_correct)) if val_term_correct else (
-        float(np.mean(term_acc_hist[-10:])) if term_acc_hist else 0.0
-    )
+    val_dim_mae = float(np.mean(val_dim_errs)) if val_dim_errs else (float(np.mean(dim_mae_hist[-10:])) if dim_mae_hist else 0.0)
+    val_inv_acc = float(np.mean(val_inv_correct)) if val_inv_correct else 0.0
+    val_term_acc = float(np.mean(val_term_correct)) if val_term_correct else 0.0
     unseen_family_dim_mae = float(np.mean(unseen_dim_errs)) if unseen_dim_errs else val_dim_mae
+    unseen_family_inv_acc = float(np.mean(unseen_inv_correct)) if unseen_inv_correct else val_inv_acc
+    unseen_family_term_acc = float(np.mean(unseen_term_correct)) if unseen_term_correct else val_term_acc
 
     final_dim_mae = val_dim_mae
-    final_denoise_loss = float(np.mean(denoise_hist[-10:]))
+    final_denoise_loss = float(np.mean(val_denoise_losses)) if val_denoise_losses else (
+        float(np.mean(denoise_hist[-10:])) if denoise_hist else 0.0
+    )
     final_inv_acc = val_inv_acc
     final_term_acc = val_term_acc
-    term_precision = float(np.mean(term_prec_hist[-10:])) if term_prec_hist else 0.0
-    term_recall = float(np.mean(term_rec_hist[-10:])) if term_rec_hist else 0.0
-    cegar_2loop_fp_rate = float(np.mean(cegar_2l_fp_hist[-10:])) if cegar_2l_fp_hist else 0.0
+    term_precision = (val_tp / max(1.0, val_tp + val_fp)) if (val_tp + val_fp) > 0.0 else 0.0
+    term_recall = (val_tp / max(1.0, val_tp + val_fn)) if (val_tp + val_fn) > 0.0 else 0.0
+    cegar_2loop_fp_rate = float(np.mean(val_cegar_2l_fps)) if val_cegar_2l_fps else 0.0
+    initial_dim_mae = dim_mae_hist[0] if dim_mae_hist else final_dim_mae
 
     manifests: dict[str, CheckpointManifest] = {}
     if checkpoint_store is not None:
@@ -1775,6 +1882,8 @@ def train_sindy_and_amortized_poincare(
                 "term_precision": term_precision,
                 "term_recall": term_recall,
                 "cegar_2loop_fp_rate": cegar_2loop_fp_rate,
+                "unseen_family_inv_acc": unseen_family_inv_acc,
+                "unseen_family_term_acc": unseen_family_term_acc,
             },
             curriculum=generator.curriculum,
             arch_config={
@@ -1785,9 +1894,11 @@ def train_sindy_and_amortized_poincare(
         )
 
     return p_net, s_net, {
-        "initial_dim_mae": dim_mae_hist[0],
+        "initial_dim_mae": initial_dim_mae,
         "final_dim_mae": final_dim_mae,
         "unseen_family_dim_mae": unseen_family_dim_mae,
+        "unseen_family_inv_acc": unseen_family_inv_acc,
+        "unseen_family_term_acc": unseen_family_term_acc,
         "final_denoise_loss": final_denoise_loss,
         "final_inv_acc": final_inv_acc,
         "final_term_acc": final_term_acc,

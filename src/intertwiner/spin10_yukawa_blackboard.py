@@ -40,7 +40,6 @@ from intertwiner.clifford_bridge_proposer import (
     CommutingCheck,
     hash_bridge_morphism,
 )
-from intertwiner.clifford_spinor_bridge import build_spin10_u5_or_sm_bivectors
 from intertwiner.clifford_yukawa_higgs import (
     HiggsBreakingReport,
     Spin10YukawaBasis,
@@ -135,9 +134,11 @@ class ShotYukawaRoundResult:
     parent_hashes: tuple[str, ...]
     ood_regime_tag: str
 
-def _rat_ast(val: float, *, max_den: int = 10_000) -> ExprAST:
+def _rat_ast(
+    val: float, *, max_den: int = 10_000, allow_nonfinite: bool = False
+) -> ExprAST:
     """Canonical bounded rational AST helper delegating to blackboard_ast.rat_ast_bounded."""
-    return rat_ast_bounded(val, max_denom=max_den, allow_nonfinite=False)
+    return rat_ast_bounded(val, max_denom=max_den, allow_nonfinite=allow_nonfinite)
 
 def _normalize_vev_matrix(M: torch.Tensor, min_norm: float = 1e-15) -> torch.Tensor | None:
     norm = float(torch.linalg.norm(M).item())
@@ -161,12 +162,19 @@ def _decompose_scale_separated_vev_matrices(
     v126_t = torch.tensor(fit.v126, dtype=torch.complex128, device=dev)
     dr_unit = extractor.v126_DR / torch.linalg.norm(extractor.v126_DR)
     dr_proj = torch.vdot(dr_unit, v126_t) * dr_unit
-    v126_ew = v126_t - dr_proj
+    dl_unit = extractor.v126_DL / torch.linalg.norm(extractor.v126_DL)
+    dl_proj = torch.vdot(dl_unit, v126_t) * dl_unit
+    v126_ew = v126_t - dr_proj - dl_proj
 
     if (m_dr := _normalize_vev_matrix(basis.contract_vev(v126=dr_proj))) is not None:
         mats.append(m_dr)
     if (m_ew := _normalize_vev_matrix(basis.contract_vev(v126=v126_ew))) is not None:
         mats.append(m_ew)
+    if fit.config.include_type_ii and float(np.linalg.norm(fit.M_L)) > 1e-18:
+        if (m_dl := _normalize_vev_matrix(basis.contract_vev(v126=dl_unit))) is not None:
+            mats.append(m_dl)
+    elif (m_dl_proj := _normalize_vev_matrix(basis.contract_vev(v126=dl_proj))) is not None:
+        mats.append(m_dl_proj)
 
     if fit.v120 is not None:
         v120_t = torch.tensor(fit.v120, dtype=torch.complex128, device=dev)
@@ -191,17 +199,14 @@ def package_yukawa_fit_as_bridge(
     g = gates or YukawaAcceptanceGates()
     basis = extractor.basis
 
-    if u1_y_45 is None:
-        _, sm_names, sm_W, _ = build_spin10_u5_or_sm_bivectors("sm_u1x")
-        u1_y_45 = sm_W[sm_names.index("U1_Y")]
-
+    adj_vevs: list[Sequence[Fraction]] = [u1_y_45] if u1_y_45 is not None else []
     vev_mats = _decompose_scale_separated_vev_matrices(extractor, fit)
     stage_slug = fit.config.label.replace("|", "_").replace("=", "")
     higgs_rep = analyze_higgs_breaking_pattern(
         basis,
         stage_name=f"yukawa_{stage_slug}",
         yukawa_vev_matrices=vev_mats,
-        adjoint_45_vevs=[u1_y_45],
+        adjoint_45_vevs=adj_vevs,
         source_hash=source_hash,
         seed=fit.config.seed,
     )
@@ -280,19 +285,23 @@ def package_yukawa_fit_as_bridge(
     )
 
     sym_dict: dict[str, ExprAST] = dict(higgs_rep.bridge.symbol_dictionary)
+    mr1_log = math.log10(max(viab.mr1_gev, 1.0)) if math.isfinite(viab.mr1_gev) else float("nan")
+    mr3_log = math.log10(max(viab.mr3_gev, 1.0)) if math.isfinite(viab.mr3_gev) else float("nan")
     sym_dict.update({
         "Yukawa_Neutrino_Ordering": Rat(1 if fit.config.ordering == "NO" else -1),
-        "Yukawa_Chi2_Total": _rat_ast(fit.chi2_total, max_den=1000),
+        "Yukawa_Chi2_Total": _rat_ast(fit.chi2_total, max_den=1000, allow_nonfinite=True),
         "Yukawa_Free_Params": Rat(fit.n_free_params),
+        "Yukawa_Effective_Params": Rat(fit.n_effective_params),
+        "Yukawa_DOF": Rat(fit.dof),
         "Yukawa_Observables": Rat(fit.n_observables),
-        "Yukawa_Max_Abs_Coupling": _rat_ast(viab.max_yukawa_abs, max_den=1000),
-        "Yukawa_TypeII_Fraction": _rat_ast(viab.type_ii_fraction, max_den=1000),
-        "Yukawa_Log10_MR1_GeV": _rat_ast(math.log10(max(viab.mr1_gev, 1.0)), max_den=1000),
-        "Yukawa_Log10_MR3_GeV": _rat_ast(math.log10(max(viab.mr3_gev, 1.0)), max_den=1000),
-        "Yukawa_Sum_Mnu_meV": _rat_ast(1e3 * viab.sum_m_nu_ev, max_den=1000),
-        "Yukawa_M_BetaBeta_meV": _rat_ast(1e3 * obs["m_betabeta_ev"], max_den=1000),
-        "Yukawa_PMNS_DeltaCP_Deg": _rat_ast(obs["pmns_delta_deg"], max_den=100),
-        "Yukawa_CKM_J_x1e5": _rat_ast(1e5 * obs["ckm_J"], max_den=1000),
+        "Yukawa_Max_Abs_Coupling": _rat_ast(viab.max_yukawa_abs, max_den=1000, allow_nonfinite=True),
+        "Yukawa_TypeII_Fraction": _rat_ast(viab.type_ii_fraction, max_den=1000, allow_nonfinite=True),
+        "Yukawa_Log10_MR1_GeV": _rat_ast(mr1_log, max_den=1000, allow_nonfinite=True),
+        "Yukawa_Log10_MR3_GeV": _rat_ast(mr3_log, max_den=1000, allow_nonfinite=True),
+        "Yukawa_Sum_Mnu_meV": _rat_ast(1e3 * viab.sum_m_nu_ev, max_den=1000, allow_nonfinite=True),
+        "Yukawa_M_BetaBeta_meV": _rat_ast(1e3 * obs["m_betabeta_ev"], max_den=1000, allow_nonfinite=True),
+        "Yukawa_PMNS_DeltaCP_Deg": _rat_ast(obs["pmns_delta_deg"], max_den=100, allow_nonfinite=True),
+        "Yukawa_CKM_J_x1e5": _rat_ast(1e5 * obs["ckm_J"], max_den=1000, allow_nonfinite=True),
     })
 
     all_checks = list(higgs_rep.bridge.commuting_checks) + extra_checks
@@ -443,7 +452,7 @@ class YukawaAdaptiveHyperparams:
     rg_points_per_segment: int = 40
     intermediate_chain: Literal["PS_422", "PS_422D", "LR_3221", "LR_3221D"] | None = "PS_422"
     enforce_hyper_k_10yr: bool = False
-    g_gut: tuple[float, float, float] = (0.5877, 0.5177, 0.5172)
+    g_gut: tuple[float, float, float] = (0.58071, 0.52302, 0.52400)
     lam_gut: float = 0.04
     max_mz_chi2_accept: float = 35.0
     min_higgs_lambda_bound: float = -0.05
@@ -479,7 +488,6 @@ class YukawaProposalAddon:
 
         self._basis: Spin10YukawaBasis | None = None
         self._extractor: DifferentiableSpin10MassExtractor | None = None
-        self._u1_y_45: list[Fraction] | None = None
         self._last_flow_version_tag: str | None = None
 
         # Full 16-configuration NO/IO sweep grid (interleave NO and IO from the first pulls)
@@ -514,14 +522,11 @@ class YukawaProposalAddon:
             self.hp_by_config[key] = dataclasses.replace(self._base_hp)
         return self.hp_by_config[key]
 
-    def _ensure_engine(self) -> tuple[DifferentiableSpin10MassExtractor, list[Fraction]]:
+    def _ensure_engine(self) -> DifferentiableSpin10MassExtractor:
         if self._extractor is None:
             self._basis = Spin10YukawaBasis(device=self.device)
             self._extractor = DifferentiableSpin10MassExtractor(self._basis).to(self.device)
-            _, sm_names, sm_W, _ = build_spin10_u5_or_sm_bivectors("sm_u1x")
-            self._u1_y_45 = sm_W[sm_names.index("U1_Y")]
-        assert self._u1_y_45 is not None
-        return self._extractor, self._u1_y_45
+        return self._extractor
 
     def _get_or_init_target(self, key: ConfigGridKey) -> GUTTargetBenchmarks:
         mode, ordering, use_t2, w_cp = key
@@ -591,8 +596,13 @@ class YukawaProposalAddon:
                 "UNIFICATION_NON_CONVERGENT",
                 "UNIFICATION_UNPHYSICAL_HIERARCHY",
             }:
-                # Broken D-parity PS_422 is the canonical Super-K-viable Spin(10) chain
-                cfg_hp.intermediate_chain = "PS_422"
+                # Escalate PS_422 -> LR_3221 when Hyper-K excludes PS_422 (higher M_GUT / tau_p)
+                if code == "PROTON_DECAY_HYPER_K_EXCLUDED" and cfg_hp.intermediate_chain == "PS_422":
+                    cfg_hp.intermediate_chain = "LR_3221"
+                elif cfg_hp.intermediate_chain != "PS_422":
+                    cfg_hp.intermediate_chain = "PS_422"
+                else:
+                    cfg_hp.intermediate_chain = "LR_3221"
         else:
             mode, ordering, use_t2, w_cp = self._grid[self._cursor % len(self._grid)]
             key = (mode, ordering, use_t2, w_cp)
@@ -643,7 +653,7 @@ class YukawaProposalAddon:
             evaluate_leptogenesis_and_cosmo,
         )
 
-        extractor, u1_y_45 = self._ensure_engine()
+        extractor = self._ensure_engine()
         cfg, key, gates = self.build_config_for_round(repair=repair)
         cfg_hp = self.get_config_hp(key)
 
@@ -667,13 +677,17 @@ class YukawaProposalAddon:
         flow_prior = None
         self._last_flow_version_tag = None
         if self.ckpt_root_dir is not None and self.ckpt_root_dir.exists():
+            from intertwiner.training_generators_base import (
+                CheckpointIntegrityError,
+                ContentAddressedCheckpointStore,
+            )
+
             try:
                 from intertwiner.clifford_yukawa_generator import (
                     CONDITION_DIM,
                     ConditionalYukawaFlowPrior,
                     TextureParameterCodec,
                 )
-                from intertwiner.training_generators_base import ContentAddressedCheckpointStore
 
                 t_tag = "t2" if cfg.include_type_ii else "t1"
                 fam_name = f"yukawa_flow_{cfg.mode}_{t_tag}"
@@ -683,17 +697,30 @@ class YukawaProposalAddon:
                     codec = TextureParameterCodec(
                         extractor, mode=cfg.mode, include_type_ii=cfg.include_type_ii
                     )
-                    meta = json.loads(cstore._meta_path(latest_h).read_text(encoding="utf-8"))
+                    meta = cstore.load_metadata(latest_h)
                     arch = meta.get("arch_config", {})
-                    flow_prior = ConditionalYukawaFlowPrior(
-                        theta_dim=int(arch.get("theta_dim", codec.dim)),
-                        cond_dim=int(arch.get("cond_dim", CONDITION_DIM)),
-                        hidden_dim=int(arch.get("hidden_dim", 96)),
-                        n_layers=int(arch.get("n_layers", 6)),
-                    )
-                    man = cstore.load_into(flow_prior, latest_h, device=self.device, verify_hash=True)
-                    self._last_flow_version_tag = man.model_version_tag
+                    ckpt_theta_dim = int(arch.get("theta_dim", codec.dim))
+                    if ckpt_theta_dim != codec.dim:
+                        logger.warning(
+                            "Skipping flow prior %s: theta_dim=%d != codec.dim=%d.",
+                            latest_h[:12],
+                            ckpt_theta_dim,
+                            codec.dim,
+                        )
+                    else:
+                        flow_prior = ConditionalYukawaFlowPrior(
+                            theta_dim=ckpt_theta_dim,
+                            cond_dim=int(arch.get("cond_dim", CONDITION_DIM)),
+                            hidden_dim=int(arch.get("hidden_dim", 96)),
+                            n_layers=int(arch.get("n_layers", 6)),
+                        )
+                        man = cstore.load_into(flow_prior, latest_h, device=self.device, verify_hash=True)
+                        self._last_flow_version_tag = man.model_version_tag
+            except CheckpointIntegrityError:
+                raise
             except (OSError, json.JSONDecodeError, KeyError, RuntimeError) as exc:
+                if isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower():
+                    raise
                 logger.warning("Skipping optional flow prior warm-start: %s", exc)
                 flow_prior = None
                 self._last_flow_version_tag = None
@@ -709,7 +736,6 @@ class YukawaProposalAddon:
                 target=cur_target,
                 gates=gates,
                 source_hash=src_hash,
-                u1_y_45=u1_y_45,
             )
             rt = verify_gut_boundary_at_mz(
                 pkg.boundary_export,
@@ -732,22 +758,23 @@ class YukawaProposalAddon:
                 sum_mnu_policy=cfg_hp.sum_mnu_policy,
                 enforce_kamland_zen_strict=cfg_hp.enforce_kamland_zen_strict,
             )
-            _, _, lc_checks, lc_syms = evaluate_leptogenesis_and_cosmo(
-                pkg.boundary_export,
-                rg_result=rt.rg_result,
-                ordering=iter_cfg.ordering,
-                gate_cfg=lc_cfg,
-            )
-            merged_bridge = rt.bridge.model_copy(update={
-                "commuting_checks": list(rt.bridge.commuting_checks) + lc_checks,
-                "symbol_dictionary": {**rt.bridge.symbol_dictionary, **lc_syms},
-            })
-            rt = dataclasses.replace(
-                rt,
-                bridge=merged_bridge,
-                bridge_hash=hash_bridge_morphism(merged_bridge),
-                accepted=(rt.accepted and all(c.exact_symbolic_match for c in lc_checks)),
-            )
+            if not rt.rg_result.hit_landau_pole:
+                _, _, lc_checks, lc_syms = evaluate_leptogenesis_and_cosmo(
+                    pkg.boundary_export,
+                    rg_result=rt.rg_result,
+                    ordering=iter_cfg.ordering,
+                    gate_cfg=lc_cfg,
+                )
+                merged_bridge = rt.bridge.model_copy(update={
+                    "commuting_checks": list(rt.bridge.commuting_checks) + lc_checks,
+                    "symbol_dictionary": {**rt.bridge.symbol_dictionary, **lc_syms},
+                })
+                rt = dataclasses.replace(
+                    rt,
+                    bridge=merged_bridge,
+                    bridge_hash=hash_bridge_morphism(merged_bridge),
+                    accepted=(rt.accepted and all(c.exact_symbolic_match for c in lc_checks)),
+                )
             chi2_mz_hist.append(rt.chi2_mz_total)
 
             # Rank by (UV+IR acceptance, finite non-Landau, lowest M_Z chi2)
@@ -842,6 +869,9 @@ class YukawaOuterSearchController(OuterSearchController):
 
         # Tracks (artifact_hash -> [(link_role, blob_hash)]) for inspection & offline tests
         self.blob_links: dict[str, list[tuple[str, str]]] = {}
+        self._pending_round_signals: tuple[list[BlackboardArtifactRow], int, int] | None = None
+        self._pending_round_selection: tuple[Any, RepairTicket | None] | None = None
+        self._pending_yukawa_niches: dict[str, tuple[Any, ...]] = {}
 
     def _compile_repair_ticket(
         self, fb: CounterexampleRow, failed_row: BlackboardArtifactRow | None
@@ -881,109 +911,46 @@ class YukawaOuterSearchController(OuterSearchController):
                 self.pg_dsn, rec, artifact_hash=artifact_hash, link_role=link_role
             )
 
+    async def ingest_blackboard_signals(self) -> tuple[list[BlackboardArtifactRow], int, int]:
+        if self._pending_round_signals is not None:
+            cached = self._pending_round_signals
+            self._pending_round_signals = None
+            return cached
+        verified, n_fb, n_matches = await super().ingest_blackboard_signals()
+        verified_hashes = {r.canonical_hash for r in verified}
+        for h_y in list(self._pending_yukawa_niches.keys()):
+            if h_y in verified_hashes:
+                niche = self._pending_yukawa_niches.pop(h_y)
+                if niche not in self.memory.discovered_niches:
+                    self.memory.discovered_niches.add(niche)
+                    self.memory.arms["yukawa_fit"].reward_sum += 0.5  # type: ignore[index]
+            elif h_y in self.memory.refuted_hashes:
+                self._pending_yukawa_niches.pop(h_y, None)
+        return verified, n_fb, n_matches
+
+    def _select_arm(self) -> tuple[Any, RepairTicket | None]:
+        if self._pending_round_selection is not None:
+            cached = self._pending_round_selection
+            self._pending_round_selection = None
+            return cached
+        return super()._select_arm()
+
     async def run_one_round(self, round_index: int) -> ControllerRoundSummary:
         verified, n_fb, n_matches = await self.ingest_blackboard_signals()
         arm_name, repair = self._select_arm()
 
         if arm_name != "yukawa_fit":
-            self.memory.arms[arm_name].pulls += 1
-            submitted: list[str] = []
-
-            if arm_name == "coset_chain":
-                kind, payload, prod, tag = self.proposer.build_coset_or_chain_proposal(
-                    self.memory, repair=repair
-                )
-                h = await self.store.submit(
-                    artifact_kind=kind,
-                    payload=payload,
-                    producer_module=prod,
-                    model_version="outer_ctrl_v3",
-                    precision_mode="exact",
-                    ood_regime_tag=tag,
-                    invariance_class="STRICT_INVARIANT",
-                )
-                self.memory.submitted_by_arm[h] = "coset_chain"
-                submitted.append(h)
-
-            elif arm_name == "higgs_vev":
-                bridge_payload, parent_hashes, tag, niche = self.proposer.build_higgs_vev_proposal(
-                    self.memory, verified, repair=repair
-                )
-                if niche not in self.memory.discovered_niches:
-                    self.memory.discovered_niches.add(niche)
-                    self.memory.arms["higgs_vev"].reward_sum += 0.5
-                h = await self.store.submit(
-                    artifact_kind="BRIDGE_MORPHISM",
-                    payload=bridge_payload,
-                    producer_module="bridge_opt",
-                    model_version="spin10_yukawa_v3",
-                    precision_mode="fp64",
-                    ood_regime_tag=tag,
-                    invariance_class="STRICT_INVARIANT",
-                    parent_hashes=parent_hashes,
-                )
-                self.memory.submitted_by_arm[h] = "higgs_vev"
-                submitted.append(h)
-
-            else:  # rg_sindy
-                cplx_payload, dyn_payload, parent_hashes, tag, niche = (
-                    self.proposer.build_rg_and_sindy_experiment(self.memory, verified, repair=repair)
-                )
-                if niche not in self.memory.discovered_niches:
-                    self.memory.discovered_niches.add(niche)
-                    self.memory.arms["rg_sindy"].reward_sum += 0.5
-                # Resolve latest checkpoint tags for GNN / SINDy provenance when ckpt_root_dir is active
-                gnn_ver = "simplicial_gnn_v1"
-                sindy_ver = "jet_sindy_poincare_v1"
-                if self.ckpt_root_dir is not None and self.ckpt_root_dir.exists():
-                    try:
-                        from intertwiner.training_generators_base import ContentAddressedCheckpointStore
-
-                        cstore = ContentAddressedCheckpointStore(self.ckpt_root_dir)
-                        if (h_g := cstore.get_latest_hash("su2_simplicial_rg")) is not None:
-                            gnn_ver = f"su2_simplicial_rg@{h_g[:8]}"
-                        if (h_s := cstore.get_latest_hash("amortized_ai_poincare")) is not None:
-                            sindy_ver = f"amortized_ai_poincare@{h_s[:8]}"
-                    except (OSError, json.JSONDecodeError, KeyError, RuntimeError) as exc:
-                        logger.warning("Failed to resolve optional GNN/SINDy checkpoint tags: %s", exc)
-                h_cplx = await self.store.submit(
-                    artifact_kind="DISCRETE_COMPLEX",
-                    payload=cplx_payload,
-                    producer_module="equivariant_gnn",
-                    model_version=gnn_ver,
-                    precision_mode="fp64",
-                    ood_regime_tag=tag,
-                    invariance_class="STRICT_INVARIANT",
-                    parent_hashes=parent_hashes,
-                )
-                dyn_payload["source_complex_hash"] = h_cplx
-                h_dyn = await self.store.submit(
-                    artifact_kind="DYNAMICAL_INVARIANT",
-                    payload=dyn_payload,
-                    producer_module="jet_sindy",
-                    model_version=sindy_ver,
-                    precision_mode="fp64",
-                    ood_regime_tag=tag,
-                    invariance_class="STRICT_INVARIANT",
-                    parent_hashes=[h_cplx, *parent_hashes],
-                    precision_floor=1e-4,
-                )
-                self.memory.submitted_by_arm[h_cplx] = "rg_sindy"
-                self.memory.submitted_by_arm[h_dyn] = "rg_sindy"
-                submitted.extend([h_cplx, h_dyn])
-
-            return ControllerRoundSummary(
-                round_index=round_index,
-                selected_arm=arm_name,
-                was_repair=(repair is not None),
-                submitted_hashes=tuple(submitted),
-                counterexamples_ingested=n_fb,
-                cross_model_matches=n_matches,
-                discovered_niches_total=len(self.memory.discovered_niches),
-            )
+            # Delegate base arms cleanly to OuterSearchController (no DRY drift)
+            self._pending_round_signals = (verified, n_fb, n_matches)
+            self._pending_round_selection = (arm_name, repair)
+            try:
+                return await super().run_one_round(round_index)
+            finally:
+                self._pending_round_signals = None
+                self._pending_round_selection = None
 
         # --- Execute 'yukawa_fit' Arm (16 NO/IO + 2-Loop Shooting + Off-Blackboard Blobs) ---
-        self.memory.arms["yukawa_fit"].pulls += 1
+        self.memory.arms["yukawa_fit"].pulls += 1  # type: ignore[index]
         shot = await asyncio.to_thread(
             self.yukawa_addon.propose_with_shooting,
             verified,
@@ -994,10 +961,6 @@ class YukawaOuterSearchController(OuterSearchController):
         pkg = shot.uv_package
         fit = shot.fit
         rt = shot.round_trip
-
-        if pkg.niche not in self.memory.discovered_niches:
-            self.memory.discovered_niches.add(pkg.niche)
-            self.memory.arms["yukawa_fit"].reward_sum += 0.5
 
         # 1. Submit UV Spin(10) Yukawa BridgeMorphism
         uv_model_ver = (
@@ -1013,7 +976,7 @@ class YukawaOuterSearchController(OuterSearchController):
             ood_regime_tag=shot.ood_regime_tag,
             invariance_class="STRICT_INVARIANT",
             parent_hashes=shot.parent_hashes,
-            residual_l2=fit.chi2_total,
+            residual_l2=(fit.chi2_total if math.isfinite(fit.chi2_total) else None),
         )
 
         # 2. Anchor IR RG_FLOW_LIFT BridgeMorphism to h_uv BEFORE hashing & submission
@@ -1034,11 +997,16 @@ class YukawaOuterSearchController(OuterSearchController):
             ood_regime_tag=f"{shot.ood_regime_tag}_mz",
             invariance_class="STRICT_INVARIANT",
             parent_hashes=[h_uv],
-            residual_l2=rt.chi2_mz_total,
+            residual_l2=(rt.chi2_mz_total if math.isfinite(rt.chi2_mz_total) else None),
         )
 
-        self.memory.submitted_by_arm[h_uv] = "yukawa_fit"
-        self.memory.submitted_by_arm[h_rg] = "yukawa_fit"
+        self._pending_yukawa_niches[h_uv] = pkg.niche
+        self.memory.submitted_by_arm[h_uv] = "yukawa_fit"  # type: ignore[assignment]
+        self.memory.submitted_by_arm[h_rg] = "yukawa_fit"  # type: ignore[assignment]
+        weight_map: dict[str, float] | None = getattr(self.memory, "submitted_weight_by_hash", None)
+        if weight_map is not None:
+            weight_map[h_uv] = 0.5
+            weight_map[h_rg] = 0.5
         self.yukawa_addon.config_by_hash[h_uv] = fit.config
         self.yukawa_addon.config_by_hash[h_rg] = fit.config
         self.yukawa_addon.last_boundary_exports[h_uv] = pkg.boundary_export
@@ -1055,7 +1023,7 @@ class YukawaOuterSearchController(OuterSearchController):
 
         return ControllerRoundSummary(
             round_index=round_index,
-            selected_arm="yukawa_fit",
+            selected_arm="yukawa_fit",  # type: ignore[arg-type]
             was_repair=(repair is not None),
             submitted_hashes=(h_uv, h_rg),
             counterexamples_ingested=n_fb,

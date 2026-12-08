@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
 import os
 import random
 import re
+import sys
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -254,19 +256,29 @@ class CounterexampleReplayBuffer:
             victim = min(bucket.values(), key=lambda s: (s.priority, s.created_step))
             bucket.pop(victim.sample_id, None)
 
-    def sample_negatives(self, k: int) -> list[ReplaySample]:
-        if k <= 0 or not self._negatives:
+    def _sample_without_replacement(
+        self, bucket: dict[str, ReplaySample], k: int
+    ) -> list[ReplaySample]:
+        """Exact Efraimidis-Spirakis weighted sampling without replacement."""
+        if k <= 0 or not bucket:
             return []
-        pool = list(self._negatives.values())
-        weights = [s.priority for s in pool]
-        return self.rng.choices(pool, weights=weights, k=min(k, len(pool)))
+        pool = list(bucket.values())
+        n_take = min(k, len(pool))
+        if n_take >= len(pool):
+            self.rng.shuffle(pool)
+            return pool
+        keyed = [
+            (math.log(max(self.rng.random(), 1e-300)) / max(s.priority, 1e-12), idx, s)
+            for idx, s in enumerate(pool)
+        ]
+        keyed.sort(key=lambda t: t[0], reverse=True)
+        return [s for _, _, s in keyed[:n_take]]
+
+    def sample_negatives(self, k: int) -> list[ReplaySample]:
+        return self._sample_without_replacement(self._negatives, k)
 
     def sample_positives(self, k: int) -> list[ReplaySample]:
-        if k <= 0 or not self._positives:
-            return []
-        pool = list(self._positives.values())
-        weights = [s.priority for s in pool]
-        return self.rng.choices(pool, weights=weights, k=min(k, len(pool)))
+        return self._sample_without_replacement(self._positives, k)
 
     def violation_histogram(self) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -368,6 +380,38 @@ async def ack_feedback_in_postgres(dsn: str, feedback_ids: Sequence[int]) -> int
                 )
                 return int(cur.rowcount or 0)
 
+async def ack_feedback_watermark_in_postgres(
+    dsn: str, producer_watermarks: dict[ProducerName, int]
+) -> int:
+    """
+    Mark unconsumed counterexample_feedback rows at or below each producer's
+    shared minimum watermark as consumed_by_training = TRUE via ack_feedback_in_postgres.
+    """
+    active = {prod: int(wm) for prod, wm in producer_watermarks.items() if int(wm) > 0}
+    if not active:
+        return 0
+    if psycopg is None:
+        raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL replay.")
+
+    ids_to_ack: list[int] = []
+    async with await psycopg.AsyncConnection.connect(dsn) as conn:
+        async with conn.cursor() as cur:
+            for prod, wm in active.items():
+                await cur.execute(
+                    """
+                    SELECT feedback_id
+                      FROM counterexample_feedback
+                     WHERE target_producer = %s::producer_module_enum
+                       AND feedback_id <= %s
+                       AND NOT consumed_by_training
+                    """,
+                    (prod, wm),
+                )
+                ids_to_ack.extend(int(r[0]) for r in await cur.fetchall())
+    if not ids_to_ack:
+        return 0
+    return await ack_feedback_in_postgres(dsn, ids_to_ack)
+
 # =============================================================================
 # 3. Content-Addressed Model Checkpoint Store (Outside PostgreSQL)
 # =============================================================================
@@ -416,7 +460,7 @@ def hash_state_dict(
             arr = t.numpy()
             dtype_str = str(arr.dtype)
         # Normalize endianness to explicit little-endian for cross-host hash stability
-        if arr.dtype.byteorder == ">":
+        if arr.dtype.byteorder == ">" or (arr.dtype.byteorder == "=" and sys.byteorder == "big"):
             arr = arr.byteswap().view(arr.dtype.newbyteorder("<"))
         key_b = key.encode("utf-8")
         dtype_b = dtype_str.encode("ascii")
@@ -563,12 +607,21 @@ class ContentAddressedCheckpointStore:
 
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         bundle = torch.load(pt_path, map_location="cpu", weights_only=True)
+        if not isinstance(bundle, dict) or not isinstance(bundle.get("state_dict"), dict):
+            raise CheckpointIntegrityError(
+                f"Checkpoint bundle {checkpoint_hash} is missing a valid 'state_dict' mapping."
+            )
         sd = bundle["state_dict"]
 
         # Cross-check metadata sidecar against serialized bundle fields
         if meta.get("checkpoint_hash") != checkpoint_hash:
             raise CheckpointIntegrityError(
                 f"Metadata hash mismatch: expected {checkpoint_hash}, got {meta.get('checkpoint_hash')!r}"
+            )
+        expected_tag = f"{meta.get('model_family')}@{checkpoint_hash[:8]}"
+        if meta.get("model_version_tag") != expected_tag:
+            raise CheckpointIntegrityError(
+                f"model_version_tag mismatch: expected {expected_tag!r}, got {meta.get('model_version_tag')!r}"
             )
         if bundle.get("model_family") != meta.get("model_family"):
             raise CheckpointIntegrityError(
@@ -633,7 +686,7 @@ class BaseTrainingGenerator(ABC, Generic[SampleT]):
         curriculum: CurriculumState | None = None,
         seed: int = 42,
     ) -> None:
-        self.model_family = model_family
+        self.model_family = _validate_model_family(model_family)
         self.producer_modules = tuple(producer_modules)
         self.replay = replay_buffer or CounterexampleReplayBuffer(seed=seed)
         self.curriculum = curriculum or CurriculumState()
@@ -702,7 +755,9 @@ class BaseTrainingGenerator(ABC, Generic[SampleT]):
         )
         if rows:
             self._last_feedback_id = max(self._last_feedback_id, *(r.feedback_id for r in rows))
-        return self.ingest_feedback(rows, blob_store=blob_store, blob_limit=limit)
+        return await asyncio.to_thread(
+            self.ingest_feedback, rows, blob_store=blob_store, blob_limit=limit
+        )
 
     def mix_batch(
         self,
@@ -715,6 +770,14 @@ class BaseTrainingGenerator(ABC, Generic[SampleT]):
         Assemble a mixed training batch combining fresh synthetic physics curricula,
         verified positive replay blobs, and prioritized counterexample hard negatives.
         """
+        if batch_size <= 0:
+            return MixedBatch(
+                synthetic=[],
+                verified_positives=[],
+                counterexamples=[],
+                curriculum_stage=self.curriculum.stage,
+                curriculum_difficulty=self.curriculum.difficulty,
+            )
         n_pos_replay = min(
             max(0, int(round(batch_size * positive_replay_ratio))),
             self.replay.num_positives,

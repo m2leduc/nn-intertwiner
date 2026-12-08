@@ -213,7 +213,7 @@ intertwiner train yukawa --mode M3_10_126_120_scpv --type-ii --device cuda --jso
 | Marker | External Requirement |
 | --- | --- |
 | *(unmarked)* | Offline Python only (covers all core modules, SQL DDLs, training generators, and CLI). |
-| `@pytest.mark.gap` | Live `gap` binary with `SLA` package on `PATH`. |
+| `@pytest.mark.gap` | Live `gap` binary with the `sla` package installed (see [Live Tests](#live-tests---run-live)). |
 | `@pytest.mark.lean4` | Live `lean` (Lean 4) binary on `PATH`. |
 | `@pytest.mark.postgres` | `BLACKBOARD_TEST_DSN` env var + `psycopg` v3. |
 
@@ -225,15 +225,99 @@ pytest -v
 # Training generators only:
 pytest -v tests/test_training_generators.py
 
-# Include live GAP, Lean 4, and PostgreSQL integration tests:
-createdb physics_blackboard_test
-intertwiner init-db --dsn "postgresql://localhost/physics_blackboard_test"
-BLACKBOARD_TEST_DSN="postgresql://localhost/physics_blackboard_test" \
-  pytest -v --run-live
-
 # Static checks (matching CI):
 ruff check src tests
+mypy src/intertwiner
 ```
+
+### Live Tests (`--run-live`)
+
+`pytest -v --run-live` additionally runs the `gap`, `lean4`, and `postgres` suites. Each marker is skipped
+(not failed) when its prerequisite is missing, so check the skip summary to confirm what actually ran.
+
+| Prerequisite | How `tests/conftest.py` detects it | Override |
+| --- | --- | --- |
+| GAP 4.12+ **with the `sla` package** | `gap` on `PATH` | `GAP_BINARY` |
+| Lean 4 | `lean` on `PATH` (e.g. via `elan`) | `LEAN4_BINARY` |
+| PostgreSQL 16 + `psycopg` v3 | `BLACKBOARD_TEST_DSN` is set | — |
+
+> `conftest.py` only checks that the `gap` binary exists, not that `sla` loads. A GAP without SLA makes the
+> E6 chain test return `UNDECIDED` with `violation: GAP_SLA_PACKAGE_MISSING` instead of skipping. Verify SLA
+> with the check in [Installing GAP and SLA](#installing-gap-and-sla-native) first.
+
+#### Installing GAP and SLA (native)
+
+The Docker image already ships GAP with `sla` (see §2). For a native install:
+
+```bash
+sudo apt install gap            # the live suite was validated with GAP 4.12.1 + sla 1.6.3
+gap --version
+```
+
+The `sla` package (Lie algebras: branching, `ProjectionMatrix`, highest-weight modules) is not part of the
+minimal GAP package set. Install it into a user root, which GAP reads automatically from `~/.gap/pkg`:
+
+```bash
+mkdir -p ~/.gap/pkg
+# Option 1: from inside GAP, via the PackageManager package
+#   gap> InstallPackage("sla");
+# Option 2: manually, from https://github.com/gap-packages/sla/releases
+tar -xzf sla-1.6.3.tar.gz -C ~/.gap/pkg      # creates ~/.gap/pkg/sla-1.6.3
+```
+
+Verify it loads. Pipe the command into GAP: `gap -q -c '...'` runs the command and then drops into the
+interactive prompt, which hangs a script.
+
+```bash
+echo 'Print(LoadPackage("sla"), "\n");' | gap -q      # must print: true
+```
+
+`fail` plus `sla package is not available` means GAP cannot see the package: check the directory name and
+that it sits directly under a GAP root (`~/.gap/pkg/sla-<version>/PackageInfo.g`).
+If you run the tests in a sandbox or container, make sure `~/.gap` is mounted into it as well.
+
+For a one-off diagnostic of the E6 → SO(10) → SU(5) → SM chain with the full certificate, run
+`python extracted_scripts/diag_e6_chain.py`; it should report `PASS` in a few seconds.
+
+#### PostgreSQL for live tests
+
+**Option A: Docker.** `docker compose up -d postgres` (§2) auto-applies both SQL migrations. Then:
+
+```bash
+export BLACKBOARD_TEST_DSN="postgresql://blackboard:blackboard_dev@127.0.0.1:5432/physics_blackboard"
+pytest -v --run-live
+```
+
+**Option B: native PostgreSQL (Debian/Ubuntu).**
+
+```bash
+sudo apt install postgresql postgresql-client
+sudo service postgresql start            # or: sudo pg_ctlcluster <ver> main start
+pg_lsclusters                            # status must be "online"; note the Port column
+sudo -u postgres createuser -s "$USER"   # superuser role matching your login name
+
+createdb intertwiner_test
+.venv/bin/python -c "import psycopg; print(psycopg.__version__)"   # psycopg v3 required
+.venv/bin/intertwiner init-db --dsn "postgresql:///intertwiner_test"   # applies both SQL migrations
+
+export BLACKBOARD_TEST_DSN="postgresql:///intertwiner_test"
+.venv/bin/pytest -v --run-live
+```
+
+Troubleshooting:
+
+- `createdb: command not found`: only the server package was installed; add `postgresql-client`.
+- `connection to server on socket "/var/run/postgresql/.s.PGSQL.5432" failed: No such file or directory`:
+  either the server is not running (start the cluster as above, particularly on systems without systemd
+  such as WSL), or it listens on a different port. A DSN without `host`/`port` always uses the
+  default port 5432 and the socket `/var/run/postgresql/.s.PGSQL.5432`. Debian/Ubuntu give a second cluster
+  port 5433 (check the `Port` column of `pg_lsclusters`; `ls /var/run/postgresql` shows `.s.PGSQL.<port>`).
+  Either export `PGPORT=5433` (honoured by `createdb`, `psql`, and psycopg) or put it in the DSN:
+  `export BLACKBOARD_TEST_DSN="host=/var/run/postgresql port=5433 dbname=intertwiner_test"` and pass the
+  same DSN to `intertwiner init-db --dsn ...`.
+- `role "<user>" does not exist`: run the `createuser` step above.
+- Live tests write to the database they are pointed at; use a dedicated database such as `intertwiner_test`,
+  never a production blackboard.
 
 ### GitHub Actions CI (`.github/workflows/ci.yml`)
 - **Offline Matrix (every PR/push):** Runs `ruff check src tests` and offline `pytest` across Python 3.11 and 3.12 with CPU PyTorch.

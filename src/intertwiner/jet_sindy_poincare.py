@@ -82,7 +82,9 @@ class DynamicalInvariantSpec(BaseModel):
 
 def hash_dynamical_spec(spec: DynamicalInvariantSpec) -> str:
     payload = spec.model_dump(mode="json")
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    raw = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode("utf-8")
     return hashlib.sha256(b"dynspec:v1:" + raw).hexdigest()
 
 # =============================================================================
@@ -341,6 +343,56 @@ def linear_combo_to_ast(
 def _count_ast_nodes(node: ExprAST) -> int:
     return 1 + sum(_count_ast_nodes(a) for a in node.args)
 
+def _eval_ast_and_grad(
+    node: ExprAST,
+    names: Sequence[str],
+    X: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate an algebraic ExprAST and its exact gradient d(expr)/dx_j on X (M, N)."""
+    name_to_idx = {n: i for i, n in enumerate(names)}
+    M, N = X.shape
+
+    def _rec(cur: ExprAST) -> tuple[np.ndarray, np.ndarray]:
+        if cur.op == "rat":
+            assert isinstance(cur.value, ExactRational)
+            v = float(Fraction(cur.value.p, cur.value.q))
+            return np.full(M, v, dtype=np.float64), np.zeros((M, N), dtype=np.float64)
+        if cur.op == "sym":
+            assert isinstance(cur.value, str)
+            j = name_to_idx[cur.value]
+            g = np.zeros((M, N), dtype=np.float64)
+            g[:, j] = 1.0
+            return X[:, j].copy(), g
+        if cur.op == "add":
+            val = np.zeros(M, dtype=np.float64)
+            grad = np.zeros((M, N), dtype=np.float64)
+            for a in cur.args:
+                va, ga = _rec(a)
+                val += va
+                grad += ga
+            return val, grad
+        if cur.op == "mul":
+            val = np.ones(M, dtype=np.float64)
+            grad = np.zeros((M, N), dtype=np.float64)
+            for a in cur.args:
+                va, ga = _rec(a)
+                grad = grad * va[:, None] + val[:, None] * ga
+                val = val * va
+            return val, grad
+        if cur.op == "pow":
+            base, exp = cur.args
+            assert exp.op == "rat" and isinstance(exp.value, ExactRational)
+            k = float(Fraction(exp.value.p, exp.value.q))
+            vb, gb = _rec(base)
+            if k == 0.0:
+                return np.ones(M, dtype=np.float64), np.zeros((M, N), dtype=np.float64)
+            val = np.power(vb, k)
+            grad = (k * np.power(vb, k - 1.0))[:, None] * gb
+            return val, grad
+        raise ValueError(f"Unsupported ExprAST op {cur.op!r} in _eval_ast_and_grad.")
+
+    return _rec(node)
+
 # =============================================================================
 # 3. AI Poincare: FP64 PyTorch Noise-Conditioned Denoiser & Dimension Sweep
 # =============================================================================
@@ -396,6 +448,10 @@ def estimate_intrinsic_dimension_ai_poincare(
     rng = np.random.default_rng(seed)
 
     M, N = X_manifold.shape
+    train_steps = max(0, int(train_steps))
+    n_sweep = max(1, int(n_sweep))
+    n_probes = max(2, int(n_probes))
+    n_anchors = max(1, int(n_anchors))
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # Standardize active coordinates; constant coordinates stay 0
@@ -404,7 +460,7 @@ def estimate_intrinsic_dimension_ai_poincare(
     active_mask = std > 1e-10
     n_active = int(np.sum(active_mask))
 
-    if n_active == 0:
+    if M == 0 or n_active == 0:
         return AIPoincareResult(
             ambient_dim=N,
             intrinsic_dim_est=0.0,
@@ -425,7 +481,7 @@ def estimate_intrinsic_dimension_ai_poincare(
             device=dev, dtype=torch.float64
         )
         opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=train_steps)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, train_steps))
 
         lo_log, hi_log = log10_L_range
         model.train()
@@ -660,10 +716,11 @@ def discover_unnamed_invariants(
 ) -> list[CandidateInvariant]:
     """
     Discover functionally independent conserved invariants h(x) with dh/dt = 0:
-      1. Build variance-normalized Lie-derivative matrix D_mp = (grad phi_p . xdot) / std(phi_p).
-      2. Extract right nullspace via FP64 SVD and sparsify with RREF.
-      3. Filter out functionally dependent duplicates using the gradient Jacobian rank.
-      4. Evaluate max_drift_dh_dt and emit monic canonical ExprASTs.
+      1. Build velocity-weighted gradient-RMS normalized Lie-derivative matrix
+         D_mp = (grad phi_p . xdot) / scale_p so multi-scale flows avoid false positives.
+      2. Extract right nullspace via FP64 SVD and run RREF BEFORE unscaling.
+      3. Filter out functionally dependent duplicates via gradient Jacobian rank.
+      4. Evaluate max_drift_dh_dt directly on the emitted monic canonical ExprAST.
     """
     X, Xdot = dataset.x_all, dataset.xdot_all
     N = dataset.ambient_dim
@@ -679,8 +736,9 @@ def discover_unnamed_invariants(
         return []
 
     Phi, dPhi = eval_basis_and_jacobian(X, terms)
-    # Normalize each basis column by RMS of ||grad phi_p||_2 (NOT std(Phi)!) so exact or
-    # near-conserved single monomials (where std(phi_p) ~= 0) remain in the nullspace.
+    # Normalize each basis column by velocity-weighted gradient RMS so both
+    # multi-scale coordinates (x1 ~ 1, x2 ~ 1e7) and conserved single monomials
+    # (xdot_k == 0) are conditioned accurately without false positives.
     grad_rms = np.sqrt(np.mean(np.sum(dPhi ** 2, axis=2), axis=0))
     phi_rms = np.sqrt(np.mean(Phi ** 2, axis=0))
     # Only drop basis functions with identically zero gradient across the dataset
@@ -690,7 +748,11 @@ def discover_unnamed_invariants(
 
     terms_eff = [t for t, keep in zip(terms, nonconst_mask, strict=True) if keep]
     dPhi_eff = dPhi[:, nonconst_mask, :]
-    scales = np.maximum(grad_rms[nonconst_mask], np.maximum(phi_rms[nonconst_mask] * 1e-12, 1e-12))
+    coord_vel_rms = np.sqrt(np.mean(Xdot ** 2, axis=0))
+    max_vel = max(float(np.max(coord_vel_rms)) if coord_vel_rms.size else 1.0, 1.0)
+    eff_vel_rms = np.where(coord_vel_rms > 1e-15 * max_vel, coord_vel_rms, max_vel)
+    weighted_grad_rms = np.sqrt(np.mean(np.sum((dPhi_eff * eff_vel_rms[None, None, :]) ** 2, axis=2), axis=0))
+    scales = np.maximum(weighted_grad_rms, np.maximum(phi_rms[nonconst_mask] * 1e-12, 1e-12))
 
     # Exact Lie derivative along JetSpaceSample velocity: D[m, p] = (grad phi_p . xdot) / scale_p
     D_raw = np.einsum("mpj,mj->mp", dPhi_eff, Xdot)
@@ -707,30 +769,37 @@ def discover_unnamed_invariants(
         return []
 
     V_null_norm = Vt[null_mask]  # (r, P_eff)
-    # Map back to raw basis weights before RREF sparsification
-    V_null_raw = V_null_norm / scales
-    sparse_rows = rref_sparsify(V_null_raw, tol=1e-7)
+    # Sparsify via RREF strictly in normalized space BEFORE unscaling so multi-scale
+    # terms (e.g. x1 + 1e8 x2 = 0) are never zeroed by unscaled magnitude ratios.
+    sparse_norm_rows = rref_sparsify(V_null_norm, tol=1e-7)
 
     # Sort candidates by number of nonzero terms, then maximum term degree (simplest first)
-    def _row_complexity(row: np.ndarray) -> tuple[int, int]:
-        r_max = max(float(np.max(np.abs(row))), 1e-15)
-        nz = [i for i, v in enumerate(row) if abs(v) > 1e-7 * r_max]
+    def _row_complexity(norm_row: np.ndarray) -> tuple[int, int]:
+        r_max = max(float(np.max(np.abs(norm_row))), 1e-15)
+        nz = [i for i, v in enumerate(norm_row) if abs(v) > 1e-7 * r_max]
         max_d = max((terms_eff[i].total_degree for i in nz), default=0)
         return (len(nz), max_d)
 
-    ordered_rows = sorted(sparse_rows, key=_row_complexity)
+    ordered_norm_rows = sorted(sparse_norm_rows, key=_row_complexity)
 
     # Filter for functional independence via gradient Jacobian at sampled anchor points
     probe_idx = np.linspace(0, X.shape[0] - 1, min(24, X.shape[0]), dtype=int)
     accepted_grads: list[np.ndarray] = []  # Each shape (n_probe, N)
     candidates: list[CandidateInvariant] = []
+    max_rel_drift_tol = max(1e-2, 100.0 * null_sv_tol)
 
     X_eval, Xdot_eval = eval_trajectories_xdot if eval_trajectories_xdot is not None else (X, Xdot)
-    _, dPhi_eval = eval_basis_and_jacobian(X_eval, terms_eff)
 
-    for row in ordered_rows:
+    for norm_row in ordered_norm_rows:
         if max_invariants is not None and len(candidates) >= max_invariants:
             break
+
+        n_max = max(float(np.max(np.abs(norm_row))), 1e-15)
+        nz_idx = [i for i, v in enumerate(norm_row) if abs(v) > 1e-7 * n_max]
+        if not nz_idx:
+            continue
+        row = np.zeros_like(norm_row)
+        row[nz_idx] = norm_row[nz_idx] / scales[nz_idx]
 
         # Gradient of candidate h at probe points: grad_h[m, j] = sum_p row[p] * dPhi[m, p, j]
         grad_probe = np.einsum("p,mpj->mj", row, dPhi_eff[probe_idx])
@@ -755,19 +824,31 @@ def discover_unnamed_invariants(
             if not is_indep:
                 continue
 
-        # Normalize to monic leading coefficient, snap to exact rationals, then measure |dh/dt|
-        r_max = max(float(np.max(np.abs(row))), 1e-15)
-        nz_idx = [i for i, v in enumerate(row) if abs(v) > 1e-7 * r_max]
-        if not nz_idx:
+        # Rescale active entries by min(|row[nz]|) so every active term has |c| >= 1.0
+        # before rational snapping (preventing multi-scale terms like 1e-8 from being dropped),
+        # then let canonicalize_ast(..., make_monic=True) divide by the exact grlex-leading term.
+        min_active = min(abs(float(row[i])) for i in nz_idx)
+        if min_active <= 0.0:
             continue
-        row_monic = row / row[nz_idx[0]]
-        _, row_snapped = _snap_coeffs_to_rationals(row_monic, make_monic=True, coeff_tol=1e-7)
-        dh_dt = np.einsum("p,mpj,mj->m", row_snapped, dPhi_eval, Xdot_eval)
-        max_drift = float(np.max(np.abs(dh_dt)))
+        row_prescaled = np.zeros_like(row)
+        row_prescaled[nz_idx] = row[nz_idx] / min_active
 
         expr_ast, n_nodes = linear_combo_to_ast(
-            row_monic, terms_eff, dataset.symbol_names, make_monic=True, coeff_tol=1e-7
+            row_prescaled, terms_eff, dataset.symbol_names, make_monic=True, coeff_tol=1e-7
         )
+        if expr_ast.op == "rat":
+            continue
+
+        # Evaluate drift directly on the emitted canonical monic ExprAST (zero scale mismatch)
+        _, grad_ast = _eval_ast_and_grad(expr_ast, dataset.symbol_names, X_eval)
+        dh_dt = np.sum(grad_ast * Xdot_eval, axis=-1)
+        max_drift = float(np.max(np.abs(dh_dt)))
+        term_scale = np.sum(np.abs(grad_ast * Xdot_eval), axis=-1)
+        max_term_scale = float(np.max(term_scale)) if term_scale.size else 0.0
+        rel_drift = (max_drift / max_term_scale) if max_term_scale > 1e-15 else 0.0
+        if not math.isfinite(max_drift) or rel_drift > max_rel_drift_tol:
+            continue
+
         accepted_grads.append(grad_probe)
         candidates.append(
             CandidateInvariant(
@@ -845,8 +926,9 @@ def discover_symmetries_and_structure_constants(
     if not np.any(null_mask):
         return [], None
 
-    V_null_raw = Vt[null_mask] / col_scales
-    sparse_gens = rref_sparsify(V_null_raw, tol=1e-7)
+    # Sparsify via RREF in normalized space BEFORE unscaling
+    sparse_gens_norm = rref_sparsify(Vt[null_mask], tol=1e-7)
+    sparse_gens = sparse_gens_norm / col_scales
     n_gens = sparse_gens.shape[0]
 
     # Precompute vector-field values V_a(X) and exact Jacobians J_a(X) AFTER rational snapping
@@ -984,11 +1066,23 @@ def estimate_koopman_eigenvalues_edmd(
     if abs(dt_mean) < 1e-15:
         return []
 
+    # Resample onto a uniform time grid when trajectory spacing is non-uniform
+    if float(np.std(dts)) > 1e-3 * abs(dt_mean):
+        t_uni = np.linspace(float(t_arr[0]), float(t_arr[-1]), T, dtype=np.float64)
+        if t_arr[-1] >= t_arr[0]:
+            x_eval = np.column_stack([np.interp(t_uni, t_arr, x_arr[:, j]) for j in range(N)])
+        else:
+            t_rev = t_arr[::-1]
+            x_eval = np.column_stack([np.interp(t_uni, t_rev, x_arr[::-1, j]) for j in range(N)])
+        dt_mean = float(t_uni[1] - t_uni[0])
+    else:
+        x_eval = x_arr
+
     # Standardize state before polynomial lifting for numerical conditioning
-    mu = np.mean(x_arr, axis=0)
-    sd = np.std(x_arr, axis=0)
+    mu = np.mean(x_eval, axis=0)
+    sd = np.std(x_eval, axis=0)
     sd[sd < 1e-12] = 1.0
-    Z = (x_arr - mu) / sd
+    Z = (x_eval - mu) / sd
 
     terms = build_basis_terms(N, obs_degree, include_constant=True, include_inverse=False)
     Psi, _ = eval_basis_and_jacobian(Z, terms)
@@ -1189,8 +1283,9 @@ def analyze_jet_trajectories(
         max_sym_degree=sym_poly_degree,
     )
 
-    lyap = estimate_lyapunov_spectrum(dataset.t_list[0], dataset.x_list[0], sindy_field)
-    koop = estimate_koopman_eigenvalues_edmd(dataset.t_list[0], dataset.x_list[0])
+    traj_idx = manifold_traj_index if manifold_traj_index is not None else 0
+    lyap = estimate_lyapunov_spectrum(dataset.t_list[traj_idx], dataset.x_list[traj_idx], sindy_field)
+    koop = estimate_koopman_eigenvalues_edmd(dataset.t_list[traj_idx], dataset.x_list[traj_idx])
     betti = estimate_betti_numbers(X_manifold)
 
     spec = DynamicalInvariantSpec(

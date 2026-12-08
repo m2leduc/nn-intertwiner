@@ -344,7 +344,10 @@ BEGIN
     END IF;
 
     IF NEW.epistemic_state <> OLD.epistemic_state THEN
-        IF current_setting('blackboard.internal_gate', true) IS DISTINCT FROM 'on' THEN
+        -- Require both internal gate GUC and nested trigger invocation (blocks direct client GUC spoofing).
+        -- In production deployments, also REVOKE UPDATE, DELETE ON blackboard_artifacts from app roles.
+        IF current_setting('blackboard.internal_gate', true) IS DISTINCT FROM 'on'
+           OR pg_trigger_depth() <= 1 THEN
             RAISE EXCEPTION 'epistemic_state can only be modified via inserting a verification_certificates record.';
         END IF;
 
@@ -430,6 +433,10 @@ BEGIN
         RAISE EXCEPTION 'Contradictory FAIL certificate rejected for already FORMALLY_PROVEN artifact %.', NEW.target_hash;
     END IF;
 
+    IF NEW.verdict = 'PASS' AND v_cur_state = 'REFUTED' THEN
+        RAISE EXCEPTION 'Contradictory PASS certificate rejected for already REFUTED artifact %.', NEW.target_hash;
+    END IF;
+
     IF NEW.verdict = 'PASS' THEN
         IF v_cur_state NOT IN ('FORMALLY_PROVEN', 'REFUTED')
            AND epistemic_state_rank(NEW.granted_state) > epistemic_state_rank(v_cur_state) THEN
@@ -443,17 +450,17 @@ BEGIN
                 PERFORM set_config('blackboard.internal_gate', 'off', true);
                 RAISE;
             END;
-        END IF;
 
-        PERFORM pg_notify(
-            'blackboard_verified',
-            json_build_object(
-                'target_hash', NEW.target_hash,
-                'verdict', 'PASS',
-                'state', NEW.granted_state,
-                'engine', NEW.verifier_engine
-            )::TEXT
-        );
+            PERFORM pg_notify(
+                'blackboard_verified',
+                json_build_object(
+                    'target_hash', NEW.target_hash,
+                    'verdict', 'PASS',
+                    'state', NEW.granted_state,
+                    'engine', NEW.verifier_engine
+                )::TEXT
+            );
+        END IF;
 
     ELSIF NEW.verdict = 'FAIL' THEN
         IF v_cur_state <> 'REFUTED' THEN

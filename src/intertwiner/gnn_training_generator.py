@@ -19,9 +19,14 @@ from intertwiner.equivariant_simplicial_gnn import (
     SparseMatrixCSR,
     TorusCellComplex2D,
     coarse_grain_su2_2x2,
+    compute_edge_staples,
     compute_plaquette_holonomies,
     compute_rect_wilson_loops,
     gauge_transform_links,
+    quat_exp_imag,
+    quat_inv,
+    quat_mul,
+    quat_normalize,
     random_su2,
     sample_su2_wilson_ensemble,
 )
@@ -59,6 +64,59 @@ def su2_2d_exact_blocking_targets(beta: float) -> tuple[float, float, float]:
     p_coarse = u ** 4
     rect_coarse = p_coarse * p_coarse
     return u, p_coarse, rect_coarse
+
+def su2_2d_invert_plaquette_to_beta(
+    plaq: float, beta_range: tuple[float, float] = (0.2, 20.0)
+) -> float:
+    """Invert exact 2D SU(2) u(beta) = I_2(beta)/I_1(beta) == plaq via monotone bisection."""
+    lo, hi = float(beta_range[0]), float(beta_range[1])
+    if not math.isfinite(plaq):
+        return lo
+    if plaq <= su2_2d_wilson_plaquette(lo):
+        return lo
+    if plaq >= su2_2d_wilson_plaquette(hi):
+        return hi
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        if su2_2d_wilson_plaquette(mid) < plaq:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+def rk3_wilson_flow_su2(
+    complex_2d: TorusCellComplex2D,
+    U: torch.Tensor,
+    *,
+    flow_tau: float = 0.25,
+    n_steps: int = 4,
+) -> torch.Tensor:
+    """
+    Exact 3rd-order Lüscher RK3 Wilson gradient flow on 2D SU(2) lattice links.
+    Produces a genuinely non-trivial gauge-covariant smoothed target configuration
+    U_WF(flow_tau) whose 2x2 coarse-grained Wilson loops strictly exceed unsmeared u(beta)^4,
+    eliminating identity-collapse in GaugeEquivariantSimplicialLayer supervision.
+    """
+    if flow_tau <= 0.0 or n_steps <= 0:
+        return U.clone()
+    eps = float(flow_tau) / float(n_steps)
+
+    def _wilson_force(U_cur: torch.Tensor) -> torch.Tensor:
+        staples = compute_edge_staples(complex_2d, U_cur)  # (..., n1, 2, 4)
+        local_hol = quat_mul(staples, quat_inv(U_cur).unsqueeze(-2))
+        return torch.sum(local_hol[..., 1:], dim=-2)       # (..., n1, 3)
+
+    W = U.clone()
+    for _ in range(n_steps):
+        Z0 = eps * _wilson_force(W)
+        W1 = quat_normalize(quat_mul(quat_exp_imag(0.25 * Z0), W))
+        Z1 = eps * _wilson_force(W1)
+        W2 = quat_normalize(quat_mul(quat_exp_imag((8.0 / 9.0) * Z1 - (17.0 / 36.0) * Z0), W1))
+        Z2 = eps * _wilson_force(W2)
+        W = quat_normalize(
+            quat_mul(quat_exp_imag(0.75 * Z2 - (8.0 / 9.0) * Z1 + (17.0 / 36.0) * Z0), W2)
+        )
+    return W
 
 
 def su2_continuum_2loop_rg_step(
@@ -110,9 +168,9 @@ class SU2LatticeBatchSample:
 class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
     """
     Streams thermalized 2D SU(2) Wilson gauge ensembles across (L, beta) curricula
-    paired with exact 2D SU(2) Wilson area-law 2x2 blocking targets:
-      <P_coarse> = u(beta)^4 = (I_2(beta)/I_1(beta))^4,
-      <W_{2x1,coarse}> = <P_coarse>^2.
+    paired with non-trivial exact RK3 Lüscher Wilson-flowed 2x2 blocking targets
+    U_WF(target_flow_tau) -> coarse_grain_su2_2x2(U_WF), preventing identity collapse
+    while preserving exact SU(2) gauge covariance and common-random-numbers low variance.
     """
 
     def __init__(
@@ -123,7 +181,8 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
         configs_per_sample: int = 16,
         mc_sweeps: int = 40,
         pool_refresh_every: int = 6,
-        n_f_dirac: int = 0,
+        target_flow_tau: float = 0.25,
+        rk3_steps: int = 4,
         seed: int = 42,
         device: torch.device | None = None,
     ) -> None:
@@ -140,7 +199,8 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
         self.configs_per_sample = configs_per_sample
         self.mc_sweeps = mc_sweeps
         self.pool_refresh_every = max(1, int(pool_refresh_every))
-        self.n_f_dirac = n_f_dirac
+        self.target_flow_tau = max(0.05, float(target_flow_tau))
+        self.rk3_steps = max(1, int(rk3_steps))
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.rng = np.random.default_rng(seed)
         self._complex_cache: dict[int, TorusCellComplex2D] = {}
@@ -148,6 +208,7 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
         self._ensemble_pool: list[SU2LatticeBatchSample] = []
         self._pool_age: int = 0
         self._pool_stage: int = -1
+        self._pool_diff: float = -1.0
 
     def get_complex(self, L: int) -> TorusCellComplex2D:
         if L not in self._complex_cache:
@@ -167,13 +228,17 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
         with torch.no_grad():
             _, w11 = compute_plaquette_holonomies(cplx, U)
             mean_p = float(w11.mean().item())
+            # Exact RK3 Lüscher Wilson-flow target on the SAME ensemble (common random numbers)
+            U_wf = rk3_wilson_flow_su2(cplx, U, flow_tau=self.target_flow_tau, n_steps=self.rk3_steps)
+            coarse_wf, U_wf_c = coarse_grain_su2_2x2(cplx, U_wf)
+            _, p_wf_c = compute_plaquette_holonomies(coarse_wf, U_wf_c)
+            p_tgt = float(p_wf_c.mean().item())
+            if coarse_wf.L >= 3:
+                rect_tgt = float(compute_rect_wilson_loops(coarse_wf, U_wf_c).mean().item())
+            else:
+                rect_tgt = p_tgt * p_tgt
 
         a_fine = max(1e-8, (1.0 - mean_p) / (6.0 * (math.pi ** 2)))
-        # Exact 2D SU(2) Wilson area-law 2x2 blocking targets:
-        # <P_coarse> = u(beta)^4, <W_{2x1}> = <P_coarse>^2
-        _, p_tgt, rect_tgt = su2_2d_exact_blocking_targets(beta)
-        p_tgt = max(0.05, min(0.995, p_tgt))
-        rect_tgt = p_tgt * p_tgt
         a_tgt = max(1e-8, (1.0 - p_tgt) / (6.0 * (math.pi ** 2)))
 
         return SU2LatticeBatchSample(
@@ -201,6 +266,7 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
             or len(self._ensemble_pool) < batch_size
             or self._pool_age >= self.pool_refresh_every
             or self._pool_stage != self.curriculum.stage
+            or abs(diff - self._pool_diff) > 1e-3
         )
         if need_refresh:
             pool_size = max(batch_size * 2, 6)
@@ -213,6 +279,7 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
             self._ensemble_pool = new_pool
             self._pool_age = 0
             self._pool_stage = self.curriculum.stage
+            self._pool_diff = diff
 
         self._pool_age += 1
         idxs = self.rng.choice(len(self._ensemble_pool), size=batch_size, replace=False)
@@ -233,9 +300,24 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
             trajs = blob_store.load_jet_trajectories(h, verify_hash=True)
             if not trajs or not trajs[0]:
                 continue
-            a0 = float(trajs[0][0].jets["a_su2_plaq"][0])
-            # Invert approximate weak-coupling relation a ~ 1/(4*pi^2 * beta) -> beta
-            beta_est = float(np.clip(1.0 / max(4.0 * (math.pi ** 2) * a0, 0.1), *self.beta_range))
+            meta_beta = rec.metadata.get("beta_bare")
+            if isinstance(meta_beta, (int, float)) and math.isfinite(float(meta_beta)):
+                beta_est = float(np.clip(float(meta_beta), *self.beta_range))
+            else:
+                s0 = trajs[0][0]
+                a0 = float(s0.jets["a_su2_plaq"][0])
+                t0 = float(s0.scale_log_mu)
+                # Account for Lüscher tau_0^2 scaling when trajectory has flowing scale_log_mu != 0
+                has_flow_scale = (
+                    len(trajs[0]) > 1
+                    and abs(float(trajs[0][-1].scale_log_mu) - t0) > 1e-9
+                )
+                if has_flow_scale:
+                    tau0 = math.exp(-2.0 * t0) / 8.0
+                    e0 = (6.0 * (math.pi ** 2) * a0) / max(tau0 * tau0, 1e-12)
+                else:
+                    e0 = 6.0 * (math.pi ** 2) * a0
+                beta_est = su2_2d_invert_plaquette_to_beta(1.0 - e0, self.beta_range)
             self.replay.add_positive(
                 sample_id=f"su2_blob:{h}",
                 payload={"L": self.lattice_sizes[0], "beta_bare": beta_est},
@@ -252,9 +334,15 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
             "SU2_COARSE_MISMATCH",
         }:
             return None
-        L_raw = int(row.witness.get("L", self.lattice_sizes[0]))
-        L_even = max(4, L_raw - (L_raw % 2))
-        beta_bad = float(row.witness.get("beta_bare", self.beta_range[0]))
+        max_L = max(16, max(self.lattice_sizes))
+        try:
+            L_raw = int(row.witness.get("L", self.lattice_sizes[0]))
+            beta_bad = float(row.witness.get("beta_bare", self.beta_range[0]))
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(beta_bad):
+            return None
+        L_even = min(max_L, max(4, L_raw - (L_raw % 2)))
         return {
             "L": L_even,
             "beta_bare": float(np.clip(beta_bad, self.beta_range[0], self.beta_range[1])),
@@ -297,10 +385,8 @@ def train_gauge_equivariant_simplicial_rg(
             U_cur = model(fine, U_cur, dt=smear_dt)
         coarse, U_c = coarse_grain_su2_2x2(fine, U_cur)
         _, p_c = compute_plaquette_holonomies(coarse, U_c)
-        w21_c = compute_rect_wilson_loops(coarse, U_c)
 
         mean_p_c = p_c.mean()
-        mean_r_c = w21_c.mean()
         a_c = torch.clamp((1.0 - mean_p_c) / (6.0 * (math.pi ** 2)), min=1e-8)
 
         # Measure irreducible Monte Carlo standard error across configs in the batch
@@ -311,10 +397,15 @@ def train_gauge_equivariant_simplicial_rg(
             mc_se = float(a_per_cfg.std(unbiased=False).item()) / math.sqrt(n_cfg)
             mc_floor_rel = mc_se / max(s.a_target_coarse, 1e-6)
 
-        # Relative 2D exact Wilson blocking error + Wilson area-law rectangle consistency
+        # Relative RK3 Wilson-flow blocking error + 2x1 rectangle consistency (skip Lc < 3 wraparound)
         rel_rg = (a_c - s.a_target_coarse) / max(s.a_target_coarse, 1e-6)
         loss_rg = rel_rg ** 2
-        loss_rect = (mean_r_c - mean_p_c * mean_p_c) ** 2 + (mean_r_c - s.target_rect_coarse) ** 2
+        if coarse.L >= 3:
+            w21_c = compute_rect_wilson_loops(coarse, U_c)
+            mean_r_c = w21_c.mean()
+            loss_rect = (mean_r_c - s.target_rect_coarse) ** 2
+        else:
+            loss_rect = torch.tensor(0.0, dtype=torch.float64, device=dev)
         return loss_rg + rect_loss_weight * loss_rect, float(torch.abs(rel_rg).item()), mc_floor_rel
 
     loss_hist: list[float] = []
@@ -366,6 +457,7 @@ def train_gauge_equivariant_simplicial_rg(
         cplx_ood = generator.get_complex(ood_eval_L)
         ood_sample = generator._build_sample(ood_eval_L, beta=3.0, n_cfgs=12)
         _, ood_rel_err, ood_mc_floor = _eval_sample_loss(ood_sample)
+        _, mean_smear_weight = model.step_with_mean_weight(cplx_ood, ood_sample.U_fine, dt=smear_dt)
 
         gen = torch.Generator(device=dev).manual_seed(generator.seed + 99)
         U_t = random_su2((2, cplx_ood.n1), dev, gen)
@@ -391,6 +483,7 @@ def train_gauge_equivariant_simplicial_rg(
                 "ood_rel_rg_err": ood_rel_err,
                 "mc_noise_floor_rel": mean_mc_floor,
                 "gauge_equivariance_err": eq_err,
+                "mean_smear_weight": mean_smear_weight,
             },
             curriculum=generator.curriculum,
             arch_config={
@@ -408,6 +501,7 @@ def train_gauge_equivariant_simplicial_rg(
         "ood_rel_rg_err": ood_rel_err,
         "mc_noise_floor_rel": mean_mc_floor,
         "gauge_equivariance_err": eq_err,
+        "mean_smear_weight": mean_smear_weight,
         "manifest": manifest,
     }
 
@@ -468,6 +562,7 @@ def _reduce_logical_weights(logicals: np.ndarray, hz_dense: np.ndarray) -> np.nd
         return logicals
     reduced = logicals.copy()
     hz_rows = hz_dense.astype(np.int64) % 2
+    n_hz = hz_rows.shape[0]
     for i in range(reduced.shape[0]):
         cur = reduced[i]
         cur_w = int(np.sum(cur))
@@ -476,7 +571,7 @@ def _reduce_logical_weights(logicals: np.ndarray, hz_dense: np.ndarray) -> np.nd
             improved = False
             best_w = cur_w
             best_vec = cur
-            for r in range(hz_rows.shape[0]):
+            for r in range(n_hz):
                 cand = cur ^ hz_rows[r]
                 w = int(np.sum(cand))
                 if w < best_w:
@@ -486,7 +581,57 @@ def _reduce_logical_weights(logicals: np.ndarray, hz_dense: np.ndarray) -> np.nd
                 cur = best_vec
                 cur_w = best_w
                 improved = True
+        # Pairwise 2-stabilizer reduction pass (reduces qLDPC logicals toward code distance d)
+        if n_hz <= 64 and cur_w > 3:
+            pair_improved = True
+            while pair_improved and cur_w > 3:
+                pair_improved = False
+                best_w = cur_w
+                best_vec = cur
+                for r1 in range(n_hz):
+                    v1 = cur ^ hz_rows[r1]
+                    for r2 in range(r1 + 1, n_hz):
+                        cand = v1 ^ hz_rows[r2]
+                        w = int(np.sum(cand))
+                        if w < best_w:
+                            best_w = w
+                            best_vec = cand
+                if best_w < cur_w:
+                    cur = best_vec
+                    cur_w = best_w
+                    pair_improved = True
         reduced[i] = cur
+
+    # Invertible GF(2) basis reduction among logical rows (L_i <- L_i ^ L_j, j != i)
+    # plus stabilizer re-reduction preserves exact coset span while driving HGP qLDPC
+    # logical weights down toward minimum code distance d.
+    n_log = reduced.shape[0]
+    if n_log > 1:
+        basis_improved = True
+        while basis_improved:
+            basis_improved = False
+            for i in range(n_log):
+                cur = reduced[i]
+                cur_w = int(np.sum(cur))
+                best_w = cur_w
+                best_vec = cur
+                for j in range(n_log):
+                    if j == i:
+                        continue
+                    cand = cur ^ reduced[j]
+                    w = int(np.sum(cand))
+                    if w < best_w:
+                        best_w = w
+                        best_vec = cand
+                for r in range(n_hz):
+                    cand = cur ^ hz_rows[r]
+                    w = int(np.sum(cand))
+                    if w < best_w:
+                        best_w = w
+                        best_vec = cand
+                if best_w < cur_w:
+                    reduced[i] = best_vec
+                    basis_improved = True
     return reduced
 
 
@@ -785,25 +930,37 @@ class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
         n_imp = n_shots // 2
         n_clu = n_shots - n_imp
 
-        # 1. Exact zero-truncated Bernoulli(p_prop) importance sampling
+        # 1. Exact O(1) zero-truncated Binomial(n, p_prop | wt >= 1) importance sampling
         p_prop = min(0.14, max(p_phys, p_phys * (1.20 + 0.35 * difficulty) + 0.008))
-        e_imp = (self.rng.random((n_imp, n)) < p_prop).astype(np.int64)
-        # Rejection-resample zero-weight rows to draw strictly from Bernoulli(p_prop | wt >= 1)
-        zero_rows = np.flatnonzero(e_imp.sum(axis=1) == 0)
-        for _ in range(16):
-            if zero_rows.size == 0:
-                break
-            e_imp[zero_rows] = (self.rng.random((zero_rows.size, n)) < p_prop).astype(np.int64)
-            zero_rows = zero_rows[e_imp[zero_rows].sum(axis=1) == 0]
-        # Exact unbiased log-likelihood ratio for zero-truncated Bernoulli:
-        # normalizing constants (1 - (1-p)^n) cancel in self-normalization;
-        # if any row remained zero after 16 retries, handle exact unconditioned ratio cleanly.
-        wt_imp = e_imp.sum(axis=1).astype(np.float64)
-        log_w = wt_imp * math.log(p_phys / p_prop) + (n - wt_imp) * math.log((1.0 - p_phys) / (1.0 - p_prop))
-        # Exact self-normalized importance weights (shift by max for numerical stability)
-        log_w_shifted = np.clip(log_w - float(np.max(log_w)), -40.0, 0.0)
-        w_imp = np.exp(log_w_shifted)
-        w_imp = w_imp / max(float(np.mean(w_imp)), 1e-12)
+        e_imp = np.zeros((n_imp, n), dtype=np.int64)
+        if n_imp > 0:
+            # Exact zero-truncated Binomial PMF over w = 1..n in log-space
+            ks = np.arange(1, n + 1, dtype=np.int64)
+            log_pmf = np.array(
+                [
+                    math.lgamma(n + 1)
+                    - math.lgamma(int(k) + 1)
+                    - math.lgamma(n - int(k) + 1)
+                    + int(k) * math.log(p_prop)
+                    + (n - int(k)) * math.log(1.0 - p_prop)
+                    for k in ks
+                ],
+                dtype=np.float64,
+            )
+            log_pmf -= float(np.max(log_pmf))
+            pmf = np.exp(log_pmf)
+            pmf /= float(np.sum(pmf))
+            wts = self.rng.choice(ks, size=n_imp, p=pmf)
+            for r in range(n_imp):
+                locs = self.rng.choice(n, size=int(wts[r]), replace=False)
+                e_imp[r, locs] = 1
+            wt_imp = wts.astype(np.float64)
+            log_w = wt_imp * math.log(p_phys / p_prop) + (n - wt_imp) * math.log((1.0 - p_phys) / (1.0 - p_prop))
+            log_w_shifted = np.clip(log_w - float(np.max(log_w)), -40.0, 0.0)
+            w_imp = np.exp(log_w_shifted)
+            w_imp = w_imp / max(float(np.mean(w_imp)), 1e-12)
+        else:
+            w_imp = np.zeros((0,), dtype=np.float64)
 
         # 2. Tanner-graph-localized rare multi-qubit clusters (qubits sharing Z-checks)
         e_clu = np.zeros((n_clu, n), dtype=np.int64)
@@ -1104,9 +1261,13 @@ def evaluate_tanner_decoder_metrics(
     log_parity_err = np.any(((res @ code.logical_z_ops.T) % 2) != 0, axis=1)
     silent_log = (~unsat) & log_parity_err
     log_fail = unsat | log_parity_err
+    syn_clear = float(1.0 - np.mean(unsat))
+    ler = float(np.mean(log_fail))
     return {
-        "syndrome_clear_rate": float(1.0 - np.mean(unsat)),
-        "logical_error_rate": float(np.mean(log_fail)),
+        "syndrome_clear_rate": syn_clear,
+        "syndrome_clear_rate_se": math.sqrt(max(syn_clear * (1.0 - syn_clear), 0.0) / max(1, n_shots)),
+        "logical_error_rate": ler,
+        "logical_error_rate_se": math.sqrt(max(ler * (1.0 - ler), 0.0) / max(1, n_shots)),
         "silent_logical_error_rate": float(np.mean(silent_log)),
         "p_phys": p_phys,
     }

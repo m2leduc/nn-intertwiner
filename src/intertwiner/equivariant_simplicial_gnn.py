@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from array import array
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -11,7 +12,7 @@ from typing import Literal
 import numpy as np
 import torch
 import torch.nn as nn
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from intertwiner.gap_lie_verifier import AlgebraicSpecRef, canonicalize_cartan_spec
 from intertwiner.rg_beta_generator import JetSpaceSample, RGFlowSample
@@ -21,6 +22,8 @@ from intertwiner.rg_beta_generator import JetSpaceSample, RGFlowSample
 # =============================================================================
 
 class SparseMatrixCSR(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     shape: tuple[int, int]
     field: Literal["GF2", "Z", "Q"]
     row_ptr: list[int]
@@ -43,10 +46,29 @@ class SparseMatrixCSR(BaseModel):
         for r in range(n_rows):
             if self.row_ptr[r] > self.row_ptr[r + 1]:
                 raise ValueError(f"row_ptr is not monotonic at row {r}.")
+            prev_c = -1
+            for idx in range(self.row_ptr[r], self.row_ptr[r + 1]):
+                c = self.col_idx[idx]
+                if c <= prev_c:
+                    raise ValueError(
+                        f"col_idx must be strictly increasing within row {r} (got {c} after {prev_c})."
+                    )
+                prev_c = c
         for c in self.col_idx:
             if c < 0 or c >= n_cols:
                 raise ValueError(f"Column index {c} out of bounds for n_cols={n_cols}.")
+        if self.field == "GF2":
+            for v in self.vals:
+                if v not in (0, 1):
+                    raise ValueError(f"GF2 CSR values must be in {{0, 1}}, got {v}.")
         return self
+
+    def topology_digest(self) -> str:
+        h = hashlib.blake2b(digest_size=16)
+        h.update(f"{self.shape[0]}x{self.shape[1]}:{self.field}:".encode("ascii"))
+        h.update(array("q", self.row_ptr).tobytes())
+        h.update(array("q", self.col_idx).tobytes())
+        return h.hexdigest()
 
     @classmethod
     def from_coo(
@@ -140,28 +162,68 @@ def hash_discrete_complex_spec(spec: DiscreteComplexSpec) -> str:
 # 2. Periodic 2D Cell / Toric Complex Builder & Permutation-Invariant WL Hash
 # =============================================================================
 
-def _gf2_rank(mat: np.ndarray) -> int:
-    """Exact matrix rank over GF(2) via Gaussian elimination."""
-    A = (mat.astype(np.int64) % 2).copy()
-    n_rows, n_cols = A.shape
-    r = 0
-    for c in range(n_cols):
-        if r >= n_rows:
-            break
-        piv = -1
-        for i in range(r, n_rows):
-            if A[i, c] == 1:
-                piv = i
+def _gf2_rank_csr(mat: SparseMatrixCSR) -> int:
+    """Exact sparse matrix rank over GF(2) via Python bitmask Gaussian elimination."""
+    basis: dict[int, int] = {}
+    for r in range(mat.shape[0]):
+        mask = 0
+        for idx in range(mat.row_ptr[r], mat.row_ptr[r + 1]):
+            if mat.vals[idx] & 1:
+                mask |= 1 << mat.col_idx[idx]
+        while mask:
+            piv = mask.bit_length() - 1
+            piv_row = basis.get(piv)
+            if piv_row is None:
+                basis[piv] = mask
                 break
-        if piv == -1:
-            continue
-        if piv != r:
-            A[[r, piv]] = A[[piv, r]]
-        for i in range(r + 1, n_rows):
-            if A[i, c] == 1:
-                A[i] ^= A[r]
-        r += 1
-    return r
+            mask ^= piv_row
+    return len(basis)
+
+def _mod_p_rank_csr(mat: SparseMatrixCSR, prime: int) -> int:
+    """Exact sparse matrix rank over F_p without dense O(n1 * n2) allocation or FP64 noise."""
+    basis: dict[int, dict[int, int]] = {}
+    for r in range(mat.shape[0]):
+        row: dict[int, int] = {}
+        for idx in range(mat.row_ptr[r], mat.row_ptr[r + 1]):
+            v = mat.vals[idx] % prime
+            if v:
+                row[mat.col_idx[idx]] = v
+        while row:
+            piv_col = min(row.keys())
+            piv_val = row[piv_col]
+            piv_row = basis.get(piv_col)
+            if piv_row is None:
+                inv_p = pow(piv_val, prime - 2, prime)
+                basis[piv_col] = {c: (val * inv_p) % prime for c, val in row.items()}
+                break
+            for c, pv in piv_row.items():
+                nv = (row.get(c, 0) - piv_val * pv) % prime
+                if nv:
+                    row[c] = nv
+                else:
+                    row.pop(c, None)
+    return len(basis)
+
+def _exact_real_rank_csr(mat: SparseMatrixCSR) -> int:
+    """Exact rank over Q estimated via two large primes (zero floating-point rounding)."""
+    return max(_mod_p_rank_csr(mat, 1_000_003), _mod_p_rank_csr(mat, 1_000_033))
+
+def _gf2_rank(mat: np.ndarray) -> int:
+    """Exact matrix rank over GF(2) via bitmask elimination."""
+    A = mat.astype(np.int64) & 1
+    basis: dict[int, int] = {}
+    for r in range(A.shape[0]):
+        mask = 0
+        for c in np.flatnonzero(A[r]):
+            mask |= 1 << int(c)
+        while mask:
+            piv = mask.bit_length() - 1
+            piv_row = basis.get(piv)
+            if piv_row is None:
+                basis[piv] = mask
+                break
+            mask ^= piv_row
+    return len(basis)
 
 
 def compute_wl_complex_hash(
@@ -179,7 +241,11 @@ def compute_wl_complex_hash(
       - Disconnected vs connected complexes (via beta_0, beta_1, beta_2).
     """
     n0, n1 = d1.shape
-    _, n2 = d2.shape
+    n1_d2, n2 = d2.shape
+    if n1 != n1_d2:
+        raise ValueError(
+            f"Incompatible boundary operator shapes for WL hash: d1={d1.shape}, d2={d2.shape}."
+        )
     total_nodes = n0 + n1 + n2
     adj: list[list[tuple[int, int]]] = [[] for _ in range(total_nodes)]
 
@@ -231,16 +297,14 @@ def compute_wl_complex_hash(
         dist_profiles.append(",".join(f"{k}:{hist[k]}" for k in sorted(hist.keys())))
     dist_profiles.sort()
 
-    # Exact topological invariants: GF(2) Betti numbers + real kernel of d2 (orientability)
-    d1_dense = d1.to_dense_int()
-    d2_dense = d2.to_dense_int()
-    rank_d1_gf2 = _gf2_rank(d1_dense)
-    rank_d2_gf2 = _gf2_rank(d2_dense)
+    # Exact sparse topological invariants: GF(2) Betti numbers + exact mod-p kernel of d2
+    rank_d1_gf2 = _gf2_rank_csr(d1)
+    rank_d2_gf2 = _gf2_rank_csr(d2)
     beta0 = n0 - rank_d1_gf2
     beta1_gf2 = (n1 - rank_d1_gf2) - rank_d2_gf2
     beta2_gf2 = n2 - rank_d2_gf2
     if d2.field != "GF2":
-        rank_d2_real = int(np.linalg.matrix_rank(d2_dense.astype(np.float64)))
+        rank_d2_real = _exact_real_rank_csr(d2)
         ker_d2_real = n2 - rank_d2_real
     else:
         ker_d2_real = beta2_gf2
@@ -570,9 +634,9 @@ class GaugeEquivariantSimplicialLayer(nn.Module):
         )
         self.log_rate = nn.Parameter(torch.tensor(math.log(base_rate), dtype=torch.float64))
 
-    def forward(
+    def step_with_mean_weight(
         self, complex_2d: TorusCellComplex2D, U: torch.Tensor, *, dt: float = 1.0
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, float]:
         _, plaq_tr = compute_plaquette_holonomies(complex_2d, U)         # (..., n2)
         staples = compute_edge_staples(complex_2d, U)                    # (..., n1, 2, 4)
 
@@ -591,7 +655,13 @@ class GaugeEquivariantSimplicialLayer(nn.Module):
 
         # Exact covariant L-Exp update preserving SU(2) manifold & local gauge symmetry
         E_upd = quat_exp_imag(dt * alg_vec)
-        return quat_normalize(quat_mul(E_upd, U))
+        U_next = quat_normalize(quat_mul(E_upd, U))
+        return U_next, float(weights.detach().mean().item())
+
+    def forward(
+        self, complex_2d: TorusCellComplex2D, U: torch.Tensor, *, dt: float = 1.0
+    ) -> torch.Tensor:
+        return self.step_with_mean_weight(complex_2d, U, dt=dt)[0]
 
 def coarse_grain_su2_2x2(
     fine: TorusCellComplex2D, U_fine: torch.Tensor
@@ -646,7 +716,7 @@ class EquivariantTannerNeuralBP(nn.Module):
         self.beta_v2c = nn.Parameter(torch.ones(n_iters, dtype=torch.float64) * 0.85)
         self.logit_damp = nn.Parameter(torch.zeros(n_iters, dtype=torch.float64))
         self.gamma_out = nn.Parameter(torch.tensor(1.0, dtype=torch.float64))
-        self._edge_cache: dict[tuple[int, tuple[int, int], int, str], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._edge_cache: dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]] = {}
 
     @staticmethod
     def _extract_tanner_edges(
@@ -666,7 +736,7 @@ class EquivariantTannerNeuralBP(nn.Module):
     def _get_tanner_edges(
         self, H_csr: SparseMatrixCSR, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        key = (id(H_csr), H_csr.shape, len(H_csr.col_idx), str(device))
+        key = (H_csr.topology_digest(), str(device))
         cached = self._edge_cache.get(key)
         if cached is None:
             if len(self._edge_cache) >= 64:
@@ -768,25 +838,30 @@ def _safe_stderr(vals: torch.Tensor) -> float:
 
 
 def _estimate_derivatives_central(
-    t_vals: Sequence[float], series: dict[str, list[float]]
+    t_vals: Sequence[float],
+    series: dict[str, list[float]],
+    *,
+    edge_order: Literal[1, 2] = 2,
 ) -> list[dict[str, float]]:
-    """FP64 2nd-order finite-difference beta estimates along a (possibly non-uniform) RG curve."""
+    """FP64 finite-difference beta estimates along a (possibly non-uniform) RG curve."""
     T = len(t_vals)
     names = list(series.keys())
     if T == 0:
         return []
     t_arr = np.asarray(t_vals, dtype=np.float64)
+    dt_diffs = np.abs(np.diff(t_arr)) if T > 1 else np.zeros(0, dtype=np.float64)
+    degenerate_t = T == 1 or bool(np.any(dt_diffs <= 1e-12))
     grads: dict[str, np.ndarray] = {}
     for n in names:
         y_arr = np.asarray(series[n], dtype=np.float64)
-        if T == 1:
-            grads[n] = np.zeros(1, dtype=np.float64)
+        if degenerate_t:
+            grads[n] = np.zeros(T, dtype=np.float64)
         elif T == 2:
             dt = float(t_arr[1] - t_arr[0])
             slope = (float(y_arr[1] - y_arr[0]) / dt) if abs(dt) > 1e-15 else 0.0
             grads[n] = np.array([slope, slope], dtype=np.float64)
         else:
-            grads[n] = np.gradient(y_arr, t_arr, edge_order=2)
+            grads[n] = np.gradient(y_arr, t_arr, edge_order=edge_order)
     return [{n: float(grads[n][k]) for n in names} for k in range(T)]
 
 @dataclass(frozen=True)
@@ -813,10 +888,13 @@ def run_su2_simplicial_rg_experiment(
     gauge configurations, run GaugeEquivariantSimplicialLayer gradient flow +
     2x2 block-spin coarse-graining, and publish a verified DiscreteComplexSpec.
 
-    Tracks the Lüscher gradient-flow running coupling:
-        a_GF(tau) = tau^2 * E(tau) / (6 pi^2),   t_log_mu = -0.5 * ln(8 * tau)
-    where tau = (step + 1) * flow_dt increases toward the IR (decreasing t_log_mu)
-    and a_GF increases toward the IR, yielding the asymptotically-free sign da/d(log mu) < 0.
+    Tracks the 2D Lüscher gradient-flow running coupling along the ACTUAL
+    integrated smearing time tau_eff = sum(flow_dt * mean(rho_theta)):
+        a_GF(tau_eff) = tau_eff^2 * (1 - <P(tau_eff)>) / (6 pi^2),
+        t_log_mu      = -0.5 * ln(8 * tau_eff)
+    In 2D classical SU(2) (where [g_0^2] = M^2), a_GF(mu) ~ g_0^2 / mu^2 obeys
+    classical dimensional scaling beta(a) = da/d(ln mu) ~= -2a in the scaling
+    window a_lat << sqrt(8 * tau_eff) << L/2; zero smearing yields beta == 0.
     """
     simple_factors, _ = canonicalize_cartan_spec(algebraic_spec.cartan_type)
     if "A1" not in simple_factors:
@@ -835,58 +913,61 @@ def run_su2_simplicial_rg_experiment(
     U = sample_su2_wilson_ensemble(cplx, beta=beta_bare, batch_size=batch_size, seed=seed)
 
     # 1. Measure continuous gauge-equivariant Lüscher gradient-flow RG trajectory (UV -> IR)
-    t_vals: list[float] = []
-    series: dict[str, list[float]] = {
-        "a_su2_plaq": [],
-        "a_su2_rect": [],
-    }
+    raw_points: list[tuple[float, float, float, float]] = []  # (tau_eff, t_log_mu, a_plaq, a_rect)
     observables: list[GaugeObservable] = []
 
     U_flow = U.clone()
+    tau_eff = 0.0
     try:
         with torch.no_grad():
-            for step in range(flow_steps):
-                # Gradient-flow time tau coupled directly to flow_dt; mu(tau) = 1 / sqrt(8 * tau)
-                flow_time = (step + 1) * flow_dt
-                t_log_mu = -0.5 * math.log(max(8.0 * flow_time, 1e-6))
+            # Bare (scale_level=0) observables measured strictly before any smearing
+            _, w11_0 = compute_plaquette_holonomies(cplx, U_flow)
+            w21_0 = compute_rect_wilson_loops(cplx, U_flow)
+            p11_0 = w11_0.mean(dim=-1)
+            p21_0 = w21_0.mean(dim=-1)
+            observables.append(
+                GaugeObservable(
+                    kind="PLAQUETTE_AVG",
+                    support_simplex_ids=list(range(min(8, cplx.n2))),
+                    scale_level=0,
+                    value=float(p11_0.mean().item()),
+                    stderr=_safe_stderr(p11_0),
+                )
+            )
+            observables.append(
+                GaugeObservable(
+                    kind="WILSON_LOOP",
+                    support_simplex_ids=list(range(min(8, cplx.n2))),
+                    scale_level=0,
+                    value=float(p21_0.mean().item()),
+                    stderr=_safe_stderr(p21_0),
+                )
+            )
+
+            for _step in range(flow_steps):
+                U_flow, mean_rho = rg_layer.step_with_mean_weight(cplx, U_flow, dt=flow_dt)
+                step_tau = flow_dt * mean_rho
+                if step_tau >= 1e-9:
+                    tau_eff += step_tau
+
                 _, w11 = compute_plaquette_holonomies(cplx, U_flow)   # (B, n2)
                 w21 = compute_rect_wilson_loops(cplx, U_flow)         # (B, n2)
-
                 p11_per_cfg = w11.mean(dim=-1)
                 p21_per_cfg = w21.mean(dim=-1)
                 mean_11 = float(p11_per_cfg.mean().item())
                 mean_21 = float(p21_per_cfg.mean().item())
 
-                # Lüscher gradient-flow coupling a_GF(tau) ~ tau^2 * <E(tau)>:
-                # increases monotonically toward the IR (da_GF / d(log mu) < 0, asymptotic freedom)
-                flow_scale = flow_time * flow_time
-                a_plaq = max(1e-8, flow_scale * max(1e-8, 1.0 - mean_11) / (6.0 * (math.pi**2)))
-                a_rect = max(1e-8, flow_scale * max(1e-8, 1.0 - mean_21) / (12.0 * (math.pi**2)))
-                t_vals.append(t_log_mu)
-                series["a_su2_plaq"].append(a_plaq)
-                series["a_su2_rect"].append(a_rect)
-
-                if step == 0:
-                    observables.append(
-                        GaugeObservable(
-                            kind="PLAQUETTE_AVG",
-                            support_simplex_ids=list(range(min(8, cplx.n2))),
-                            scale_level=0,
-                            value=mean_11,
-                            stderr=_safe_stderr(p11_per_cfg),
-                        )
-                    )
-                    observables.append(
-                        GaugeObservable(
-                            kind="WILSON_LOOP",
-                            support_simplex_ids=list(range(min(8, cplx.n2))),
-                            scale_level=0,
-                            value=mean_21,
-                            stderr=_safe_stderr(p21_per_cfg),
-                        )
-                    )
-
-                U_flow = rg_layer(cplx, U_flow, dt=flow_dt)
+                if tau_eff > 1e-8:
+                    t_log_mu = -0.5 * math.log(8.0 * tau_eff)
+                    flow_scale = tau_eff * tau_eff
+                    a_plaq = max(1e-8, flow_scale * max(1e-8, 1.0 - mean_11) / (6.0 * (math.pi**2)))
+                    a_rect = max(1e-8, flow_scale * max(1e-8, 1.0 - mean_21) / (12.0 * (math.pi**2)))
+                    raw_points.append((tau_eff, t_log_mu, a_plaq, a_rect))
+                else:
+                    # Zero smearing: do not fabricate a running flow time or negative beta
+                    a_plaq = max(1e-8, max(1e-8, 1.0 - mean_11) / (6.0 * (math.pi**2)))
+                    a_rect = max(1e-8, max(1e-8, 1.0 - mean_21) / (12.0 * (math.pi**2)))
+                    raw_points.append((0.0, 0.0, a_plaq, a_rect))
 
             # 2. Hierarchical 2x2 block-spin coarse-graining observables
             cur_cplx, cur_U = cplx, U_flow
@@ -908,6 +989,22 @@ def run_su2_simplicial_rg_experiment(
     finally:
         if was_training:
             rg_layer.train()
+
+    # Restrict positive-flow trajectories to the physical scaling window sqrt(8*tau) <= L/2
+    # when sufficient points fall inside it (avoiding finite-volume wraparound artifacts).
+    tau_max_window = (float(L) * float(L)) / 32.0
+    pos_points = [pt for pt in raw_points if pt[0] > 1e-8]
+    if pos_points:
+        in_window = [pt for pt in pos_points if pt[0] <= tau_max_window]
+        selected = in_window if len(in_window) >= 3 else pos_points
+    else:
+        selected = raw_points
+
+    t_vals = [pt[1] for pt in selected]
+    series: dict[str, list[float]] = {
+        "a_su2_plaq": [pt[2] for pt in selected],
+        "a_su2_rect": [pt[3] for pt in selected],
+    }
 
     betas = _estimate_derivatives_central(t_vals, series)
     rg_trajectory = [
@@ -951,7 +1048,7 @@ def run_qec_tanner_rg_experiment(
     Build 2D [[2L^2, 2, L]] Z2 toric code Tanner complexes and evaluate zero-shot
     EquivariantTannerNeuralBP decoding along a genuine real-space RG flow across
     increasing lattice sizes L_1 < L_2 < ... at fixed bare physical error rate p_bare,
-    with scale_log_mu = ln(L_k).
+    with UV-to-IR scale_log_mu = -ln(L_k).
     """
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     cplx_primary = TorusCellComplex2D(L, device=dev)
@@ -960,90 +1057,111 @@ def run_qec_tanner_rg_experiment(
     bp.eval()
     rng = np.random.default_rng(seed)
 
-    # Determine fixed bare error rate p for real-space RG flow across scales L -> bL
+    # Determine candidate bare error rates p for real-space RG flow across scales L_1 < ... < L_m
     if p_bare is not None:
-        p_fixed = float(np.clip(p_bare, 1e-4, 0.49))
+        p_candidates = [float(np.clip(p_bare, 1e-4, 0.49))]
     elif p_grid is not None and len(p_grid) > 0:
-        p_fixed = float(np.clip(p_grid[len(p_grid) // 2], 1e-4, 0.49))
+        p_candidates = [float(np.clip(p, 1e-4, 0.49)) for p in p_grid]
     else:
-        p_fixed = 0.05
+        p_candidates = [0.025]
 
     if lattice_sizes is None:
-        scales = tuple(sorted({max(2, L - 2), L, L + 2, L + 4}))
+        scales = tuple(sorted({max(2, L - 2), L, L + 1, L + 2, L + 3, L + 4}))
     else:
         scales = tuple(sorted({int(ell) for ell in lattice_sizes if int(ell) >= 2}))
         if not scales:
             raise ValueError("lattice_sizes must contain at least one integer >= 2.")
 
-    t_vals: list[float] = []
-    series: dict[str, list[float]] = {
-        "K_z2_bare": [],
-        "K_z2_eff": [],
-    }
     observables: list[GaugeObservable] = []
+    cplx_by_scale = {ell: (cplx_primary if ell == L else TorusCellComplex2D(ell, device=dev)) for ell in scales}
+    hz_by_scale = {ell: cplx_by_scale[ell].hz_gf2.to_dense_int() for ell in scales}
 
-    prior_llr = math.log((1.0 - p_fixed) / p_fixed)
-    K_bare = 0.5 * prior_llr
+    best_t_vals: list[float] = []
+    best_series: dict[str, list[float]] = {"K_z2_eff": [], "syn_clear_eff": []}
+    best_score = (-1, -1.0)  # (n_unsaturated, K_eff dynamic range)
+    best_clamped = False
 
     try:
         with torch.no_grad():
-            for ell in scales:
-                cplx_s = cplx_primary if ell == L else TorusCellComplex2D(ell, device=dev)
-                hz_dense = cplx_s.hz_gf2.to_dense_int()
-                errors = (rng.random((n_shots, cplx_s.n1)) < p_fixed).astype(np.int64)
-                syndromes = (errors @ hz_dense.T) % 2
+            for p_fixed in p_candidates:
+                prior_llr = math.log((1.0 - p_fixed) / p_fixed)
+                cand_t: list[float] = []
+                cand_k: list[float] = []
+                cand_syn: list[float] = []
+                n_unsat = 0
+                hit_clamp = False
 
-                syn_t = torch.tensor(syndromes, dtype=torch.float64, device=dev)
-                llr_t = torch.full((n_shots, cplx_s.n1), prior_llr, dtype=torch.float64, device=dev)
+                for ell in scales:
+                    cplx_s = cplx_by_scale[ell]
+                    hz_dense = hz_by_scale[ell]
+                    errors = (rng.random((n_shots, cplx_s.n1)) < p_fixed).astype(np.int64)
+                    syndromes = (errors @ hz_dense.T) % 2
 
-                post_llr = bp(cplx_s.hz_gf2, syn_t, llr_t).cpu().numpy()
-                pred_err = (post_llr < 0.0).astype(np.int64)
-                residual = errors ^ pred_err
+                    syn_t = torch.tensor(syndromes, dtype=torch.float64, device=dev)
+                    llr_t = torch.full((n_shots, cplx_s.n1), prior_llr, dtype=torch.float64, device=dev)
 
-                syn_res = (residual @ hz_dense.T) % 2
-                unsat_rate = float(np.mean(np.any(syn_res != 0, axis=1)))
-                log_fail = np.any(((residual @ cplx_s.logical_z_ops.T) % 2) != 0, axis=1) | np.any(
-                    syn_res != 0, axis=1
-                )
-                p_log = float(np.mean(log_fail))
-                p_log_safe = float(np.clip(p_log, 1e-4, 0.4999))
+                    post_llr = bp(cplx_s.hz_gf2, syn_t, llr_t).cpu().numpy()
+                    pred_err = (post_llr < 0.0).astype(np.int64)
+                    residual = errors ^ pred_err
 
-                # Real-space RG coupling K_eff(L) at fixed bare p_fixed with scale t = ln(L)
-                K_eff = 0.5 * math.log((1.0 - p_log_safe) / p_log_safe)
-                t_vals.append(math.log(float(ell)))
-                series["K_z2_bare"].append(K_bare)
-                series["K_z2_eff"].append(K_eff)
-
-                observables.append(
-                    GaugeObservable(
-                        kind="LOGICAL_OP",
-                        support_simplex_ids=[int(i) for i in np.flatnonzero(cplx_s.logical_z_ops[0])],
-                        scale_level=ell,
-                        value=p_log,
-                        stderr=math.sqrt(max(p_log * (1.0 - p_log), 0.0) / n_shots),
+                    syn_res = (residual @ hz_dense.T) % 2
+                    unsat_rate = float(np.mean(np.any(syn_res != 0, axis=1)))
+                    log_fail = np.any(((residual @ cplx_s.logical_z_ops.T) % 2) != 0, axis=1) | np.any(
+                        syn_res != 0, axis=1
                     )
-                )
-                observables.append(
-                    GaugeObservable(
-                        kind="STABILIZER_COSET",
-                        support_simplex_ids=list(range(min(8, cplx_s.n2))),
-                        scale_level=ell,
-                        value=1.0 - unsat_rate,
-                        stderr=math.sqrt(max(unsat_rate * (1.0 - unsat_rate), 0.0) / n_shots),
+                    p_log = float(np.mean(log_fail))
+                    if p_log <= 1e-4 or p_log >= 0.49:
+                        hit_clamp = True
+                    else:
+                        n_unsat += 1
+                    p_log_safe = float(np.clip(p_log, 1e-4, 0.4999))
+
+                    # Real-space RG coupling K_eff(L) at fixed p_fixed with UV-to-IR scale t = -ln(L)
+                    K_eff = 0.5 * math.log((1.0 - p_log_safe) / p_log_safe)
+                    cand_t.append(-math.log(float(ell)))
+                    cand_k.append(K_eff)
+                    cand_syn.append(1.0 - unsat_rate)
+
+                    observables.append(
+                        GaugeObservable(
+                            kind="LOGICAL_OP",
+                            support_simplex_ids=[int(i) for i in np.flatnonzero(cplx_s.logical_z_ops[0])],
+                            scale_level=ell,
+                            value=p_log,
+                            stderr=math.sqrt(max(p_log * (1.0 - p_log), 0.0) / n_shots),
+                        )
                     )
-                )
+                    observables.append(
+                        GaugeObservable(
+                            kind="STABILIZER_COSET",
+                            support_simplex_ids=list(range(min(8, cplx_s.n2))),
+                            scale_level=ell,
+                            value=1.0 - unsat_rate,
+                            stderr=math.sqrt(max(unsat_rate * (1.0 - unsat_rate), 0.0) / n_shots),
+                        )
+                    )
+
+                span = (max(cand_k) - min(cand_k)) if cand_k else 0.0
+                cand_score = (n_unsat, span)
+                if cand_score > best_score:
+                    best_score = cand_score
+                    best_t_vals = cand_t
+                    best_series = {"K_z2_eff": cand_k, "syn_clear_eff": cand_syn}
+                    best_clamped = hit_clamp
     finally:
         if was_training:
             bp.train()
 
-    betas = _estimate_derivatives_central(t_vals, series)
+    betas = _estimate_derivatives_central(
+        best_t_vals, best_series, edge_order=(1 if best_clamped else 2)
+    )
     rg_trajectory = [
         RGFlowSample(
-            scale_log_mu=t_vals[k],
-            couplings={n: series[n][k] for n in series},
+            scale_log_mu=best_t_vals[k],
+            couplings={n: best_series[n][k] for n in best_series},
             beta_estimates=betas[k],
         )
-        for k in range(len(t_vals))
+        for k in range(len(best_t_vals))
     ]
 
     spec = DiscreteComplexSpec(

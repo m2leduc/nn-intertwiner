@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +41,9 @@ logger = logging.getLogger(__name__)
 
 ALLOWED_KERNEL_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 MAX_PEXPR_EXPONENT = 64
+MAX_PEXPR_NODES = 4096
+MAX_PEXPR_SRC_LEN = 65536
+MAX_INT_BITS = 2048
 
 # =============================================================================
 # 1. Pure Lean 4 Core Prelude (No Mathlib; Verified Polynomial, CSR & Lie Kernel)
@@ -260,27 +263,36 @@ def lookupCoord (c : Nat) : List (Nat × Int) → Int
 def scEntry (dim : Nat) (table : Array (List (Nat × Int))) (a b c : Nat) : Int :=
   lookupCoord c (table.getD (a * dim + b) [])
 
+def scRow (dim : Nat) (table : Array (List (Nat × Int))) (a b : Nat) : List (Nat × Int) :=
+  table.getD (a * dim + b) []
+
 def checkLieAntisym (dim : Nat) (table : Array (List (Nat × Int))) : Bool :=
   (List.range dim).all fun a =>
     (List.range dim).all fun b =>
-      (List.range dim).all fun c =>
-        if a == b then scEntry dim table a a c == 0
-        else scEntry dim table a b c + scEntry dim table b a c == 0
+      if a == b then
+        ((scRow dim table a a).foldl (fun acc p => addAssoc p.1 p.2 acc) []).isEmpty
+      else if a < b then
+        let acc := (scRow dim table a b).foldl (fun acc p => addAssoc p.1 p.2 acc) []
+        ((scRow dim table b a).foldl (fun acc p => addAssoc p.1 p.2 acc) acc).isEmpty
+      else true
 
-def jacobiTerm (dim : Nat) (table : Array (List (Nat × Int))) (i j k m : Nat) : Int :=
-  (List.range dim).foldl (fun acc r =>
-    acc
-    + scEntry dim table j k r * scEntry dim table i r m
-    + scEntry dim table k i r * scEntry dim table j r m
-    + scEntry dim table i j r * scEntry dim table k r m) 0
+def accumBracket (dim : Nat) (table : Array (List (Nat × Int))) (x : Nat)
+    (rowYZ : List (Nat × Int)) (acc : List (Nat × Int)) : List (Nat × Int) :=
+  rowYZ.foldl (fun a p => accumRow p.2 (scRow dim table x p.1) a) acc
+
+def jacobiSparseOk (dim : Nat) (table : Array (List (Nat × Int))) (i j k : Nat) : Bool :=
+  let acc1 := accumBracket dim table i (scRow dim table j k) []
+  let acc2 := accumBracket dim table j (scRow dim table k i) acc1
+  let acc3 := accumBracket dim table k (scRow dim table i j) acc2
+  acc3.isEmpty
 
 def checkLieJacobi (dim : Nat) (table : Array (List (Nat × Int))) : Bool :=
   (List.range dim).all fun i =>
     (List.range dim).all fun j =>
-      (List.range dim).all fun k =>
-        if i < j && j < k then
-          (List.range dim).all fun m => jacobiTerm dim table i j k m == 0
-        else true
+      if i < j then
+        (List.range dim).all fun k =>
+          if j < k then jacobiSparseOk dim table i j k else true
+      else true
 
 end PhysicsBlackboard
 """
@@ -290,12 +302,23 @@ end PhysicsBlackboard
 # =============================================================================
 
 _IDENT_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_]")
+_LEAN4_RESERVED_KEYWORDS = frozenset({
+    "abbrev", "attribute", "axiom", "by", "class", "def", "deriving", "do",
+    "else", "end", "example", "false", "fun", "have", "if", "import", "in",
+    "inductive", "instance", "lemma", "let", "match", "mutual", "namespace",
+    "noncomputable", "open", "partial", "private", "Prop", "protected",
+    "return", "section", "set_option", "show", "Sort", "structure", "syntax",
+    "then", "theorem", "true", "Type", "universe", "unsafe", "variable",
+    "where", "with",
+})
 
 def _sanitize_lean_ident(name: str, *, prefix: str = "id_") -> str:
     """Strictly sanitize an arbitrary string into a safe Lean 4 [A-Za-z0-9_] identifier."""
     cleaned = _IDENT_SANITIZE_RE.sub("_", name).strip("_")
     if not cleaned or not (cleaned[0].isalpha() or cleaned[0] == "_"):
         return prefix + (cleaned if cleaned else "0")
+    if cleaned in _LEAN4_RESERVED_KEYWORDS:
+        return prefix + cleaned
     return cleaned
 
 def _safe_lean_var(name: str) -> str:
@@ -367,46 +390,64 @@ def _p_mul(a: _LeanPExprTree, b: _LeanPExprTree) -> _LeanPExprTree:
         int_src=f"({a.int_src} * {b.int_src})",
     )
 
+def _check_pexpr_budget(tree: _LeanPExprTree, budget: list[int], denom: int = 1) -> _LeanPExprTree:
+    budget[0] += 1
+    if budget[0] > MAX_PEXPR_NODES or len(tree.pexpr_src) > MAX_PEXPR_SRC_LEN:
+        raise ValueError(
+            f"PExpr size budget exceeded (nodes={budget[0]}/{MAX_PEXPR_NODES}, "
+            f"chars={len(tree.pexpr_src)}/{MAX_PEXPR_SRC_LEN}); refusing exponential expansion."
+        )
+    if abs(denom).bit_length() > MAX_INT_BITS:
+        raise ValueError(f"Cleared integer denominator exceeds {MAX_INT_BITS}-bit cap.")
+    return tree
+
 def _compile_ast_structural(
-    node: ExprAST, var_index: dict[str, tuple[int, str]]
+    node: ExprAST,
+    var_index: dict[str, tuple[int, str]],
+    _budget: list[int] | None = None,
 ) -> tuple[_LeanPExprTree, int]:
     """
     Structurally lift a polynomial ExprAST over Q into (PExpr over Z, positive denom D)
     with ZERO algebraic expansion so Lean 4 performs all simplification inside its kernel.
     """
+    budget = _budget if _budget is not None else [0]
     if node.op == "sym":
         assert isinstance(node.value, str)
         idx, lvar = var_index[node.value]
-        return _p_var(idx, lvar), 1
+        return _check_pexpr_budget(_p_var(idx, lvar), budget), 1
 
     if node.op == "rat":
         assert isinstance(node.value, ExactRational)
-        return _p_const(node.value.p), node.value.q
+        if abs(node.value.p).bit_length() > MAX_INT_BITS or abs(node.value.q).bit_length() > MAX_INT_BITS:
+            raise ValueError(f"Rational literal exceeds {MAX_INT_BITS}-bit cap.")
+        return _check_pexpr_budget(_p_const(node.value.p), budget, node.value.q), node.value.q
 
     if node.op == "add":
         if not node.args:
             return _p_const(0), 1
-        compiled = [_compile_ast_structural(a, var_index) for a in node.args]
+        compiled = [_compile_ast_structural(a, var_index, budget) for a in node.args]
         D = 1
         for _, d_i in compiled:
             D = math.lcm(D, d_i)
+            if D.bit_length() > MAX_INT_BITS:
+                raise ValueError(f"Cleared integer denominator exceeds {MAX_INT_BITS}-bit cap.")
         terms: list[_LeanPExprTree] = []
         for tree_i, d_i in compiled:
             scale = D // d_i
-            terms.append(tree_i if scale == 1 else _p_mul(_p_const(scale), tree_i))
+            terms.append(tree_i if scale == 1 else _check_pexpr_budget(_p_mul(_p_const(scale), tree_i), budget, D))
         acc = terms[0]
         for t in terms[1:]:
-            acc = _p_add(acc, t)
+            acc = _check_pexpr_budget(_p_add(acc, t), budget, D)
         return acc, D
 
     if node.op == "mul":
         if not node.args:
             return _p_const(1), 1
-        compiled = [_compile_ast_structural(a, var_index) for a in node.args]
+        compiled = [_compile_ast_structural(a, var_index, budget) for a in node.args]
         acc, D = compiled[0]
         for tree_i, d_i in compiled[1:]:
-            acc = _p_mul(acc, tree_i)
             D *= d_i
+            acc = _check_pexpr_budget(_p_mul(acc, tree_i), budget, D)
         return acc, D
 
     if node.op == "pow":
@@ -419,11 +460,14 @@ def _compile_ast_structural(
             )
         if k == 0:
             return _p_const(1), 1
-        b_tree, b_den = _compile_ast_structural(base, var_index)
+        b_tree, b_den = _compile_ast_structural(base, var_index, budget)
+        if b_den > 1 and k * b_den.bit_length() > MAX_INT_BITS:
+            raise ValueError(f"Power denominator exceeds {MAX_INT_BITS}-bit cap.")
+        pow_den = b_den ** k
         acc = b_tree
         for _ in range(k - 1):
-            acc = _p_mul(acc, b_tree)
-        return acc, b_den ** k
+            acc = _check_pexpr_budget(_p_mul(acc, b_tree), budget, pow_den)
+        return acc, pow_den
 
     raise ValueError(f"Non-polynomial ExprAST op cannot enter PExpr compiler: {node.op!r}")
 
@@ -548,10 +592,15 @@ def compile_algebraic_spec_obligations(payload: dict[str, Any]) -> LeanObligatio
         rat_raw = payload[field_name]
         if not isinstance(rat_raw, dict) or "p" not in rat_raw or "q" not in rat_raw:
             raise ValueError(f"ALGEBRAIC_SPEC field {field_name!r} must be a rational dict with 'p' and 'q'.")
-        p_val = int(rat_raw["p"])
-        q_val = int(rat_raw["q"])
+        p_raw = rat_raw["p"]
+        q_raw = rat_raw["q"]
+        if type(p_raw) is not int or type(q_raw) is not int:
+            raise ValueError(
+                f"ALGEBRAIC_SPEC field {field_name!r} requires strict int 'p' and 'q', "
+                f"got ({type(p_raw).__name__}, {type(q_raw).__name__})."
+            )
         blocks.extend([
-            f"theorem {thm} : ({p_val} : Int) = 0 ∧ ({q_val} : Int) > 0 := by decide",
+            f"theorem {thm} : ({p_raw} : Int) = 0 ∧ ({q_raw} : Int) > 0 := by decide",
             f"#print axioms {thm}",
         ])
         theorems.append(thm)
@@ -561,34 +610,47 @@ def compile_algebraic_spec_obligations(payload: dict[str, Any]) -> LeanObligatio
         raise ValueError(
             "ALGEBRAIC_SPEC missing required field 'witten_su2_parity'; refusing fail-open verification."
         )
-    witten = int(payload["witten_su2_parity"])
+    witten_raw = payload["witten_su2_parity"]
+    if type(witten_raw) is not int:
+        raise ValueError(
+            f"ALGEBRAIC_SPEC field 'witten_su2_parity' must be strict int, got {type(witten_raw).__name__}."
+        )
     thm_w = "algebraic_witten_su2_parity_zero"
     blocks.extend([
-        f"theorem {thm_w} : ({witten} : Int) % 2 = 0 := by decide",
+        f"theorem {thm_w} : ({witten_raw} : Int) = 0 := by decide",
         f"#print axioms {thm_w}",
     ])
     theorems.append(thm_w)
     axioms.append("LEAN4_WITTEN_SU2_PARITY_ZERO")
 
     # 2. Genuine non-tautological equational polynomial obligations in invariant_basis
+    inv_basis = payload.get("invariant_basis", [])
+    if not isinstance(inv_basis, list):
+        raise ValueError("ALGEBRAIC_SPEC 'invariant_basis' must be a list.")
     n_substantive = 0
-    for idx, poly in enumerate(payload.get("invariant_basis", [])):
+    for idx, poly in enumerate(inv_basis):
+        if not isinstance(poly, dict) or "expr" not in poly:
+            raise ValueError(f"ALGEBRAIC_SPEC invariant_basis[{idx}] must be a dict containing 'expr'.")
         raw_ast = ExprAST.model_validate(poly["expr"])
-        if raw_ast.op == "eq":
-            if len(raw_ast.args) != 2:
-                raise ValueError(f"ALGEBRAIC_SPEC invariant_basis[{idx}] eq node must have 2 operands.")
-            lhs_ast, rhs_ast = raw_ast.args[0], raw_ast.args[1]
-            if not (_is_poly_expr_ast(lhs_ast) and _is_poly_expr_ast(rhs_ast)):
-                raise ValueError(
-                    f"ALGEBRAIC_SPEC invariant_basis[{idx}] contains non-polynomial eq operands; refusing partial FORMALLY_PROVEN."
-                )
-            if lhs_ast == rhs_ast:
-                continue  # Syntactic reflexivity is tautological
-            thm_name = f"algebraic_inv_eq_{idx}"
-            blocks.append(emit_lean_expr_identity_obligation(thm_name, lhs_ast, rhs_ast))
-            theorems.append(thm_name)
-            axioms.append(f"LEAN4_INVARIANT_EQ_{idx}")
-            n_substantive += 1
+        if raw_ast.op != "eq":
+            raise ValueError(
+                f"ALGEBRAIC_SPEC invariant_basis[{idx}] has non-equational op {raw_ast.op!r}; "
+                "refusing silent skip / partial FORMALLY_PROVEN."
+            )
+        if len(raw_ast.args) != 2:
+            raise ValueError(f"ALGEBRAIC_SPEC invariant_basis[{idx}] eq node must have 2 operands.")
+        lhs_ast, rhs_ast = raw_ast.args[0], raw_ast.args[1]
+        if not (_is_poly_expr_ast(lhs_ast) and _is_poly_expr_ast(rhs_ast)):
+            raise ValueError(
+                f"ALGEBRAIC_SPEC invariant_basis[{idx}] contains non-polynomial eq operands; refusing partial FORMALLY_PROVEN."
+            )
+        if lhs_ast == rhs_ast:
+            continue  # Syntactic reflexivity is tautological
+        thm_name = f"algebraic_inv_eq_{idx}"
+        blocks.append(emit_lean_expr_identity_obligation(thm_name, lhs_ast, rhs_ast))
+        theorems.append(thm_name)
+        axioms.append(f"LEAN4_INVARIANT_EQ_{idx}")
+        n_substantive += 1
 
     if n_substantive == 0:
         raise ValueError(
@@ -609,6 +671,12 @@ def compile_discrete_complex_obligations(payload: dict[str, Any]) -> LeanObligat
     axioms: list[str] = []
 
     dims = sorted(spec.boundary_ops.keys())
+    for k in dims:
+        if k < 0:
+            raise ValueError(
+                f"DiscreteComplexSpec boundary_ops dimension key must be >= 0, got {k}."
+            )
+        _validate_csr_matrix(spec.boundary_ops[k], f"d_{k}")
     for k in dims:
         if (k - 1) not in spec.boundary_ops:
             continue
@@ -700,6 +768,12 @@ def compile_dynamical_invariant_obligations(payload: dict[str, Any]) -> LeanObli
     for conservation proofs dh/dt = 0, use Lean4ConservationPlugin with vector_field_ast.
     """
     spec = DynamicalInvariantSpec.model_validate(payload)
+    if spec.conserved_invariants or spec.symmetry_generators:
+        raise ValueError(
+            "Base DYNAMICAL_INVARIANT Lean 4 compiler cannot verify conserved_invariants or "
+            "symmetry_generators without vector_field_ast (use Lean4ConservationPlugin); "
+            "refusing partial FORMALLY_PROVEN."
+        )
     blocks, theorems, axioms = compile_lie_structure_constant_blocks(spec)
 
     if not theorems:
@@ -924,10 +998,35 @@ class Lean4VerifierPlugin:
         if artifact_kind == "DYNAMICAL_INVARIANT":
             return compile_dynamical_invariant_obligations(payload)
         if artifact_kind == "BRIDGE_MORPHISM":
-            # Require genuine non-tautological polynomial equational validity_constraints.
-            # Never pass on mere ast == canonicalize(ast) or silently skip non-polynomial constraints.
+            # Require valid passing commuting_checks, well-formed symbol_dictionary, and
+            # genuine non-tautological polynomial equational validity_constraints.
+            raw_checks = payload.get("commuting_checks")
+            if not isinstance(raw_checks, list) or not raw_checks:
+                raise ValueError(
+                    "BridgeMorphism must carry non-empty commuting_checks before Lean 4 certification."
+                )
+            for c_idx, chk in enumerate(raw_checks):
+                if not isinstance(chk, dict):
+                    raise ValueError(f"BridgeMorphism commuting_checks[{c_idx}] must be a dict.")
+                norm_val = chk.get("discrepancy_norm")
+                if (
+                    chk.get("exact_symbolic_match") is not True
+                    or not isinstance(norm_val, (int, float))
+                    or isinstance(norm_val, bool)
+                    or not math.isfinite(float(norm_val))
+                    or not (0.0 <= float(norm_val) <= 1e-7)
+                ):
+                    raise ValueError(f"BridgeMorphism commuting_checks[{c_idx}] did not pass tolerance.")
+
+            raw_syms = payload.get("symbol_dictionary", {})
+            if not isinstance(raw_syms, dict):
+                raise ValueError("BridgeMorphism symbol_dictionary must be a dict.")
+            for s_lbl, s_raw in raw_syms.items():
+                ExprAST.model_validate(s_raw)
+                _ = s_lbl
+
             raw_constraints = payload.get("validity_constraints", [])
-            if not raw_constraints:
+            if not isinstance(raw_constraints, list) or not raw_constraints:
                 raise ValueError(
                     "BridgeMorphism has no validity_constraints; refusing tautological FORMALLY_PROVEN."
                 )
@@ -969,7 +1068,12 @@ class Lean4VerifierPlugin:
         """
         t0 = time.perf_counter()
 
-        if require_symbolic_pass and current_epistemic_state != "SYMBOLIC_PASS":
+        allowed_states = (
+            ("NUMERICAL_PASS", "SYMBOLIC_PASS")
+            if artifact_kind == "BRIDGE_MORPHISM"
+            else ("SYMBOLIC_PASS",)
+        )
+        if require_symbolic_pass and current_epistemic_state not in allowed_states:
             return GateEvaluationResult(
                 target_hash=canonical_hash,
                 verifier_engine="LEAN4",
@@ -988,7 +1092,7 @@ class Lean4VerifierPlugin:
 
         try:
             bundle = self.compile_artifact_bundle(artifact_kind, payload)
-        except (ValueError, ValidationError) as exc:
+        except (ValueError, ValidationError, KeyError, TypeError) as exc:
             return GateEvaluationResult(
                 target_hash=canonical_hash,
                 verifier_engine="LEAN4",
@@ -1099,6 +1203,7 @@ class Lean4EnabledGateDispatcher(VerificationGateDispatcher):
         precision_floor: float | None = None,
         requested_gate: str = "AUTO",
         current_epistemic_state: str = "CONJECTURED",
+        inline_lean4: bool | None = None,
     ) -> GateEvaluationResult:
         if requested_gate == "LEAN4":
             return self.lean_plugin.verify_artifact(
@@ -1119,29 +1224,39 @@ class Lean4EnabledGateDispatcher(VerificationGateDispatcher):
         )
 
         # Optional inline upgrade to FORMALLY_PROVEN when Lean 4 is available
+        use_inline = self.auto_promote_to_lean4 if inline_lean4 is None else inline_lean4
+        inline_eligible = (
+            sym_res.verdict == "PASS"
+            and (
+                sym_res.granted_state == "SYMBOLIC_PASS"
+                or (artifact_kind == "BRIDGE_MORPHISM" and sym_res.granted_state == "NUMERICAL_PASS")
+            )
+        )
         if (
-            self.auto_promote_to_lean4
-            and sym_res.verdict == "PASS"
-            and sym_res.granted_state == "SYMBOLIC_PASS"
+            use_inline
+            and inline_eligible
             and self.lean_plugin.is_available()
         ):
             lean_res = self.lean_plugin.verify_artifact(
                 canonical_hash=canonical_hash,
                 artifact_kind=artifact_kind,
                 payload=payload,
-                current_epistemic_state="SYMBOLIC_PASS",
+                current_epistemic_state=sym_res.granted_state or "SYMBOLIC_PASS",
                 require_symbolic_pass=True,
             )
-            if lean_res.verdict in ("PASS", "FAIL"):
+            if lean_res.verdict == "PASS":
+                return replace(lean_res, derived_exprs=sym_res.derived_exprs)
+            if lean_res.verdict == "FAIL":
                 return lean_res
             logger.warning(
-                "Lean 4 inline promotion for %s (%s) returned %s: %s",
+                "Lean 4 inline promotion for %s (%s) returned %s (keeping Stage-1 %s): %s",
                 artifact_kind,
                 canonical_hash[:12],
                 lean_res.verdict,
+                sym_res.granted_state,
                 lean_res.counterexample_witness,
             )
-            return lean_res
+            return sym_res
 
         return sym_res
 
@@ -1161,10 +1276,18 @@ async def enqueue_lean4_promotions(dsn: str, *, limit: int = 25) -> int:
                     INSERT INTO verification_jobs (target_hash, requested_gate, priority)
                     SELECT a.canonical_hash, 'LEAN4', 90
                       FROM blackboard_artifacts a
-                     WHERE a.epistemic_state = 'SYMBOLIC_PASS'
-                       AND a.artifact_kind IN (
-                           'ALGEBRAIC_SPEC', 'DISCRETE_COMPLEX', 'DYNAMICAL_INVARIANT', 'BRIDGE_MORPHISM'
-                       )
+                     WHERE (
+                           (
+                               a.epistemic_state = 'SYMBOLIC_PASS'
+                               AND a.artifact_kind IN ('ALGEBRAIC_SPEC', 'DISCRETE_COMPLEX', 'DYNAMICAL_INVARIANT')
+                           )
+                           OR (
+                               a.epistemic_state IN ('NUMERICAL_PASS', 'SYMBOLIC_PASS')
+                               AND a.artifact_kind = 'BRIDGE_MORPHISM'
+                               AND jsonb_typeof(a.payload->'validity_constraints') = 'array'
+                               AND jsonb_array_length(a.payload->'validity_constraints') > 0
+                           )
+                     )
                        AND NOT EXISTS (
                            SELECT 1
                              FROM verification_certificates c

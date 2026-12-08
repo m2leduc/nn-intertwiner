@@ -5,6 +5,7 @@ import asyncio
 import logging
 import math
 import random
+import signal
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -318,8 +319,7 @@ class PostgresBlackboardStore:
                         SELECT feedback_id, target_hash, target_producer,
                                violation_code, witness
                           FROM counterexample_feedback
-                         WHERE NOT consumed_by_training
-                           AND feedback_id > %s
+                         WHERE feedback_id > %s
                            {filter_sql}
                          ORDER BY feedback_id ASC
                          LIMIT %s
@@ -473,7 +473,7 @@ class InMemoryBlackboardStore:
     ) -> list[CounterexampleRow]:
         claimed: list[CounterexampleRow] = []
         for idx, (row, consumed) in enumerate(self.feedback_rows):
-            if consumed:
+            if mark_consumed and consumed:
                 continue
             if row.feedback_id <= after_id:
                 continue
@@ -658,18 +658,15 @@ class ProposalEngine:
                 ],
             },
             {
-                "tag": "su2_lattice_seed",
-                "kind": "ALGEBRAIC_SPEC_STANDALONE",
-                "payload": {
-                    "clifford_signature": [3, 0, 0],
-                    "cartan_type": "A1",
-                    "subgroup_cartan": None,
-                    "symbols": [{"name": "a_su2_plaq", "domain": "real"}],
-                    "invariant_basis": [],
-                    "anomaly_cubic_gauge": {"p": 0, "q": 1},
-                    "anomaly_mixed_grav": {"p": 0, "q": 1},
-                    "witten_su2_parity": 0,
-                },
+                "tag": "su3_to_su2_u1_seed",
+                "kind": "ALGEBRAIC_SPEC",
+                "cartan_type": "A2",
+                "subgroup_cartan": "A1 + U1",
+                "omit_roots": [2],
+                "chiral_spectrum": [
+                    ChiralMultiplet(parent_irrep=[1, 0], multiplicity=1),
+                    ChiralMultiplet(parent_irrep=[0, 1], multiplicity=1),
+                ],
             },
         ]
         self._coset_cursor = 0
@@ -916,7 +913,10 @@ class ProposalEngine:
                 p
                 for p in verified_parents
                 if p.artifact_kind == "ALGEBRAIC_SPEC"
-                and p.payload.get("cartan_type") == "A1"
+                and (
+                    p.payload.get("cartan_type") == "A1"
+                    or "A1" in str(p.payload.get("subgroup_cartan") or "")
+                )
                 and p.canonical_hash not in memory.refuted_hashes
             ),
             None,
@@ -960,7 +960,7 @@ class ProposalEngine:
             )
             last_art = qec_art
             jet_trajs = [qec_art.jet_samples]
-            sym_order = ["K_z2_bare", "K_z2_eff"]
+            sym_order = ["K_z2_eff", "syn_clear_eff"]
             ood_tag = f"qec_d{L_val}_zero_shot"
             parent_hashes = []
 
@@ -1059,11 +1059,16 @@ class OuterSearchController:
             after_id=self.memory.last_seen_feedback_id,
         )
 
-        # Fetch any submitted or failed hashes that fell outside the recent 250-row window
+        # Fetch only non-terminal submitted hashes + failed hashes outside the recent 250-row window
+        terminal_states = ("FORMALLY_PROVEN", "REFUTED")
         missing_hashes = [
             h
             for h in (
-                *self.memory.submitted_by_arm.keys(),
+                *(
+                    sh
+                    for sh in self.memory.submitted_by_arm.keys()
+                    if self.memory.scored_state_by_hash.get(sh) not in terminal_states
+                ),
                 *(fb.target_hash for fb in feedback_batch),
             )
             if h not in by_hash
@@ -1112,6 +1117,7 @@ class OuterSearchController:
         # 2. Bounded bonus reward for genuine cross-arm ExprAST collisions
         #    (prevents a single multi-artifact arm like rg_sindy from farming self-collisions)
         matches = await self.store.fetch_cross_model_matches(limit=50)
+        collision_bonus_this_round: dict[ArmName, float] = {}
         for m in matches:
             if m.expr_hash in self.memory.scored_collisions:
                 continue
@@ -1127,7 +1133,10 @@ class OuterSearchController:
             if len(participating_arms) >= 2 or (len(participating_arms) == 1 and has_external):
                 self.memory.scored_collisions.add(m.expr_hash)
                 for p_arm in participating_arms:
-                    self.memory.arms[p_arm].reward_sum += 0.5
+                    cur_bonus = collision_bonus_this_round.get(p_arm, 0.0)
+                    if cur_bonus < 1.5:
+                        self.memory.arms[p_arm].reward_sum += 0.5
+                        collision_bonus_this_round[p_arm] = cur_bonus + 0.5
 
         # 3. Compile repair tickets from newly observed counterexamples
         new_fb_count = 0
@@ -1166,7 +1175,7 @@ class OuterSearchController:
                 violation_code=code,
                 target_arm="coset_chain",
                 patch_hint={
-                    "cartan_type": payload.get("cartan_type", "A4"),
+                    "cartan_type": payload.get("cartan_type") or payload.get("uv_cartan_type") or "A4",
                     "nonzero_anomalies": fb.witness.get("nonzero_anomalies"),
                 },
             )
@@ -1208,7 +1217,7 @@ class OuterSearchController:
     async def run_one_round(self, round_index: int) -> ControllerRoundSummary:
         verified, n_fb, n_matches = await self.ingest_blackboard_signals()
         arm_name, repair = self._select_arm()
-        self.memory.arms[arm_name].pulls += 1
+        prior_submitted = set(self.memory.submitted_by_arm.keys())
 
         submitted: list[str] = []
 
@@ -1289,6 +1298,10 @@ class OuterSearchController:
             self.memory.pending_niche_by_hash[h_dyn] = niche
             submitted.extend([h_cplx, h_dyn])
 
+        # Avoid diluting UCB1 pull average on duplicate-hash repair submissions
+        if repair is None or any(h not in prior_submitted for h in submitted):
+            self.memory.arms[arm_name].pulls += 1
+
         return ControllerRoundSummary(
             round_index=round_index,
             selected_arm=arm_name,
@@ -1300,9 +1313,17 @@ class OuterSearchController:
         )
 
     async def run(self, *, max_rounds: int | None = None, sleep_sec: float = 0.0) -> list[ControllerRoundSummary]:
+        stop_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except (NotImplementedError, RuntimeError):
+                pass
+
         summaries: list[ControllerRoundSummary] = []
         r = 1
-        while max_rounds is None or r <= max_rounds:
+        while (not stop_event.is_set()) and (max_rounds is None or r <= max_rounds):
             summary = await self.run_one_round(r)
             summaries.append(summary)
             logger.info(
@@ -1315,7 +1336,10 @@ class OuterSearchController:
                 summary.discovered_niches_total,
             )
             if sleep_sec > 0.0:
-                await asyncio.sleep(sleep_sec)
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=sleep_sec)
+                except TimeoutError:
+                    pass
             r += 1
         # Final signal ingestion pass to record outcomes of the last round
         await self.ingest_blackboard_signals()

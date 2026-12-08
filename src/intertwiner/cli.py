@@ -5,10 +5,11 @@ import asyncio
 import json
 import logging
 import math
+import os
 import signal
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from importlib import resources
 from pathlib import Path
@@ -60,6 +61,15 @@ def _positive_float(value: str) -> float:
         raise argparse.ArgumentTypeError(f"must be a finite float > 0, got {value!r}")
     return fv
 
+def _device_arg(value: str) -> str:
+    if value in ("auto", "cpu", "cuda"):
+        return value
+    if value.startswith("cuda:") and value[5:].isdigit():
+        return value
+    raise argparse.ArgumentTypeError(
+        f"invalid device {value!r}; expected 'auto', 'cpu', 'cuda', or 'cuda:<index>'"
+    )
+
 def _resolve_device(device_arg: str) -> Any:
     import torch
 
@@ -68,6 +78,11 @@ def _resolve_device(device_arg: str) -> Any:
     if device_arg.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError(f"Requested device '{device_arg}', but CUDA is not available.")
     return torch.device(device_arg)
+
+_MIGRATION_SENTINELS: dict[str, str] = {
+    "01_blackboard_schema.sql": "blackboard_artifacts",
+    "02_artifact_blobs_migration.sql": "artifact_blobs",
+}
 
 def _cmd_init_db(dsn: str) -> None:
     import psycopg
@@ -96,8 +111,23 @@ def _cmd_init_db(dsn: str) -> None:
                 try:
                     cur.execute(sql_text)
                 except psycopg.Error as exc:
+                    # SQL scripts wrap statements in BEGIN; ... COMMIT;, so an error leaves
+                    # the session in PQTRANS_INERROR until explicitly rolled back.
+                    try:
+                        cur.execute("ROLLBACK")
+                    except psycopg.Error:
+                        pass
                     # Handle idempotent bootstrap against an already-initialized database
                     if exc.sqlstate in ("42710", "42P07"):
+                        sentinel = _MIGRATION_SENTINELS.get(script.name)
+                        if sentinel is not None:
+                            cur.execute("SELECT to_regclass(%s)", (sentinel,))
+                            row_s = cur.fetchone()
+                            if row_s is None or row_s[0] is None:
+                                raise RuntimeError(
+                                    f"Migration {script.name} failed with {exc.sqlstate}, "
+                                    f"and sentinel table {sentinel!r} does not exist."
+                                ) from exc
                         logger.info(
                             "Migration %s objects already exist (sqlstate=%s); recording as applied.",
                             script.name,
@@ -143,7 +173,8 @@ def _cmd_search(args: argparse.Namespace) -> None:
 
     if args.dsn is None:
         logger.info("Running offline in-memory shooting demo (PostgreSQL flags ignored without --dsn).")
-        asyncio.run(_run_full_shooting_and_blob_test(rounds=max(2, args.rounds)))
+        demo_rounds = args.rounds if args.rounds > 0 else 6
+        asyncio.run(_run_full_shooting_and_blob_test(rounds=demo_rounds))
         return
 
     store = PostgresBlackboardStore(args.dsn)
@@ -168,6 +199,35 @@ def _cmd_dashboard(args: argparse.Namespace) -> None:
 
     asyncio.run(run_dashboard_cli(args))
 
+_FEEDBACK_CURSORS_FILENAME = "feedback_cursors.json"
+
+def _load_feedback_cursors(ckpt_dir: str | Path) -> dict[str, int]:
+    path = Path(ckpt_dir) / _FEEDBACK_CURSORS_FILENAME
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to load persisted feedback cursors from %s: %s", path, exc)
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            out[k] = v
+    return out
+
+def _save_feedback_cursors(ckpt_dir: str | Path, cursors: dict[str, int]) -> None:
+    root = Path(ckpt_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / _FEEDBACK_CURSORS_FILENAME
+    tmp_path = root / f".{_FEEDBACK_CURSORS_FILENAME}.{os.getpid()}.tmp"
+    tmp_path.write_text(
+        json.dumps(cursors, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
+    )
+    os.replace(tmp_path, path)
+
 async def _ingest_replay_sources(
     gen: Any,
     *,
@@ -182,14 +242,26 @@ async def _ingest_replay_sources(
     other model families (defaults to non-destructive per-family cursor replay).
     """
     if dsn is not None:
+        # Keep disk blob I/O off the asyncio event loop by passing blob_store=None here
+        # and running sync blob ingestion separately via asyncio.to_thread.
         stats = await gen.ingest_postgres_feedback(
             dsn,
-            blob_store=blob_store,
+            blob_store=None,
             limit=limit,
             after_id=after_id,
             mark_consumed=mark_consumed,
         )
         new_cursor = max(after_id, int(getattr(gen, "_last_feedback_id", after_id)))
+        if blob_store is not None:
+            blob_stats = await asyncio.to_thread(
+                gen.ingest_feedback, (), blob_store=blob_store, blob_limit=limit
+            )
+            stats = {
+                "negatives_ingested": int(stats.get("negatives_ingested", 0))
+                + int(blob_stats.get("negatives_ingested", 0)),
+                "positives_ingested": int(stats.get("positives_ingested", 0))
+                + int(blob_stats.get("positives_ingested", 0)),
+            }
         return stats, new_cursor
     if blob_store is not None:
         stats = await asyncio.to_thread(gen.ingest_feedback, (), blob_store=blob_store, blob_limit=limit)
@@ -206,6 +278,43 @@ def _restore_best_curriculum(curriculum: Any, dicts: Sequence[dict[str, Any]]) -
         key=lambda d: (int(d.get("stage", 0)), float(d.get("difficulty", 0.0)), int(d.get("steps_in_stage", 0))),
     )
     curriculum.restore_from_dict(best)
+
+def _try_load_resume_checkpoint(
+    ckpt_store: Any,
+    model_family: str,
+    build_model: Callable[[dict[str, Any]], Any | None],
+    *,
+    device: Any,
+) -> tuple[Any | None, Any | None]:
+    """
+    Attempt to resume the latest checkpoint for `model_family`.
+    `build_model(arch_config)` returns an instantiated `nn.Module` or `None` if incompatible.
+    Re-raises `CheckpointIntegrityError` on tampered/corrupted checkpoints, and falls back
+    to `(None, None)` on `RuntimeError` from legacy `state_dict` shape/key mismatches.
+    """
+    from intertwiner.training_generators_base import CheckpointIntegrityError
+
+    ckpt_hash = ckpt_store.get_latest_hash(model_family)
+    if ckpt_hash is None:
+        return None, None
+    meta = ckpt_store.load_metadata(ckpt_hash)
+    arch = meta.get("arch_config", {})
+    model = build_model(arch)
+    if model is None:
+        return None, None
+    try:
+        manifest = ckpt_store.load_into(model, ckpt_hash, device=device, verify_hash=True)
+        return model, manifest
+    except CheckpointIntegrityError:
+        raise
+    except RuntimeError as exc:
+        logger.warning(
+            "Skipping incompatible %s checkpoint %s (%s); re-initializing.",
+            model_family,
+            ckpt_hash[:12],
+            exc,
+        )
+        return None, None
 
 async def run_training_targets(
     target: TrainTarget,
@@ -235,13 +344,19 @@ async def run_training_targets(
 
     device = _resolve_device(device_arg)
     ckpt_store = ContentAddressedCheckpointStore(ckpt_dir)
-    blob_store = (
-        LocalArtifactStore(blob_dir)
-        if (blob_dir is not None and Path(blob_dir).exists())
-        else None
-    )
+    blob_store = None
+    if blob_dir is not None:
+        if Path(blob_dir).exists():
+            blob_store = LocalArtifactStore(blob_dir)
+        else:
+            logger.warning("Requested --blob-dir %s does not exist; skipping blob replay.", blob_dir)
 
-    cursors = feedback_cursors if feedback_cursors is not None else {}
+    if feedback_cursors is not None:
+        cursors = feedback_cursors
+    elif dsn is not None:
+        cursors = _load_feedback_cursors(ckpt_dir)
+    else:
+        cursors = {}
     targets: tuple[SingleTrainTarget, ...] = ALL_TRAIN_TARGETS if target == "all" else (target,)
     results: dict[str, Any] = {}
     t_start = time.perf_counter()
@@ -267,15 +382,34 @@ async def run_training_targets(
             biv_layer = None
             if resume:
                 restored_currs: list[dict[str, Any]] = []
-                if (h_f := ckpt_store.get_latest_hash("clifford_feasibility")) is not None:
-                    feas_net = RealFormFeasibilityNet()
-                    man_f = ckpt_store.load_into(feas_net, h_f, device=device, verify_hash=True)
+
+                def _build_feas(arch_f: dict[str, Any]) -> Any | None:
+                    saved_in = int(arch_f.get("in_dim", 10))
+                    saved_hid = int(arch_f.get("hidden_dim", 32))
+                    if saved_in != 10 or not bool(arch_f.get("use_layernorm", False)):
+                        logger.warning("Skipping legacy/incompatible clifford_feasibility: %s", arch_f)
+                        return None
+                    return RealFormFeasibilityNet(in_dim=saved_in, hidden_dim=saved_hid)
+
+                feas_net, man_f = _try_load_resume_checkpoint(
+                    ckpt_store, "clifford_feasibility", _build_feas, device=device
+                )
+                if man_f is not None:
                     restored_currs.append(man_f.curriculum)
-                if (h_b := ckpt_store.get_latest_hash("clifford_biv_2_1_sl2r")) is not None:
+
+                def _build_biv(arch_b: dict[str, Any], gen_cl: Any = gen_cl) -> Any | None:
+                    if arch_b.get("signature", [2, 1]) != [2, 1] or arch_b.get("subalgebra", "sl2r") != "sl2r":
+                        logger.warning("Skipping clifford_biv due to arch_config mismatch: %s", arch_b)
+                        return None
                     alg21 = gen_cl.get_algebra((2, 1))
-                    biv_layer = SpinEquivariantBivectorLayer(alg21, c_in=3, c_out=3)
-                    man_b = ckpt_store.load_into(biv_layer, h_b, device=device, verify_hash=True)
+                    return SpinEquivariantBivectorLayer(alg21, c_in=3, c_out=3)
+
+                biv_layer, man_b = _try_load_resume_checkpoint(
+                    ckpt_store, "clifford_biv_2_1_sl2r", _build_biv, device=device
+                )
+                if man_b is not None:
                     restored_currs.append(man_b.curriculum)
+
                 _restore_best_curriculum(gen_cl.curriculum, restored_currs)
 
             out = await asyncio.to_thread(
@@ -292,6 +426,11 @@ async def run_training_targets(
                 "metrics": {
                     "feasibility_acc": out["feasibility_acc"],
                     "bivector_loss": out["bivector_loss"],
+                    **(
+                        {"rotor_equivariance_err": out["rotor_equivariance_err"]}
+                        if "rotor_equivariance_err" in out
+                        else {}
+                    ),
                     **(
                         {"spin21_rotor_equivariance_err": out["spin21_rotor_equivariance_err"]}
                         if "spin21_rotor_equivariance_err" in out
@@ -325,29 +464,32 @@ async def run_training_targets(
                 gen_yk, dsn=dsn, blob_store=blob_store, limit=feedback_limit, after_id=fam_cursor
             )
             flow = None
-            if resume and (h_y := ckpt_store.get_latest_hash(gen_yk.model_family)) is not None:
-                meta_y = ckpt_store.load_metadata(h_y)
-                arch_y = meta_y.get("arch_config", {})
-                saved_theta_dim = int(arch_y.get("theta_dim", gen_yk.codec.dim))
-                saved_cond_dim = int(arch_y.get("cond_dim", CONDITION_DIM))
-                if saved_theta_dim != gen_yk.codec.dim or saved_cond_dim != CONDITION_DIM:
-                    logger.warning(
-                        "Skipping yukawa checkpoint %s due to dimension mismatch "
-                        "(saved theta_dim=%d, cond_dim=%d vs expected %d, %d).",
-                        h_y[:12],
-                        saved_theta_dim,
-                        saved_cond_dim,
-                        gen_yk.codec.dim,
-                        CONDITION_DIM,
-                    )
-                else:
-                    flow = ConditionalYukawaFlowPrior(
+            if resume:
+
+                def _build_flow(arch_y: dict[str, Any], gen_yk: Any = gen_yk) -> Any | None:
+                    saved_theta_dim = int(arch_y.get("theta_dim", gen_yk.codec.dim))
+                    saved_cond_dim = int(arch_y.get("cond_dim", CONDITION_DIM))
+                    if saved_theta_dim != gen_yk.codec.dim or saved_cond_dim != CONDITION_DIM:
+                        logger.warning(
+                            "Skipping yukawa checkpoint due to dimension mismatch "
+                            "(saved theta_dim=%d, cond_dim=%d vs expected %d, %d).",
+                            saved_theta_dim,
+                            saved_cond_dim,
+                            gen_yk.codec.dim,
+                            CONDITION_DIM,
+                        )
+                        return None
+                    return ConditionalYukawaFlowPrior(
                         theta_dim=saved_theta_dim,
                         cond_dim=saved_cond_dim,
                         hidden_dim=int(arch_y.get("hidden_dim", 96)),
                         n_layers=int(arch_y.get("n_layers", 6)),
                     )
-                    man_y = ckpt_store.load_into(flow, h_y, device=device, verify_hash=True)
+
+                flow, man_y = _try_load_resume_checkpoint(
+                    ckpt_store, gen_yk.model_family, _build_flow, device=device
+                )
+                if man_y is not None:
                     gen_yk.curriculum.restore_from_dict(man_y.curriculum)
 
             _, stats = await asyncio.to_thread(
@@ -386,12 +528,16 @@ async def run_training_targets(
                 gen_su2, dsn=dsn, blob_store=blob_store, limit=feedback_limit, after_id=fam_cursor
             )
             layer = None
-            if resume and (latest_h := ckpt_store.get_latest_hash(gen_su2.model_family)) is not None:
-                meta_g = ckpt_store.load_metadata(latest_h)
-                saved_hidden = int(meta_g.get("arch_config", {}).get("hidden_dim", 16))
-                layer = GaugeEquivariantSimplicialLayer(hidden_dim=saved_hidden)
-                man_g = ckpt_store.load_into(layer, latest_h, device=device, verify_hash=True)
-                gen_su2.curriculum.restore_from_dict(man_g.curriculum)
+            if resume:
+
+                def _build_su2(arch_g: dict[str, Any]) -> Any | None:
+                    return GaugeEquivariantSimplicialLayer(hidden_dim=int(arch_g.get("hidden_dim", 16)))
+
+                layer, man_g = _try_load_resume_checkpoint(
+                    ckpt_store, gen_su2.model_family, _build_su2, device=device
+                )
+                if man_g is not None:
+                    gen_su2.curriculum.restore_from_dict(man_g.curriculum)
 
             _, stats = await asyncio.to_thread(
                 train_gauge_equivariant_simplicial_rg,
@@ -433,18 +579,19 @@ async def run_training_targets(
             )
             decoder = None
             n_iters = qec_iters
-            if resume and (latest_h := ckpt_store.get_latest_hash(gen_qec.model_family)) is not None:
-                meta_q = ckpt_store.load_metadata(latest_h)
-                saved_iters = int(meta_q.get("arch_config", {}).get("n_iters", n_iters))
-                if saved_iters == n_iters:
-                    try:
-                        cand_dec = EquivariantTannerNeuralBP(n_iters=n_iters)
-                        man_q = ckpt_store.load_into(cand_dec, latest_h, device=device, verify_hash=True)
-                        decoder = cand_dec
-                        gen_qec.curriculum.restore_from_dict(man_q.curriculum)
-                    except RuntimeError:
-                        # Gracefully re-initialize if checkpoint predates learnable `logit_damp`
-                        decoder = None
+            if resume:
+
+                def _build_qec(arch_q: dict[str, Any], n_iters: int = n_iters) -> Any | None:
+                    saved_iters = int(arch_q.get("n_iters", n_iters))
+                    if saved_iters != n_iters:
+                        return None
+                    return EquivariantTannerNeuralBP(n_iters=n_iters)
+
+                decoder, man_q = _try_load_resume_checkpoint(
+                    ckpt_store, gen_qec.model_family, _build_qec, device=device
+                )
+                if man_q is not None:
+                    gen_qec.curriculum.restore_from_dict(man_q.curriculum)
 
             _, stats = await asyncio.to_thread(
                 train_equivariant_tanner_bp,
@@ -481,6 +628,10 @@ async def run_training_targets(
 
         elif fam == "sindy":
             from intertwiner.sindy_training_generator import (
+                INVARIANT_FEATURE_DIM,
+                MAX_AMBIENT_DIM,
+                TERM_FEATURE_DIM,
+                TRAJ_GEOM_FEATURE_DIM,
                 AmortizedAIPoincareEstimator,
                 SINDyPrunerNet,
                 SINDyTrajectoryGenerator,
@@ -495,14 +646,46 @@ async def run_training_targets(
             s_net = None
             if resume:
                 restored_sindy_currs: list[dict[str, Any]] = []
-                if (h_p := ckpt_store.get_latest_hash("amortized_ai_poincare")) is not None:
-                    p_net = AmortizedAIPoincareEstimator()
-                    man_p = ckpt_store.load_into(p_net, h_p, device=device, verify_hash=True)
+
+                def _build_p(arch_p: dict[str, Any]) -> Any | None:
+                    if (
+                        int(arch_p.get("max_dim", MAX_AMBIENT_DIM)) != MAX_AMBIENT_DIM
+                        or int(arch_p.get("geom_dim", TRAJ_GEOM_FEATURE_DIM)) != TRAJ_GEOM_FEATURE_DIM
+                    ):
+                        logger.warning("Skipping amortized_ai_poincare: arch mismatch %s", arch_p)
+                        return None
+                    return AmortizedAIPoincareEstimator(
+                        max_dim=MAX_AMBIENT_DIM,
+                        geom_dim=TRAJ_GEOM_FEATURE_DIM,
+                        ctx_dim=int(arch_p.get("ctx_dim", 32)),
+                        hidden_dim=int(arch_p.get("hidden_dim", 96)),
+                    )
+
+                p_net, man_p = _try_load_resume_checkpoint(
+                    ckpt_store, "amortized_ai_poincare", _build_p, device=device
+                )
+                if man_p is not None:
                     restored_sindy_currs.append(man_p.curriculum)
-                if (h_s := ckpt_store.get_latest_hash("sindy_cegar_pruner")) is not None:
-                    s_net = SINDyPrunerNet()
-                    man_s = ckpt_store.load_into(s_net, h_s, device=device, verify_hash=True)
+
+                def _build_s(arch_s: dict[str, Any]) -> Any | None:
+                    if (
+                        int(arch_s.get("inv_in_dim", INVARIANT_FEATURE_DIM)) != INVARIANT_FEATURE_DIM
+                        or int(arch_s.get("term_in_dim", TERM_FEATURE_DIM)) != TERM_FEATURE_DIM
+                    ):
+                        logger.warning("Skipping sindy_cegar_pruner: arch mismatch %s", arch_s)
+                        return None
+                    return SINDyPrunerNet(
+                        inv_in_dim=INVARIANT_FEATURE_DIM,
+                        term_in_dim=TERM_FEATURE_DIM,
+                        hidden_dim=int(arch_s.get("hidden_dim", 64)),
+                    )
+
+                s_net, man_s = _try_load_resume_checkpoint(
+                    ckpt_store, "sindy_cegar_pruner", _build_s, device=device
+                )
+                if man_s is not None:
                     restored_sindy_currs.append(man_s.curriculum)
+
                 _restore_best_curriculum(gen_sindy.curriculum, restored_sindy_currs)
 
             _, _, stats = await asyncio.to_thread(
@@ -530,6 +713,28 @@ async def run_training_targets(
                 "manifests": {k: asdict(v) for k, v in stats["manifests"].items()},
                 "elapsed_sec": round(time.perf_counter() - t0, 3),
             }
+
+    if dsn is not None and cursors:
+        _save_feedback_cursors(ckpt_dir, cursors)
+        from intertwiner.blackboard_controller import ProducerName
+        from intertwiner.training_generators_base import ack_feedback_watermark_in_postgres
+
+        producer_families: dict[ProducerName, tuple[str, ...]] = {
+            "clifford_gatr": ("clifford",),
+            "bridge_opt": ("clifford", "yukawa"),
+            "rg_generator": ("yukawa", "sindy"),
+            "equivariant_gnn": ("su2_gnn", "qec_bp"),
+            "jet_sindy": ("su2_gnn", "sindy"),
+        }
+        watermarks: dict[ProducerName, int] = {}
+        for prod, sharing_fams in producer_families.items():
+            if all(cursors.get(sf, 0) > 0 for sf in sharing_fams):
+                watermarks[prod] = min(cursors[sf] for sf in sharing_fams)
+        if watermarks:
+            try:
+                await ack_feedback_watermark_in_postgres(dsn, watermarks)
+            except Exception as exc:
+                logger.warning("Failed to acknowledge counterexample feedback watermarks: %s", exc)
 
     return {
         "target": target,
@@ -573,7 +778,7 @@ async def _cmd_train_async(args: argparse.Namespace) -> None:
         except (NotImplementedError, RuntimeError):
             pass
 
-    feedback_cursors: dict[str, int] = {}
+    feedback_cursors: dict[str, int] = _load_feedback_cursors(args.ckpt_dir) if args.dsn is not None else {}
     cycle = 0
     while not stop_event.is_set():
         cycle += 1
@@ -669,7 +874,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--steps", type=_non_negative_int, default=None, help="Override training steps per family")
     p_train.add_argument("--batch-size", type=_positive_int, default=None, help="Override batch size per family")
     p_train.add_argument("--seed", type=int, default=42)
-    p_train.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
+    p_train.add_argument("--device", default="auto", type=_device_arg)
     p_train.add_argument(
         "--mode",
         default="M1_10_126",
@@ -691,6 +896,10 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 def main(argv: Sequence[str] | None = None) -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     args = build_parser().parse_args(argv)
     if args.command == "init-db":
         _cmd_init_db(args.dsn)

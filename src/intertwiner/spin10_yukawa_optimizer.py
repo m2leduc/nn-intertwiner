@@ -71,6 +71,7 @@ class ViabilityReport:
     type_ii_fraction: float
     sum_m_nu_ev: float
     all_gates_passed: bool
+    max_yukawa_spec: float = 0.0
 
 @dataclass(frozen=True)
 class YukawaFitResult:
@@ -260,17 +261,7 @@ def _polish_lbfgs(
     best_state = {k: v.detach().clone() for k, v in single.state_dict().items()}
 
     with torch.no_grad():
-        d_init = single.build_yukawas_and_vevs()
-        m_init = single.extractor.extract(
-            single.extractor.contract_multi_gen(
-                Y10=d_init["Y10"],
-                v10=d_init["v10"],
-                Y126=d_init["Y126"],
-                v126=d_init["v126"],
-                Y120=d_init["Y120"],
-                v120=d_init["v120"],
-            )
-        )
+        m_init, d_init = single.forward_with_yukawas()
         init_loss, _ = compute_gut_chi2_loss(
             compute_flavor_observables(m_init, ordering=target.ordering),
             target,
@@ -295,12 +286,7 @@ def _polish_lbfgs(
     def _closure() -> torch.Tensor:
         nonlocal best_val, best_state
         opt.zero_grad(set_to_none=True)
-        d = single.build_yukawas_and_vevs()
-        masses = single.extractor.extract(
-            single.extractor.contract_multi_gen(
-                Y10=d["Y10"], v10=d["v10"], Y126=d["Y126"], v126=d["v126"], Y120=d["Y120"], v120=d["v120"]
-            )
-        )
+        masses, d = single.forward_with_yukawas()
         obs = compute_flavor_observables(masses, ordering=target.ordering)
         loss_vec, _ = compute_gut_chi2_loss(obs, target, yukawas=d, reg_weight=reg_weight)
         loss = loss_vec[0]
@@ -369,8 +355,7 @@ def evaluate_viability(
     norm_1 = float(torch.linalg.norm(m_type1_ev).item())
     type_ii_frac = norm_l / (norm_l + norm_1 + 1e-30)
 
-    # Effective light neutrino mass parameter m_tilde_1 = (M_nuD^dag M_nuD)_{11} / M_{R1}
-    # Quick washout & Davidson-Ibarra proxy: M_{R1} >= min_mr1_gev and non-vanishing Dirac Yukawa
+    # Quick Davidson-Ibarra & washout proxy: M_{R1} >= min_mr1_gev and non-vanishing ||Y_nu||_F
     y_nu_norm = float(torch.linalg.norm(masses.M_nu_D[0] / target.v_ew_gev).item())
     is_pert = (max_y <= target.max_yukawa_entry) and (max_y_spec <= target.max_yukawa_entry)
     lepto_ok = (mr1 >= target.min_mr1_gev) and (mr1 <= target.max_mr3_gev) and (y_nu_norm > 1e-6)
@@ -378,7 +363,7 @@ def evaluate_viability(
     color_ok = color_err < 1e-11
 
     return ViabilityReport(
-        max_yukawa_abs=max(max_y, max_y_spec),
+        max_yukawa_abs=max_y,
         is_perturbative=is_pert,
         color_universality_err=color_err,
         mr1_gev=mr1,
@@ -388,6 +373,7 @@ def evaluate_viability(
         type_ii_fraction=type_ii_frac,
         sum_m_nu_ev=sum_mnu,
         all_gates_passed=(is_pert and lepto_ok and sub_gut_ok and color_ok),
+        max_yukawa_spec=max_y_spec,
     )
 
 def _package_fit_result(
@@ -397,12 +383,7 @@ def _package_fit_result(
     elapsed_sec: float,
 ) -> YukawaFitResult:
     with torch.no_grad():
-        d = single.build_yukawas_and_vevs()
-        masses = single.extractor.extract(
-            single.extractor.contract_multi_gen(
-                Y10=d["Y10"], v10=d["v10"], Y126=d["Y126"], v126=d["v126"], Y120=d["Y120"], v120=d["v120"]
-            )
-        )
+        masses, d = single.forward_with_yukawas()
         obs = compute_flavor_observables(masses, ordering=target.ordering)
         loss_vec, brk = compute_gut_chi2_loss(obs, target, yukawas=d, reg_weight=config.reg_weight)
         viab = evaluate_viability(masses, obs, d, target)
@@ -531,24 +512,14 @@ def optimize_spin10_yukawa_texture(
             seed=config.seed + 313,
         ).to(dev)
         with torch.no_grad():
-            d_f = m_flow.build_yukawas_and_vevs()
-            masses_f = extractor.extract(
-                extractor.contract_multi_gen(
-                    Y10=d_f["Y10"], v10=d_f["v10"], Y126=d_f["Y126"], v126=d_f["v126"], Y120=d_f["Y120"], v120=d_f["v120"]
-                )
-            )
+            masses_f, d_f = m_flow.forward_with_yukawas()
             c_f, _ = compute_gut_chi2_loss(
                 compute_flavor_observables(masses_f, ordering=target.ordering),
                 target,
                 yukawas=d_f,
                 reg_weight=config.reg_weight,
             )
-            d_r = m_rand.build_yukawas_and_vevs()
-            masses_r = extractor.extract(
-                extractor.contract_multi_gen(
-                    Y10=d_r["Y10"], v10=d_r["v10"], Y126=d_r["Y126"], v126=d_r["v126"], Y120=d_r["Y120"], v120=d_r["v120"]
-                )
-            )
+            masses_r, d_r = m_rand.forward_with_yukawas()
             c_r, _ = compute_gut_chi2_loss(
                 compute_flavor_observables(masses_r, ordering=target.ordering),
                 target,
@@ -584,12 +555,7 @@ def optimize_spin10_yukawa_texture(
 
     for step in range(1, config.adam_steps + 1):
         opt.zero_grad(set_to_none=True)
-        d = batched.build_yukawas_and_vevs()
-        masses = extractor.extract(
-            extractor.contract_multi_gen(
-                Y10=d["Y10"], v10=d["v10"], Y126=d["Y126"], v126=d["v126"], Y120=d["Y120"], v120=d["v120"]
-            )
-        )
+        masses, d = batched.forward_with_yukawas()
         obs = compute_flavor_observables(masses, ordering=target.ordering)
         # Mild regularizer ramp during first 20% of Adam lets hierarchy align first
         ramp = min(1.0, step / max(1.0, 0.2 * config.adam_steps))
@@ -611,12 +577,7 @@ def optimize_spin10_yukawa_texture(
 
     # Rank final Adam candidates with full regularizer weight
     with torch.no_grad():
-        d_fin = batched.build_yukawas_and_vevs()
-        masses_fin = extractor.extract(
-            extractor.contract_multi_gen(
-                Y10=d_fin["Y10"], v10=d_fin["v10"], Y126=d_fin["Y126"], v126=d_fin["v126"], Y120=d_fin["Y120"], v120=d_fin["v120"]
-            )
-        )
+        masses_fin, d_fin = batched.forward_with_yukawas()
         obs_fin = compute_flavor_observables(masses_fin, ordering=target.ordering)
         final_vec, _ = compute_gut_chi2_loss(
             obs_fin, target, yukawas=d_fin, reg_weight=config.reg_weight
@@ -750,6 +711,8 @@ if __name__ == "__main__":
             assert r.Y120 is not None and np.max(np.abs(r.Y120.real)) < 1e-12, "M3 Y120 lost purely imaginary antisymmetry!"
         if not r.config.include_type_ii:
             assert r.viability.type_ii_fraction < 1e-12, "Type-I-only config leaked M_L!"
+        else:
+            assert float(np.linalg.norm(r.M_L)) > 0.0, "Type-I+II config annihilated M_L to zero!"
 
     print("\n" + format_sweep_table(sweep_results))
     best = sweep_results[0]

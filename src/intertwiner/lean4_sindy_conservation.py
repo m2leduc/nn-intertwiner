@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from fractions import Fraction
 from typing import Any
 
 from intertwiner.blackboard_ast import (
@@ -14,6 +15,7 @@ from intertwiner.blackboard_worker import (
     GateEvaluationResult,
     canonical_payload_hash,
 )
+from intertwiner.gap_lie_verifier import normalize_structure_constants
 from intertwiner.jet_sindy_poincare import (
     CandidateInvariant,
     DynamicalInvariantSpec,
@@ -120,12 +122,33 @@ theorem symmetry_commutator_of_norm (vfL vfF : List (Nat × PExpr)) (compL compF
   have heq := peq_of_norm (PExpr.lieDeriv vfL compF) (PExpr.lieDeriv vfF compL) hnorm env
   simpa only [PExpr.lieDeriv_eval] using heq
 
+-- Non-zero symmetry vector field check: at least one component has non-empty normal form
+def PExpr.vfIsNonZero (vf : List (Nat × PExpr)) : Bool :=
+  vf.any (fun p => !p.2.norm.isEmpty)
+
+-- Exact Lie-bracket closure over Z: scale * [L_a, L_b]^j = rhs^j  (cleared common denominators)
+theorem lie_bracket_closure_of_norm (scale : Int) (vfA vfB : List (Nat × PExpr))
+    (compA compB rhs : PExpr)
+    (hnorm : (PExpr.mul (.c scale) (PExpr.lieDeriv vfA compB)).norm
+           = (PExpr.add (PExpr.mul (.c scale) (PExpr.lieDeriv vfB compA)) rhs).norm) :
+    ∀ env, scale * evalLieDeriv env vfA compB
+           = scale * evalLieDeriv env vfB compA + rhs.eval env := fun env => by
+  have heq := peq_of_norm
+    (PExpr.mul (.c scale) (PExpr.lieDeriv vfA compB))
+    (PExpr.add (PExpr.mul (.c scale) (PExpr.lieDeriv vfB compA)) rhs)
+    hnorm env
+  simpa only [PExpr.eval, PExpr.lieDeriv_eval] using heq
+
 end PhysicsBlackboard
 """
 
 # =============================================================================
 # 2. Structural Laurent & Vector-Field Compilers (Zero SymPy Expansion)
 # =============================================================================
+
+MAX_PEXPR_NODES = 4096
+MAX_PEXPR_SRC_LEN = 65536
+MAX_INT_BITS = 2048
 
 def _is_laurent_expr_ast(node: ExprAST) -> bool:
     """True for polynomial or rational/Laurent ExprASTs (allowing negative integer powers)."""
@@ -153,7 +176,18 @@ def _p_mul_clean(a: _LeanPExprTree, b: _LeanPExprTree) -> _LeanPExprTree:
         return a
     return _p_mul(a, b)
 
-def _p_pow_clean(base: _LeanPExprTree, exp: int) -> _LeanPExprTree:
+def _charge_pexpr_budget(tree: _LeanPExprTree, budget: list[int], denom: int = 1) -> _LeanPExprTree:
+    budget[0] += 1
+    if budget[0] > MAX_PEXPR_NODES or len(tree.pexpr_src) > MAX_PEXPR_SRC_LEN:
+        raise ValueError(
+            f"PExpr size budget exceeded (nodes={budget[0]}/{MAX_PEXPR_NODES}, "
+            f"chars={len(tree.pexpr_src)}/{MAX_PEXPR_SRC_LEN}); refusing exponential expansion."
+        )
+    if abs(denom).bit_length() > MAX_INT_BITS:
+        raise ValueError(f"Cleared integer denominator exceeds {MAX_INT_BITS}-bit cap.")
+    return tree
+
+def _p_pow_clean(base: _LeanPExprTree, exp: int, budget: list[int]) -> _LeanPExprTree:
     if exp < 0 or exp > MAX_PEXPR_EXPONENT:
         raise ValueError(
             f"Exponent {exp} outside allowed Laurent PExpr range [0, {MAX_PEXPR_EXPONENT}]."
@@ -162,54 +196,63 @@ def _p_pow_clean(base: _LeanPExprTree, exp: int) -> _LeanPExprTree:
         return _p_const(1)
     acc = base
     for _ in range(exp - 1):
-        acc = _p_mul_clean(acc, base)
+        acc = _charge_pexpr_budget(_p_mul_clean(acc, base), budget)
     return acc
 
 def _compile_laurent_ast_structural(
-    node: ExprAST, var_index: dict[str, tuple[int, str]]
+    node: ExprAST,
+    var_index: dict[str, tuple[int, str]],
+    required_nonzero_dens: list[_LeanPExprTree],
+    budget: list[int],
 ) -> tuple[_LeanPExprTree, _LeanPExprTree, int]:
     """
     Structurally represent a polynomial or Laurent ExprAST as:
         node == num_tree / (int_denom * den_tree)
     with zero algebraic expansion. Pure polynomials always yield den_tree == PExpr.c 1.
+    Appends every denominator encountered (including inside nested negative/zero powers)
+    into ``required_nonzero_dens`` so zero-denominator expressions cannot be cancelled away.
     """
     if node.op == "sym":
         assert isinstance(node.value, str)
         idx, lvar = var_index[node.value]
-        return _p_var(idx, lvar), _p_const(1), 1
+        return _charge_pexpr_budget(_p_var(idx, lvar), budget), _p_const(1), 1
 
     if node.op == "rat":
         assert isinstance(node.value, ExactRational)
-        return _p_const(node.value.p), _p_const(1), node.value.q
+        if abs(node.value.p).bit_length() > MAX_INT_BITS or abs(node.value.q).bit_length() > MAX_INT_BITS:
+            raise ValueError(f"Rational literal exceeds {MAX_INT_BITS}-bit cap.")
+        return _charge_pexpr_budget(_p_const(node.value.p), budget, node.value.q), _p_const(1), node.value.q
 
     if node.op == "mul":
         if not node.args:
             return _p_const(1), _p_const(1), 1
-        num, den, q = _compile_laurent_ast_structural(node.args[0], var_index)
+        num, den, q = _compile_laurent_ast_structural(node.args[0], var_index, required_nonzero_dens, budget)
         for arg in node.args[1:]:
-            n_i, d_i, q_i = _compile_laurent_ast_structural(arg, var_index)
-            num = _p_mul_clean(num, n_i)
-            den = _p_mul_clean(den, d_i)
+            n_i, d_i, q_i = _compile_laurent_ast_structural(arg, var_index, required_nonzero_dens, budget)
             q *= q_i
+            num = _charge_pexpr_budget(_p_mul_clean(num, n_i), budget, q)
+            den = _charge_pexpr_budget(_p_mul_clean(den, d_i), budget, q)
         return num, den, q
 
     if node.op == "add":
         if not node.args:
             return _p_const(0), _p_const(1), 1
-        num, den, q = _compile_laurent_ast_structural(node.args[0], var_index)
+        num, den, q = _compile_laurent_ast_structural(node.args[0], var_index, required_nonzero_dens, budget)
         for arg in node.args[1:]:
-            n_i, d_i, q_i = _compile_laurent_ast_structural(arg, var_index)
+            n_i, d_i, q_i = _compile_laurent_ast_structural(arg, var_index, required_nonzero_dens, budget)
             q_lcm = math.lcm(q, q_i)
             s1 = q_lcm // q
             s2 = q_lcm // q_i
-            lhs_scaled = _p_mul_clean(_p_const(s1), num)
-            rhs_scaled = _p_mul_clean(_p_const(s2), n_i)
+            lhs_scaled = _charge_pexpr_budget(_p_mul_clean(_p_const(s1), num), budget, q_lcm)
+            rhs_scaled = _charge_pexpr_budget(_p_mul_clean(_p_const(s2), n_i), budget, q_lcm)
             if den.pexpr_src == d_i.pexpr_src:
-                num = _p_add(lhs_scaled, rhs_scaled)
+                num = _charge_pexpr_budget(_p_add(lhs_scaled, rhs_scaled), budget, q_lcm)
                 q = q_lcm
             else:
-                num = _p_add(_p_mul_clean(lhs_scaled, d_i), _p_mul_clean(rhs_scaled, den))
-                den = _p_mul_clean(den, d_i)
+                num = _charge_pexpr_budget(
+                    _p_add(_p_mul_clean(lhs_scaled, d_i), _p_mul_clean(rhs_scaled, den)), budget, q_lcm
+                )
+                den = _charge_pexpr_budget(_p_mul_clean(den, d_i), budget, q_lcm)
                 q = q_lcm
         return num, den, q
 
@@ -217,17 +260,27 @@ def _compile_laurent_ast_structural(
         base, exp = node.args
         assert exp.op == "rat" and isinstance(exp.value, ExactRational) and exp.value.q == 1
         k = exp.value.p
+        # Always compile base first (even when k == 0) so inner negative-power denominators
+        # such as ((x - x)^(-1))^0 are still recorded in required_nonzero_dens.
+        bn, bd, bq = _compile_laurent_ast_structural(base, var_index, required_nonzero_dens, budget)
         if k == 0:
             return _p_const(1), _p_const(1), 1
-        bn, bd, bq = _compile_laurent_ast_structural(base, var_index)
         if k > 0:
-            return _p_pow_clean(bn, k), _p_pow_clean(bd, k), bq ** k
+            q_pow = bq ** k
+            return (
+                _charge_pexpr_budget(_p_pow_clean(bn, k, budget), budget, q_pow),
+                _charge_pexpr_budget(_p_pow_clean(bd, k, budget), budget, q_pow),
+                q_pow,
+            )
         # Negative power: (bn / (bq * bd))^{-|k|} = (bq^{|k|} * bd^{|k|}) / bn^{|k|}
         if bn.pexpr_src in {"PExpr.c 0", "(PExpr.c 0)"}:
             raise ValueError("Division by zero literal in negative power ExprAST.")
+        if not _p_is_one(bn):
+            required_nonzero_dens.append(bn)
         ak = -k
-        new_num = _p_mul_clean(_p_const(bq ** ak), _p_pow_clean(bd, ak))
-        new_den = _p_pow_clean(bn, ak)
+        q_ak = bq ** ak
+        new_num = _charge_pexpr_budget(_p_mul_clean(_p_const(q_ak), _p_pow_clean(bd, ak, budget)), budget, q_ak)
+        new_den = _charge_pexpr_budget(_p_pow_clean(bn, ak, budget), budget)
         return new_num, new_den, 1
 
     raise ValueError(f"Unsupported ExprAST op for Laurent PExpr compilation: {node.op!r}")
@@ -236,6 +289,8 @@ def _compile_vector_field_common_denom(
     ordered_syms: Sequence[str],
     vf_asts: dict[str, ExprAST],
     var_index: dict[str, tuple[int, str]],
+    *,
+    require_all_keys: bool = True,
 ) -> tuple[list[_LeanPExprTree], int]:
     """
     Compile a polynomial vector field F(x) into integer PExpr components
@@ -243,14 +298,23 @@ def _compile_vector_field_common_denom(
     """
     raw_compiled: list[tuple[_LeanPExprTree, int]] = []
     for sym in ordered_syms:
+        if require_all_keys and sym not in vf_asts:
+            raise ValueError(
+                f"Phase symbol {sym!r} is missing from vector_field_ast; refusing silent zero derivative."
+            )
         ast_i = vf_asts.get(sym, Rat(0))
         if not _is_poly_expr_ast(ast_i):
             raise ValueError(f"Vector field component F[{sym!r}] must be polynomial for Lean 4 PExpr reflection.")
-        raw_compiled.append(_compile_ast_structural(ast_i, var_index))
+        tree_i, d_i = _compile_ast_structural(ast_i, var_index)
+        if len(tree_i.pexpr_src) > MAX_PEXPR_SRC_LEN or abs(d_i).bit_length() > MAX_INT_BITS:
+            raise ValueError(f"Vector field component F[{sym!r}] exceeds Lean 4 PExpr size/bit budget.")
+        raw_compiled.append((tree_i, d_i))
 
     D_F = 1
     for _, d_i in raw_compiled:
         D_F = math.lcm(D_F, d_i)
+        if D_F.bit_length() > MAX_INT_BITS:
+            raise ValueError(f"Vector field common denominator exceeds {MAX_INT_BITS}-bit cap.")
 
     scaled = [
         _p_mul_clean(_p_const(D_F // d_i), tree_i) for tree_i, d_i in raw_compiled
@@ -278,6 +342,7 @@ def compile_sindy_conservation_bundle(
     phase_symbol_order: Sequence[str] | None = None,
     symmetry_generators: Sequence[SymmetryGenerator] = (),
     verify_symmetries: bool = True,
+    structure_constants: dict[str, ExactRational] | None = None,
     extra_tail_blocks: Sequence[str] = (),
     extra_theorems: Sequence[str] = (),
     extra_axioms: Sequence[str] = (),
@@ -295,28 +360,57 @@ def compile_sindy_conservation_bundle(
     Refuses partial verification: fails if any invariant is non-Laurent or any
     symmetry generator has non-polynomial components.
     """
-    # Collect full ordered phase-space variable table (including symmetry generator keys)
-    sym_set: set[str] = set(vector_field_asts.keys())
+    declared_syms: set[str] = set(vector_field_asts.keys())
+    if not declared_syms:
+        raise ValueError("Cannot emit conservation proofs for an empty phase space.")
+
+    # Reject any undeclared symbol in vector_field_ast, conserved_invariants, or symmetry_generators
+    # so typos can never silently default to d(v)/dt = 0 and pass Lean 4.
+    vf_val_syms: set[str] = set()
     for ast_i in vector_field_asts.values():
-        _collect_ast_symbols(ast_i, sym_set)
+        _collect_ast_symbols(ast_i, vf_val_syms)
+    if vf_val_syms - declared_syms:
+        raise ValueError(
+            f"vector_field_ast references undeclared symbol(s): {sorted(vf_val_syms - declared_syms)}"
+        )
+
     inv_asts: list[ExprAST] = [
         inv.expr if isinstance(inv, CandidateInvariant) else inv for inv in conserved_invariants
     ]
-    for h_ast in inv_asts:
-        _collect_ast_symbols(h_ast, sym_set)
+    for idx, h_ast in enumerate(inv_asts):
+        h_syms: set[str] = set()
+        _collect_ast_symbols(h_ast, h_syms)
+        if h_syms - declared_syms:
+            raise ValueError(
+                f"Invariant #{idx} references undeclared symbol(s) not in vector_field_ast: "
+                f"{sorted(h_syms - declared_syms)}"
+            )
+
     if verify_symmetries:
-        for gen in symmetry_generators:
-            sym_set.update(gen.vector_field_ast.keys())
+        for g_idx, gen in enumerate(symmetry_generators):
+            g_keys = set(gen.vector_field_ast.keys())
+            g_syms: set[str] = set(g_keys)
             for g_ast in gen.vector_field_ast.values():
-                _collect_ast_symbols(g_ast, sym_set)
+                _collect_ast_symbols(g_ast, g_syms)
+            if g_syms - declared_syms:
+                raise ValueError(
+                    f"Symmetry generator #{g_idx} ({gen.name!r}) references undeclared symbol(s): "
+                    f"{sorted(g_syms - declared_syms)}"
+                )
 
     if phase_symbol_order is not None:
-        ordered_syms = list(phase_symbol_order) + sorted(sym_set - set(phase_symbol_order))
+        if len(set(phase_symbol_order)) != len(phase_symbol_order):
+            raise ValueError(
+                f"phase_symbol_order contains duplicate symbol names: {list(phase_symbol_order)}"
+            )
+        undeclared_order = set(phase_symbol_order) - declared_syms
+        if undeclared_order:
+            raise ValueError(
+                f"phase_symbol_order references undeclared symbol(s): {sorted(undeclared_order)}"
+            )
+        ordered_syms = list(phase_symbol_order) + sorted(declared_syms - set(phase_symbol_order))
     else:
-        ordered_syms = sorted(sym_set)
-
-    if not ordered_syms:
-        raise ValueError("Cannot emit conservation proofs for an empty phase space.")
+        ordered_syms = sorted(declared_syms)
 
     n_vars = len(ordered_syms)
     var_index = _build_unique_lean_var_index(ordered_syms)
@@ -350,8 +444,28 @@ def compile_sindy_conservation_bundle(
                 f"Invariant #{idx} is not a polynomial/Laurent ExprAST; "
                 "refusing silent skip / partial FORMALLY_PROVEN."
             )
-        num_tree, den_tree, _ = _compile_laurent_ast_structural(h_ast, var_index)
+        req_dens: list[_LeanPExprTree] = []
+        budget = [0]
+        num_tree, den_tree, _ = _compile_laurent_ast_structural(h_ast, var_index, req_dens, budget)
         n_inv_emitted += 1
+
+        # Emit PExpr.isNonZero obligations for every intermediate denominator (blocks ((x-x)^-1)^-1 / ^0)
+        seen_dens: set[str] = set()
+        if not _p_is_one(den_tree):
+            seen_dens.add(den_tree.pexpr_src)
+        subden_idx = 0
+        for d_tree in req_dens:
+            if _p_is_one(d_tree) or d_tree.pexpr_src in seen_dens:
+                continue
+            seen_dens.add(d_tree.pexpr_src)
+            thm_sd = f"sindy_inv_{idx}_subden_{subden_idx}_nonzero"
+            blocks.extend([
+                f"theorem {thm_sd} : PExpr.isNonZero ({d_tree.pexpr_src}) = true := by decide",
+                f"#print axioms {thm_sd}",
+            ])
+            theorems.append(thm_sd)
+            axioms.append(f"LEAN4_ALGEBRAIC_Z_NONZERO_SUBDEN_INV_{idx}_{subden_idx}")
+            subden_idx += 1
 
         if _p_is_one(den_tree):
             # Pure polynomial invariant: sum_i (dh/dx_i)(x) * F_i(x) = 0 over Int + non-constant
@@ -403,6 +517,7 @@ def compile_sindy_conservation_bundle(
 
     # 2. Emit universal algebraic symmetry-commutation theorems [L_a, F]^j = 0 over Int
     n_sym_emitted = 0
+    compiled_gens: list[tuple[str, str, str, list[_LeanPExprTree], int]] = []
     if verify_symmetries:
         used_gen_ids: set[str] = set()
         for g_idx, gen in enumerate(symmetry_generators):
@@ -420,18 +535,23 @@ def compile_sindy_conservation_bundle(
             used_gen_ids.add(safe_g)
 
             g_trees, D_L = _compile_vector_field_common_denom(
-                ordered_syms, gen.vector_field_ast, var_index
+                ordered_syms, gen.vector_field_ast, var_index, require_all_keys=False
             )
             g_entries = ",\n  ".join(f"({i}, {t.pexpr_src})" for i, t in enumerate(g_trees))
             vf_g_def = f"sindy_sym_vf_{g_idx}_{safe_g}"
             thm_dl = f"sindy_sym_{g_idx}_{safe_g}_denom_pos"
+            thm_nz = f"sindy_sym_{g_idx}_{safe_g}_nonzero"
             blocks.extend([
                 f"-- Symmetry generator {safe_g} (D_L = {D_L})",
                 f"def {vf_g_def} : List (Nat × PExpr) := [\n  {g_entries}\n]",
                 f"theorem {thm_dl} : ({D_L} : Int) > 0 := by decide",
                 f"#print axioms {thm_dl}",
+                f"theorem {thm_nz} : PExpr.vfIsNonZero {vf_g_def} = true := by decide",
+                f"#print axioms {thm_nz}",
             ])
-            theorems.append(thm_dl)
+            theorems.extend([thm_dl, thm_nz])
+            axioms.append(f"LEAN4_ALGEBRAIC_Z_SYMMETRY_NONZERO_{safe_g.upper()}")
+            compiled_gens.append((gen.name, safe_g, vf_g_def, g_trees, D_L))
 
             for comp_i, sym_name in enumerate(ordered_syms):
                 safe_c = _sanitize_lean_ident(sym_name, prefix=f"c{comp_i}_")
@@ -449,6 +569,68 @@ def compile_sindy_conservation_bundle(
                 theorems.append(thm_c)
                 n_sym_emitted += 1
             axioms.append(f"LEAN4_ALGEBRAIC_Z_SYMMETRY_COMMUTATOR_{safe_g.upper()}")
+
+    # 3. Prove [L_a, L_b] = f^c_{ab} L_c directly linking symmetry_generators to structure_constants
+    if structure_constants:
+        if not verify_symmetries or not compiled_gens:
+            raise ValueError(
+                "Cannot certify structure_constants alongside vector_field_ast without matching "
+                "symmetry_generators (refusing decoupled abstract Lie certification)."
+            )
+        gen_orig_names = [g[0] for g in compiled_gens]
+        sc_names, sc_tensor, antisym_w = normalize_structure_constants(
+            structure_constants, generator_names=gen_orig_names
+        )
+        if antisym_w is not None:
+            raise ValueError(f"Invalid structure_constants: {antisym_w}")
+        if sc_names != gen_orig_names:
+            raise ValueError(
+                f"structure_constants generators {sc_names} do not match symmetry_generators {gen_orig_names}."
+            )
+        n_gen = len(compiled_gens)
+        for a in range(n_gen):
+            _, safe_a, vf_a, trees_a, D_a = compiled_gens[a]
+            for b in range(a + 1, n_gen):
+                _, safe_b, vf_b, trees_b, D_b = compiled_gens[b]
+                coeffs_ab: list[tuple[int, Fraction]] = []
+                M_ab = D_a * D_b
+                for c in range(n_gen):
+                    f_abc = sc_tensor.get((a + 1, b + 1, c + 1))
+                    if f_abc is not None and f_abc != 0:
+                        coeffs_ab.append((c, f_abc))
+                        M_ab = math.lcm(M_ab, compiled_gens[c][4] * f_abc.denominator)
+                scale_ab = M_ab // (D_a * D_b)
+                if scale_ab <= 0 or M_ab.bit_length() > MAX_INT_BITS:
+                    raise ValueError(f"Invalid cleared Lie-closure scale for ({safe_a}, {safe_b}).")
+                for comp_i, sym_name in enumerate(ordered_syms):
+                    safe_c_name = _sanitize_lean_ident(sym_name, prefix=f"c{comp_i}_")
+                    rhs_terms: list[_LeanPExprTree] = []
+                    for c_idx, f_abc in coeffs_ab:
+                        D_c = compiled_gens[c_idx][4]
+                        w_c = int((M_ab * f_abc) // D_c)
+                        if w_c != 0:
+                            rhs_terms.append(_p_mul_clean(_p_const(w_c), compiled_gens[c_idx][3][comp_i]))
+                    if not rhs_terms:
+                        rhs_tree = _p_const(0)
+                    else:
+                        rhs_tree = rhs_terms[0]
+                        for t in rhs_terms[1:]:
+                            rhs_tree = _p_add(rhs_tree, t)
+                    rhs_def = f"sindy_lie_rhs_{a}_{b}_c{comp_i}"
+                    thm_cl = f"sindy_lie_closure_{a}_{b}_{safe_a}_{safe_b}_c{comp_i}_{safe_c_name}"
+                    compA_src = trees_a[comp_i].pexpr_src
+                    compB_src = trees_b[comp_i].pexpr_src
+                    blocks.extend([
+                        f"def {rhs_def} : PExpr := {rhs_tree.pexpr_src}",
+                        f"theorem {thm_cl} : ∀ {binders},",
+                        f"    ({scale_ab} : Int) * evalLieDeriv {env_fn} {vf_a} ({compB_src})",
+                        f"    = ({scale_ab} : Int) * evalLieDeriv {env_fn} {vf_b} ({compA_src}) + {rhs_def}.eval {env_fn} := by",
+                        f"  intro {intros}",
+                        f"  exact lie_bracket_closure_of_norm {scale_ab} {vf_a} {vf_b} ({compA_src}) ({compB_src}) {rhs_def} (by decide) {env_fn}",
+                        f"#print axioms {thm_cl}",
+                    ])
+                    theorems.append(thm_cl)
+                axioms.append(f"LEAN4_ALGEBRAIC_Z_LIE_CLOSURE_{safe_a.upper()}_{safe_b.upper()}")
 
     if n_inv_emitted == 0 and n_sym_emitted == 0 and not extra_theorems:
         raise ValueError("No formalizable polynomial/Laurent invariants or symmetries found.")
@@ -518,6 +700,7 @@ class Lean4ConservationPlugin(Lean4VerifierPlugin):
                     phase_symbol_order=phase_order,
                     symmetry_generators=spec.symmetry_generators,
                     verify_symmetries=self.verify_symmetries,
+                    structure_constants=spec.structure_constants or None,
                     extra_tail_blocks=extra_blocks,
                     extra_theorems=extra_thms,
                     extra_axioms=extra_ax,

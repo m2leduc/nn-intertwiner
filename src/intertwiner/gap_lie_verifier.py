@@ -137,12 +137,17 @@ def normalize_structure_constants(
         if missing:
             raise ValueError(f"Structure constants reference undeclared generators: {missing}")
     else:
-        # Sort numerically if all tokens are integer indices, else lexicographically
-        if seen_tokens and all(re.fullmatch(r"\d+", t) for t in seen_tokens):
+        # Sort numerically only for canonical non-negative integers (no leading zeros)
+        # with compact index span (avoid fabricating phantom central U(1)s on sparse IDs).
+        if seen_tokens and all(re.fullmatch(r"0|[1-9]\d*", t) for t in seen_tokens):
             int_tokens = sorted({int(t) for t in seen_tokens})
             # Support 0-indexed (0..d-1) or 1-indexed (1..d) contiguous generators
             start = 0 if int_tokens[0] == 0 else 1
-            names = [str(i) for i in range(start, int_tokens[-1] + 1)]
+            span = int_tokens[-1] - start + 1
+            if span <= max(32, 2 * len(int_tokens)):
+                names = [str(i) for i in range(start, int_tokens[-1] + 1)]
+            else:
+                names = [str(i) for i in int_tokens]
         else:
             names = sorted(seen_tokens)
 
@@ -291,6 +296,8 @@ def so_killing_signature(p: int, q: int) -> tuple[int, int, int]:
       - Maximal compact subalgebra so(p) + so(q): negative-definite, dim C(p,2) + C(q,2)
       - Non-compact boost sector: positive-definite, dim p * q
     """
+    if p < 0 or q < 0:
+        raise ValueError(f"Clifford signature (p, q) must be non-negative, got ({p}, {q}).")
     if p + q < 2:
         return (0, 0, 0)
     if p + q == 2:
@@ -343,8 +350,10 @@ def canonicalize_cartan_spec(spec_str: str) -> tuple[tuple[str, ...], int]:
         rank = int(rank_s)
         exp_s = m.group("exp")
         exp = int(exp_s) if exp_s is not None else 1
-        if exp < 1:
-            raise ValueError(f"Cartan factor exponent must be >= 1 in {spec_str!r}.")
+        if exp < 1 or exp > 1024:
+            raise ValueError(
+                f"Cartan factor exponent must be in [1, 1024] in {spec_str!r}, got {exp}."
+            )
 
         if fam == "U":
             if rank < 1:
@@ -474,6 +483,10 @@ def build_gap_verification_script(
     # Group upper-triangular pairs (i < j) for SetEntrySCTable
     pair_entries: dict[tuple[int, int], list[tuple[Fraction, int]]] = {}
     for (i, j, k), coeff in sorted(tensor.items()):
+        if not (1 <= i <= dim and 1 <= j <= dim and 1 <= k <= dim):
+            raise ValueError(
+                f"Structure constant index {(i, j, k)} out of bounds 1..{dim}."
+            )
         if i < j and coeff != 0:
             pair_entries.setdefault((i, j), []).append((coeff, k))
 
@@ -496,9 +509,9 @@ def build_gap_verification_script(
         "  B := Basis(L);;",
         "  K := KillingMatrix(B);;",
         "  R := LieSolvableRadical(L);;",
-        "  Z := LieCentre(L);;",
+        "  Zc := LieCentre(L);;",
         "  rad_dim := Dimension(R);;",
-        "  ctr_dim := Dimension(Z);;",
+        "  ctr_dim := Dimension(Zc);;",
         "  is_ab := IsLieAbelian(L);;",
         "  is_solv := IsLieSolvable(L);;",
         "  is_red := (rad_dim = ctr_dim);;",
@@ -575,6 +588,7 @@ def run_gap_lie_analysis(
         proc = subprocess.run(
             [resolved_bin, "-q", "-b", "--quitonbreak", str(script_path)],
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             timeout=timeout_sec,
             check=False,
@@ -749,7 +763,7 @@ def verify_structure_constants_against_algebraic_spec(
         return VerificationCertificate(
             target_hash=dynamical_spec.canonical_hash,
             verdict="TIMEOUT",
-            checked_axioms=checked_axioms,
+            checked_axioms=["LIE_ANTISYMMETRY"],
             proof_or_log_hash=hashlib.sha256(
                 f"timeout:{dynamical_spec.canonical_hash}:{timeout_sec}".encode()
             ).hexdigest(),
@@ -798,6 +812,23 @@ def verify_structure_constants_against_algebraic_spec(
 
     # Step 3b: Handle GAP SemiSimpleType(S) = fail (e.g. non-split rational real form)
     if analysis.semisimple_type_failed:
+        if not analysis.is_reductive:
+            return VerificationCertificate(
+                target_hash=dynamical_spec.canonical_hash,
+                verdict="FAIL",
+                checked_axioms=["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"],
+                proof_or_log_hash=log_hash,
+                counterexample_witness={
+                    "algebraic_spec_hash": algebraic_spec.canonical_hash,
+                    "discovered_killing_signature": list(analysis.killing_signature),
+                    "failures": [{
+                        "violation": "NON_REDUCTIVE_RADICAL",
+                        "radical_dim": analysis.radical_dim,
+                        "center_dim": analysis.center_dim,
+                        "semisimple_type": analysis.semisimple_type_raw,
+                    }],
+                },
+            ), analysis
         undecided_witness: dict[str, Any] = {
             "violation": "GAP_SEMISIMPLE_TYPE_UNDECIDED",
             "semisimple_dim": analysis.semisimple_dim,

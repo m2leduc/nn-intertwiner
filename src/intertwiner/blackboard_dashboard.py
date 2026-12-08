@@ -5,6 +5,7 @@ import asyncio
 import json
 import math
 import re
+import signal
 import sys
 import tempfile
 import time
@@ -19,6 +20,7 @@ import numpy as np
 
 from intertwiner.blackboard_ast import ExprAST, ast_to_gap
 from intertwiner.off_blackboard_store import BlobIntegrityError, LocalArtifactStore
+from intertwiner.rg_gauge_yukawa import CoupledRGState, extract_low_energy_observables
 from intertwiner.rg_gauge_yukawa_blackboard import (
     LowEnergyMZBenchmarks,
     score_mz_observables,
@@ -63,6 +65,7 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07
 _KV_PASSWORD_RE = re.compile(
     r"(?i)\b(password\s*=\s*)(?:'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|\S+)"
 )
+_URI_CREDS_RE = re.compile(r"://[^/\s]+@")
 
 def _strip_ansi(text: str) -> str:
     """Strip ANSI escape sequences and non-printable control characters from untrusted strings."""
@@ -82,7 +85,9 @@ def _redact_dsn(dsn: str) -> str:
                 netloc = host_part
             return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
         except ValueError:
-            pass
+            # Malformed URI (e.g., invalid port or unescaped '@' in password): strip credentials & query
+            redacted = _URI_CREDS_RE.sub("://***@", dsn).split("?", 1)[0]
+            return _KV_PASSWORD_RE.sub(r"\1***", redacted)
     return _KV_PASSWORD_RE.sub(r"\1***", dsn)
 
 def _first_not_none(*vals: float | None) -> float | None:
@@ -342,10 +347,15 @@ def _compute_pheno_rollup(
             "total": len(rows),
             "super_k_pass": sum(1 for r in rows if r.proton_status in ("HK10", "HK20", ">HK20")),
             "hyper_k_testable": sum(1 for r in rows if r.proton_status in ("HK10", "HK20")),
-            "eta_b_pos": sum(1 for r in rows if r.eta_b_x1e10 is not None and r.eta_b_x1e10 > 0.0),
+            "eta_b_pos": sum(
+                1 for r in rows
+                if r.eta_b_x1e10 is not None and math.isfinite(r.eta_b_x1e10) and r.eta_b_x1e10 > 0.0
+            ),
             "eta_b_window": sum(
                 1 for r in rows
-                if r.eta_b_x1e10 is not None and (0.25 * obs_x1e10 <= r.eta_b_x1e10 <= 4.0 * obs_x1e10)
+                if r.eta_b_x1e10 is not None
+                and math.isfinite(r.eta_b_x1e10)
+                and (0.25 * obs_x1e10 <= r.eta_b_x1e10 <= 4.0 * obs_x1e10)
             ),
             "desi_dr2_pass": sum(1 for r in rows if r.desi_status == "DESI"),
             "planck_pass": sum(1 for r in rows if r.desi_status in ("DESI", "LENS", "PLK18")),
@@ -425,6 +435,7 @@ async def collect_postgres_snapshot(
                 else "LEFT JOIN LATERAL (SELECT 0::INT AS blob_cnt) b_agg ON TRUE"
             )
 
+            fit_query_limit = max(200, int(top_k) * 20)
             await cur.execute(
                 f"""
                 SELECT uv.canonical_hash,
@@ -432,11 +443,11 @@ async def collect_postgres_snapshot(
                        uv.model_version,
                        uv.ood_regime_tag,
                        uv.residual_l2           AS uv_residual_l2,
-                       uv.payload               AS uv_payload,
+                       uv.payload->'symbol_dictionary' AS uv_sym_dict,
                        rg.canonical_hash        AS rg_hash,
                        rg.epistemic_state::TEXT AS rg_state,
                        rg.residual_l2           AS rg_residual_l2,
-                       rg.payload               AS rg_payload,
+                       rg.payload->'symbol_dictionary' AS rg_sym_dict,
                        COALESCE(b_agg.blob_cnt, 0) AS linked_blobs
                   FROM blackboard_artifacts uv
                   LEFT JOIN LATERAL (
@@ -446,7 +457,9 @@ async def collect_postgres_snapshot(
                          AND r.payload->>'morphism_kind' = 'RG_FLOW_LIFT'
                          AND r.payload->>'source_hash' = uv.canonical_hash
                          {rg_state_filter}
-                       ORDER BY r.residual_l2 ASC NULLS LAST, r.updated_at DESC
+                       ORDER BY epistemic_state_rank(r.epistemic_state) DESC,
+                                r.residual_l2 ASC NULLS LAST,
+                                r.updated_at DESC
                        LIMIT 1
                   ) rg ON TRUE
                   {blob_join_sql}
@@ -454,7 +467,9 @@ async def collect_postgres_snapshot(
                    AND uv.payload->'symbol_dictionary' ? 'Yukawa_Chi2_Total'
                    {state_filter}
                  ORDER BY COALESCE(rg.residual_l2, uv.residual_l2) ASC NULLS LAST
-                """
+                 LIMIT %s
+                """,
+                (fit_query_limit,),
             )
             raw_fits = await cur.fetchall()
 
@@ -462,8 +477,8 @@ async def collect_postgres_snapshot(
             all_io_fits: list[YukawaFitRow] = []
 
             for r in raw_fits:
-                uv_dict = r["uv_payload"].get("symbol_dictionary", {})
-                rg_dict = (r["rg_payload"] or {}).get("symbol_dictionary", {})
+                uv_dict = r["uv_sym_dict"] if isinstance(r["uv_sym_dict"], dict) else {}
+                rg_dict = r["rg_sym_dict"] if isinstance(r["rg_sym_dict"], dict) else {}
 
                 ord_val = _first_not_none(
                     _ast_rat_float(uv_dict, "Yukawa_Neutrino_Ordering"),
@@ -669,47 +684,43 @@ def _infer_chain_from_label(
 def _score_gut_boundary_offline(
     b: GUTYukawaBoundaryExport, ordering: NeutrinoOrdering
 ) -> dict[str, Any]:
-    """Pure-NumPy NO/IO GUT observable & chi2 scorer matching spin10_yukawa_observables.py."""
+    """
+    Pure-NumPy NO/IO GUT observable & chi2 scorer delegating flavor/Autonne-Takagi
+    extraction directly to ``rg_gauge_yukawa.extract_low_energy_observables``.
+    """
     tgt = GUTTargetBenchmarks.nufit60(ordering)
     v_ew = b.v_ew_gev
-
-    def _svd_asc(M: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        U, s, _ = np.linalg.svd(M)
-        return U[:, ::-1], s[::-1]
-
-    def _mix_invs(U_mix: np.ndarray) -> dict[str, float]:
-        aU = np.abs(U_mix)
-        s13 = float(np.clip(aU[0, 2], 0.0, 1.0 - 1e-12))
-        c13_sq = max(1.0 - s13 * s13, 1e-12)
-        c13 = math.sqrt(c13_sq)
-        s12 = float(np.clip(aU[0, 1] / c13, 0.0, 1.0))
-        s23 = float(np.clip(aU[1, 2] / c13, 0.0, 1.0))
-        Q = U_mix[0, 1] * U_mix[1, 2] * np.conj(U_mix[0, 2]) * np.conj(U_mix[1, 1])
-        J = float(np.imag(Q))
-        cos_s = float(np.real(Q)) + ((aU[0, 1] ** 2) * (aU[1, 2] ** 2) * (aU[0, 2] ** 2)) / c13_sq
-        return {"s12": s12, "s23": s23, "s13": s13, "J": J, "delta_deg": math.degrees(math.atan2(J, cos_s))}
-
-    Uu, mu = _svd_asc(v_ew * b.Y_u)
-    Ud, md = _svd_asc(v_ew * b.Y_d)
-    Ue, me = _svd_asc(v_ew * b.Y_e)
-    _, mR = _svd_asc(b.M_R_gev)
 
     M_nu_ev = b.M_nu_light_ev
     if float(np.max(np.abs(M_nu_ev))) < 1e-25 and float(np.linalg.norm(b.M_R_gev)) > 0:
         M_nu_D = v_ew * b.Y_nu
-        X = np.linalg.solve(b.M_R_gev + 1e-6 * np.eye(3), M_nu_D.T)
-        M_nu_gev = b.M_L_gev - M_nu_D @ X
+        U_r, s_r, Vh_r = np.linalg.svd(b.M_R_gev.astype(np.complex128))
+        s_inv = s_r / (s_r * s_r + 1e-12)
+        M_R_inv = (Vh_r.conj().T * s_inv[np.newaxis, :]) @ U_r.conj().T
+        M_nu_gev = b.M_L_gev - M_nu_D @ M_R_inv @ M_nu_D.T
         M_nu_ev = 1e9 * 0.5 * (M_nu_gev + M_nu_gev.T)
+    else:
+        M_nu_ev = 0.5 * (M_nu_ev + M_nu_ev.T).astype(np.complex128)
 
-    Unu_asc, mnu_asc = _svd_asc(M_nu_ev)
-    Unu, mnu = (Unu_asc, mnu_asc) if ordering == "NO" else (Unu_asc[:, [1, 2, 0]], mnu_asc[[1, 2, 0]])
+    W_nu = -(M_nu_ev * 1e-9) / (v_ew ** 2)
+    st = CoupledRGState(
+        scale_log_mu=0.0,
+        g1=0.0,
+        g2=0.0,
+        g3=0.0,
+        lam=0.0,
+        Y_u=b.Y_u.astype(np.complex128),
+        Y_d=b.Y_d.astype(np.complex128),
+        Y_e=b.Y_e.astype(np.complex128),
+        Y_nu=np.zeros((3, 0), dtype=np.complex128),
+        M_R=np.zeros((0, 0), dtype=np.complex128),
+        W_nu=W_nu,
+    )
+    obs = extract_low_energy_observables(st, v_ew_gev=v_ew, M_L_gev=None, ordering=ordering)
+    mR = np.linalg.svd(b.M_R_gev.astype(np.complex128), compute_uv=False)[::-1]
 
-    ckm = _mix_invs(Uu.T @ Ud.conj())
-    pmns = _mix_invs(Ue.T @ Unu.conj())
-    m_bb = float(np.abs((Ue.conj().T @ M_nu_ev @ Ue.conj())[0, 0]))
-
-    dm21_sq = float(mnu[1] ** 2 - mnu[0] ** 2)
-    dm3l_sq = float((mnu[2] ** 2 - mnu[0] ** 2) if ordering == "NO" else (mnu[2] ** 2 - mnu[1] ** 2))
+    dm21_sq = float(obs["dm21_sq_ev2"])
+    dm3l_sq = float(obs["dm3l_sq_ev2"])
 
     def _log_pull(pred: Sequence[float], ref: Sequence[float], rel: Sequence[float]) -> float:
         return sum(
@@ -718,18 +729,18 @@ def _score_gut_boundary_offline(
         )
 
     chi2 = (
-        _log_pull([float(x) for x in mu], tgt.m_u_gev, tgt.rel_err_u)
-        + _log_pull([float(x) for x in md], tgt.m_d_gev, tgt.rel_err_d)
-        + _log_pull([float(x) for x in me], tgt.m_e_gev, tgt.rel_err_e)
-        + ((ckm["s12"] - tgt.ckm_s12) / tgt.err_ckm_s12) ** 2
-        + ((ckm["s23"] - tgt.ckm_s23) / tgt.err_ckm_s23) ** 2
-        + ((ckm["s13"] - tgt.ckm_s13) / tgt.err_ckm_s13) ** 2
-        + ((ckm["J"] - tgt.ckm_J) / tgt.err_ckm_J) ** 2
+        _log_pull(obs["m_u_gev"], tgt.m_u_gev, tgt.rel_err_u)
+        + _log_pull(obs["m_d_gev"], tgt.m_d_gev, tgt.rel_err_d)
+        + _log_pull(obs["m_e_gev"], tgt.m_e_gev, tgt.rel_err_e)
+        + ((float(obs["ckm_s12"]) - tgt.ckm_s12) / tgt.err_ckm_s12) ** 2
+        + ((float(obs["ckm_s23"]) - tgt.ckm_s23) / tgt.err_ckm_s23) ** 2
+        + ((float(obs["ckm_s13"]) - tgt.ckm_s13) / tgt.err_ckm_s13) ** 2
+        + ((float(obs["ckm_J"]) - tgt.ckm_J) / tgt.err_ckm_J) ** 2
         + ((math.log(max(dm21_sq, 1e-30)) - math.log(tgt.dm21_sq_ev2)) / (tgt.err_dm21_sq / tgt.dm21_sq_ev2)) ** 2
         + ((math.log(max(abs(dm3l_sq), 1e-30)) - math.log(abs(tgt.dm3l_sq_ev2))) / (tgt.err_dm3l_sq / abs(tgt.dm3l_sq_ev2))) ** 2
-        + ((pmns["s12"] ** 2 - tgt.pmns_sin2_12) / tgt.err_pmns_sin2_12) ** 2
-        + ((pmns["s23"] ** 2 - tgt.pmns_sin2_23) / tgt.err_pmns_sin2_23) ** 2
-        + ((pmns["s13"] ** 2 - tgt.pmns_sin2_13) / tgt.err_pmns_sin2_13) ** 2
+        + ((float(obs["pmns_sin2_12"]) - tgt.pmns_sin2_12) / tgt.err_pmns_sin2_12) ** 2
+        + ((float(obs["pmns_sin2_23"]) - tgt.pmns_sin2_23) / tgt.err_pmns_sin2_23) ** 2
+        + ((float(obs["pmns_sin2_13"]) - tgt.pmns_sin2_13) / tgt.err_pmns_sin2_13) ** 2
     )
 
     m_l_ev = b.M_L_gev * 1e9
@@ -746,9 +757,9 @@ def _score_gut_boundary_offline(
         "max_abs_y": max_y,
         "type_ii_frac": norm_l / (norm_l + norm_1 + 1e-30),
         "log10_mr1": math.log10(max(float(mR[0]), 1.0)),
-        "sum_mnu_mev": 1e3 * float(np.sum(mnu)),
-        "m_bb_mev": 1e3 * m_bb,
-        "delta_cp_deg": pmns["delta_deg"],
+        "sum_mnu_mev": 1e3 * float(sum(float(x) for x in obs["m_nu_ev"])),
+        "m_bb_mev": 1e3 * float(obs["m_betabeta_ev"]),
+        "delta_cp_deg": float(obs["pmns_delta_deg"]),
     }
 
 def collect_offline_blob_snapshot(
@@ -1000,9 +1011,15 @@ def render_dashboard_text(snap: DashboardSnapshot) -> str:
         ]
         out.append(_render_table(["Kind", "CONJ", "NUM", "SYM", "PROVEN", "REFUTED", "TOTAL"], rows, right_align={1, 2, 3, 4, 5, 6}))
         if snap.job_queue_counts:
-            out.append("  Verification jobs  : " + ", ".join(f"{k}={v}" for k, v in sorted(snap.job_queue_counts.items())))
+            out.append(
+                "  Verification jobs  : "
+                + ", ".join(f"{_strip_ansi(str(k))}={v}" for k, v in sorted(snap.job_queue_counts.items()))
+            )
         if snap.unconsumed_feedback_by_code:
-            out.append("  Pending feedback   : " + ", ".join(f"{k}={v}" for k, v in snap.unconsumed_feedback_by_code.items()))
+            out.append(
+                "  Pending feedback   : "
+                + ", ".join(f"{_strip_ansi(str(k))}={v}" for k, v in snap.unconsumed_feedback_by_code.items())
+            )
     else:
         rows = [[k, str(v.get("STORED", 0))] for k, v in sorted(snap.artifact_matrix.items())]
         out.append(_render_table(["Blob Kind (Format)", "Count"], rows, right_align={1}))
@@ -1178,32 +1195,63 @@ async def run_dashboard_cli(args: argparse.Namespace) -> None:
         await asyncio.to_thread(_run_self_demo)
         return
 
-    while True:
-        if args.dsn:
-            snap = await collect_postgres_snapshot(
-                args.dsn, top_k=args.top, include_refuted=args.include_refuted
-            )
-        else:
-            snap = await asyncio.to_thread(
-                collect_offline_blob_snapshot,
-                args.blob_dir,
-                top_k=args.top,
-                verify_blobs=args.verify_blobs,
-                default_chain=args.chain,
-            )
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, RuntimeError):
+            pass
 
-        if args.watch > 0 and not args.json:
-            sys.stdout.write("\033[2J\033[H")
-        if args.json:
-            print(json.dumps(_sanitize_json(asdict(snap)), indent=2, default=str, allow_nan=False))
-        else:
-            print(render_dashboard_text(snap))
+    while not stop_event.is_set():
+        try:
+            if args.dsn:
+                snap = await collect_postgres_snapshot(
+                    args.dsn, top_k=args.top, include_refuted=args.include_refuted
+                )
+            else:
+                snap = await asyncio.to_thread(
+                    collect_offline_blob_snapshot,
+                    args.blob_dir,
+                    top_k=args.top,
+                    verify_blobs=args.verify_blobs,
+                    default_chain=args.chain,
+                )
+
+            if args.watch > 0 and not args.json:
+                sys.stdout.write("\033[2J\033[H")
+            if args.json:
+                print(json.dumps(_sanitize_json(asdict(snap)), indent=2, default=str, allow_nan=False))
+            else:
+                print(render_dashboard_text(snap))
+            sys.stdout.flush()
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            if args.watch <= 0:
+                raise
+            print(f"[WARN] Dashboard refresh failed: {exc}", file=sys.stderr)
 
         if args.watch <= 0:
             break
-        await asyncio.sleep(args.watch)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=args.watch)
+        except TimeoutError:
+            pass
 
 _run_cli = run_dashboard_cli
+
+def _positive_int(value: str) -> int:
+    iv = int(value)
+    if iv < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {iv}")
+    return iv
+
+def _non_negative_float(value: str) -> float:
+    fv = float(value)
+    if not math.isfinite(fv) or fv < 0.0:
+        raise argparse.ArgumentTypeError(f"must be a finite float >= 0, got {value!r}")
+    return fv
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
@@ -1212,10 +1260,10 @@ if __name__ == "__main__":
     parser.add_argument("--dsn", type=str, default=None, help="PostgreSQL DSN")
     parser.add_argument("--blob-dir", type=str, default=None, help="Offline LocalArtifactStore directory")
     parser.add_argument("--chain", type=str, default="PS_422", choices=["PS_422", "PS_422D", "LR_3221", "LR_3221D"], help="Default intermediate chain for offline blob unification/proton decay")
-    parser.add_argument("--top", type=int, default=10, help="Max rows per leaderboard/section")
+    parser.add_argument("--top", type=_positive_int, default=10, help="Max rows per leaderboard/section")
     parser.add_argument("--include-refuted", action="store_true", help="Include REFUTED fits in PG leaderboard")
     parser.add_argument("--verify-blobs", action="store_true", help="Run SHA-256 integrity scrub in offline mode")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON snapshot")
-    parser.add_argument("--watch", type=float, default=0.0, help="Refresh interval in seconds (0 = one-shot)")
+    parser.add_argument("--watch", type=_non_negative_float, default=0.0, help="Refresh interval in seconds (0 = one-shot)")
     asyncio.run(_run_cli(parser.parse_args()))
 

@@ -44,8 +44,10 @@ try:
 except ImportError:
     pass
 
-BlobKind = Literal["GUT_YUKAWA_BOUNDARY", "COUPLED_RG_RESULT", "JET_TRAJECTORY_ENSEMBLE"]
-StorageFormat = Literal["npz", "parquet"]
+BlobKind = Literal[
+    "GUT_YUKAWA_BOUNDARY", "COUPLED_RG_RESULT", "JET_TRAJECTORY_ENSEMBLE", "NEURAL_CHECKPOINT"
+]
+StorageFormat = Literal["npz", "parquet", "pt"]
 
 class BlobIntegrityError(RuntimeError):
     """Raised when a loaded blob fails SHA-256 content verification."""

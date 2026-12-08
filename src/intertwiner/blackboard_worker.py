@@ -14,6 +14,7 @@ import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any, Literal
 
 import sympy as sp
@@ -307,13 +308,20 @@ class VerificationGateDispatcher:
             elif w_val != 0:
                 failures.append({"violation": "NONZERO_WITTEN_SU2_PARITY", "value": w_val})
 
-        for poly in payload.get("invariant_basis", []):
-            try:
-                canonicalize_ast(ExprAST.model_validate(poly["expr"]), make_monic=True)
-            except (ValidationError, ValueError, TypeError, KeyError) as exc:
-                failures.append(
-                    {"violation": "INVALID_INVARIANT_AST", "label": poly.get("label"), "error": str(exc)}
-                )
+        inv_basis = payload.get("invariant_basis", [])
+        if not isinstance(inv_basis, list):
+            failures.append({"violation": "INVALID_INVARIANT_BASIS", "error": "invariant_basis must be a list"})
+        else:
+            for idx, poly in enumerate(inv_basis):
+                if not isinstance(poly, dict) or "expr" not in poly:
+                    failures.append({"violation": "INVALID_INVARIANT_AST", "index": idx, "error": "Missing expr"})
+                    continue
+                try:
+                    canonicalize_ast(ExprAST.model_validate(poly["expr"]), make_monic=True)
+                except (ValidationError, ValueError, TypeError, KeyError) as exc:
+                    failures.append(
+                        {"violation": "INVALID_INVARIANT_AST", "label": poly.get("label"), "error": str(exc)}
+                    )
 
         log_hash = _safe_json_sha256(payload)
         if failures:
@@ -450,7 +458,16 @@ class VerificationGateDispatcher:
                 checked_pairs += 1
                 d_prev = spec.boundary_ops[k - 1]
                 d_cur = spec.boundary_ops[k]
-                if not d_prev.matmul_is_zero(d_cur):
+                try:
+                    is_zero = d_prev.matmul_is_zero(d_cur)
+                except (ValueError, IndexError, TypeError) as exc:
+                    failures.append({
+                        "violation": "BOUNDARY_OP_INVALID",
+                        "dimensions": [k - 1, k],
+                        "error": str(exc),
+                    })
+                    continue
+                if not is_zero:
                     failures.append({
                         "violation": "BOUNDARY_SQUARED_NONZERO",
                         "dimensions": [k - 1, k],
@@ -463,13 +480,17 @@ class VerificationGateDispatcher:
 
         # 2. Verify permutation-invariant WL graph hash matches boundary operators (require d1, d2)
         if 1 in spec.boundary_ops and 2 in spec.boundary_ops:
-            recomputed_wl = compute_wl_complex_hash(spec.boundary_ops[1], spec.boundary_ops[2])
-            if recomputed_wl != spec.canonical_graph_hash:
-                failures.append({
-                    "violation": "WL_CANONICAL_HASH_MISMATCH",
-                    "declared": spec.canonical_graph_hash,
-                    "recomputed": recomputed_wl,
-                })
+            try:
+                recomputed_wl = compute_wl_complex_hash(spec.boundary_ops[1], spec.boundary_ops[2])
+            except (ValueError, IndexError, TypeError) as exc:
+                failures.append({"violation": "WL_HASH_COMPUTATION_ERROR", "error": str(exc)})
+            else:
+                if recomputed_wl != spec.canonical_graph_hash:
+                    failures.append({
+                        "violation": "WL_CANONICAL_HASH_MISMATCH",
+                        "declared": spec.canonical_graph_hash,
+                        "recomputed": recomputed_wl,
+                    })
         else:
             failures.append({
                 "violation": "MISSING_WL_BOUNDARY_PAIR",
@@ -591,11 +612,29 @@ class VerificationGateDispatcher:
             )
 
         # 2. If emergent structure_constants exist, gate via exact Jacobi + GAP Lie verifier!
+        #    Never early-return PASS if conserved_invariants are also present (verify Step 3 too).
+        sc_passed = False
+        sc_engine: VerifierEngine = "SYMPY"
+        sc_axioms: list[str] = []
+        sc_log_hash = ""
         if spec.structure_constants:
             gen_names = [g.name for g in spec.symmetry_generators] or None
-            names, tensor, antisym_w = normalize_structure_constants(
-                spec.structure_constants, generator_names=gen_names
-            )
+            try:
+                names, tensor, antisym_w = normalize_structure_constants(
+                    spec.structure_constants, generator_names=gen_names
+                )
+            except (ValueError, KeyError, TypeError) as exc:
+                sc_err = {"violation": "INVALID_STRUCTURE_CONSTANTS", "error": str(exc)}
+                return GateEvaluationResult(
+                    target_hash=target_hash,
+                    verifier_engine="SYMPY",
+                    verdict="FAIL",
+                    granted_state=None,
+                    checked_axioms=axioms + ["LIE_ANTISYMMETRY"],
+                    proof_or_log_hash=_safe_json_sha256(sc_err),
+                    counterexample_witness=sc_err,
+                    elapsed_ms=0,
+                )
             if antisym_w is not None:
                 return GateEvaluationResult(
                     target_hash=target_hash,
@@ -610,7 +649,12 @@ class VerificationGateDispatcher:
 
             # Check if any parent artifact is an AlgebraicSpec to compare Cartan type against
             alg_parent = next((p for p in parents if p.get("artifact_kind") == "ALGEBRAIC_SPEC"), None)
-            if self._has_gap and alg_parent is not None:
+            if (
+                self._has_gap
+                and alg_parent is not None
+                and isinstance(alg_parent.get("payload"), dict)
+                and "cartan_type" in alg_parent["payload"]
+            ):
                 alg_p = alg_parent["payload"]
                 alg_ref = AlgebraicSpecRef(
                     canonical_hash=alg_parent["canonical_hash"],
@@ -626,108 +670,114 @@ class VerificationGateDispatcher:
                 cert, _ = verify_structure_constants_against_algebraic_spec(
                     dyn_ref, alg_ref, gap_binary=self.gap_binary, timeout_sec=self.gap_timeout_sec
                 )
-                return GateEvaluationResult(
-                    target_hash=target_hash,
-                    verifier_engine="GAP",
-                    verdict=cert.verdict,
-                    granted_state="SYMBOLIC_PASS" if cert.verdict == "PASS" else None,
-                    checked_axioms=axioms + cert.checked_axioms,
-                    proof_or_log_hash=cert.proof_or_log_hash,
-                    counterexample_witness=cert.counterexample_witness,
-                    elapsed_ms=0,
-                )
-
-            # Exact rational Jacobi check in Python even without an AlgebraicSpec parent
-            dim = len(names)
-            for i in range(1, dim + 1):
-                for j in range(i + 1, dim + 1):
-                    for k in range(j + 1, dim + 1):
-                        jac = compute_jacobiator(tensor, dim, i, j, k)
-                        if jac:
-                            jac_witness: dict[str, Any] = {
-                                "violation": "JACOBI_IDENTITY_FAILED",
-                                "failing_generators": [names[i - 1], names[j - 1], names[k - 1]],
-                                "jacobiator_nonzero_components": {
-                                    names[m - 1]: str(v) for m, v in jac.items()
-                                },
-                            }
-                            return GateEvaluationResult(
-                                target_hash=target_hash,
-                                verifier_engine="SYMPY",
-                                verdict="FAIL",
-                                granted_state=None,
-                                checked_axioms=axioms + ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"],
-                                proof_or_log_hash=_safe_json_sha256(jac_witness),
-                                counterexample_witness=jac_witness,
-                                elapsed_ms=0,
-                            )
-
-            if self._has_gap:
-                gap_an = run_gap_lie_analysis(
-                    dim, tensor, gap_binary=self.gap_binary, timeout_sec=self.gap_timeout_sec
-                )
-                log_hash = hashlib.sha256(gap_an.raw_json.encode("utf-8")).hexdigest()
-                if not gap_an.jacobi_ok:
-                    gap_jac_witness: dict[str, Any] = {
-                        "violation": "JACOBI_IDENTITY_FAILED",
-                        "jacobi_counterexample": list(gap_an.jacobi_counterexample)
-                        if gap_an.jacobi_counterexample is not None
-                        else None,
-                    }
+                if cert.verdict != "PASS":
                     return GateEvaluationResult(
                         target_hash=target_hash,
                         verifier_engine="GAP",
-                        verdict="FAIL",
+                        verdict=cert.verdict,
                         granted_state=None,
-                        checked_axioms=axioms + ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"],
-                        proof_or_log_hash=log_hash,
-                        counterexample_witness=gap_jac_witness,
+                        checked_axioms=axioms + cert.checked_axioms,
+                        proof_or_log_hash=cert.proof_or_log_hash,
+                        counterexample_witness=cert.counterexample_witness,
                         elapsed_ms=0,
                     )
-                if gap_an.semisimple_type_failed:
-                    witness = {
-                        "violation": "SEMISIMPLE_TYPE_IDENTIFICATION_FAILED",
-                        "semisimple_type_raw": gap_an.semisimple_type_raw,
-                    }
-                    return GateEvaluationResult(
-                        target_hash=target_hash,
-                        verifier_engine="GAP",
-                        verdict="UNDECIDED",
-                        granted_state=None,
-                        checked_axioms=axioms + ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY", "KILLING_FORM_SIGNATURE"],
-                        proof_or_log_hash=log_hash,
-                        counterexample_witness=witness,
-                        elapsed_ms=0,
+                sc_passed = True
+                sc_engine = "GAP"
+                sc_axioms = list(cert.checked_axioms)
+                sc_log_hash = cert.proof_or_log_hash
+            else:
+                # Exact rational Jacobi check in Python even without an AlgebraicSpec parent
+                dim = len(names)
+                for i in range(1, dim + 1):
+                    for j in range(i + 1, dim + 1):
+                        for k in range(j + 1, dim + 1):
+                            jac = compute_jacobiator(tensor, dim, i, j, k)
+                            if jac:
+                                jac_witness: dict[str, Any] = {
+                                    "violation": "JACOBI_IDENTITY_FAILED",
+                                    "failing_generators": [names[i - 1], names[j - 1], names[k - 1]],
+                                    "jacobiator_nonzero_components": {
+                                        names[m - 1]: str(v) for m, v in jac.items()
+                                    },
+                                }
+                                return GateEvaluationResult(
+                                    target_hash=target_hash,
+                                    verifier_engine="SYMPY",
+                                    verdict="FAIL",
+                                    granted_state=None,
+                                    checked_axioms=axioms + ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"],
+                                    proof_or_log_hash=_safe_json_sha256(jac_witness),
+                                    counterexample_witness=jac_witness,
+                                    elapsed_ms=0,
+                                )
+
+                if self._has_gap:
+                    gap_an = run_gap_lie_analysis(
+                        dim, tensor, gap_binary=self.gap_binary, timeout_sec=self.gap_timeout_sec
                     )
+                    log_hash = hashlib.sha256(gap_an.raw_json.encode("utf-8")).hexdigest()
+                    if not gap_an.jacobi_ok:
+                        gap_jac_witness: dict[str, Any] = {
+                            "violation": "JACOBI_IDENTITY_FAILED",
+                            "jacobi_counterexample": list(gap_an.jacobi_counterexample)
+                            if gap_an.jacobi_counterexample is not None
+                            else None,
+                        }
+                        return GateEvaluationResult(
+                            target_hash=target_hash,
+                            verifier_engine="GAP",
+                            verdict="FAIL",
+                            granted_state=None,
+                            checked_axioms=axioms + ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"],
+                            proof_or_log_hash=log_hash,
+                            counterexample_witness=gap_jac_witness,
+                            elapsed_ms=0,
+                        )
+                    if gap_an.semisimple_type_failed:
+                        witness = {
+                            "violation": "SEMISIMPLE_TYPE_IDENTIFICATION_FAILED",
+                            "semisimple_type_raw": gap_an.semisimple_type_raw,
+                        }
+                        return GateEvaluationResult(
+                            target_hash=target_hash,
+                            verifier_engine="GAP",
+                            verdict="UNDECIDED",
+                            granted_state=None,
+                            checked_axioms=axioms + ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY", "KILLING_FORM_SIGNATURE"],
+                            proof_or_log_hash=log_hash,
+                            counterexample_witness=witness,
+                            elapsed_ms=0,
+                        )
+                    sc_passed = True
+                    sc_engine = "GAP"
+                    sc_axioms = ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY", "KILLING_FORM_SIGNATURE"]
+                    sc_log_hash = log_hash
+                else:
+                    sc_passed = True
+                    sc_engine = "SYMPY"
+                    sc_axioms = ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"]
+                    sc_log_hash = hashlib.sha256(f"sympy_lie:{target_hash}".encode("ascii")).hexdigest()
+
+            if not spec.conserved_invariants:
                 return GateEvaluationResult(
                     target_hash=target_hash,
-                    verifier_engine="GAP",
+                    verifier_engine=sc_engine,
                     verdict="PASS",
                     granted_state="SYMBOLIC_PASS",
-                    checked_axioms=axioms + ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY", "KILLING_FORM_SIGNATURE"],
-                    proof_or_log_hash=log_hash,
+                    checked_axioms=axioms + sc_axioms,
+                    proof_or_log_hash=sc_log_hash,
                     counterexample_witness=None,
                     elapsed_ms=0,
                 )
 
-            # GAP absent, but exact rational antisymmetry & Jacobi identity passed
-            return GateEvaluationResult(
-                target_hash=target_hash,
-                verifier_engine="SYMPY",
-                verdict="PASS",
-                granted_state="SYMBOLIC_PASS",
-                checked_axioms=axioms + ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"],
-                proof_or_log_hash=hashlib.sha256(f"sympy_lie:{target_hash}".encode("ascii")).hexdigest(),
-                counterexample_witness=None,
-                elapsed_ms=0,
-            )
-
         # 3. Verify conserved_invariants against vector_field_ast when provided
+        base_axioms = axioms + sc_axioms
         if spec.vector_field_ast:
             try:
                 vf_sym: dict[sp.Symbol, sp.Expr] = {
                     sp.Symbol(k): ast_to_sympy(v) for k, v in spec.vector_field_ast.items()
                 }
+                declared_sym_set = set(vf_sym.keys())
                 all_exact_zero = True
                 max_probe_drift = 0.0
                 sym_list = sorted(vf_sym.keys(), key=lambda s: s.name)
@@ -737,9 +787,24 @@ class VerificationGateDispatcher:
                 ]
                 for idx, inv in enumerate(spec.conserved_invariants):
                     h_expr = ast_to_sympy(inv.expr)
+                    unknown_syms = h_expr.free_symbols - declared_sym_set
+                    if unknown_syms:
+                        failures.append({
+                            "violation": "UNDECLARED_INVARIANT_SYMBOL",
+                            "invariant_index": idx,
+                            "undeclared_symbols": sorted(s.name for s in unknown_syms),
+                        })
+                        continue
+                    partials = {sym_var: sp.diff(h_expr, sym_var) for sym_var in vf_sym}
+                    if not any(sp.simplify(d_expr) != 0 for d_expr in partials.values()):
+                        failures.append({
+                            "violation": "TRIVIAL_CONSTANT_INVARIANT",
+                            "invariant_index": idx,
+                        })
+                        continue
                     lie_deriv = sp.Integer(0)
                     for sym_var, f_expr in vf_sym.items():
-                        lie_deriv += sp.diff(h_expr, sym_var) * f_expr
+                        lie_deriv += partials[sym_var] * f_expr
                     simplified = sp.simplify(lie_deriv)
                     if simplified != 0:
                         all_exact_zero = False
@@ -751,14 +816,22 @@ class VerificationGateDispatcher:
                                     "invariant_index": idx,
                                 })
                                 break
-                            max_probe_drift = max(max_probe_drift, abs(val))
+                            term_scale = 0.0
+                            for sym_var, f_expr in vf_sym.items():
+                                t_val = complex((partials[sym_var] * f_expr).evalf(subs=pt))
+                                if math.isfinite(t_val.real) and math.isfinite(t_val.imag):
+                                    term_scale += abs(t_val)
+                            if term_scale <= 1e-30:
+                                h_val = complex(h_expr.evalf(subs=pt))
+                                term_scale = max(1.0, abs(h_val)) if math.isfinite(h_val.real) and math.isfinite(h_val.imag) else 1.0
+                            max_probe_drift = max(max_probe_drift, abs(val) / term_scale)
                 if failures:
                     return GateEvaluationResult(
                         target_hash=target_hash,
                         verifier_engine="SYMPY",
                         verdict="FAIL",
                         granted_state=None,
-                        checked_axioms=axioms + ["SYMBOLIC_LIE_DERIVATIVE"],
+                        checked_axioms=base_axioms + ["SYMBOLIC_LIE_DERIVATIVE"],
                         proof_or_log_hash=_safe_json_sha256(failures),
                         counterexample_witness={"violation": failures[0]["violation"], "failures": failures},
                         elapsed_ms=0,
@@ -766,11 +839,11 @@ class VerificationGateDispatcher:
                 if all_exact_zero:
                     return GateEvaluationResult(
                         target_hash=target_hash,
-                        verifier_engine="SYMPY",
+                        verifier_engine=sc_engine if (sc_passed and sc_engine == "GAP") else "SYMPY",
                         verdict="PASS",
                         granted_state="SYMBOLIC_PASS",
-                        checked_axioms=axioms + ["SYMBOLIC_LIE_DERIVATIVE_ZERO"],
-                        proof_or_log_hash=hashlib.sha256(f"sympy_lie_zero:{target_hash}".encode("ascii")).hexdigest(),
+                        checked_axioms=base_axioms + ["SYMBOLIC_LIE_DERIVATIVE_ZERO"],
+                        proof_or_log_hash=hashlib.sha256(f"sympy_lie_zero:{target_hash}:{sc_log_hash}".encode("ascii")).hexdigest(),
                         counterexample_witness=None,
                         elapsed_ms=0,
                     )
@@ -780,7 +853,7 @@ class VerificationGateDispatcher:
                         verifier_engine="FP64_INTEGRATOR",
                         verdict="PASS",
                         granted_state="NUMERICAL_PASS",
-                        checked_axioms=axioms + ["NUMERICAL_LIE_DERIVATIVE_BOUND"],
+                        checked_axioms=base_axioms + ["NUMERICAL_LIE_DERIVATIVE_BOUND"],
                         proof_or_log_hash=hashlib.sha256(f"num_lie:{target_hash}:{max_probe_drift:.3e}".encode("ascii")).hexdigest(),
                         counterexample_witness=None,
                         elapsed_ms=0,
@@ -795,7 +868,7 @@ class VerificationGateDispatcher:
                     verifier_engine="FP64_INTEGRATOR",
                     verdict="FAIL",
                     granted_state=None,
-                    checked_axioms=axioms + ["NUMERICAL_LIE_DERIVATIVE_BOUND"],
+                    checked_axioms=base_axioms + ["NUMERICAL_LIE_DERIVATIVE_BOUND"],
                     proof_or_log_hash=_safe_json_sha256(drift_witness),
                     counterexample_witness=drift_witness,
                     elapsed_ms=0,
@@ -807,7 +880,7 @@ class VerificationGateDispatcher:
                     verifier_engine="SYMPY",
                     verdict="FAIL",
                     granted_state=None,
-                    checked_axioms=axioms + ["SYMBOLIC_LIE_DERIVATIVE"],
+                    checked_axioms=base_axioms + ["SYMBOLIC_LIE_DERIVATIVE"],
                     proof_or_log_hash=_safe_json_sha256(witness),
                     counterexample_witness=witness,
                     elapsed_ms=0,
@@ -823,7 +896,7 @@ class VerificationGateDispatcher:
             verifier_engine="SYMPY",
             verdict="UNDECIDED",
             granted_state=None,
-            checked_axioms=axioms,
+            checked_axioms=base_axioms,
             proof_or_log_hash=_safe_json_sha256(witness),
             counterexample_witness=witness,
             elapsed_ms=0,
@@ -865,9 +938,11 @@ class VerificationGateDispatcher:
                     "endpoint_hash": p["canonical_hash"],
                 })
 
-        # 2. Require non-empty bridge content (never pass an empty shell)
-        if not bridge.commuting_checks and not bridge.symbol_dictionary:
-            failures.append({"violation": "EMPTY_BRIDGE_MORPHISM"})
+        # 2. Require explicit commuting_checks (mirrors SQL chk_bridge_requires_commuting_checks)
+        if not bridge.commuting_checks:
+            failures.append({"violation": "MISSING_COMMUTING_CHECKS"})
+        elif not bridge.symbol_dictionary and not bridge.validity_constraints:
+            pass
 
         # 3. Validate every commuting_check (guard NaN/Inf and negative norms)
         for chk in bridge.commuting_checks:
@@ -892,7 +967,7 @@ class VerificationGateDispatcher:
                     if q_val == 0:
                         failures.append({"violation": "ZERO_DENOMINATOR_SYMBOL", "symbol": lbl})
                     else:
-                        f_val = float(canon.value.p) / float(q_val)
+                        f_val = float(Fraction(canon.value.p, q_val))
                         if not math.isfinite(f_val):
                             failures.append({"violation": "NONFINITE_SYMBOL_VALUE", "symbol": lbl})
                         else:
@@ -918,7 +993,7 @@ class VerificationGateDispatcher:
             engine = "PYTORCH_SPINOR"
             axioms.append("SPIN10_PAYLOAD_INVARIANT_SCREEN")
             # Validate Spin(10) algebraic bounds on actual payload values
-            for dim_key in ("Unbroken_Dim", "unbroken_dim"):
+            for dim_key in ("Unbroken_Dim", "Unbroken_Gauge_Dim", "unbroken_dim"):
                 if dim_key in rational_vals and not (0.0 <= rational_vals[dim_key] <= 45.0):
                     failures.append({
                         "violation": "SPIN10_UNBROKEN_DIM_OUT_OF_RANGE",
@@ -1000,6 +1075,9 @@ class BlackboardGateway:
         residual_l2: float | None = None,
         precision_floor: float | None = None,
     ) -> str:
+        for fname, fval in (("residual_l2", residual_l2), ("precision_floor", precision_floor)):
+            if fval is not None and (not math.isfinite(fval) or fval < 0.0):
+                raise ValueError(f"{fname} must be finite and >= 0.0 when provided, got {fval!r}.")
         payload = (
             payload_obj.model_dump(mode="json")
             if isinstance(payload_obj, BaseModel)
@@ -1167,6 +1245,8 @@ class AsyncBlackboardWorker:
                            available_at = now() + (%s || ' seconds')::INTERVAL,
                            finished_at = CASE WHEN %s THEN NULL ELSE now() END
                      WHERE job_id = %s
+                       AND worker_id = %s
+                       AND status = 'RUNNING'
                     """,
                     (
                         "PENDING" if retryable else "FAILED",
@@ -1174,6 +1254,7 @@ class AsyncBlackboardWorker:
                         str(backoff_sec),
                         retryable,
                         job["job_id"],
+                        self.worker_id,
                     ),
                 )
 
@@ -1255,7 +1336,29 @@ class AsyncBlackboardWorker:
                     """,
                     (job["target_hash"],),
                 )
-                parents = await cur.fetchall()
+                parents = list(await cur.fetchall())
+                if artifact["artifact_kind"] == "BRIDGE_MORPHISM" and isinstance(artifact["payload"], dict):
+                    ep_hashes = [
+                        str(h).strip()
+                        for h in (
+                            artifact["payload"].get("source_hash"),
+                            artifact["payload"].get("target_hash"),
+                        )
+                        if isinstance(h, str) and len(h.strip()) == 64
+                    ]
+                    if ep_hashes:
+                        seen_p = {str(p["canonical_hash"]).strip() for p in parents}
+                        await cur.execute(
+                            """
+                            SELECT canonical_hash, artifact_kind, epistemic_state, payload
+                              FROM blackboard_artifacts
+                             WHERE canonical_hash = ANY(%s)
+                            """,
+                            (ep_hashes,),
+                        )
+                        for row in await cur.fetchall():
+                            if str(row["canonical_hash"]).strip() not in seen_p:
+                                parents.append(row)
 
         # Execute verification gate off the async event loop
         try:
@@ -1269,11 +1372,49 @@ class AsyncBlackboardWorker:
             await self._mark_job_failed_or_retry(conn, job, str(exc))
             return True
 
+        # Retry TIMEOUT and transient UNDECIDED verdicts with backoff before exhausting attempts
+        violation_code = (
+            str(gate_res.counterexample_witness.get("violation", ""))
+            if isinstance(gate_res.counterexample_witness, dict)
+            else ""
+        )
+        transient_undecided = violation_code in {
+            "NOT_AT_SYMBOLIC_PASS",
+            "SEMISIMPLE_TYPE_IDENTIFICATION_FAILED",
+        }
+        if (
+            (gate_res.verdict == "TIMEOUT" or (gate_res.verdict == "UNDECIDED" and transient_undecided))
+            and int(job["attempts"]) < int(job["max_attempts"])
+        ):
+            await self._mark_job_failed_or_retry(
+                conn, job, f"{gate_res.verdict}: {violation_code or 'transient verification retry'}"
+            )
+            return True
+
         # Persist immutable certificate inside a guarded transaction so DB errors never
         # leave the job permanently stuck in RUNNING.
+        final_job_status = "FAILED" if gate_res.verdict == "TIMEOUT" else "DONE"
+        final_err_text = (violation_code or "VERIFICATION_TIMEOUT") if final_job_status == "FAILED" else None
         try:
             async with conn.transaction():
                 async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        UPDATE verification_jobs
+                           SET status = %s, finished_at = now(), error_text = %s
+                         WHERE job_id = %s
+                           AND worker_id = %s
+                           AND status = 'RUNNING'
+                        """,
+                        (final_job_status, final_err_text, job["job_id"], self.worker_id),
+                    )
+                    if (cur.rowcount or 0) == 0:
+                        logger.warning(
+                            "[%s] Lost ownership lock for job %s before persisting certificate; skipping stale write.",
+                            self.worker_id,
+                            job["job_id"],
+                        )
+                        return True
                     await cur.execute(
                         """
                         INSERT INTO verification_certificates (
@@ -1311,14 +1452,6 @@ class AsyncBlackboardWorker:
                                 Jsonb(expr.canonical_ast),
                             ),
                         )
-                    await cur.execute(
-                        """
-                        UPDATE verification_jobs
-                           SET status = 'DONE', finished_at = now(), error_text = NULL
-                         WHERE job_id = %s
-                        """,
-                        (job["job_id"],),
-                    )
                     await self._on_certificate_persisted(
                         cur, job=job, artifact=artifact, gate_res=gate_res
                     )
@@ -1363,11 +1496,11 @@ class AsyncBlackboardWorker:
                     ",".join(self.allowed_gates),
                 )
                 backoff = self.reconnect_backoff_sec
-                last_reap = 0.0
+                last_reap: float | None = None
 
                 while not stop_event.is_set():
                     now_mono = time.monotonic()
-                    if now_mono - last_reap >= max(10.0, self.stale_lock_timeout_sec / 4.0):
+                    if last_reap is None or (now_mono - last_reap >= max(10.0, self.stale_lock_timeout_sec / 4.0)):
                         await self._reclaim_stale_jobs(work_conn)
                         last_reap = now_mono
 

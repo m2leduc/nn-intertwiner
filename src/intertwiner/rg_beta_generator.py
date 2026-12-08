@@ -54,6 +54,11 @@ class MatterMultiplet(BaseModel):
                 f"MatterMultiplet factor_weights length ({len(self.factor_weights)}) "
                 f"must match factor_dims length ({len(self.factor_dims)})."
             )
+        for idx_w, w_tup in enumerate(self.factor_weights):
+            if any(x < 0 for x in w_tup):
+                raise ValueError(
+                    f"MatterMultiplet factor_weights[{idx_w}] must be non-negative, got {w_tup}."
+                )
         if any(d < 1 for d in self.factor_dims):
             raise ValueError(
                 f"MatterMultiplet factor_dims must all be >= 1, got {self.factor_dims}."
@@ -113,7 +118,7 @@ class FixedPointCandidate(BaseModel):
     """Exact rational 2-loop gauge fixed point solving b_i + sum_j B_ij a_j^* = 0."""
     active_couplings: list[str]
     a_star: dict[str, ExactRational]
-    g_star_approx: dict[str, float]
+    g_star_approx: dict[str, float | None]
     is_physical_positive: bool
     jacobian_eigenvalues_real: list[float] | None = None
     stability: Literal["IR_ATTRACTIVE", "UV_ATTRACTIVE", "SADDLE", "MARGINAL", "UNPHYSICAL"] | None = None
@@ -548,6 +553,14 @@ def _classify_fixed_point_stability(
     ]
     if m == 1:
         eig_reals = [J[0][0]]
+        if not all_pos:
+            return eig_reals, "UNPHYSICAL"
+        exact_j = Fraction(2, 1) * (sol[0] ** 2) * sub_B[0][0]
+        if exact_j > 0:
+            return eig_reals, "IR_ATTRACTIVE"
+        if exact_j < 0:
+            return eig_reals, "UV_ATTRACTIVE"
+        return eig_reals, "MARGINAL"
     else:
         import numpy as np
 
@@ -556,7 +569,8 @@ def _classify_fixed_point_stability(
 
     if not all_pos:
         return eig_reals, "UNPHYSICAL"
-    tol = 1e-12 * max(1.0, max(abs(x) for x in eig_reals))
+    max_eig = max(abs(x) for x in eig_reals)
+    tol = 1e-12 * max_eig if max_eig > 0.0 else 0.0
     if all(x > tol for x in eig_reals):
         return eig_reals, "IR_ATTRACTIVE"
     if all(x < -tol for x in eig_reals):
@@ -566,13 +580,24 @@ def _classify_fixed_point_stability(
     return eig_reals, "MARGINAL"
 
 
-def find_exact_2loop_fixed_points(rg: RGSystemSpec) -> list[FixedPointCandidate]:
+def find_exact_2loop_fixed_points(
+    rg: RGSystemSpec,
+    *,
+    allow_diagonal_approximation: bool = False,
+) -> list[FixedPointCandidate]:
     """
     Enumerate all non-trivial pure-gauge / zero-Yukawa 2-loop fixed points solving
     B_S a_S^* = -b_S over every non-empty active coupling subset S (setting couplings
     outside S to 0), including physical U(1) 1/sqrt(k_alpha) rescaling and active-subspace
     Jacobian eigenvalue stability classification.
     """
+    if rg.has_kinetic_mixing and not allow_diagonal_approximation:
+        raise NotImplementedError(
+            f"Stage '{rg.stage_name}' has nonzero 1-loop U(1) kinetic mixing "
+            f"({rg.kinetic_mixing_1loop}); solving diagonal 2-loop fixed-point equations "
+            "is invalid without the full matrix-coupling beta system. "
+            "Pass allow_diagonal_approximation=True to explicitly force the diagonal approximation."
+        )
     names = rg.coupling_names
     coupling_by_name = {c.name: c for c in rg.couplings}
     results: list[FixedPointCandidate] = []
@@ -587,7 +612,7 @@ def find_exact_2loop_fixed_points(rg: RGSystemSpec) -> list[FixedPointCandidate]
                 continue
             sol = matvec_q(inv_B, neg_b)
             a_star_map = {n: ExactRational(p=0, q=1) for n in names}
-            g_star_map = {n: 0.0 for n in names}
+            g_star_map: dict[str, float | None] = {n: 0.0 for n in names}
             all_pos = True
             for n, val in zip(subset, sol, strict=True):
                 if val <= 0:
@@ -602,7 +627,7 @@ def find_exact_2loop_fixed_points(rg: RGSystemSpec) -> list[FixedPointCandidate]
                     else:
                         g_star_map[n] = g_gut
                 else:
-                    g_star_map[n] = float("nan")
+                    g_star_map[n] = None
             eig_reals, stability = _classify_fixed_point_stability(subset, sol, sub_B, all_pos)
             results.append(
                 FixedPointCandidate(
@@ -696,8 +721,12 @@ def _rk4_integrate_fp64(
     blowup_cap: float = 1e2,
 ) -> tuple[list[tuple[float, list[float]]], bool]:
     """Dependency-free FP64 classical RK4 integrator with Landau-pole guard."""
+    if substeps_per_interval <= 0:
+        raise ValueError(f"substeps_per_interval must be >= 1, got {substeps_per_interval}.")
     y = list(y0)
     out: list[tuple[float, list[float]]] = [(float(t_grid[0]), list(y))]
+    if any((not math.isfinite(v)) or abs(v) >= blowup_cap for v in y):
+        return out, True
     hit_landau = False
 
     for idx in range(len(t_grid) - 1):
@@ -753,6 +782,8 @@ def simulate_rg_trajectories(
         )
     if jet_order < 0:
         raise ValueError(f"jet_order must be >= 0, got {jet_order}.")
+    if substeps_per_interval <= 0:
+        raise ValueError(f"substeps_per_interval must be >= 1, got {substeps_per_interval}.")
 
     names = rg.coupling_names
     b_fp64 = [float(rg.one_loop_b[n]) for n in names]
@@ -772,40 +803,45 @@ def simulate_rg_trajectories(
     states: list[tuple[float, list[float]]]
     hit_landau = False
     landau_t: float | None = None
-    try:
-        from scipy.integrate import solve_ivp
+    if any((not math.isfinite(v)) or abs(v) >= blowup_cap for v in y0):
+        states = [(t_start, list(y0))]
+        hit_landau = True
+        landau_t = t_start
+    else:
+        try:
+            from scipy.integrate import solve_ivp
 
-        def landau_event(_t: float, y: Any) -> float:
-            return blowup_cap - max(abs(float(v)) for v in y)
+            def landau_event(_t: float, y: Any) -> float:
+                return blowup_cap - max(abs(float(v)) for v in y)
 
-        landau_event.terminal = True  # type: ignore[attr-defined]
-        landau_event.direction = -1  # type: ignore[attr-defined]
+            landau_event.terminal = True  # type: ignore[attr-defined]
+            landau_event.direction = -1  # type: ignore[attr-defined]
 
-        sol = solve_ivp(
-            lambda _t, y: rhs([float(v) for v in y]),
-            (t_start, t_end),
-            y0,
-            method="DOP853",
-            t_eval=t_grid,
-            rtol=1e-12,
-            atol=1e-14,
-            events=landau_event,
-        )
-        hit_landau = bool(sol.t_events and len(sol.t_events[0]) > 0)
-        if hit_landau:
-            landau_t = float(sol.t_events[0][0])
-        if (not sol.success) and (not hit_landau):
-            raise RuntimeError(f"RG trajectory integration failed: {sol.message}")
-        states = [
-            (float(sol.t[col]), [float(sol.y[row, col]) for row in range(len(names))])
-            for col in range(len(sol.t))
-        ]
-    except ImportError:
-        states, hit_landau = _rk4_integrate_fp64(
-            y0, t_grid, rhs, substeps_per_interval=substeps_per_interval, blowup_cap=blowup_cap
-        )
-        if hit_landau and states:
-            landau_t = states[-1][0]
+            sol = solve_ivp(
+                lambda _t, y: rhs([float(v) for v in y]),
+                (t_start, t_end),
+                y0,
+                method="DOP853",
+                t_eval=t_grid,
+                rtol=1e-12,
+                atol=1e-14,
+                events=landau_event,
+            )
+            hit_landau = bool(sol.t_events and len(sol.t_events[0]) > 0)
+            if hit_landau:
+                landau_t = float(sol.t_events[0][0])
+            if (not sol.success) and (not hit_landau):
+                raise RuntimeError(f"RG trajectory integration failed: {sol.message}")
+            states = [
+                (float(sol.t[col]), [float(sol.y[row, col]) for row in range(len(names))])
+                for col in range(len(sol.t))
+            ]
+        except ImportError:
+            states, hit_landau = _rk4_integrate_fp64(
+                y0, t_grid, rhs, substeps_per_interval=substeps_per_interval, blowup_cap=blowup_cap
+            )
+            if hit_landau and states:
+                landau_t = states[-1][0]
 
     if hit_landau:
         msg = (

@@ -228,6 +228,7 @@ class DifferentiableSpin10MassExtractor(nn.Module):
         v10: torch.Tensor | None = None,
         Y126: torch.Tensor | None = None,
         v126: torch.Tensor | None = None,
+        v126_parts: Sequence[torch.Tensor | None] | None = None,
         Y120: torch.Tensor | None = None,
         v120: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -235,18 +236,33 @@ class DifferentiableSpin10MassExtractor(nn.Module):
         Batched Cl(10,0) Yukawa contraction matching Spin10YukawaBasis.multi_generation_mass_matrix:
           Y_R: (..., 3, 3)  complex128
           v_R: (..., dim_R) complex128
+          v126_parts: optional scale-separated 126bar_S VEV components (EW, Delta_R, Delta_L)
+                      contracted separately into (..., 16, 16) before summing to prevent FP64
+                      cancellation between O(10^14 GeV) Delta_R and O(10^-10 GeV) Delta_L.
           out: (..., 3, 3, 16, 16) complex128
         """
         terms: list[torch.Tensor] = []
-        for Y, v, sign, key in [
-            (Y10, v10, +1, "v10"),
-            (Y126, v126, +1, "v126"),
-            (Y120, v120, -1, "v120"),
-        ]:
-            if Y is None or v is None:
-                continue
-            Y_sym = 0.5 * (Y + sign * Y.transpose(-1, -2))
-            M_v = self.basis.contract_vev(**{key: v})  # (..., 16, 16)
+        if Y10 is not None and v10 is not None:
+            Y_sym = 0.5 * (Y10 + Y10.transpose(-1, -2))
+            M_v = self.basis.contract_vev(v10=v10)  # (..., 16, 16)
+            terms.append(torch.einsum("...fg,...ij->...fgij", Y_sym, M_v))
+
+        if Y126 is not None:
+            active_parts = [p for p in (v126_parts or ()) if p is not None]
+            if active_parts:
+                Y_sym = 0.5 * (Y126 + Y126.transpose(-1, -2))
+                M_v = self.basis.contract_vev(v126=active_parts[0])
+                for part in active_parts[1:]:
+                    M_v = M_v + self.basis.contract_vev(v126=part)
+                terms.append(torch.einsum("...fg,...ij->...fgij", Y_sym, M_v))
+            elif v126 is not None:
+                Y_sym = 0.5 * (Y126 + Y126.transpose(-1, -2))
+                M_v = self.basis.contract_vev(v126=v126)  # (..., 16, 16)
+                terms.append(torch.einsum("...fg,...ij->...fgij", Y_sym, M_v))
+
+        if Y120 is not None and v120 is not None:
+            Y_sym = 0.5 * (Y120 - Y120.transpose(-1, -2))
+            M_v = self.basis.contract_vev(v120=v120)  # (..., 16, 16)
             terms.append(torch.einsum("...fg,...ij->...fgij", Y_sym, M_v))
         if not terms:
             raise ValueError("Provide at least one (Y_R, v_R) pair.")
@@ -330,10 +346,10 @@ class BatchedSpin10YukawaTexture(nn.Module):
 
     Flat / redundant parameter directions:
       - EW VEV sphere normalization introduces 1 radial scaling flat direction.
-      - Overall rescaling (Y10, v10_u, v10_d) and (Y126, v126_u, v126_d, vR, vL)
-        leave physical mass matrices invariant (2 additional flat directions in M1,
-        3 in M3 including Y120/v120), and full_10_126_120 carries the full 9D U(3)
-        flavor-basis redundancy. Use ``effective_physical_param_count()`` for honest
+      - Relative sector rescalings coupled by the unit-sphere EW norm leave physical
+        mass matrices invariant (N_reps - 1 additional flat directions: 1 in M1,
+        2 in M3), and full_10_126_120 carries the full 9D U(3) flavor-basis
+        redundancy. Use ``effective_physical_param_count()`` for honest
         degrees-of-freedom accounting.
     """
 
@@ -417,7 +433,7 @@ class BatchedSpin10YukawaTexture(nn.Module):
             for p in (self.y126_off_re, self.y126_off_im, self.y120_re, self.y120_im, self.v120_re, self.v120_im):
                 p.requires_grad_(False)
         elif mode == "M3_10_126_120_scpv":
-            for p in (self.y126_off_re, self.y126_off_im, self.y10_im, self.y120_re, self.v126_d_phase, self.v120_im):
+            for p in (self.y126_off_re, self.y126_off_im, self.y10_im, self.y120_re, self.v126_d_phase, self.vL_phase, self.v120_im):
                 p.requires_grad_(False)
         if not include_type_ii:
             self.log10_vL.requires_grad_(False)
@@ -490,16 +506,25 @@ class BatchedSpin10YukawaTexture(nn.Module):
             else torch.exp(1j * self.v126_d_phase.to(torch.complex128))
         )
         vR_gev = torch.pow(10.0, torch.clamp(self.log10_vR, 9.0, 16.5)).to(torch.complex128)
-        v126 = (
+        v126_ew = (
             v_ew * v126_u.unsqueeze(-1) * ex.v126_Su.unsqueeze(0)
             + v_ew * (v126_d * phase_d).unsqueeze(-1) * ex.v126_Sd.unsqueeze(0)
-            + vR_gev.unsqueeze(-1) * ex.v126_DR.unsqueeze(0)
         )
+        v126_dr = vR_gev.unsqueeze(-1) * ex.v126_DR.unsqueeze(0)
+        v126_dl: torch.Tensor | None = None
+        v126 = v126_ew + v126_dr
         if self.include_type_ii:
-            vL_gev = torch.pow(10.0, torch.clamp(self.log10_vL, -14.0, -6.0)) * torch.exp(
-                1j * self.vL_phase.to(torch.complex128)
+            phase_vL = (
+                torch.ones(self.batch_size, dtype=torch.complex128, device=y126_d.device)
+                if self.mode == "M3_10_126_120_scpv"
+                else torch.exp(1j * self.vL_phase.to(torch.complex128))
             )
-            v126 = v126 + vL_gev.unsqueeze(-1) * ex.v126_DL.unsqueeze(0)
+            vL_gev = (
+                torch.pow(10.0, torch.clamp(self.log10_vL, -14.0, -6.0)).to(torch.complex128)
+                * phase_vL
+            )
+            v126_dl = vL_gev.unsqueeze(-1) * ex.v126_DL.unsqueeze(0)
+            v126 = v126 + v126_dl
 
         # 4. Optional Y120 (antisymmetric) & neutral 120_A VEVs
         Y120: torch.Tensor | None = None
@@ -514,7 +539,17 @@ class BatchedSpin10YukawaTexture(nn.Module):
             Y120 = self._pack_antisym3(y120_o)
             v120 = v_ew * torch.einsum("bk,ka->ba", w120, ex.v120_neutral_basis)
 
-        return {"Y10": Y10, "v10": v10, "Y126": Y126, "v126": v126, "Y120": Y120, "v120": v120}
+        return {
+            "Y10": Y10,
+            "v10": v10,
+            "Y126": Y126,
+            "v126": v126,
+            "v126_ew": v126_ew,
+            "v126_dr": v126_dr,
+            "v126_dl": v126_dl,
+            "Y120": Y120,
+            "v120": v120,
+        }
 
     def effective_physical_param_count(self) -> tuple[int, int]:
         """
@@ -525,19 +560,30 @@ class BatchedSpin10YukawaTexture(nn.Module):
             p.numel() // self.batch_size for p in self.parameters() if p.requires_grad
         )
         if self.mode == "M1_10_126":
-            n_redundant = 3   # 1 EW radial norm + 2 (Y10/v10, Y126/v126/vR) rescalings
+            n_redundant = 2   # 1 EW radial norm + 1 relative (10 vs 126) rescaling
         elif self.mode == "M3_10_126_120_scpv":
-            n_redundant = 4   # 1 EW radial norm + 3 (Y10, Y126, Y120) rescalings
+            n_redundant = 3   # 1 EW radial norm + 2 relative (10 vs 126 vs 120) rescalings
         else:
-            n_redundant = 13  # 9D U(3) flavor redundancy + 1 EW radial + 3 rescalings
+            n_redundant = 12  # 9D U(3) flavor redundancy + 1 EW radial + 2 relative rescalings
         return n_raw, max(1, n_raw - n_redundant)
 
-    def forward(self) -> ExtractedMassMatrices:
+    def forward_with_yukawas(
+        self,
+    ) -> tuple[ExtractedMassMatrices, dict[str, torch.Tensor | None]]:
         d = self.build_yukawas_and_vevs()
         M_full = self.extractor.contract_multi_gen(
-            Y10=d["Y10"], v10=d["v10"], Y126=d["Y126"], v126=d["v126"], Y120=d["Y120"], v120=d["v120"]
+            Y10=d["Y10"],
+            v10=d["v10"],
+            Y126=d["Y126"],
+            v126=d["v126"],
+            v126_parts=(d["v126_ew"], d["v126_dr"], d["v126_dl"]),
+            Y120=d["Y120"],
+            v120=d["v120"],
         )
-        return self.extractor.extract(M_full)
+        return self.extractor.extract(M_full), d
+
+    def forward(self) -> ExtractedMassMatrices:
+        return self.forward_with_yukawas()[0]
 
 # =============================================================================
 # 4. Phase-Invariant Flavor Observables (CKM, PMNS, Jarlskog, Seesaw) & Chi2

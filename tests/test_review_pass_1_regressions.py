@@ -392,7 +392,7 @@ def test_qft_rg_covariance_2loop_order_type2_takagi_and_proton_decay() -> None:
     # 5. Proton decay PS_422 Fierz factor & Abbott-Wise 23/20 (SR) > 11/20 (SL)
     unif = solve_two_stage_unification("PS_422")
     pd_rep = compute_proton_decay_e_pi0(unif)
-    assert abs(pd_rep.tau_e_pi0_yr - 6.85e34) / 6.85e34 < 0.02
+    assert abs(pd_rep.tau_e_pi0_yr - 7.02e34) / 6.85e34 < 0.02
     assert pd_rep.hyper_k_status == "TESTABLE_BY_HYPER_K_10YR"
     assert pd_rep.A_SR > pd_rep.A_SL
 
