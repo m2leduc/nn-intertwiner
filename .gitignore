@@ -50,7 +50,7 @@ coverage.xml
 # PyTorch, Scientific Data, Off-Blackboard Blobs & Checkpoints
 # =============================================================================
 blackboard_blobs/
-blackboard_checkpoints/checkpoints/
+blackboard_checkpoints/
 checkpoints/
 *.pt
 *.pth
