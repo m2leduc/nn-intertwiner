@@ -11,7 +11,7 @@ import re
 import signal
 import subprocess
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,6 +19,7 @@ from typing import Any
 __all__ = [
     "SubprocessExecutionResult",
     "atomic_write_bytes",
+    "attach_ivp_event_attrs",
     "canonical_json_bytes",
     "canonical_sha256",
     "non_negative_float",
@@ -153,6 +154,16 @@ def run_sandboxed_subprocess(
             pass
         proc.wait()
         raise
+
+
+def attach_ivp_event_attrs(
+    fn: Callable[..., float], *, terminal: bool = True, direction: int = -1
+) -> Callable[..., float]:
+    """Attach `terminal` and `direction` attributes expected by scipy.integrate.solve_ivp."""
+    target: Any = fn
+    target.terminal = terminal
+    target.direction = direction
+    return fn
 
 
 def positive_int(value: str) -> int:

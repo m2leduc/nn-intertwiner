@@ -389,17 +389,20 @@ def refine_gut_targets_from_ir(
     yd_uv = np.linalg.svd(boundary.Y_d, compute_uv=False)[::-1]
     ye_uv = np.linalg.svd(boundary.Y_e, compute_uv=False)[::-1]
 
-    new_yu = tuple(
-        _damped_scale(base_t.y_u[i], float(yu_uv[i]), float(obs_ir["m_u_gev"][i]), tgt_mz.m_u_mz_gev[i])
-        for i in range(3)
+    new_yu: tuple[float, float, float] = (
+        _damped_scale(base_t.y_u[0], float(yu_uv[0]), float(obs_ir["m_u_gev"][0]), tgt_mz.m_u_mz_gev[0]),
+        _damped_scale(base_t.y_u[1], float(yu_uv[1]), float(obs_ir["m_u_gev"][1]), tgt_mz.m_u_mz_gev[1]),
+        _damped_scale(base_t.y_u[2], float(yu_uv[2]), float(obs_ir["m_u_gev"][2]), tgt_mz.m_u_mz_gev[2]),
     )
-    new_yd = tuple(
-        _damped_scale(base_t.y_d[i], float(yd_uv[i]), float(obs_ir["m_d_gev"][i]), tgt_mz.m_d_mz_gev[i])
-        for i in range(3)
+    new_yd: tuple[float, float, float] = (
+        _damped_scale(base_t.y_d[0], float(yd_uv[0]), float(obs_ir["m_d_gev"][0]), tgt_mz.m_d_mz_gev[0]),
+        _damped_scale(base_t.y_d[1], float(yd_uv[1]), float(obs_ir["m_d_gev"][1]), tgt_mz.m_d_mz_gev[1]),
+        _damped_scale(base_t.y_d[2], float(yd_uv[2]), float(obs_ir["m_d_gev"][2]), tgt_mz.m_d_mz_gev[2]),
     )
-    new_ye = tuple(
-        _damped_scale(base_t.y_e[i], float(ye_uv[i]), float(obs_ir["m_e_gev"][i]), tgt_mz.m_e_mz_gev[i])
-        for i in range(3)
+    new_ye: tuple[float, float, float] = (
+        _damped_scale(base_t.y_e[0], float(ye_uv[0]), float(obs_ir["m_e_gev"][0]), tgt_mz.m_e_mz_gev[0]),
+        _damped_scale(base_t.y_e[1], float(ye_uv[1]), float(obs_ir["m_e_gev"][1]), tgt_mz.m_e_mz_gev[1]),
+        _damped_scale(base_t.y_e[2], float(ye_uv[2]), float(obs_ir["m_e_gev"][2]), tgt_mz.m_e_mz_gev[2]),
     )
 
     dm3l_mag_new = _damped_scale(
@@ -421,9 +424,9 @@ def refine_gut_targets_from_ir(
 
     return dataclasses.replace(
         base_t,
-        y_u=new_yu,  # type: ignore[arg-type]
-        y_d=new_yd,  # type: ignore[arg-type]
-        y_e=new_ye,  # type: ignore[arg-type]
+        y_u=new_yu,
+        y_d=new_yd,
+        y_e=new_ye,
         ckm_s12=min(0.99, _damped_scale(base_t.ckm_s12, obs_uv["ckm_s12"], obs_ir["ckm_s12"], tgt_mz.ckm_s12)),
         ckm_s23=min(0.99, _damped_scale(base_t.ckm_s23, obs_uv["ckm_s23"], obs_ir["ckm_s23"], tgt_mz.ckm_s23)),
         ckm_s13=min(0.99, _damped_scale(base_t.ckm_s13, obs_uv["ckm_s13"], obs_ir["ckm_s13"], tgt_mz.ckm_s13)),

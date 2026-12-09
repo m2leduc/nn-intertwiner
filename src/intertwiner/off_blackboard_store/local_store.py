@@ -163,7 +163,7 @@ class LocalArtifactStore(_DomainArtifactStoreMixin):
                 else:
                     raise BlobIntegrityError(f"Unknown blob_kind: {rec.blob_kind!r}")
                 ok.append(h)
-            except Exception as exc:
+            except (BlobIntegrityError, ValueError, TypeError, OSError, KeyError) as exc:
                 corrupt[h] = str(exc)
         return {"verified_count": len(ok), "corrupt_count": len(corrupt), "corrupt": corrupt}
 
@@ -178,7 +178,7 @@ class LocalArtifactStore(_DomainArtifactStoreMixin):
                 try:
                     rec = self.get_record(h)
                     self._resolve_rel_path(rec.rel_path).unlink(missing_ok=True)
-                except Exception:
+                except (OSError, ValueError, BlobIntegrityError):
                     pass
                 for fmt in _ALL_STORAGE_FORMATS:
                     self._data_path(h, fmt).unlink(missing_ok=True)

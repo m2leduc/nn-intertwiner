@@ -108,16 +108,46 @@ class GUTTargetBenchmarks:
         weight_pmns_J: float = 0.0,
         **overrides: float,
     ) -> GUTTargetBenchmarks:
-        preset: dict[str, object] = dict(NUFIT60_PRESETS[ordering])
+        preset: dict[str, float] = dict(NUFIT60_PRESETS[ordering])
         preset.update(overrides)
-        return cls(ordering=ordering, weight_pmns_J=weight_pmns_J, **preset)  # type: ignore[arg-type]
+        return cls(
+            ordering=ordering,
+            weight_pmns_J=weight_pmns_J,
+            dm21_sq_ev2=preset["dm21_sq_ev2"],
+            dm3l_sq_ev2=preset["dm3l_sq_ev2"],
+            err_dm21_sq=preset["err_dm21_sq"],
+            err_dm3l_sq=preset["err_dm3l_sq"],
+            pmns_sin2_12=preset["pmns_sin2_12"],
+            pmns_sin2_23=preset["pmns_sin2_23"],
+            pmns_sin2_13=preset["pmns_sin2_13"],
+            err_pmns_sin2_12=preset["err_pmns_sin2_12"],
+            err_pmns_sin2_23=preset["err_pmns_sin2_23"],
+            err_pmns_sin2_13=preset["err_pmns_sin2_13"],
+            pmns_delta_cp_rad=preset["pmns_delta_cp_rad"],
+            err_pmns_delta_cp_rad=preset["err_pmns_delta_cp_rad"],
+        )
 
     def with_ordering(self, ordering: NeutrinoOrdering) -> GUTTargetBenchmarks:
         """Preserve custom quark/lepton/CKM targets while swapping only the NuFIT 6.0 sector."""
         if ordering == self.ordering:
             return self
-        preset: dict[str, object] = dict(NUFIT60_PRESETS[ordering])
-        return dataclasses.replace(self, ordering=ordering, **preset)  # type: ignore[arg-type]
+        preset = NUFIT60_PRESETS[ordering]
+        return dataclasses.replace(
+            self,
+            ordering=ordering,
+            dm21_sq_ev2=preset["dm21_sq_ev2"],
+            dm3l_sq_ev2=preset["dm3l_sq_ev2"],
+            err_dm21_sq=preset["err_dm21_sq"],
+            err_dm3l_sq=preset["err_dm3l_sq"],
+            pmns_sin2_12=preset["pmns_sin2_12"],
+            pmns_sin2_23=preset["pmns_sin2_23"],
+            pmns_sin2_13=preset["pmns_sin2_13"],
+            err_pmns_sin2_12=preset["err_pmns_sin2_12"],
+            err_pmns_sin2_23=preset["err_pmns_sin2_23"],
+            err_pmns_sin2_13=preset["err_pmns_sin2_13"],
+            pmns_delta_cp_rad=preset["pmns_delta_cp_rad"],
+            err_pmns_delta_cp_rad=preset["err_pmns_delta_cp_rad"],
+        )
 
     @property
     def dm31_sq_ev2(self) -> float:
@@ -126,15 +156,15 @@ class GUTTargetBenchmarks:
 
     @property
     def m_u_gev(self) -> tuple[float, float, float]:
-        return tuple(y * self.v_ew_gev for y in self.y_u)  # type: ignore[return-value]
+        return (self.y_u[0] * self.v_ew_gev, self.y_u[1] * self.v_ew_gev, self.y_u[2] * self.v_ew_gev)
 
     @property
     def m_d_gev(self) -> tuple[float, float, float]:
-        return tuple(y * self.v_ew_gev for y in self.y_d)  # type: ignore[return-value]
+        return (self.y_d[0] * self.v_ew_gev, self.y_d[1] * self.v_ew_gev, self.y_d[2] * self.v_ew_gev)
 
     @property
     def m_e_gev(self) -> tuple[float, float, float]:
-        return tuple(y * self.v_ew_gev for y in self.y_e)  # type: ignore[return-value]
+        return (self.y_e[0] * self.v_ew_gev, self.y_e[1] * self.v_ew_gev, self.y_e[2] * self.v_ew_gev)
 
 # =============================================================================
 # 2. Differentiable Cl(10,0) Mass-Matrix & Seesaw Extractor (Batched complex128)

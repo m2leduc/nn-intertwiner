@@ -76,7 +76,13 @@ class Spin10SMMassAnalyzer:
 
         # Map each 0..15 index of S+ to its 5-bit occupation tuple (b0, b1, b2, b3, b4)
         self.bits_by_slot: list[tuple[int, int, int, int, int]] = [
-            tuple((int(full_idx) >> (4 - k)) & 1 for k in range(5))  # type: ignore[misc]
+            (
+                (int(full_idx) >> 4) & 1,
+                (int(full_idx) >> 3) & 1,
+                (int(full_idx) >> 2) & 1,
+                (int(full_idx) >> 1) & 1,
+                int(full_idx) & 1,
+            )
             for full_idx in self.rep.s_plus_idx
         ]
         self.slot_of_bits: dict[tuple[int, int, int, int, int], int] = {

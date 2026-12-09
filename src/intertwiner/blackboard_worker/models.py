@@ -79,7 +79,7 @@ def _is_sympy_zero(expr: sp.Basic) -> bool:
     try:
         if sp.cancel(expanded) == 0:
             return True
-    except Exception:
+    except (ValueError, TypeError, ArithmeticError, RecursionError):
         return bool(sp.simplify(expanded) == 0)
     return False
 

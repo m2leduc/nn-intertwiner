@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 
@@ -478,9 +478,9 @@ class _DomainArtifactStoreMixin:
 
         # Accept either a single trajectory or a sequence of trajectories
         if trajectories and isinstance(trajectories[0], JetSpaceSample):
-            ensemble: Sequence[Sequence[JetSpaceSample]] = [trajectories]  # type: ignore[list-item]
+            ensemble: Sequence[Sequence[JetSpaceSample]] = [cast(Sequence[JetSpaceSample], trajectories)]
         else:
-            ensemble = trajectories  # type: ignore[assignment]
+            ensemble = cast(Sequence[Sequence[JetSpaceSample]], trajectories)
 
         arrays, meta = self._pack_jet_ensemble(ensemble, symbol_order=symbol_order)
         blob_hash = self._hash_jet_ensemble(arrays, meta)

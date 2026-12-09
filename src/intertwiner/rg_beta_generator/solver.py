@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from fractions import Fraction
 from typing import Any, Literal
 
+from intertwiner._shared import attach_ivp_event_attrs
 from intertwiner.blackboard_ast import (
     ExactRational,
 )
@@ -335,8 +336,7 @@ def simulate_rg_trajectories(
             def landau_event(_t: float, y: Any) -> float:
                 return blowup_cap - max(abs(float(v)) for v in y)
 
-            landau_event.terminal = True  # type: ignore[attr-defined]
-            landau_event.direction = -1  # type: ignore[attr-defined]
+            attach_ivp_event_attrs(landau_event, terminal=True, direction=-1)
 
             sol = solve_ivp(
                 lambda _t, y: rhs([float(v) for v in y]),

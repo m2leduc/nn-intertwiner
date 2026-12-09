@@ -234,7 +234,7 @@ async def _fetch_cross_model_matches(cur: Any, *, top_k: int) -> list[dict[str, 
     for r in await cur.fetchall():
         try:
             expr_str = ast_to_gap(ExprAST.model_validate(r["canonical_ast"]))
-        except Exception:
+        except (ValueError, TypeError):
             expr_str = json.dumps(sanitize_json(r["canonical_ast"]), allow_nan=False)[:60]
         cross_matches.append({
             "expr_hash": r["expr_hash"].strip(),

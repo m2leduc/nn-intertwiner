@@ -5,6 +5,8 @@ from typing import Any, Literal
 
 import numpy as np
 
+from intertwiner._shared import attach_ivp_event_attrs
+
 from .models import INV_16PI2, INV_16PI2_SQ, CoupledRGState, ThresholdDecouplingEvent
 from .takagi import takagi_factorization
 
@@ -410,16 +412,14 @@ def _integrate_segment_fp64(
         def landau_ev(t: float, y: np.ndarray) -> float:
             return blowup_cap - _max_coupling(_unpack_state(y, t, n_R))
 
-        landau_ev.terminal = True  # type: ignore[attr-defined]
-        landau_ev.direction = -1   # type: ignore[attr-defined]
+        attach_ivp_event_attrs(landau_ev, terminal=True, direction=-1)
         events.append(landau_ev)
 
         if stop_at_heaviest_rhn and n_R > 0 and t_end < t0:
             def rhn_ev(t: float, y: np.ndarray) -> float:
                 return _heaviest_rhn_log_gap(t, y)
 
-            rhn_ev.terminal = True  # type: ignore[attr-defined]
-            rhn_ev.direction = -1   # type: ignore[attr-defined]
+            attach_ivp_event_attrs(rhn_ev, terminal=True, direction=-1)
             events.append(rhn_ev)
 
         sol = solve_ivp(

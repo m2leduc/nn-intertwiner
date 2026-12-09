@@ -11,7 +11,7 @@ from intertwiner.blackboard_worker import (
     EpistemicState,
 )
 
-ArmName = Literal["coset_chain", "higgs_vev", "rg_sindy"]
+ArmName = Literal["coset_chain", "higgs_vev", "rg_sindy", "yukawa_fit"]
 
 # =============================================================================
 # 1. Controller Records, UCB1 Arm Stats & Counterexample Repair Memory

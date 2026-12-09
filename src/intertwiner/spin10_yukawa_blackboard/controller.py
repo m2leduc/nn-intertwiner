@@ -63,7 +63,7 @@ class YukawaOuterSearchController(OuterSearchController):
         device: torch.device | None = None,
     ) -> None:
         super().__init__(store, exploration_c=exploration_c, seed=seed, device=device)
-        self.memory.arms["yukawa_fit"] = ArmStats()  # type: ignore[index]
+        self.memory.arms["yukawa_fit"] = ArmStats()
         self.ckpt_root_dir = Path(ckpt_root_dir) if ckpt_root_dir is not None else None
         self.yukawa_addon = YukawaProposalAddon(
             hyperparams=yukawa_hyperparams,
@@ -127,7 +127,7 @@ class YukawaOuterSearchController(OuterSearchController):
                 source_feedback_id=fb.feedback_id,
                 failed_hash=fb.target_hash,
                 violation_code=code,
-                target_arm="yukawa_fit",  # type: ignore[arg-type]
+                target_arm="yukawa_fit",
                 patch_hint=patch_hint,
             )
 
@@ -159,7 +159,7 @@ class YukawaOuterSearchController(OuterSearchController):
                 niche = self._pending_yukawa_niches.pop(h_y)
                 if niche not in self.memory.discovered_niches:
                     self.memory.discovered_niches.add(niche)
-                    self.memory.arms["yukawa_fit"].reward_sum += 0.5  # type: ignore[index]
+                    self.memory.arms["yukawa_fit"].reward_sum += 0.5
             elif h_y in self.memory.refuted_hashes:
                 self._pending_yukawa_niches.pop(h_y, None)
         return verified, n_fb, n_matches
@@ -186,7 +186,7 @@ class YukawaOuterSearchController(OuterSearchController):
                 self._pending_round_selection = None
 
         # --- Execute 'yukawa_fit' Arm (16 NO/IO + 2-Loop Shooting + Off-Blackboard Blobs) ---
-        self.memory.arms["yukawa_fit"].pulls += 1  # type: ignore[index]
+        self.memory.arms["yukawa_fit"].pulls += 1
         shot = await asyncio.to_thread(
             self.yukawa_addon.propose_with_shooting,
             verified,
@@ -237,8 +237,8 @@ class YukawaOuterSearchController(OuterSearchController):
         )
 
         self._pending_yukawa_niches[h_uv] = pkg.niche
-        self.memory.submitted_by_arm[h_uv] = "yukawa_fit"  # type: ignore[assignment]
-        self.memory.submitted_by_arm[h_rg] = "yukawa_fit"  # type: ignore[assignment]
+        self.memory.submitted_by_arm[h_uv] = "yukawa_fit"
+        self.memory.submitted_by_arm[h_rg] = "yukawa_fit"
         weight_map: dict[str, float] | None = getattr(self.memory, "submitted_weight_by_hash", None)
         if weight_map is not None:
             weight_map[h_uv] = 0.5
@@ -273,7 +273,7 @@ class YukawaOuterSearchController(OuterSearchController):
 
         return ControllerRoundSummary(
             round_index=round_index,
-            selected_arm="yukawa_fit",  # type: ignore[arg-type]
+            selected_arm="yukawa_fit",
             was_repair=(repair is not None),
             submitted_hashes=(h_uv, h_rg),
             counterexamples_ingested=n_fb,

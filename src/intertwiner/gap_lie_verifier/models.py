@@ -6,34 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-# Reuse ExactRational if blackboard_ast.py is alongside; otherwise define inline.
-try:
-    from intertwiner.blackboard_ast import ExactRational
-except ImportError:
-    import math
-
-    from pydantic import model_validator
-
-    class ExactRational(BaseModel):  # type: ignore[no-redef]
-        p: int
-        q: int = 1
-
-        @model_validator(mode="after")
-        def _normalize(self) -> Any:
-            if self.q == 0:
-                raise ValueError("Denominator cannot be zero.")
-            if self.p == 0:
-                self.q = 1
-                return self
-            if self.q < 0:
-                self.p, self.q = -self.p, -self.q
-            g = math.gcd(abs(self.p), self.q)
-            self.p //= g
-            self.q //= g
-            return self
-
-        def to_fraction(self) -> Fraction:
-            return Fraction(self.p, self.q)
+from intertwiner.blackboard_ast import ExactRational
 
 # =============================================================================
 # 1. Minimal Blackboard Interface Models (Compatible with Schema Definitions)
