@@ -1,17 +1,26 @@
 from __future__ import annotations
 
-import errno
-import hashlib
 import json
-import os
-import re
-import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
+
+from .models import (
+    _ALL_STORAGE_FORMATS,
+    BlobIntegrityError,
+    BlobKind,
+    BlobRecord,
+    StorageFormat,
+    _atomic_create_bytes,
+    _atomic_write_npz,
+    _atomic_write_parquet,
+    _canonical_json_bytes,
+    _hash_canonical_parts,
+    _le_bytes,
+    _validate_blob_hash,
+)
 
 if TYPE_CHECKING:
     from intertwiner.rg_beta_generator import JetSpaceSample
@@ -29,159 +38,6 @@ try:
     pq = _pq
 except ImportError:
     pass
-
-# Optional PostgreSQL v3 driver for registering blobs alongside blackboard_artifacts
-psycopg: Any = None
-Jsonb: Any = None
-try:
-    import psycopg as _psycopg
-    from psycopg.types.json import Jsonb as _Jsonb
-
-    psycopg = _psycopg
-    Jsonb = _Jsonb
-except ImportError:
-    pass
-
-BlobKind = Literal[
-    "GUT_YUKAWA_BOUNDARY", "COUPLED_RG_RESULT", "JET_TRAJECTORY_ENSEMBLE", "NEURAL_CHECKPOINT"
-]
-StorageFormat = Literal["npz", "parquet", "pt"]
-_ALL_STORAGE_FORMATS: tuple[StorageFormat, ...] = ("npz", "parquet", "pt")
-
-class BlobIntegrityError(RuntimeError):
-    """Raised when a loaded blob fails SHA-256 content verification."""
-
-@dataclass(frozen=True)
-class BlobRecord:
-    blob_hash: str
-    blob_kind: BlobKind
-    storage_format: StorageFormat
-    rel_path: str
-    byte_size: int
-    metadata: dict[str, Any]
-    already_existed: bool
-
-# =============================================================================
-# 1. Deterministic Little-Endian Hashing & Atomic Disk Helpers
-# =============================================================================
-
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-
-def _validate_blob_hash(blob_hash: str) -> str:
-    if not isinstance(blob_hash, str) or not _SHA256_HEX_RE.match(blob_hash):
-        raise ValueError(f"Invalid blob_hash (expected 64 lowercase hex chars): {blob_hash!r}")
-    return blob_hash
-
-def _canonical_json_bytes(obj: Any) -> bytes:
-    return json.dumps(
-        obj,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    ).encode("utf-8")
-
-def _le_bytes(arr: np.ndarray, dtype: Literal["<f8", "<c16", "<i4", "<i8"] = "<f8") -> bytes:
-    c = np.ascontiguousarray(arr, dtype=dtype)
-    if dtype in ("<f8", "<c16") and not np.all(np.isfinite(c)):
-        raise ValueError(
-            f"Non-finite array values (NaN/Inf) cannot be content-hashed (dtype={dtype})."
-        )
-    if dtype == "<f8":
-        if np.any(c == 0.0):
-            c = c.copy()
-            c[c == 0.0] = 0.0
-    elif dtype == "<c16":
-        re_part = c.real
-        im_part = c.imag
-        if np.any(re_part == 0.0) or np.any(im_part == 0.0):
-            re_c = re_part.copy()
-            im_c = im_part.copy()
-            re_c[re_c == 0.0] = 0.0
-            im_c[im_c == 0.0] = 0.0
-            c = np.ascontiguousarray(re_c + 1j * im_c, dtype="<c16")
-    return c.tobytes()
-
-def _hash_canonical_parts(domain_tag: str, meta: dict[str, Any], buffers: Sequence[bytes]) -> str:
-    h = hashlib.sha256()
-    h.update(f"offbb:v1:{domain_tag}:".encode("ascii"))
-    meta_b = _canonical_json_bytes(meta)
-    h.update(len(meta_b).to_bytes(8, "little"))
-    h.update(meta_b)
-    for buf in buffers:
-        h.update(len(buf).to_bytes(8, "little"))
-        h.update(buf)
-    return h.hexdigest()
-
-def _atomic_write_bytes(dest: Path, data: bytes) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / f".tmp_{uuid.uuid4().hex}"
-    try:
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, dest)
-    except Exception:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-        raise
-
-def _atomic_create_bytes(dest: Path, data: bytes) -> bool:
-    """Atomically create `dest` only if absent. Returns True if created, False if it already existed."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / f".tmp_{uuid.uuid4().hex}"
-    try:
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        try:
-            os.link(tmp, dest)
-            return True
-        except FileExistsError:
-            return False
-        except OSError as exc:
-            if exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
-                if dest.exists():
-                    return False
-                os.replace(tmp, dest)
-                return True
-            raise
-    finally:
-        tmp.unlink(missing_ok=True)
-
-def _atomic_write_npz(dest: Path, arrays: dict[str, np.ndarray], *, compressed: bool = True) -> None:
-    """Write NPZ atomically via an open binary handle (avoids NumPy's auto-.npz suffix)."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / f".tmp_{uuid.uuid4().hex}"
-    saver: Any = np.savez_compressed if compressed else np.savez
-    try:
-        with open(tmp, "wb") as fh:
-            saver(fh, **arrays)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, dest)
-    except Exception:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-        raise
-
-def _atomic_write_parquet(dest: Path, table: Any, *, compression: str = "zstd") -> None:
-    if pq is None:
-        raise ImportError("pyarrow is required for Parquet storage.")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / f".tmp_{uuid.uuid4().hex}"
-    try:
-        with open(tmp, "wb") as fh:
-            pq.write_table(table, fh, compression=compression)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, dest)
-    except Exception:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-        raise
 
 # =============================================================================
 # 2. Content-Addressed Local Artifact Store
@@ -902,168 +758,3 @@ class LocalArtifactStore:
                     self._data_path(h, fmt).unlink(missing_ok=True)
                 self._meta_path(h).unlink(missing_ok=True)
         return orphans
-
-# =============================================================================
-# 3. Optional PostgreSQL Bridge Helper (Registers Blobs Alongside Blackboard)
-# =============================================================================
-
-async def register_blob_in_postgres(
-    dsn: str | None,
-    record: BlobRecord,
-    *,
-    artifact_hash: str | None = None,
-    link_role: str = "numerical_payload",
-    conn: Any = None,
-) -> None:
-    """Upsert blob metadata into artifact_blobs and optionally link to blackboard_artifacts."""
-    if psycopg is None or Jsonb is None:
-        raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL registration.")
-    _validate_blob_hash(record.blob_hash)
-    if artifact_hash is not None:
-        _validate_blob_hash(artifact_hash)
-
-    async def _execute_with_conn(active_conn: Any) -> None:
-        async with active_conn.transaction():
-            async with active_conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    INSERT INTO artifact_blobs (
-                        blob_hash, blob_kind, storage_format, rel_path, byte_size, metadata
-                    ) VALUES (%s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (blob_hash) DO NOTHING
-                    """,
-                    (
-                        record.blob_hash,
-                        record.blob_kind,
-                        record.storage_format,
-                        record.rel_path,
-                        record.byte_size,
-                        Jsonb(record.metadata),
-                    ),
-                )
-                if artifact_hash is not None:
-                    await cur.execute(
-                        """
-                        INSERT INTO artifact_blob_links (artifact_hash, blob_hash, link_role)
-                        VALUES (%s, %s, %s)
-                        ON CONFLICT DO NOTHING
-                        """,
-                        (artifact_hash, record.blob_hash, link_role),
-                    )
-
-    if conn is not None:
-        await _execute_with_conn(conn)
-        return
-    if not dsn:
-        raise ValueError("Either `dsn` or an existing `conn` must be provided.")
-    async with await psycopg.AsyncConnection.connect(dsn) as new_conn:
-        await _execute_with_conn(new_conn)
-
-# =============================================================================
-# 4. Self-Test: Exact Round-Trips, Cross-Format Hash Identity & Tamper Detection
-# =============================================================================
-
-if __name__ == "__main__":
-    import tempfile
-
-    from intertwiner.rg_gauge_yukawa import run_coupled_gut_to_ir_rg
-    from intertwiner.rg_gauge_yukawa_blackboard import coupled_rg_to_jet_trajectories
-    from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
-
-    with tempfile.TemporaryDirectory(prefix="offbb_store_test_") as tmpdir:
-        store = LocalArtifactStore(tmpdir)
-
-        # 1. GUTYukawaBoundaryExport round-trip + deduplication
-        V_ckm = np.linalg.qr(np.array([
-            [0.974, 0.225, 0.004 * np.exp(-1.1j)],
-            [-0.225, 0.973, 0.042],
-            [0.009, -0.041, 0.999],
-        ], dtype=np.complex128))[0]
-        boundary = GUTYukawaBoundaryExport(
-            bridge_hash="bridge_demo_001",
-            config_label="M1_10_126|TypeI|delta_pred",
-            v_ew_gev=174.104,
-            Y_u=np.diag([4.5e-6, 2.2e-3, 0.42]).astype(np.complex128),
-            Y_d=V_ckm @ np.diag([1.0e-5, 2.0e-4, 9.6e-3]).astype(np.complex128),
-            Y_e=np.diag([2.9e-6, 6.0e-4, 1.03e-2]).astype(np.complex128),
-            Y_nu=np.array([
-                [1e-4, 4e-3, 1.2e-2 * np.exp(0.6j)],
-                [3e-3, 2.5e-2, 0.14],
-                [8e-3, 6e-2, 0.40],
-            ], dtype=np.complex128),
-            M_R_gev=np.array([
-                [3.0e10, 5.0e10 * np.exp(0.3j), 1.0e11],
-                [5.0e10 * np.exp(0.3j), 6.0e11, 2.0e12],
-                [1.0e11, 2.0e12, 4.0e13],
-            ], dtype=np.complex128),
-            M_L_gev=np.zeros((3, 3), dtype=np.complex128),
-            M_nu_light_ev=np.eye(3, dtype=np.complex128) * 0.05,
-        )
-
-        rec_b1 = store.put_gut_boundary(boundary)
-        rec_b2 = store.put_gut_boundary(boundary)
-        assert (not rec_b1.already_existed) and rec_b2.already_existed
-        assert rec_b1.blob_hash == rec_b2.blob_hash
-        loaded_b = store.load_gut_boundary(rec_b1.blob_hash)
-        assert np.array_equal(loaded_b.Y_d, boundary.Y_d)
-        assert np.array_equal(loaded_b.M_R_gev, boundary.M_R_gev)
-        print(f"[PASS] GUTYukawaBoundaryExport persisted ({rec_b1.byte_size} B, hash={rec_b1.blob_hash[:12]}...)")
-
-        # 2. CoupledRGResult with 3 sequential RHN decouplings (n_R: 3 -> 2 -> 1 -> 0)
-        rg_res = run_coupled_gut_to_ir_rg(boundary, loop_order=2, points_per_segment=25)
-        rec_rg = store.put_coupled_rg_result(rg_res)
-        loaded_rg = store.load_coupled_rg_result(rec_rg.blob_hash)
-        assert len(loaded_rg.states) == len(rg_res.states)
-        assert len(loaded_rg.thresholds) == len(rg_res.thresholds) == 3
-        for s_orig, s_load in zip(rg_res.states, loaded_rg.states, strict=True):
-            assert s_orig.n_active_rhn == s_load.n_active_rhn
-            assert np.array_equal(s_orig.Y_nu, s_load.Y_nu)
-            assert np.array_equal(s_orig.M_R, s_load.M_R)
-            assert np.array_equal(s_orig.W_nu, s_load.W_nu)
-        assert np.array_equal(loaded_rg.final_state.W_nu, rg_res.final_state.W_nu)
-        print(
-            f"[PASS] CoupledRGResult persisted ({rec_rg.byte_size} B, "
-            f"{len(rg_res.states)} states across 3 RHN thresholds, hash={rec_rg.blob_hash[:12]}...)"
-        )
-
-        # 3. JetSpaceSample ensemble: verify identical hash across Parquet & NPZ
-        _, jets_1 = coupled_rg_to_jet_trajectories(rg_res, subset="full_flavor_invariants")
-        ensemble = [jets_1, jets_1[:15]]
-        rec_j_pref = store.put_jet_trajectories(ensemble, prefer_format="parquet")
-        loaded_j = store.load_jet_trajectories(rec_j_pref.blob_hash)
-        assert len(loaded_j) == 2 and len(loaded_j[0]) == len(jets_1) and len(loaded_j[1]) == 15
-        assert loaded_j[0][5].jets == jets_1[5].jets
-
-        # Cross-check NPZ format in a second store yields the EXACT same content hash
-        with tempfile.TemporaryDirectory(prefix="offbb_npz_cmp_") as tmp2:
-            store_npz = LocalArtifactStore(tmp2)
-            rec_j_npz = store_npz.put_jet_trajectories(ensemble, prefer_format="npz")
-            assert rec_j_npz.blob_hash == rec_j_pref.blob_hash
-            loaded_j_npz = store_npz.load_jet_trajectories(rec_j_npz.blob_hash)
-            assert loaded_j_npz[0][5].jets == jets_1[5].jets
-        print(
-            f"[PASS] JetSpaceSample ensemble persisted ({rec_j_pref.storage_format}, {rec_j_pref.byte_size} B) "
-            f"with format-independent SHA-256={rec_j_pref.blob_hash[:12]}..."
-        )
-
-        # 4. Full scrub + tamper detection + orphan GC
-        scrub = store.verify_all()
-        assert scrub["verified_count"] == 3 and scrub["corrupt_count"] == 0
-
-        # Tamper with one array inside the boundary NPZ and confirm integrity error triggers
-        tamper_path = store.root / rec_b1.rel_path
-        with np.load(tamper_path, allow_pickle=False) as z:
-            mod = {k: z[k].copy() for k in z.files}
-        mod["Y_u"][2, 2] += 1e-6
-        _atomic_write_npz(tamper_path, mod, compressed=True)
-
-        tamper_caught = False
-        try:
-            store.load_gut_boundary(rec_b1.blob_hash, verify_hash=True)
-        except BlobIntegrityError:
-            tamper_caught = True
-        assert tamper_caught
-        orphans = store.gc_unreferenced({rec_rg.blob_hash, rec_j_pref.blob_hash}, dry_run=False)
-        assert orphans == [rec_b1.blob_hash] and not store.exists(rec_b1.blob_hash)
-        print("[PASS] Store scrub, SHA-256 tamper detection, and orphan GC verified.")
-

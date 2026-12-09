@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+import argparse
+import math
+from typing import Any, Literal
+
+TrainTarget = Literal["clifford", "yukawa", "su2_gnn", "qec_bp", "sindy", "all"]
+SingleTrainTarget = Literal["clifford", "yukawa", "su2_gnn", "qec_bp", "sindy"]
+ALL_TRAIN_TARGETS: tuple[SingleTrainTarget, ...] = (
+    "clifford",
+    "yukawa",
+    "su2_gnn",
+    "qec_bp",
+    "sindy",
+)
+
+def _non_negative_int(value: str) -> int:
+    iv = int(value)
+    if iv < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {iv}")
+    return iv
+
+def _positive_int(value: str) -> int:
+    iv = int(value)
+    if iv < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {iv}")
+    return iv
+
+def _non_negative_float(value: str) -> float:
+    fv = float(value)
+    if not math.isfinite(fv) or fv < 0.0:
+        raise argparse.ArgumentTypeError(f"must be a finite float >= 0, got {value!r}")
+    return fv
+
+def _positive_float(value: str) -> float:
+    fv = float(value)
+    if not math.isfinite(fv) or fv <= 0.0:
+        raise argparse.ArgumentTypeError(f"must be a finite float > 0, got {value!r}")
+    return fv
+
+def _device_arg(value: str) -> str:
+    if value in ("auto", "cpu", "cuda"):
+        return value
+    if value.startswith("cuda:") and value[5:].isdigit():
+        return value
+    raise argparse.ArgumentTypeError(
+        f"invalid device {value!r}; expected 'auto', 'cpu', 'cuda', or 'cuda:<index>'"
+    )
+
+def _resolve_device(device_arg: str) -> Any:
+    import torch
+
+    if device_arg == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device_arg.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError(f"Requested device '{device_arg}', but CUDA is not available.")
+    return torch.device(device_arg)
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="intertwiner", description="Symbolic Physics Blackboard CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init-db", help="Apply PostgreSQL DDL and blob migration")
+    p_init.add_argument("--dsn", required=True, help="PostgreSQL DSN")
+
+    p_work = sub.add_parser("worker", help="Run UnifiedAsyncBlackboardWorker daemon")
+    p_work.add_argument("--dsn", required=True, help="PostgreSQL DSN")
+    p_work.add_argument("--gap-bin", default="gap")
+    p_work.add_argument("--lean-bin", default="lean")
+    p_work.add_argument("--lake-dir", default=None)
+    p_work.add_argument("--poll-interval", type=_positive_float, default=2.0)
+    p_work.add_argument("--stale-lock-timeout", type=_positive_float, default=300.0)
+    p_work.add_argument("--no-auto-lean4", action="store_true")
+
+    p_search = sub.add_parser("search", help="Run 4-arm NO/IO shooting outer controller")
+    p_search.add_argument("--dsn", default=None, help="PostgreSQL DSN (omit for in-memory test)")
+    p_search.add_argument("--blob-dir", default="./blackboard_blobs")
+    p_search.add_argument("--ckpt-dir", default="./blackboard_checkpoints")
+    p_search.add_argument("--rounds", type=_non_negative_int, default=0, help="0 = infinite in PG mode")
+    p_search.add_argument("--sleep", type=_non_negative_float, default=2.0)
+    p_search.add_argument("--device", default="auto", type=_device_arg)
+    p_search.add_argument("--batch-size", type=_positive_int, default=64)
+    p_search.add_argument("--adam-steps", type=_non_negative_int, default=600)
+    p_search.add_argument("--shooting-rounds", type=_positive_int, default=2)
+    p_search.add_argument("--max-chi2", type=_positive_float, default=25.0)
+    p_search.add_argument("--max-mz-chi2", type=_positive_float, default=35.0)
+    p_search.add_argument(
+        "--chain",
+        default="PS_422",
+        choices=["PS_422", "PS_422D", "LR_3221", "LR_3221D", "none"],
+        help="Two-stage intermediate breaking chain (or 'none' for 1-stage SM)",
+    )
+    p_search.add_argument(
+        "--sum-mnu-policy",
+        default="desi_dr2_lcdm",
+        choices=["desi_dr2_lcdm", "desi_dr2_lensing", "planck_2018", "desi_dr2_w0wa"],
+    )
+    p_search.add_argument(
+        "--sum-mnu-policy-io",
+        default="planck_2018",
+        choices=["desi_dr2_lcdm", "desi_dr2_lensing", "planck_2018", "desi_dr2_w0wa"],
+    )
+
+    p_dash = sub.add_parser("dashboard", help="Inspect PostgreSQL blackboard or offline blobs")
+    p_dash.add_argument("--dsn", default=None)
+    p_dash.add_argument("--blob-dir", default=None)
+    p_dash.add_argument("--chain", default="PS_422", choices=["PS_422", "PS_422D", "LR_3221", "LR_3221D"])
+    p_dash.add_argument("--top", type=_positive_int, default=10)
+    p_dash.add_argument("--include-refuted", action="store_true")
+    p_dash.add_argument("--verify-blobs", action="store_true")
+    p_dash.add_argument("--json", action="store_true")
+    p_dash.add_argument("--watch", type=_non_negative_float, default=0.0)
+
+    p_train = sub.add_parser(
+        "train",
+        help="Train neural generators (clifford, yukawa, su2_gnn, qec_bp, sindy, or all)",
+    )
+    p_train.add_argument(
+        "target",
+        nargs="?",
+        default="all",
+        choices=["clifford", "yukawa", "su2_gnn", "qec_bp", "sindy", "all"],
+        help="Model family to train (default: all)",
+    )
+    p_train.add_argument("--dsn", default=None, help="Optional PostgreSQL DSN to read counterexample_feedback")
+    p_train.add_argument("--blob-dir", default=None, help="Optional LocalArtifactStore root for positive blob replay")
+    p_train.add_argument("--ckpt-dir", default="./blackboard_checkpoints", help="Content-addressed checkpoint root")
+    p_train.add_argument("--steps", type=_non_negative_int, default=None, help="Override training steps per family")
+    p_train.add_argument("--batch-size", type=_positive_int, default=None, help="Override batch size per family")
+    p_train.add_argument("--seed", type=int, default=42)
+    p_train.add_argument("--device", default="auto", type=_device_arg)
+    p_train.add_argument(
+        "--mode",
+        default="M1_10_126",
+        choices=["M1_10_126", "M3_10_126_120_scpv", "full_10_126_120"],
+        help="Spin(10) Yukawa texture mode (for target=yukawa|all)",
+    )
+    p_train.add_argument("--type-ii", action="store_true", help="Include Type-II seesaw in Yukawa flow prior")
+    p_train.add_argument("--qec-iters", type=_positive_int, default=8, help="BP iterations for QEC Tanner Neural BP")
+    p_train.add_argument("--feedback-limit", type=_positive_int, default=64, help="Max counterexample rows per cycle")
+    p_train.add_argument("--resume", action="store_true", help="Resume from latest checkpoint when available")
+    p_train.add_argument(
+        "--loop-interval",
+        type=_non_negative_float,
+        default=0.0,
+        help="Background trainer sleep seconds (0 = one-shot)",
+    )
+    p_train.add_argument("--json", action="store_true", help="Emit JSON report")
+
+    return parser

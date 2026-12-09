@@ -1,0 +1,166 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+from collections.abc import Sequence
+from importlib import resources
+
+from .args import _resolve_device, build_parser
+from .train import _cmd_train
+
+logger = logging.getLogger(__name__)
+
+_MIGRATION_SENTINELS: dict[str, tuple[str, ...]] = {
+    "01_blackboard_schema.sql": (
+        "blackboard_artifacts",
+        "verification_certificates",
+        "verification_jobs",
+        "counterexample_feedback",
+        "expr_ast_index",
+        "v_cross_module_invariant_matches",
+    ),
+    "02_artifact_blobs_migration.sql": ("artifact_blobs", "artifact_blob_links"),
+}
+
+def _cmd_init_db(dsn: str) -> None:
+    import psycopg
+
+    sql_pkg = resources.files("intertwiner.sql")
+    scripts = sorted((p for p in sql_pkg.iterdir() if p.name.endswith(".sql")), key=lambda p: p.name)
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS intertwiner_schema_migrations (
+                    script_name TEXT PRIMARY KEY,
+                    applied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+                """
+            )
+            cur.execute("SELECT script_name FROM intertwiner_schema_migrations")
+            applied = {str(r[0]) for r in cur.fetchall()}
+
+            for script in scripts:
+                if script.name in applied:
+                    logger.info("Skipping already-applied migration %s", script.name)
+                    print(f"[SKIP] Already applied {script.name}")
+                    continue
+                sql_text = script.read_text(encoding="utf-8")
+                try:
+                    cur.execute(sql_text)
+                except psycopg.Error as exc:
+                    # SQL scripts wrap statements in BEGIN; ... COMMIT;, so an error leaves
+                    # the session in PQTRANS_INERROR until explicitly rolled back.
+                    try:
+                        cur.execute("ROLLBACK")
+                    except psycopg.Error:
+                        pass
+                    # Handle idempotent bootstrap against an already-initialized database
+                    if exc.sqlstate in ("42710", "42P07"):
+                        sentinels = _MIGRATION_SENTINELS.get(script.name, ())
+                        missing_objs: list[str] = []
+                        for sentinel in sentinels:
+                            cur.execute("SELECT to_regclass(%s)", (sentinel,))
+                            row_s = cur.fetchone()
+                            if row_s is None or row_s[0] is None:
+                                missing_objs.append(sentinel)
+                        if missing_objs:
+                            raise RuntimeError(
+                                f"Migration {script.name} failed with {exc.sqlstate}, "
+                                f"and required objects are missing: {missing_objs}."
+                            ) from exc
+                        logger.info(
+                            "Migration %s objects already exist (sqlstate=%s); recording as applied.",
+                            script.name,
+                            exc.sqlstate,
+                        )
+                    else:
+                        raise
+                cur.execute(
+                    """
+                    INSERT INTO intertwiner_schema_migrations (script_name)
+                    VALUES (%s)
+                    ON CONFLICT (script_name) DO NOTHING
+                    """,
+                    (script.name,),
+                )
+                print(f"[OK] Applied {script.name}")
+
+def _cmd_worker(args: argparse.Namespace) -> None:
+    from intertwiner.unified_blackboard_worker import (
+        UnifiedAsyncBlackboardWorker,
+        UnifiedGateDispatcher,
+    )
+
+    dispatcher = UnifiedGateDispatcher(
+        gap_binary=args.gap_bin,
+        lean_binary=args.lean_bin,
+        lake_project_dir=args.lake_dir,
+    )
+    worker = UnifiedAsyncBlackboardWorker(
+        dsn=args.dsn,
+        dispatcher=dispatcher,
+        poll_interval_sec=args.poll_interval,
+        stale_lock_timeout_sec=args.stale_lock_timeout,
+        auto_enqueue_lean4=(not args.no_auto_lean4),
+    )
+    asyncio.run(worker.run_forever())
+
+def _cmd_search(args: argparse.Namespace) -> None:
+    from intertwiner.blackboard_controller import PostgresBlackboardStore
+    from intertwiner.spin10_yukawa_blackboard import (
+        YukawaAdaptiveHyperparams,
+        YukawaOuterSearchController,
+        _run_full_shooting_and_blob_test,
+    )
+
+    if args.dsn is None:
+        logger.info("Running offline in-memory shooting demo (PostgreSQL flags ignored without --dsn).")
+        demo_rounds = args.rounds if args.rounds > 0 else 6
+        asyncio.run(_run_full_shooting_and_blob_test(rounds=demo_rounds))
+        return
+
+    store = PostgresBlackboardStore(args.dsn)
+    device = _resolve_device(args.device)
+    hp = YukawaAdaptiveHyperparams(
+        batch_size=args.batch_size,
+        adam_steps=args.adam_steps,
+        shooting_rounds=args.shooting_rounds,
+        max_chi2_accept=args.max_chi2,
+        max_mz_chi2_accept=args.max_mz_chi2,
+        intermediate_chain=None if args.chain == "none" else args.chain,
+        sum_mnu_policy=args.sum_mnu_policy,
+        sum_mnu_policy_io=args.sum_mnu_policy_io,
+    )
+    ctrl = YukawaOuterSearchController(
+        store,
+        blob_root_dir=args.blob_dir,
+        ckpt_root_dir=args.ckpt_dir,
+        yukawa_hyperparams=hp,
+        device=device,
+    )
+    max_r = None if args.rounds <= 0 else args.rounds
+    asyncio.run(ctrl.run(max_rounds=max_r, sleep_sec=args.sleep))
+
+def _cmd_dashboard(args: argparse.Namespace) -> None:
+    from intertwiner.blackboard_dashboard import run_dashboard_cli
+
+    asyncio.run(run_dashboard_cli(args))
+
+def main(argv: Sequence[str] | None = None) -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    args = build_parser().parse_args(argv)
+    if args.command == "init-db":
+        _cmd_init_db(args.dsn)
+    elif args.command == "worker":
+        _cmd_worker(args)
+    elif args.command == "search":
+        _cmd_search(args)
+    elif args.command == "dashboard":
+        _cmd_dashboard(args)
+    elif args.command == "train":
+        _cmd_train(args)

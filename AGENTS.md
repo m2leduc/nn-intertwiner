@@ -55,10 +55,16 @@ Any change touching physics, Lie algebra, or numerical modules must preserve the
 
 ---
 
-## 4. Python Coding & Typing Standards (Copy-Paste Ready)
+## 4. Python Coding, Architecture & Typing Standards (Copy-Paste Ready)
 
 Use these conventions for all generated or modified Python code (matches `pyproject.toml` `ruff` + `mypy` gates):
 
+- **Architecture & Modularity:**
+  - **Cohesive, bounded modules:** Keep each `.py` module focused on a single responsibility and target **≤ 400–500 LOC**. Never mix Pydantic/dataclass schemas, core mathematical/domain engines, external subprocess/DB adapters, and CLI/blackboard wiring in one file; split into focused submodules under a domain package with an explicit `__all__`.
+  - **Small, single-purpose functions:** Target **≤ 60–80 LOC** per function/method with shallow nesting and early returns. Extract cohesive helpers for validation, computation, and certificate/result assembly.
+  - **Clean dependency layering:** Maintain an acyclic dependency graph (`core` → `domain/physics/ml/formal` → `blackboard/orchestration` → `cli`). Place imports at module top level; use in-function deferred imports only to guard optional dependencies (`torch`, `psycopg`, `pyarrow`).
+  - **DRY shared infrastructure:** Centralize cross-cutting helpers (strict JSON serialization, subprocess runners, DSN/SQL utilities, identifier validation) rather than duplicating them per module.
+  - **No ad-hoc `__main__` runners:** Keep `if __name__ == "__main__":` blocks only in true CLI entrypoints (`cli`), never in library modules; put verification in `tests/`.
 - **Target & Typing (`Python >= 3.11`):**
   - Start modules with `from __future__ import annotations` when using forward references; never reference unimported types (`Any`, `Literal`, etc.).
   - Use PEP 604 unions (`X | None`, `int | float`) instead of `Optional[X]` / `Union[X, Y]`, and builtin generics (`list[T]`, `dict[K, V]`, `tuple[...]`) instead of `typing.List`/`Dict`/`Tuple`.
