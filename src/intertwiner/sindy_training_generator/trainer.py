@@ -25,50 +25,30 @@ from .models_nn import (
 # 6. Joint Training Loop (Amortized AI Poincare + CEGAR SINDy Pruner)
 # =============================================================================
 
-def train_sindy_and_amortized_poincare(
+
+def _run_sindy_training_loop(
     generator: SINDyTrajectoryGenerator,
+    p_net: AmortizedAIPoincareEstimator,
+    s_net: SINDyPrunerNet,
+    opt_p: torch.optim.Optimizer,
+    sched_p: Any,
+    opt_s: torch.optim.Optimizer,
+    sched_s: Any,
     *,
-    poincare_net: AmortizedAIPoincareEstimator | None = None,
-    pruner_net: SINDyPrunerNet | None = None,
-    steps: int = 80,
-    batch_size: int = 10,
-    lr_poincare: float = 5e-3,
-    lr_pruner: float = 8e-3,
-    cegar_neg_weight: float = 4.0,
-    term_loss_weight: float = 1.5,
-    checkpoint_store: ContentAddressedCheckpointStore | None = None,
-) -> tuple[AmortizedAIPoincareEstimator, SINDyPrunerNet, dict[str, Any]]:
-    """
-    Jointly train:
-      1. AmortizedAIPoincareEstimator via multi-scale denoising score matching (supervised
-         on X_clean) + exact intrinsic-dimension supervision across D in {2..7}, d_int in {1..3}.
-      2. SINDyPrunerNet via CEGAR-weighted BCE distinguishing exact invariants from
-         1-loop-on-2-loop RG and adiabatic hard negatives, plus sparse term pruning
-         across degree-0, degree-1, and degree-2 polynomial vector fields.
-    Evaluates held-out validation metrics including genuinely unseen dynamical families.
-    """
-    dev = generator.device
-    with torch.random.fork_rng(devices=[dev] if dev.type == "cuda" else []):
-        torch.manual_seed(generator.seed)
-        p_net = (poincare_net or AmortizedAIPoincareEstimator()).to(dev)
-        s_net = (pruner_net or SINDyPrunerNet()).to(dev)
-    p_net.train()
-    s_net.train()
-
-    opt_p = torch.optim.AdamW(p_net.parameters(), lr=lr_poincare * 1.6, weight_decay=1e-5)
-    opt_s = torch.optim.AdamW(s_net.parameters(), lr=lr_pruner * 1.5, weight_decay=1e-5)
-    sched_p = torch.optim.lr_scheduler.CosineAnnealingLR(opt_p, T_max=max(1, steps), eta_min=lr_poincare * 0.05)
-    sched_s = torch.optim.lr_scheduler.CosineAnnealingLR(opt_s, T_max=max(1, steps), eta_min=lr_pruner * 0.05)
-    t_gen = torch.Generator(device=dev).manual_seed(generator.seed + 303)
-
-    dim_mae_hist: list[float] = []
-    denoise_hist: list[float] = []
-    inv_acc_hist: list[float] = []
-    term_acc_hist: list[float] = []
-    term_prec_hist: list[float] = []
-    term_rec_hist: list[float] = []
-    cegar_2l_fp_hist: list[float] = []
-
+    steps: int,
+    batch_size: int,
+    cegar_neg_weight: float,
+    term_loss_weight: float,
+    dev: torch.device,
+    t_gen: torch.Generator,
+    dim_mae_hist: list[float],
+    denoise_hist: list[float],
+    inv_acc_hist: list[float],
+    term_acc_hist: list[float],
+    term_prec_hist: list[float],
+    term_rec_hist: list[float],
+    cegar_2l_fp_hist: list[float],
+) -> None:
     for _step in range(1, steps + 1):
         mb = generator.mix_batch(batch_size, negative_replay_ratio=0.30, positive_replay_ratio=0.15)
         trajs = list(mb.synthetic) + list(mb.verified_positives)
@@ -215,6 +195,16 @@ def train_sindy_and_amortized_poincare(
             pass_rate=0.5 * (inv_acc + (1.0 if dim_mae < 0.25 else 0.0)),
         )
 
+
+
+def _evaluate_sindy_validation(
+    generator: SINDyTrajectoryGenerator,
+    p_net: AmortizedAIPoincareEstimator,
+    s_net: SINDyPrunerNet,
+    dev: torch.device,
+    dim_mae_hist: list[float],
+    denoise_hist: list[float],
+) -> dict[str, float]:
     # Evaluate held-out validation metrics (fresh seeds on training families + unseen families)
     p_net.eval()
     s_net.eval()
@@ -313,6 +303,103 @@ def train_sindy_and_amortized_poincare(
     term_recall = (val_tp / max(1.0, val_tp + val_fn)) if (val_tp + val_fn) > 0.0 else 0.0
     cegar_2loop_fp_rate = float(np.mean(val_cegar_2l_fps)) if val_cegar_2l_fps else 0.0
     high_noise_cegar_2loop_fp_rate = float(np.mean(hi_noise_2l_fps)) if hi_noise_2l_fps else 0.0
+    return {
+        "val_dim_mae": val_dim_mae,
+        "val_inv_acc": val_inv_acc,
+        "val_term_acc": val_term_acc,
+        "unseen_family_dim_mae": unseen_family_dim_mae,
+        "unseen_family_inv_acc": unseen_family_inv_acc,
+        "unseen_family_term_acc": unseen_family_term_acc,
+        "final_dim_mae": final_dim_mae,
+        "final_denoise_loss": final_denoise_loss,
+        "final_inv_acc": final_inv_acc,
+        "final_term_acc": final_term_acc,
+        "term_precision": term_precision,
+        "term_recall": term_recall,
+        "cegar_2loop_fp_rate": cegar_2loop_fp_rate,
+        "high_noise_cegar_2loop_fp_rate": high_noise_cegar_2loop_fp_rate,
+    }
+
+def train_sindy_and_amortized_poincare(
+    generator: SINDyTrajectoryGenerator,
+    *,
+    poincare_net: AmortizedAIPoincareEstimator | None = None,
+    pruner_net: SINDyPrunerNet | None = None,
+    steps: int = 80,
+    batch_size: int = 10,
+    lr_poincare: float = 5e-3,
+    lr_pruner: float = 8e-3,
+    cegar_neg_weight: float = 4.0,
+    term_loss_weight: float = 1.5,
+    checkpoint_store: ContentAddressedCheckpointStore | None = None,
+) -> tuple[AmortizedAIPoincareEstimator, SINDyPrunerNet, dict[str, Any]]:
+    """
+    Jointly train:
+      1. AmortizedAIPoincareEstimator via multi-scale denoising score matching (supervised
+         on X_clean) + exact intrinsic-dimension supervision across D in {2..7}, d_int in {1..3}.
+      2. SINDyPrunerNet via CEGAR-weighted BCE distinguishing exact invariants from
+         1-loop-on-2-loop RG and adiabatic hard negatives, plus sparse term pruning
+         across degree-0, degree-1, and degree-2 polynomial vector fields.
+    Evaluates held-out validation metrics including genuinely unseen dynamical families.
+    """
+    dev = generator.device
+    with torch.random.fork_rng(devices=[dev] if dev.type == "cuda" else []):
+        torch.manual_seed(generator.seed)
+        p_net = (poincare_net or AmortizedAIPoincareEstimator()).to(dev)
+        s_net = (pruner_net or SINDyPrunerNet()).to(dev)
+    p_net.train()
+    s_net.train()
+
+    opt_p = torch.optim.AdamW(p_net.parameters(), lr=lr_poincare * 1.6, weight_decay=1e-5)
+    opt_s = torch.optim.AdamW(s_net.parameters(), lr=lr_pruner * 1.5, weight_decay=1e-5)
+    sched_p = torch.optim.lr_scheduler.CosineAnnealingLR(opt_p, T_max=max(1, steps), eta_min=lr_poincare * 0.05)
+    sched_s = torch.optim.lr_scheduler.CosineAnnealingLR(opt_s, T_max=max(1, steps), eta_min=lr_pruner * 0.05)
+    t_gen = torch.Generator(device=dev).manual_seed(generator.seed + 303)
+
+    dim_mae_hist: list[float] = []
+    denoise_hist: list[float] = []
+    inv_acc_hist: list[float] = []
+    term_acc_hist: list[float] = []
+    term_prec_hist: list[float] = []
+    term_rec_hist: list[float] = []
+    cegar_2l_fp_hist: list[float] = []
+
+    _run_sindy_training_loop(
+        generator,
+        p_net,
+        s_net,
+        opt_p,
+        sched_p,
+        opt_s,
+        sched_s,
+        steps=steps,
+        batch_size=batch_size,
+        cegar_neg_weight=cegar_neg_weight,
+        term_loss_weight=term_loss_weight,
+        dev=dev,
+        t_gen=t_gen,
+        dim_mae_hist=dim_mae_hist,
+        denoise_hist=denoise_hist,
+        inv_acc_hist=inv_acc_hist,
+        term_acc_hist=term_acc_hist,
+        term_prec_hist=term_prec_hist,
+        term_rec_hist=term_rec_hist,
+        cegar_2l_fp_hist=cegar_2l_fp_hist,
+    )
+    val_metrics = _evaluate_sindy_validation(
+        generator, p_net, s_net, dev, dim_mae_hist, denoise_hist
+    )
+    unseen_family_dim_mae = val_metrics['unseen_family_dim_mae']
+    unseen_family_inv_acc = val_metrics['unseen_family_inv_acc']
+    unseen_family_term_acc = val_metrics['unseen_family_term_acc']
+    final_dim_mae = val_metrics['final_dim_mae']
+    final_denoise_loss = val_metrics['final_denoise_loss']
+    final_inv_acc = val_metrics['final_inv_acc']
+    final_term_acc = val_metrics['final_term_acc']
+    term_precision = val_metrics['term_precision']
+    term_recall = val_metrics['term_recall']
+    cegar_2loop_fp_rate = val_metrics['cegar_2loop_fp_rate']
+    high_noise_cegar_2loop_fp_rate = val_metrics['high_noise_cegar_2loop_fp_rate']
     initial_dim_mae = dim_mae_hist[0] if dim_mae_hist else final_dim_mae
 
     manifests: dict[str, CheckpointManifest] = {}
