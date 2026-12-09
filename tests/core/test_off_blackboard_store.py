@@ -37,37 +37,35 @@ def test_local_store_empty_and_path_traversal_guards(tmp_path: Path) -> None:
 
 
 def test_local_store_sidecar_corruption_and_gc(tmp_path: Path) -> None:
+    from intertwiner.rg_beta_generator import JetSpaceSample
+
     store = LocalArtifactStore(tmp_path)
-    h = "b" * 64
-    data_path = store._data_path(h, "pt")
-    data_path.parent.mkdir(parents=True, exist_ok=True)
-    data_path.write_bytes(b"weights")
-    rec = store._write_sidecar(
-        blob_hash=h, blob_kind="NEURAL_CHECKPOINT", storage_format="pt", data_path=data_path, metadata={"step": 1}
-    )
+    trajs = [[JetSpaceSample(scale_log_mu=0.0, jet_order=1, jets={"g1": [0.5, -0.1]})]]
+    rec = store.put_jet_trajectories(trajs, prefer_format="npz")
+    h = rec.blob_hash
     assert rec.already_existed is False
-    rec2 = store._write_sidecar(
-        blob_hash=h, blob_kind="NEURAL_CHECKPOINT", storage_format="pt", data_path=data_path, metadata={"step": 1}
-    )
+    rec2 = store.put_jet_trajectories(trajs, prefer_format="npz")
     assert rec2.already_existed is True
     assert store.verify_all() == {"verified_count": 1, "corrupt_count": 0, "corrupt": {}}
 
-    meta_path = store._meta_path(h)
+    data_path = store.root / rec.rel_path
+    orig_bytes = data_path.read_bytes()
+    meta_path = store.blobs_dir / h[:2] / h[2:4] / f"{h}.meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     meta["byte_size"] = 999
     meta_path.write_text(json.dumps(meta), encoding="utf-8")
     res_size = store.verify_all()
     assert res_size["corrupt_count"] == 1 and "byte_size mismatch" in res_size["corrupt"][h]
 
-    meta["byte_size"] = len(b"weights")
+    meta["byte_size"] = len(orig_bytes)
     meta_path.write_text(json.dumps(meta), encoding="utf-8")
     data_path.unlink()
     res_missing = store.verify_all()
-    assert res_missing["corrupt_count"] == 1 and "Missing NEURAL_CHECKPOINT" in res_missing["corrupt"][h]
+    assert res_missing["corrupt_count"] == 1 and "No such file or directory" in res_missing["corrupt"][h]
 
     for field, bad_val, err_msg in [
         ("blob_kind", "UNKNOWN_KIND", "Unknown blob_kind"),
-        ("rel_path", "blobs/wrong/path.pt", "Sidecar rel_path mismatch"),
+        ("rel_path", "blobs/wrong/path.npz", "Sidecar rel_path mismatch"),
         ("storage_format", "exe", "Unsupported storage_format"),
         ("blob_hash", "c" * 64, "Sidecar blob_hash mismatch"),
     ]:
@@ -75,7 +73,7 @@ def test_local_store_sidecar_corruption_and_gc(tmp_path: Path) -> None:
         bad_meta[field] = bad_val
         meta_path.write_text(json.dumps(bad_meta), encoding="utf-8")
         if field == "blob_kind":
-            data_path.write_bytes(b"weights")
+            data_path.write_bytes(orig_bytes)
             assert err_msg in store.verify_all()["corrupt"][h]
         else:
             with pytest.raises(BlobIntegrityError, match=err_msg):

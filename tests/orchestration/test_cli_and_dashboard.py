@@ -62,19 +62,19 @@ def test_cli_init_db_migrations_and_sqlstate_handling(monkeypatch: pytest.Monkey
 
     executed.clear()
     _install_fake_psycopg(_FakeCur(already_applied=True))
-    cli_cmds._cmd_init_db("postgresql://fake")
+    cli_cmds.main(["init-db", "--dsn", "postgresql://fake"])
     assert not any("INSERT INTO intertwiner_schema_migrations" in s for s in executed)
 
     _install_fake_psycopg(_FakeCur(fail_state="42P07", missing_sentinel=False))
-    cli_cmds._cmd_init_db("postgresql://fake")
+    cli_cmds.main(["init-db", "--dsn", "postgresql://fake"])
 
     _install_fake_psycopg(_FakeCur(fail_state="42P07", missing_sentinel=True))
     with pytest.raises(RuntimeError, match="required objects are missing"):
-        cli_cmds._cmd_init_db("postgresql://fake")
+        cli_cmds.main(["init-db", "--dsn", "postgresql://fake"])
 
     _install_fake_psycopg(_FakeCur(fail_state="42000"))
     with pytest.raises(_FakePgError, match="42000"):
-        cli_cmds._cmd_init_db("postgresql://fake")
+        cli_cmds.main(["init-db", "--dsn", "postgresql://fake"])
 
 
 def test_cli_worker_dispatch_mocked(monkeypatch: pytest.MonkeyPatch) -> None:

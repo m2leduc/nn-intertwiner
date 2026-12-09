@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 import intertwiner.training_generators_base.replay as replay_mod
-from intertwiner._contracts import CounterexampleRow
+from intertwiner.blackboard_controller import CounterexampleRow
 from intertwiner.clifford_yukawa_generator import (
     CliffordRealFormGenerator,
     Spin10YukawaForwardGenerator,
@@ -152,7 +152,7 @@ def test_replay_buffer_priority_eviction_and_curriculum() -> None:
             priority=float(idx + 1),
         )
     assert buf.num_negatives == 4
-    assert {s.payload["idx"] for s in buf._negatives.values()} == {2, 3, 4, 5}
+    assert {s.payload["idx"] for s in buf.sample_negatives(4)} == {2, 3, 4, 5}
     assert sum(buf.violation_histogram().values()) == 4
     assert len(buf.sample_negatives(2)) == 2
 
@@ -202,7 +202,7 @@ def test_checkpoint_metadata_tamper_and_state_dict_hashing(tmp_path: Path) -> No
 
     cs = ContentAddressedCheckpointStore(tmp_path / "ckpts")
     man = cs.save(nn.Linear(2, 2), model_family="valid_net", producer_module="bridge_opt", step=1)
-    mp = cs._meta_path(man.checkpoint_hash)
+    mp = cs.root / Path(man.rel_path).with_suffix(".meta.json")
     mp.write_text(mp.read_text().replace(man.model_version_tag, "forged@00000000"), encoding="utf-8")
     with pytest.raises(CheckpointIntegrityError, match="metadata|version|hash|tamper|corrupt"):
         cs.load_into(nn.Linear(2, 2), man.checkpoint_hash)

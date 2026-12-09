@@ -137,3 +137,84 @@ def test_module_loc_ceiling() -> None:
         if loc > max_loc:
             oversized.append(f"{path.relative_to(src_root)} ({loc} LOC)")
     assert oversized == [], f"Found modules exceeding {max_loc} LOC: {oversized}"
+
+
+def _iter_test_asts() -> list[tuple[str, ast.AST]]:
+    tests_root = Path(__file__).resolve().parent
+    out: list[tuple[str, ast.AST]] = []
+    for path in sorted(tests_root.rglob("*.py")):
+        rel = path.relative_to(tests_root).as_posix()
+        if rel == "test_architecture_invariants.py":
+            continue
+        out.append((rel, ast.parse(path.read_text(encoding="utf-8"), filename=str(path))))
+    return out
+
+
+def test_no_raw_allclose_or_hasattr_in_tests() -> None:
+    """Enforce specialized NumPy/PyTorch assertions and forbid hasattr() in tests."""
+    hits: list[str] = []
+    for rel, tree in _iter_test_asts():
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name) and node.func.id == "hasattr":
+                hits.append(f"{rel}:{node.lineno} (hasattr)")
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "allclose"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in {"np", "torch"}
+            ):
+                hits.append(f"{rel}:{node.lineno} ({node.func.value.id}.allclose)")
+    assert hits == [], f"Found forbidden assertion helpers in tests: {hits}"
+
+
+def test_no_global_rng_seed_in_tests() -> None:
+    """Enforce local RNGs instead of global RNG seeding in tests."""
+    hits: list[str] = []
+    for rel, tree in _iter_test_asts():
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            val = node.func.value
+            if node.func.attr == "manual_seed" and isinstance(val, ast.Name) and val.id == "torch":
+                hits.append(f"{rel}:{node.lineno} (torch.manual_seed)")
+            elif node.func.attr == "seed" and isinstance(val, ast.Name) and val.id == "random":
+                hits.append(f"{rel}:{node.lineno} (random.seed)")
+            elif (
+                node.func.attr == "seed"
+                and isinstance(val, ast.Attribute)
+                and val.attr == "random"
+                and isinstance(val.value, ast.Name)
+                and val.value.id == "np"
+            ):
+                hits.append(f"{rel}:{node.lineno} (np.random.seed)")
+    assert hits == [], f"Found global RNG seeding in tests: {hits}"
+
+
+def test_no_bare_pytest_raises_in_tests() -> None:
+    """Enforce explicit match= regex on every pytest.raises() call in tests."""
+    hits: list[str] = []
+    for rel, tree in _iter_test_asts():
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "raises"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "pytest"
+            ):
+                if not any(kw.arg == "match" for kw in node.keywords):
+                    hits.append(f"{rel}:{node.lineno}")
+    assert hits == [], f"Found pytest.raises() calls missing match=: {hits}"
+
+
+def test_no_catchall_test_filenames() -> None:
+    """Enforce domain-scoped test filenames rather than chronological catch-alls."""
+    tests_root = Path(__file__).resolve().parent
+    bad = [
+        p.relative_to(tests_root).as_posix()
+        for p in sorted(tests_root.rglob("test_*.py"))
+        if p.name.startswith(("test_review_pass_", "test_coverage_"))
+    ]
+    assert bad == [], f"Found forbidden catch-all test files: {bad}"
