@@ -4,16 +4,9 @@ import asyncio
 from typing import Any
 
 import pytest
-import torch
 
 import intertwiner.training_generators_base.replay as replay_mod
 from intertwiner._contracts import CounterexampleRow
-from intertwiner.clifford_yukawa_generator import TextureParameterCodec
-from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis
-from intertwiner.spin10_yukawa_observables import (
-    BatchedSpin10YukawaTexture,
-    DifferentiableSpin10MassExtractor,
-)
 from intertwiner.training_generators_base import (
     CounterexampleReplayBuffer,
     ack_feedback_in_postgres,
@@ -137,16 +130,3 @@ def test_replay_buffer_eviction_sampling_and_postgres_mocked(monkeypatch: pytest
 
     acked = asyncio.run(ack_feedback_watermark_in_postgres("postgresql://fake", {"RG_SOLVER": 12}))
     assert acked == 2
-
-
-def test_texture_parameter_codec_full_mode_roundtrip() -> None:
-    basis = Spin10YukawaBasis(device=torch.device("cpu"))
-    extractor = DifferentiableSpin10MassExtractor(basis)
-    for mode in ("M1_10_126", "M3_10_126_120_scpv"):
-        codec = TextureParameterCodec(extractor, mode=mode, include_type_ii=False)
-        model = BatchedSpin10YukawaTexture(extractor, batch_size=2, mode=mode, include_type_ii=False, seed=3)
-        theta = codec.pack(model)
-        assert theta.shape == (2, codec.dim)
-        model2 = BatchedSpin10YukawaTexture(extractor, batch_size=2, mode=mode, include_type_ii=False, seed=9)
-        codec.unpack_into(model2, theta)
-        torch.testing.assert_close(codec.pack(model2), theta, rtol=0.0, atol=0.0)

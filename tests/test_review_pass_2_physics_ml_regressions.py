@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import math
-from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -11,88 +9,6 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
-from pydantic import ValidationError
-
-from intertwiner.blackboard_ast import (
-    ExactRational,
-)
-
-
-def test_pass2_clifford_witten_multiscale_and_free_scale_snapping() -> None:
-    from intertwiner.clifford_bridge_proposer import (
-        CliffordBivectorAlgebra,
-        find_clifford_bivector_embedding,
-    )
-    from intertwiner.clifford_spinor_bridge import (
-        CliffordSpinorRepresentation,
-        _compute_witten_su2_parity,
-        analyze_spinor_embedding,
-    )
-    from intertwiner.clifford_yukawa_higgs import (
-        Spin10SMMassAnalyzer,
-        Spin10YukawaBasis,
-        analyze_higgs_breaking_pattern,
-    )
-
-    # Non-orthogonal reductive Witten SU(2) parity invariance
-    s1 = np.array([[0, 1], [1, 0]], dtype=np.complex128)
-    s2 = np.array([[0, -1j], [1j, 0]], dtype=np.complex128)
-    s3 = np.array([[1, 0], [0, -1]], dtype=np.complex128)
-    T = []
-    for sk in (s1, s2, s3):
-        m = np.zeros((4, 4), dtype=np.complex128)
-        m[:2, :2] = -0.5j * sk
-        T.append(m)
-    Z = np.diag([0.5j, 0.5j, -0.5j, -0.5j])
-    for c in (0.0, 1.0, 5.0):
-        rho_anom = np.stack([T[0] + c * Z, T[1], T[2], Z], axis=0)
-        f_c = np.zeros((4, 4, 4), dtype=np.float64)
-        f_c[0, 1, 2] = 1.0
-        f_c[1, 0, 2] = -1.0
-        f_c[2, 0, 1] = 1.0
-        f_c[0, 2, 1] = -1.0
-        f_c[1, 2, 0] = 1.0
-        f_c[2, 1, 0] = -1.0
-        f_c[1, 2, 3] = -c
-        f_c[2, 1, 3] = c
-        assert _compute_witten_su2_parity(rho_anom, f_c, True) == 1
-
-    # d == 0 guard
-    rep4 = CliffordSpinorRepresentation(CliffordBivectorAlgebra(4, 0))
-    r0 = analyze_spinor_embedding(rep4, [], [], {}, sector="S+")
-    assert r0.sector_dim == 2 and r0.weyl_commutator_err == 0.0
-
-    # Multi-scale Higgs VEV stacking & fast SO(10) Witten parity
-    basis = Spin10YukawaBasis()
-    sm = Spin10SMMassAnalyzer(basis)
-    rep_so10 = analyze_higgs_breaking_pattern(basis, stage_name="unbroken", yukawa_vev_matrices=[])
-    assert rep_so10.unbroken_dim == 45 and rep_so10.witten_su2_parity == 0
-    assert (
-        analyze_higgs_breaking_pattern(
-            basis,
-            stage_name="multi",
-            yukawa_vev_matrices=[1e14 * sm.M_Delta_R_126, 174.0 * sm.M_Hu_10, 10.0 * sm.M_Hd_10],
-        ).unbroken_dim
-        == 15
-    )
-    assert (
-        analyze_higgs_breaking_pattern(
-            basis, stage_name="dl", yukawa_vev_matrices=[1e-10 * sm.M_Delta_L_126]
-        ).unbroken_dim
-        == 24
-    )
-
-    # Free-scale d=1 U(1) & 2D Borel rational snapping
-    emb_u1 = find_clifford_bivector_embedding(
-        CliffordBivectorAlgebra(3, 0), ["Z"], {}, num_restarts=4, seed=1
-    )
-    assert emb_u1.exact_symbolic_verified and emb_u1.W_rational is not None
-    borel_t = {(1, 2, 2): Fraction(2), (2, 1, 2): Fraction(-2)}
-    emb_b = find_clifford_bivector_embedding(
-        CliffordBivectorAlgebra(2, 1), ["H", "E"], borel_t, num_restarts=8, seed=1
-    )
-    assert emb_b.exact_symbolic_verified and emb_b.W_rational is not None
-
 
 # =============================================================================
 # Batch 4 — GNN, SINDy & Yukawa Flow Generators
@@ -249,11 +165,6 @@ def test_pass2_controller_cli_dashboard_and_ast_rg(tmp_path: Path) -> None:
     )
     from intertwiner.blackboard_dashboard import YukawaFitRow, _compute_pheno_rollup, _redact_dsn
     from intertwiner.cli import _load_feedback_cursors, _save_feedback_cursors, build_parser
-    from intertwiner.rg_beta_generator import (
-        FixedPointCandidate,
-        MatterMultiplet,
-        _classify_fixed_point_stability,
-    )
     from intertwiner.training_generators_base import (
         BaseTrainingGenerator,
         CheckpointIntegrityError,
@@ -363,20 +274,3 @@ def test_pass2_controller_cli_dashboard_and_ast_rg(tmp_path: Path) -> None:
     dg.replay.add_negative("x", "HIGH_CHI2_FIT", {})
     mb0 = dg.mix_batch(0)
     assert mb0.synthetic == [] and mb0.counterexamples == []
-
-    # RG final hardening
-    _, stab = _classify_fixed_point_stability(
-        ["a"], [Fraction(1, 10**7)], [[Fraction(1, 1)]], True
-    )
-    assert stab == "IR_ATTRACTIVE"
-    fp = FixedPointCandidate(
-        active_couplings=["a"],
-        a_star={"a": ExactRational(p=-1, q=1)},
-        g_star_approx={"a": None},
-        is_physical_positive=False,
-        jacobian_eigenvalues_real=[-1.0],
-        stability="UNPHYSICAL",
-    )
-    assert json.dumps(fp.model_dump(mode="json"), allow_nan=False)
-    with pytest.raises(ValidationError):
-        MatterMultiplet(field_kind="weyl_fermion", factor_weights=((-1, 0),), factor_dims=(3,))

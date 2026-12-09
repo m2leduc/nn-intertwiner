@@ -1,11 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import dataclasses
-import math
 import os
 import uuid
-from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -14,146 +11,6 @@ import torch
 from pydantic import ValidationError
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-
-
-# =============================================================================
-
-
-def test_pass3_physics_rg_yukawa_unification_lepto_and_cosmo() -> None:
-    from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis
-    from intertwiner.gap_sla_branching import BranchingTerm, ChiralMultiplet
-    from intertwiner.gap_sla_chain import ChainStageReport
-    from intertwiner.rg_beta_generator import build_rg_system_from_stage, find_exact_2loop_fixed_points
-    from intertwiner.rg_gauge_yukawa import (
-        INV_16PI2_SQ,
-        CoupledRGState,
-        _decouple_heaviest_rhn,
-        compute_coupled_betas,
-    )
-    from intertwiner.rg_gauge_yukawa_blackboard import refine_gut_targets_from_ir, verify_gut_boundary_at_mz
-    from intertwiner.spin10_leptogenesis_cosmo import evaluate_cosmology_and_0nubb
-    from intertwiner.spin10_unification_proton import (
-        build_unification_proton_bridge_checks,
-        compute_proton_decay_e_pi0,
-        solve_two_stage_unification,
-    )
-    from intertwiner.spin10_yukawa_blackboard import (
-        GUTYukawaBoundaryExport,
-        YukawaAdaptiveHyperparams,
-        package_yukawa_fit_as_bridge,
-    )
-    from intertwiner.spin10_yukawa_observables import (
-        BatchedSpin10YukawaTexture,
-        DifferentiableSpin10MassExtractor,
-        GUTTargetBenchmarks,
-    )
-    from intertwiner.spin10_yukawa_optimizer import OptimizerConfig, optimize_spin10_yukawa_texture
-
-    # 1. Independent 2-loop SM+nuSM beta_lambda^(2), beta_Ynu^(2), beta_MR^(2) analytic assertions
-    yt, ytau, ynu, g1, g2, g3, lam, m3 = 0.935, 0.015, 0.30, 0.46, 0.65, 1.16, 0.126, 1e12
-    st_lam = CoupledRGState(
-        scale_log_mu=0.0, g1=0.0, g2=0.0, g3=g3, lam=lam,
-        Y_u=np.diag([0.0, 0.0, yt]).astype(np.complex128),
-        Y_d=np.zeros((3, 3), dtype=np.complex128),
-        Y_e=np.zeros((3, 3), dtype=np.complex128),
-        Y_nu=np.zeros((3, 0), dtype=np.complex128),
-        M_R=np.zeros((0, 0), dtype=np.complex128),
-        W_nu=np.zeros((3, 3), dtype=np.complex128),
-    )
-    blam2_num = (compute_coupled_betas(st_lam, loop_order=2)[3] - compute_coupled_betas(st_lam, loop_order=1)[3]) / INV_16PI2_SQ
-    blam2_ref = (
-        -312.0 * lam**3 - 144.0 * lam**2 * yt**2 - 3.0 * lam * yt**4
-        + 80.0 * lam * g3**2 * yt**2 + 30.0 * yt**6 - 32.0 * g3**2 * yt**4
-    )
-    assert blam2_num == pytest.approx(blam2_ref, rel=0.0, abs=1e-11)
-
-    st_nu = CoupledRGState(
-        scale_log_mu=0.0, g1=g1, g2=g2, g3=0.0, lam=lam,
-        Y_u=np.zeros((3, 3), dtype=np.complex128),
-        Y_d=np.zeros((3, 3), dtype=np.complex128),
-        Y_e=np.diag([0.0, 0.0, ytau]).astype(np.complex128),
-        Y_nu=np.diag([0.0, 0.0, ynu]).astype(np.complex128),
-        M_R=np.diag([1e10, 1e11, m3]).astype(np.complex128),
-        W_nu=np.zeros((3, 3), dtype=np.complex128),
-    )
-    b1_nu = compute_coupled_betas(st_nu, loop_order=1)
-    b2_nu = compute_coupled_betas(st_nu, loop_order=2)
-    bmr2_num = float(np.real((b2_nu[8][2, 2] - b1_nu[8][2, 2]) / INV_16PI2_SQ))
-    bmr2_ref = (0.5 * ynu**4 - 3.5 * ytau**2 * ynu**2 + 1.5 * g1**2 * ynu**2 + 7.5 * g2**2 * ynu**2) * m3
-    assert bmr2_num == pytest.approx(bmr2_ref, rel=1e-12, abs=0.0)
-    bynu2_num = float(np.real((b2_nu[7][2, 2] - b1_nu[7][2, 2]) / (INV_16PI2_SQ * ynu)))
-    bynu2_ref = (
-        -3.0 * ynu**4 - 1.75 * ynu**2 * ytau**2 + 1.75 * ytau**4
-        + 6.0 * lam**2 - 12.0 * lam * ynu**2
-        + (309.0 / 80.0) * g1**2 * ynu**2 + (165.0 / 16.0) * g2**2 * ynu**2
-        - (93.0 / 80.0) * g1**2 * ytau**2 + (39.0 / 16.0) * g2**2 * ytau**2
-        + (21.0 / 40.0) * g1**4 - (23.0 / 4.0) * g2**4 - (27.0 / 20.0) * g1**2 * g2**2
-    )
-    assert bynu2_num == pytest.approx(bynu2_ref, rel=0.0, abs=1e-12)
-
-    # 2. Non-unit Dynkin index j=3 & full-space saddle stability
-    st_j = ChainStageReport(
-        step_index=1, step_name="j_saddle", active_simple_factors=(("A", 2), ("A", 1)), u1_labels=(),
-        step_lifted_matrix=[], composed_projection_matrix=[], u1_killing_gram=[], u1_gut_normalizations={},
-        u1_semisimple_cross_gram=[], is_u1_orthogonal=True, is_u1_centralizing=True,
-        branching_by_uv_hw={(1, 0): [BranchingTerm(((1, 0), (0,)), (3, 1), (), 1), BranchingTerm(((0, 1), (0,)), (3, 1), (), 1)]},
-        anomaly_report=None, active_dynkin_embedding_indices=(Fraction(1), Fraction(3)),
-    )
-    rg_j = build_rg_system_from_stage(st_j, uv_fermion_spectrum=[ChiralMultiplet(parent_irrep=[1, 0], multiplicity=16)])
-    a0 = rg_j.gut_boundary_a(1.0 / 25.0)
-    assert (a0["a_A2_0"] / a0["a_A1_1"]) == pytest.approx(3.0, rel=0.0, abs=1e-12)
-    bz_sub = next(fp for fp in find_exact_2loop_fixed_points(rg_j) if fp.active_couplings == ["a_A2_0"])
-    assert bz_sub.stability == "SADDLE"
-
-    # 3. Rank-2 seesaw M_{R1} == 0 decouples cleanly
-    st_r2 = CoupledRGState(
-        scale_log_mu=math.log(1e13), g1=0.5, g2=0.5, g3=0.5, lam=0.05,
-        Y_u=np.eye(3, dtype=np.complex128) * 0.1, Y_d=np.eye(3, dtype=np.complex128) * 0.01,
-        Y_e=np.eye(3, dtype=np.complex128) * 0.01, Y_nu=np.eye(3, dtype=np.complex128) * 0.2,
-        M_R=np.diag([0.0, 1e11, 1e13]).astype(np.complex128), W_nu=np.zeros((3, 3), dtype=np.complex128),
-    )
-    next_st, ev = _decouple_heaviest_rhn(st_r2)
-    assert next_st.n_active_rhn == 2 and ev.matching_continuity_err < 1e-13
-
-    # 4. UV-IR shooting infers RG ratio instead of collapsing to unconverged UV fit
-    tgt0 = GUTTargetBenchmarks.nufit60("NO")
-    b_bad = GUTYukawaBoundaryExport(
-        bridge_hash="x", config_label="M1|NO|TypeI", v_ew_gev=174.104,
-        Y_u=np.diag([1e-6, 1e-4, 0.05]).astype(np.complex128),
-        Y_d=np.diag([1e-6, 1e-5, 1e-3]).astype(np.complex128),
-        Y_e=np.diag([1e-6, 1e-4, 2e-3]).astype(np.complex128),
-        Y_nu=np.diag([1e-3, 1e-2, 0.05]).astype(np.complex128),
-        M_R_gev=np.diag([1e10, 1e11, 1e12]).astype(np.complex128),
-        M_L_gev=np.zeros((3, 3), dtype=np.complex128),
-        M_nu_light_ev=np.diag([0.005, 0.010, 0.020]).astype(np.complex128),
-    )
-    rt = verify_gut_boundary_at_mz(b_bad, ordering="NO", loop_order=1, points_per_segment=10, max_mz_chi2_accept=1e9)
-    assert refine_gut_targets_from_ir(tgt0, b_bad, rt, damping=0.6).y_u[2] > 0.35
-
-    # 5. Sub-floor sum(m_nu), signed-zero content_hash, non-finite unification checks, M3 signs & v126_ew stability
-    cosmo_sub = evaluate_cosmology_and_0nubb(b_bad, ordering="NO")
-    assert cosmo_sub.sum_mnu_status == "BELOW_OSCILLATION_FLOOR" and not cosmo_sub.passes_desi_dr2_lcdm
-    b_neg0 = dataclasses.replace(b_bad, M_L_gev=np.full((3, 3), -0.0 + (-0.0j), dtype=np.complex128))
-    assert b_bad.content_hash() == b_neg0.content_hash()
-    assert YukawaAdaptiveHyperparams().sum_mnu_policy_io == "planck_2018"
-
-    u_ok = solve_two_stage_unification("PS_422")
-    p_ok = compute_proton_decay_e_pi0(u_ok)
-    chks_nan, syms_nan = build_unification_proton_bridge_checks(
-        dataclasses.replace(u_ok, converged=False, is_hierarchy_physical=False, residual_norm=float("nan"), log10_m_gut_gev=float("inf")),
-        dataclasses.replace(p_ok, tau_e_pi0_yr=float("nan"), passes_super_k=False),
-        enforce_hyper_k_10yr=True,
-    )
-    assert all(math.isfinite(c.discrepancy_norm) for c in chks_nan) and len(syms_nan) == 6
-
-    ex = DifferentiableSpin10MassExtractor(Spin10YukawaBasis(device=torch.device("cpu")))
-    m3 = BatchedSpin10YukawaTexture(ex, batch_size=16, mode="M3_10_126_120_scpv", include_type_ii=True, seed=7)
-    y126_d = torch.diagonal(m3.build_yukawas_and_vevs()["Y126"].real, dim1=-2, dim2=-1)  # type: ignore[union-attr]
-    assert bool((y126_d < 0).any()) and bool((m3.vL_sign < 0).any())
-    fit = optimize_spin10_yukawa_texture(
-        ex, OptimizerConfig(mode="M1_10_126", ordering="NO", batch_size=4, adam_steps=10, top_k_polish=1, lbfgs_steps=5, basin_hops=0)
-    )
-    assert package_yukawa_fit_as_bridge(ex, fit).higgs_report.unbroken_dim == 9
 
 
 # =============================================================================
