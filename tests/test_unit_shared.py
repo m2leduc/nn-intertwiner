@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from intertwiner import _shared
+
+
+def test_validate_sha256_hex_accepts_valid_and_rejects_invalid() -> None:
+    valid = "a" * 64
+    assert _shared.validate_sha256_hex(valid) == valid
+
+    for bad in ["", "A" * 64, "a" * 63, "g" * 64, "../" + "a" * 61]:
+        with pytest.raises(ValueError, match="expected 64 lowercase hex chars"):
+            _shared.validate_sha256_hex(bad, label="digest")
+
+
+def test_sanitize_json_and_hash_helpers() -> None:
+    payload = {
+        "ok": 1.5,
+        "nan": float("nan"),
+        "inf": float("inf"),
+        "nested": [1, (float("-inf"), 2.0)],
+    }
+    assert _shared.sanitize_json(payload) == {
+        "ok": 1.5,
+        "nan": None,
+        "inf": None,
+        "nested": [1, [None, 2.0]],
+    }
+    for_hash = _shared.sanitize_for_hash(payload)
+    assert for_hash["nan"] == "nonfinite:nan"
+    assert for_hash["inf"] == "nonfinite:inf"
+    assert for_hash["nested"][1][0] == "nonfinite:-inf"
+
+    with pytest.raises(ValueError):
+        _shared.canonical_json_bytes({"bad": math.nan})
+
+    b1 = _shared.canonical_json_bytes({"b": 2, "a": 1})
+    b2 = _shared.canonical_json_bytes({"a": 1, "b": 2})
+    assert b1 == b2 == b'{"a":1,"b":2}'
+
+    h1 = _shared.canonical_sha256(payload, prefix=b"v1:")
+    h2 = _shared.canonical_sha256(payload, prefix=b"v2:")
+    assert len(h1) == 64
+    assert h1 != h2
+
+
+def test_load_json_file_and_atomic_writes(tmp_path: Path) -> None:
+    target = tmp_path / "sub" / "data.json"
+    _shared.atomic_write_text(target, json.dumps({"x": 42}))
+    assert _shared.load_json_file(target) == {"x": 42}
+
+    bin_target = tmp_path / "sub" / "blob.bin"
+    _shared.atomic_write_bytes(bin_target, b"\x00\x01\x02")
+    assert bin_target.read_bytes() == b"\x00\x01\x02"
+
+    # Interrupted atomic_write_binary must clean up temp file and preserve existing target
+    with pytest.raises(RuntimeError, match="boom"):
+        with _shared.atomic_write_binary(bin_target, suffix=".part") as fh:
+            fh.write(b"partial")
+            raise RuntimeError("boom")
+    assert bin_target.read_bytes() == b"\x00\x01\x02"
+    assert list(bin_target.parent.glob(".tmp_*")) == []
+
+
+def test_run_sandboxed_subprocess_success_and_timeout() -> None:
+    res = _shared.run_sandboxed_subprocess([sys.executable, "-c", "print('hello')"], timeout_sec=5.0)
+    assert res.returncode == 0
+    assert res.stdout.strip() == "hello"
+    assert not res.timed_out
+
+    res_to = _shared.run_sandboxed_subprocess(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        timeout_sec=0.1,
+    )
+    assert res_to.timed_out is True
+    assert res_to.returncode == -1
+
+
+def test_run_gap_json_script_error_and_success_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(_shared.shutil, "which", lambda _name: None)
+    with pytest.raises(FileNotFoundError, match="not found on PATH"):
+        _shared.run_gap_json_script(lambda out: out, gap_binary="missing-gap", not_found_hint="Install GAP.")
+
+    monkeypatch.setattr(_shared.shutil, "which", lambda _name: "/usr/bin/fake-gap")
+
+    # Timeout path
+    monkeypatch.setattr(
+        _shared,
+        "run_sandboxed_subprocess",
+        lambda _cmd, timeout_sec=30.0: _shared.SubprocessExecutionResult(
+            returncode=-1, stdout="out", stderr="err", timed_out=True
+        ),
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        _shared.run_gap_json_script(lambda out: f"PrintTo({out!r}, 1);", timeout_sec=1.5)
+
+    # Non-zero exit with custom formatter
+    monkeypatch.setattr(
+        _shared,
+        "run_sandboxed_subprocess",
+        lambda _cmd, timeout_sec=30.0: _shared.SubprocessExecutionResult(
+            returncode=2, stdout="bad", stderr="fail", timed_out=False
+        ),
+    )
+    with pytest.raises(RuntimeError, match="custom:2"):
+        _shared.run_gap_json_script(
+            lambda out: f"write {out}",
+            error_formatter=lambda r: f"custom:{r.returncode}",
+        )
+
+    # Success path writing output JSON
+    def fake_run(cmd: list[str], timeout_sec: float = 30.0) -> _shared.SubprocessExecutionResult:
+        script_text = Path(cmd[-1]).read_text(encoding="utf-8")
+        out_file = Path(script_text.strip())
+        out_file.write_text('{"ok": true}', encoding="utf-8")
+        return _shared.SubprocessExecutionResult(returncode=0, stdout="", stderr="", timed_out=False)
+
+    monkeypatch.setattr(_shared, "run_sandboxed_subprocess", fake_run)
+    script, raw, parsed = _shared.run_gap_json_script(lambda out: out)
+    assert script.endswith("result.json")
+    assert raw == '{"ok": true}'
+    assert parsed == {"ok": True}
+
+
+def test_ivp_attrs_and_cli_validators() -> None:
+    def event_fn(_t: float, y: list[float]) -> float:
+        return y[0]
+
+    wrapped: Any = _shared.attach_ivp_event_attrs(event_fn, terminal=False, direction=1)
+    assert wrapped is event_fn
+    assert wrapped.terminal is False
+    assert wrapped.direction == 1
+
+    assert _shared.positive_int("3") == 3
+    for bad_int in ["0", "-2"]:
+        with pytest.raises(argparse.ArgumentTypeError):
+            _shared.positive_int(bad_int)
+
+    assert _shared.non_negative_float("0.0") == 0.0
+    assert _shared.non_negative_float("2.5") == 2.5
+    for bad_float in ["-0.1", "nan", "inf"]:
+        with pytest.raises(argparse.ArgumentTypeError):
+            _shared.non_negative_float(bad_float)
