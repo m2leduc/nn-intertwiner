@@ -121,7 +121,16 @@ def _intermediate_yukawa_step_rk4(
         )
         return da_inv, dYu, dYd, dYe, dYnu, dMR, dWnu
 
-    def _to_state(t_val: float, a_inv: np.ndarray, Yu, Yd, Ye, Ynu, MR, Wnu) -> CoupledRGState:
+    def _to_state(
+        t_val: float,
+        a_inv: np.ndarray,
+        Yu: np.ndarray,
+        Yd: np.ndarray,
+        Ye: np.ndarray,
+        Ynu: np.ndarray,
+        MR: np.ndarray,
+        Wnu: np.ndarray,
+    ) -> CoupledRGState:
         a_sm = _match_intermediate_to_sm(chain, a_inv, include_msbar_matching=include_msbar_matching)
         g1, g2, g3 = (math.sqrt(4.0 * math.pi / max(float(a), 1e-6)) for a in a_sm)
         return CoupledRGState(

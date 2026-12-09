@@ -7,7 +7,21 @@ import os
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypeVar
+
+if TYPE_CHECKING:
+    import torch
+    import torch.nn as nn
+
+    from intertwiner.off_blackboard_store import LocalArtifactStore
+    from intertwiner.training_generators_base import (
+        BaseTrainingGenerator,
+        CheckpointManifest,
+        ContentAddressedCheckpointStore,
+        CurriculumState,
+    )
+
+ModuleT = TypeVar("ModuleT", bound="nn.Module")
 
 _fcntl: Any = None
 try:
@@ -67,10 +81,10 @@ def _save_feedback_cursors(ckpt_dir: str | Path, cursors: dict[str, int]) -> Non
                 _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
 
 async def _ingest_replay_sources(
-    gen: Any,
+    gen: BaseTrainingGenerator[Any],
     *,
     dsn: str | None,
-    blob_store: Any,
+    blob_store: LocalArtifactStore | None,
     limit: int,
     after_id: int = 0,
     mark_consumed: bool = False,
@@ -106,7 +120,7 @@ async def _ingest_replay_sources(
         return stats, after_id
     return {"negatives_ingested": 0, "positives_ingested": 0}, after_id
 
-def _restore_best_curriculum(curriculum: Any, dicts: Sequence[dict[str, Any]]) -> None:
+def _restore_best_curriculum(curriculum: CurriculumState, dicts: Sequence[dict[str, Any]]) -> None:
     """Restore the most advanced curriculum state across dual-model checkpoints without clobbering."""
     valid = [d for d in dicts if isinstance(d, dict) and d]
     if not valid:
@@ -118,12 +132,12 @@ def _restore_best_curriculum(curriculum: Any, dicts: Sequence[dict[str, Any]]) -
     curriculum.restore_from_dict(best)
 
 def _try_load_resume_checkpoint(
-    ckpt_store: Any,
+    ckpt_store: ContentAddressedCheckpointStore,
     model_family: str,
-    build_model: Callable[[dict[str, Any]], Any | None],
+    build_model: Callable[[dict[str, Any]], ModuleT | None],
     *,
-    device: Any,
-) -> tuple[Any | None, Any | None]:
+    device: torch.device | None,
+) -> tuple[ModuleT | None, CheckpointManifest | None]:
     """
     Attempt to resume the latest checkpoint for `model_family`.
     `build_model(arch_config)` returns an instantiated `nn.Module` or `None` if incompatible.

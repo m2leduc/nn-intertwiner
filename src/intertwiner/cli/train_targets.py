@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 from dataclasses import asdict
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from .train_helpers import (
     _ingest_replay_sources,
@@ -12,18 +12,24 @@ from .train_helpers import (
     _try_load_resume_checkpoint,
 )
 
+if TYPE_CHECKING:
+    import torch
+
+    from intertwiner.off_blackboard_store import LocalArtifactStore
+    from intertwiner.training_generators_base import ContentAddressedCheckpointStore
+
 logger = logging.getLogger(__name__)
 
 
 async def _train_clifford_target(
     *,
-    ckpt_store: Any,
-    blob_store: Any,
+    ckpt_store: ContentAddressedCheckpointStore,
+    blob_store: LocalArtifactStore | None,
     dsn: str | None,
     steps: int | None,
     batch_size: int | None,
     fam_seed: int,
-    device: Any,
+    device: torch.device | None,
     feedback_limit: int,
     resume: bool,
     fam_cursor: int,
@@ -45,7 +51,7 @@ async def _train_clifford_target(
     if resume:
         restored_currs: list[dict[str, Any]] = []
 
-        def _build_feas(arch_f: dict[str, Any]) -> Any | None:
+        def _build_feas(arch_f: dict[str, Any]) -> RealFormFeasibilityNet | None:
             saved_in = int(arch_f.get("in_dim", 10))
             saved_hid = int(arch_f.get("hidden_dim", 32))
             if saved_in != 10 or not bool(arch_f.get("use_layernorm", False)):
@@ -59,7 +65,9 @@ async def _train_clifford_target(
         if man_f is not None:
             restored_currs.append(man_f.curriculum)
 
-        def _build_biv(arch_b: dict[str, Any], gen_cl: Any = gen_cl) -> Any | None:
+        def _build_biv(
+            arch_b: dict[str, Any], gen_cl: CliffordRealFormGenerator = gen_cl
+        ) -> SpinEquivariantBivectorLayer | None:
             if arch_b.get("signature", [2, 1]) != [2, 1] or arch_b.get("subalgebra", "sl2r") != "sl2r":
                 logger.warning("Skipping clifford_biv due to arch_config mismatch: %s", arch_b)
                 return None
@@ -100,13 +108,13 @@ async def _train_clifford_target(
 
 async def _train_yukawa_target(
     *,
-    ckpt_store: Any,
-    blob_store: Any,
+    ckpt_store: ContentAddressedCheckpointStore,
+    blob_store: LocalArtifactStore | None,
     dsn: str | None,
     steps: int | None,
     batch_size: int | None,
     fam_seed: int,
-    device: Any,
+    device: torch.device | None,
     yukawa_mode: Literal["M1_10_126", "M3_10_126_120_scpv", "full_10_126_120"],
     include_type_ii: bool,
     feedback_limit: int,
@@ -138,7 +146,9 @@ async def _train_yukawa_target(
     flow = None
     if resume:
 
-        def _build_flow(arch_y: dict[str, Any], gen_yk: Any = gen_yk) -> Any | None:
+        def _build_flow(
+            arch_y: dict[str, Any], gen_yk: Any = gen_yk
+        ) -> ConditionalYukawaFlowPrior | None:
             saved_theta_dim = int(arch_y.get("theta_dim", gen_yk.codec.dim))
             saved_cond_dim = int(arch_y.get("cond_dim", CONDITION_DIM))
             if saved_theta_dim != gen_yk.codec.dim or saved_cond_dim != CONDITION_DIM:
@@ -191,13 +201,13 @@ async def _train_yukawa_target(
 
 async def _train_su2_gnn_target(
     *,
-    ckpt_store: Any,
-    blob_store: Any,
+    ckpt_store: ContentAddressedCheckpointStore,
+    blob_store: LocalArtifactStore | None,
     dsn: str | None,
     steps: int | None,
     batch_size: int | None,
     fam_seed: int,
-    device: Any,
+    device: torch.device | None,
     feedback_limit: int,
     resume: bool,
     fam_cursor: int,
@@ -216,7 +226,7 @@ async def _train_su2_gnn_target(
     layer = None
     if resume:
 
-        def _build_su2(arch_g: dict[str, Any]) -> Any | None:
+        def _build_su2(arch_g: dict[str, Any]) -> GaugeEquivariantSimplicialLayer | None:
             return GaugeEquivariantSimplicialLayer(hidden_dim=int(arch_g.get("hidden_dim", 16)))
 
         layer, man_g = _try_load_resume_checkpoint(
@@ -253,13 +263,13 @@ async def _train_su2_gnn_target(
 
 async def _train_qec_bp_target(
     *,
-    ckpt_store: Any,
-    blob_store: Any,
+    ckpt_store: ContentAddressedCheckpointStore,
+    blob_store: LocalArtifactStore | None,
     dsn: str | None,
     steps: int | None,
     batch_size: int | None,
     fam_seed: int,
-    device: Any,
+    device: torch.device | None,
     feedback_limit: int,
     resume: bool,
     qec_iters: int,
@@ -280,7 +290,9 @@ async def _train_qec_bp_target(
     n_iters = qec_iters
     if resume:
 
-        def _build_qec(arch_q: dict[str, Any], n_iters: int = n_iters) -> Any | None:
+        def _build_qec(
+            arch_q: dict[str, Any], n_iters: int = n_iters
+        ) -> EquivariantTannerNeuralBP | None:
             saved_iters = int(arch_q.get("n_iters", n_iters))
             if saved_iters != n_iters:
                 return None
@@ -322,13 +334,13 @@ async def _train_qec_bp_target(
 
 async def _train_sindy_target(
     *,
-    ckpt_store: Any,
-    blob_store: Any,
+    ckpt_store: ContentAddressedCheckpointStore,
+    blob_store: LocalArtifactStore | None,
     dsn: str | None,
     steps: int | None,
     batch_size: int | None,
     fam_seed: int,
-    device: Any,
+    device: torch.device | None,
     feedback_limit: int,
     resume: bool,
     fam_cursor: int,
@@ -354,7 +366,7 @@ async def _train_sindy_target(
     if resume:
         restored_sindy_currs: list[dict[str, Any]] = []
 
-        def _build_p(arch_p: dict[str, Any]) -> Any | None:
+        def _build_p(arch_p: dict[str, Any]) -> AmortizedAIPoincareEstimator | None:
             if (
                 int(arch_p.get("max_dim", MAX_AMBIENT_DIM)) != MAX_AMBIENT_DIM
                 or int(arch_p.get("geom_dim", TRAJ_GEOM_FEATURE_DIM)) != TRAJ_GEOM_FEATURE_DIM
@@ -374,7 +386,7 @@ async def _train_sindy_target(
         if man_p is not None:
             restored_sindy_currs.append(man_p.curriculum)
 
-        def _build_s(arch_s: dict[str, Any]) -> Any | None:
+        def _build_s(arch_s: dict[str, Any]) -> SINDyPrunerNet | None:
             if (
                 int(arch_s.get("inv_in_dim", INVARIANT_FEATURE_DIM)) != INVARIANT_FEATURE_DIM
                 or int(arch_s.get("term_in_dim", TERM_FEATURE_DIM)) != TERM_FEATURE_DIM
