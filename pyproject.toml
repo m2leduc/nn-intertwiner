@@ -27,6 +27,7 @@ parquet = [
 dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.24",
+    "pytest-cov>=5.0",
     "ruff>=0.6",
     "mypy>=1.11",
 ]
@@ -72,4 +73,16 @@ strict_equality = true
 extra_checks = true
 no_implicit_reexport = true
 ignore_missing_imports = true
+
+[tool.coverage.run]
+source = ["src/intertwiner"]
+branch = true
+omit = ["src/intertwiner/sql/*"]
+
+[tool.coverage.report]
+show_missing = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "if __name__ == .__main__.:",
+]
 

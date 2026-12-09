@@ -103,7 +103,12 @@ When modifying Lean 4, GAP/SLA, or PostgreSQL code (and the corresponding tools 
 ```bash
 # 4. Live verification gates (when lean / gap / BLACKBOARD_TEST_DSN are available)
 .venv/bin/pytest -v --run-live
+
+# 5. Branch & line coverage check (matches CI offline-suite gate)
+.venv/bin/pytest -v --cov=src/intertwiner --cov-branch --cov-report=term-missing:skip-covered --cov-fail-under=75
 ```
+
+- **Coverage Policy:** Use `pytest-cov` (`coverage.py`) with `--cov-branch` rather than ad-hoc line tracers; keep CI's `--cov-fail-under` floor passing without adding blanket `# pragma: no cover` suppressions.
 
 ### Reporting Requirements
 - Summarize all modified files with clickable file links.
