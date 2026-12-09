@@ -66,7 +66,7 @@ def test_pass3_physics_rg_yukawa_unification_lepto_and_cosmo() -> None:
         -312.0 * lam**3 - 144.0 * lam**2 * yt**2 - 3.0 * lam * yt**4
         + 80.0 * lam * g3**2 * yt**2 + 30.0 * yt**6 - 32.0 * g3**2 * yt**4
     )
-    assert abs(blam2_num - blam2_ref) < 1e-11
+    assert blam2_num == pytest.approx(blam2_ref, rel=0.0, abs=1e-11)
 
     st_nu = CoupledRGState(
         scale_log_mu=0.0, g1=g1, g2=g2, g3=0.0, lam=lam,
@@ -81,7 +81,7 @@ def test_pass3_physics_rg_yukawa_unification_lepto_and_cosmo() -> None:
     b2_nu = compute_coupled_betas(st_nu, loop_order=2)
     bmr2_num = float(np.real((b2_nu[8][2, 2] - b1_nu[8][2, 2]) / INV_16PI2_SQ))
     bmr2_ref = (0.5 * ynu**4 - 3.5 * ytau**2 * ynu**2 + 1.5 * g1**2 * ynu**2 + 7.5 * g2**2 * ynu**2) * m3
-    assert abs(bmr2_num - bmr2_ref) / abs(bmr2_ref) < 1e-12
+    assert bmr2_num == pytest.approx(bmr2_ref, rel=1e-12, abs=0.0)
     bynu2_num = float(np.real((b2_nu[7][2, 2] - b1_nu[7][2, 2]) / (INV_16PI2_SQ * ynu)))
     bynu2_ref = (
         -3.0 * ynu**4 - 1.75 * ynu**2 * ytau**2 + 1.75 * ytau**4
@@ -90,7 +90,7 @@ def test_pass3_physics_rg_yukawa_unification_lepto_and_cosmo() -> None:
         - (93.0 / 80.0) * g1**2 * ytau**2 + (39.0 / 16.0) * g2**2 * ytau**2
         + (21.0 / 40.0) * g1**4 - (23.0 / 4.0) * g2**4 - (27.0 / 20.0) * g1**2 * g2**2
     )
-    assert abs(bynu2_num - bynu2_ref) < 1e-12
+    assert bynu2_num == pytest.approx(bynu2_ref, rel=0.0, abs=1e-12)
 
     # 2. Non-unit Dynkin index j=3 & full-space saddle stability
     st_j = ChainStageReport(
@@ -102,7 +102,7 @@ def test_pass3_physics_rg_yukawa_unification_lepto_and_cosmo() -> None:
     )
     rg_j = build_rg_system_from_stage(st_j, uv_fermion_spectrum=[ChiralMultiplet(parent_irrep=[1, 0], multiplicity=16)])
     a0 = rg_j.gut_boundary_a(1.0 / 25.0)
-    assert abs(a0["a_A2_0"] / a0["a_A1_1"] - 3.0) < 1e-12
+    assert (a0["a_A2_0"] / a0["a_A1_1"]) == pytest.approx(3.0, rel=0.0, abs=1e-12)
     bz_sub = next(fp for fp in find_exact_2loop_fixed_points(rg_j) if fp.active_couplings == ["a_A2_0"])
     assert bz_sub.stability == "SADDLE"
 
@@ -235,7 +235,7 @@ def test_pass3_qec_verifier_and_live_witness_trainer_contracts(tmp_path: Path) -
     )
     assert fmt_yk is not None
     tgt_c = encode_gut_target_condition(GUTTargetBenchmarks.nufit60("NO"), include_type_ii=False).numpy()
-    assert np.allclose(fmt_yk["condition"], tgt_c, atol=1e-12)
+    np.testing.assert_allclose(fmt_yk["condition"], tgt_c, rtol=0.0, atol=1e-12)
 
     # 4. 11-symbol multi-segment jet blob ingestion & degree-3 2-loop SINDy term supervision
     s_gen = SINDyTrajectoryGenerator(n_points=40, device=torch.device("cpu"))

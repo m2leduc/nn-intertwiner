@@ -147,8 +147,112 @@ def test_dashboard_pg_collector_import_guard_and_mocked(monkeypatch: pytest.Monk
             async def connect(_dsn: str) -> _FakeConn:
                 return _FakeConn()
 
+    from dataclasses import replace
+
+    from intertwiner.blackboard_dashboard import DashboardSnapshot
+
     monkeypatch.setattr(pg_coll, "psycopg", _FakePsycopg)
     monkeypatch.setattr(pg_coll, "dict_row", object())
     snap = asyncio.run(pg_coll.collect_postgres_snapshot("postgresql://user:secret@localhost/db"))
-    assert "secret" not in snap.source_label
-    assert snap.artifact_matrix == {}
+    normalized = replace(snap, generated_at_utc="NORMALIZED")
+    assert normalized == DashboardSnapshot(
+        mode="postgres",
+        source_label="postgresql://user:***@localhost/db",
+        generated_at_utc="NORMALIZED",
+        artifact_matrix={},
+        job_queue_counts={},
+        unconsumed_feedback_by_code={},
+        no_fits=[],
+        io_fits=[],
+        no_vs_io_verdict={
+            "no_count": 0,
+            "io_count": 0,
+            "comparison_scale": None,
+            "best_no_hash": None,
+            "best_no_chi2": None,
+            "best_io_hash": None,
+            "best_io_chi2": None,
+            "delta_chi2_io_minus_no": None,
+            "verdict": "INSUFFICIENT_DATA",
+        },
+        pheno_gate_rollup={
+            "NO": {
+                "total": 0,
+                "proton_evaluated": 0,
+                "super_k_pass": 0,
+                "hyper_k_testable": 0,
+                "eta_b_pos": 0,
+                "eta_b_window": 0,
+                "desi_dr2_pass": 0,
+                "planck_pass": 0,
+                "klz_pass": 0,
+                "legend1k_testable": 0,
+            },
+            "IO": {
+                "total": 0,
+                "proton_evaluated": 0,
+                "super_k_pass": 0,
+                "hyper_k_testable": 0,
+                "eta_b_pos": 0,
+                "eta_b_window": 0,
+                "desi_dr2_pass": 0,
+                "planck_pass": 0,
+                "klz_pass": 0,
+                "legend1k_testable": 0,
+            },
+        },
+        recent_certificates=[],
+        cross_model_matches=[],
+        blob_summary={"available": False, "by_kind": {}, "total_bytes": 0, "unlinked_blobs": 0},
+    )
+
+
+def test_dashboard_render_postgres_mode_and_self_demo(capsys: pytest.CaptureFixture[str]) -> None:
+    import intertwiner.blackboard_dashboard.render as dash_render
+    from intertwiner.blackboard_dashboard import DashboardSnapshot, render_dashboard_text
+
+    snap = DashboardSnapshot(
+        mode="postgres",
+        source_label="postgresql://user@localhost/db",
+        generated_at_utc="2026-12-09T00:00:00Z",
+        artifact_matrix={"ALGEBRAIC_SPEC": {"SYMBOLIC_PASS": 2}},
+        job_queue_counts={"DONE": 2},
+        unconsumed_feedback_by_code={"ERR": 1},
+        no_fits=[],
+        io_fits=[],
+        no_vs_io_verdict={
+            "verdict": "NO_FAVORED",
+            "best_no_chi2": 1.2,
+            "best_io_chi2": 4.5,
+            "no_count": 1,
+            "io_count": 1,
+        },
+        pheno_gate_rollup={},
+        recent_certificates=[],
+        cross_model_matches=[
+            {
+                "expr_hash": "e" * 64,
+                "artifact_count": 2,
+                "producers": ["CLIFFORD_GATR", "JET_SINDY"],
+                "artifact_kinds": ["ALGEBRAIC_SPEC", "DYNAMICAL_INVARIANT"],
+                "expr_readable": "x = 0",
+            }
+        ],
+        blob_summary={
+            "available": True,
+            "by_kind": {"COUPLED_RG_RESULT (npz)": {"count": 1, "bytes": 2048}},
+            "total_bytes": 2048,
+            "unlinked_blobs": 1,
+            "verified_sha256": True,
+            "corrupt_count": 0,
+        },
+    )
+    txt = render_dashboard_text(snap)
+    assert "CROSS-MODEL EXPRAST INVARIANT COLLISIONS" in txt
+    assert "COUPLED_RG_RESULT (npz)" in txt
+    assert "Unlinked orphans: 1" in txt
+    assert "SHA-256 scrub corrupt: 0" in txt
+
+    dash_render._run_self_demo()
+    captured = capsys.readouterr().out
+    assert "OFF-BLACKBOARD ARTIFACT BLOBS" in captured

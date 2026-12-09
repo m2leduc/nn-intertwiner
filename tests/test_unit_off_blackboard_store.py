@@ -170,12 +170,40 @@ def test_register_blob_in_postgres_mocked(monkeypatch: pytest.MonkeyPatch) -> No
     # Existing conn with artifact_hash link
     conn = _FakeConn(calls)
     asyncio.run(register_blob_in_postgres(None, rec, artifact_hash="e" * 64, conn=conn))
-    assert len(calls) == 2
-    assert "INSERT INTO artifact_blobs" in calls[0][0]
-    assert "INSERT INTO artifact_blob_links" in calls[1][0]
+    assert [(sql.split()[0], sql.split()[2], params) for sql, params in calls] == [
+        (
+            "INSERT",
+            "artifact_blobs",
+            (
+                "d" * 64,
+                "NEURAL_CHECKPOINT",
+                "pt",
+                f"blobs/dd/dd/{'d' * 64}.pt",
+                128,
+                {"jsonb": {"epoch": 2}},
+            ),
+        ),
+        (
+            "INSERT",
+            "artifact_blob_links",
+            ("e" * 64, "d" * 64, "numerical_payload"),
+        ),
+    ]
 
     # DSN connect path without artifact_hash
     calls.clear()
     asyncio.run(register_blob_in_postgres("postgresql://fake", rec))
-    assert len(calls) == 1
-    assert "INSERT INTO artifact_blobs" in calls[0][0]
+    assert [(sql.split()[0], sql.split()[2], params) for sql, params in calls] == [
+        (
+            "INSERT",
+            "artifact_blobs",
+            (
+                "d" * 64,
+                "NEURAL_CHECKPOINT",
+                "pt",
+                f"blobs/dd/dd/{'d' * 64}.pt",
+                128,
+                {"jsonb": {"epoch": 2}},
+            ),
+        ),
+    ]

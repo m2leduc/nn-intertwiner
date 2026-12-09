@@ -71,8 +71,9 @@ def test_spin10_yukawa_no_io_observables_and_optimizer(ordering: str) -> None:
     fit = optimize_spin10_yukawa_texture(extractor, cfg)
     assert math.isfinite(fit.chi2_total)
     assert fit.viability.color_universality_err < 1e-11
-    assert np.max(np.abs(fit.Y10.imag)) < 1e-12
-    assert fit.Y120 is not None and np.max(np.abs(fit.Y120.real)) < 1e-12
+    np.testing.assert_allclose(fit.Y10.imag, 0.0, rtol=0.0, atol=1e-12)
+    assert fit.Y120 is not None
+    np.testing.assert_allclose(fit.Y120.real, 0.0, rtol=0.0, atol=1e-12)
 
 # =============================================================================
 # 7. rg_gauge_yukawa.py, rg_gauge_yukawa_blackboard.py & off_blackboard_store.py
@@ -112,14 +113,14 @@ def test_coupled_rg_takagi_sindy_shooting_and_blob_store(tmp_path: Path) -> None
     subs = {sp.Symbol(k): vals[k] for k in bundle.symbol_names}
     for name in bundle.symbol_names:
         ast_v = float(ast_to_sympy(bundle.beta_asts_2loop[name]).evalf(subs=subs))
-        assert abs(ast_v - derivs[name]) / max(1e-15, abs(derivs[name])) < 1e-12
+        assert ast_v == pytest.approx(derivs[name], rel=1e-12, abs=1e-12)
 
     # 2. Degenerate Takagi + 3-threshold UV->M_Z decoupling + IO shooting + BlobStore
     rng = np.random.default_rng(5)
     Q = np.linalg.qr(rng.normal(size=(3, 3)) + 1j * rng.normal(size=(3, 3)))[0]
     M_deg = Q @ np.diag([4e11, 4e11, 1e13]) @ Q.T
     U_t, s_t = takagi_factorization(M_deg)
-    assert np.max(np.abs(U_t @ np.diag(s_t) @ U_t.T - M_deg)) < 1e-11 * np.max(np.abs(M_deg))
+    np.testing.assert_allclose(U_t @ np.diag(s_t) @ U_t.T, M_deg, rtol=1e-11, atol=1e-11 * float(np.max(np.abs(M_deg))))
 
     V_ckm = np.linalg.qr(np.array([
         [0.974, 0.225, 0.004 * np.exp(-1.1j)],

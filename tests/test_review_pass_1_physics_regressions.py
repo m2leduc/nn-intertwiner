@@ -85,13 +85,13 @@ def test_clifford_spin10_higgs_and_sl2r_casimir_regressions() -> None:
     basis = Spin10YukawaBasis(device=torch.device("cpu"))
     # vector_rotation_matrix: O(0) = I_10 and det(O(theta)) = +1
     O_zero = basis.vector_rotation_matrix(torch.zeros(45, dtype=torch.float64))
-    assert float(torch.max(torch.abs(O_zero - torch.eye(10, dtype=torch.float64))).item()) < 1e-13
+    torch.testing.assert_close(O_zero, torch.eye(10, dtype=torch.float64), rtol=0.0, atol=1e-13)
 
     rng = np.random.default_rng(123)
     theta = torch.tensor(rng.normal(scale=0.35, size=45), dtype=torch.float64)
     O_rot = basis.vector_rotation_matrix(theta)
-    assert float(torch.max(torch.abs(O_rot.T @ O_rot - torch.eye(10, dtype=torch.float64))).item()) < 1e-12
-    assert abs(float(torch.linalg.det(O_rot).item()) - 1.0) < 1e-12
+    torch.testing.assert_close(O_rot.T @ O_rot, torch.eye(10, dtype=torch.float64), rtol=0.0, atol=1e-12)
+    assert float(torch.linalg.det(O_rot).item()) == pytest.approx(1.0, rel=0.0, abs=1e-12)
 
     # 126bar_S SVD singlets must satisfy exact SU(3)_c x U(1)_em invariance (< 1e-12)
     from intertwiner.clifford_spinor_bridge import build_spin10_u5_or_sm_bivectors
@@ -128,7 +128,7 @@ def test_clifford_spin10_higgs_and_sl2r_casimir_regressions() -> None:
         assert resid < 1e-12
         # rho_Y is anti-Hermitian (i * Y), so eigenvalue is +/- 0.5i (or +/- 0.5 depending on convention)
         eig_mag = abs(complex(ratio.item()))
-        assert abs(eig_mag - 0.5) < 1e-11
+        assert eig_mag == pytest.approx(0.5, rel=0.0, abs=1e-11)
         y_eigs_seen.add(round(float(ratio.imag if abs(ratio.imag) > abs(ratio.real) else ratio.real), 3))
     assert {-0.5, 0.5}.issubset(y_eigs_seen)
 
@@ -141,9 +141,9 @@ def test_clifford_spin10_higgs_and_sl2r_casimir_regressions() -> None:
     Y120 = yv["Y120"]
     assert Y10 is not None and Y126 is not None and Y120 is not None
     # Each Yukawa matrix is Hermitian (Y_10, Y_126 real symmetric; Y_120 purely imaginary antisymmetric)
-    assert float(torch.max(torch.abs(Y10 - Y10.conj().transpose(-1, -2))).item()) < 1e-13
-    assert float(torch.max(torch.abs(Y126 - Y126.conj().transpose(-1, -2))).item()) < 1e-13
-    assert float(torch.max(torch.abs(Y120 - Y120.conj().transpose(-1, -2))).item()) < 1e-13
+    torch.testing.assert_close(Y10, Y10.conj().transpose(-1, -2), rtol=0.0, atol=1e-13)
+    torch.testing.assert_close(Y126, Y126.conj().transpose(-1, -2), rtol=0.0, atol=1e-13)
+    torch.testing.assert_close(Y120, Y120.conj().transpose(-1, -2), rtol=0.0, atol=1e-13)
 
     # sl(2,R) Casimir intertwining equation in Cl(2, 1)
     h, e, f = sp.symbols("h e f")

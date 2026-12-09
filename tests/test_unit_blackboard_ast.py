@@ -75,9 +75,8 @@ def test_cas_bridge_gap_and_sage_roundtrips_and_errors() -> None:
     expr = Op("add", Op("mul", Rat(-1), Sym("x")), Op("pow", Sym("y"), Rat(2)))
     gap_str = ast_to_gap(expr)
     sage_str = ast_to_sage(expr)
-    assert "-x" in gap_str
-    assert "^" in gap_str
-    assert "**" in sage_str
+    assert gap_str == "-x + y^2"
+    assert sage_str == "-x + y**2"
     assert gap_to_ast(gap_str) == expr
     assert sage_to_ast(sage_str) == expr
 

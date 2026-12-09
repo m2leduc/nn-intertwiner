@@ -83,7 +83,21 @@ Use these conventions for all generated or modified Python code (matches `pyproj
 
 ---
 
-## 5. Mandatory Validation Gate Before Completion
+## 5. Testing Standards
+
+- **Domain-Scoped Suites:** Organize unit tests by domain/module (`tests/test_unit_<domain>.py`); never create catch-all "coverage-closure" test files or mix unrelated subsystems just to raise metrics.
+- **Exhaust Execution Flows:** Cover both happy paths and error/exception/rejection branches. For rejections and exceptions, assert the specific exception type/message or `counterexample_witness["violation"]` code rather than only `verdict == "FAIL"` or `is not None`.
+- **Structural Equality Over `len()` + `in`:** Prefer direct structural equality (`actual_list == expected_list`, `actual_dataclass == expected_dataclass`) over checking sizes followed by substring/membership probes. When outputs are referentially transparent, assert the full value; normalize non-deterministic fields (e.g., `dataclasses.replace(snap, generated_at_utc="NORMALIZED")` or fixed timestamps/UUIDs) before comparing the full structure.
+- **No Tautological or Vacuous Assertions:** Never write `hasattr(...)` checks on imported symbols, no-op assertions, or `>= 0` checks where exact values or `math.isfinite(...)` apply.
+- **Specialized Mathematical & Precision Assertions:**
+  - **Exact algebra (`Fraction`, `ExactRational`, `ExprAST`, SymPy):** Assert exact structural/rational equality or `sp.simplify(lhs - rhs) == 0`—never approximate exact invariants with floats.
+  - **NumPy arrays/matrices:** Use `np.testing.assert_allclose(actual, expected, rtol=..., atol=...)` (or `np.testing.assert_array_equal` for integer/exact arrays) instead of `np.max(np.abs(...)) < tol` or bare `np.allclose(...)`.
+  - **PyTorch tensors:** Use `torch.testing.assert_close(actual, expected, rtol=..., atol=...)` (and `torch.isfinite(t).all()`) instead of `float(torch.max(torch.abs(...))) < tol` or bare `torch.allclose(...)`.
+  - **Floating-point scalars:** Use `pytest.approx(expected, rel=..., abs=...)` or `math.isclose(...)` instead of ad-hoc `abs(a - b) < tol`.
+
+---
+
+## 6. Mandatory Validation Gate Before Completion
 
 Before declaring any task or PR complete, run and pass **all** of the following checks from the repository root:
 

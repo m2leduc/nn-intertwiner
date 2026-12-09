@@ -7,6 +7,7 @@ import pytest
 import torch
 
 import intertwiner.training_generators_base.replay as replay_mod
+from intertwiner._contracts import CounterexampleRow
 from intertwiner.clifford_yukawa_generator import TextureParameterCodec
 from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis
 from intertwiner.spin10_yukawa_observables import (
@@ -41,8 +42,9 @@ def test_replay_buffer_eviction_sampling_and_postgres_mocked(monkeypatch: pytest
     buf.add_positive("p2", {"x": 2}, priority=2.0)
     buf.add_positive("p3", {"x": 3}, priority=4.0)
     assert buf.num_positives == 2
-    assert len(buf.sample_negatives(1)) == 1
-    assert len(buf.sample_positives(5)) == 2
+    assert {s.sample_id for s in buf.sample_positives(5)} == {"p2", "p3"}
+    neg_sample = buf.sample_negatives(1)
+    assert len(neg_sample) == 1 and neg_sample[0].sample_id in {"n2", "n3"}
 
     # Missing psycopg raises ImportError
     monkeypatch.setattr(replay_mod, "psycopg", None)
@@ -114,18 +116,24 @@ def test_replay_buffer_eviction_sampling_and_postgres_mocked(monkeypatch: pytest
     monkeypatch.setattr(replay_mod, "psycopg", _FakePsycopg)
     monkeypatch.setattr(replay_mod, "dict_row", object())
 
+    expected_row = CounterexampleRow(
+        feedback_id=11,
+        target_hash="a" * 64,
+        target_producer="RG_SOLVER",
+        violation_code="V1",
+        witness={"w": 1},
+    )
     rows_claimed = asyncio.run(
         claim_feedback_from_postgres("postgresql://fake", producers=["RG_SOLVER"], mark_consumed=True)
     )
-    assert len(rows_claimed) == 1
-    assert rows_claimed[0].target_hash == "a" * 64
+    assert rows_claimed == [expected_row]
 
     rows_peek = asyncio.run(
         claim_feedback_from_postgres(
             "postgresql://fake", producers=["RG_SOLVER"], mark_consumed=False, only_unconsumed=False
         )
     )
-    assert len(rows_peek) == 1
+    assert rows_peek == [expected_row]
 
     acked = asyncio.run(ack_feedback_watermark_in_postgres("postgresql://fake", {"RG_SOLVER": 12}))
     assert acked == 2
@@ -141,4 +149,4 @@ def test_texture_parameter_codec_full_mode_roundtrip() -> None:
         assert theta.shape == (2, codec.dim)
         model2 = BatchedSpin10YukawaTexture(extractor, batch_size=2, mode=mode, include_type_ii=False, seed=9)
         codec.unpack_into(model2, theta)
-        assert torch.allclose(codec.pack(model2), theta)
+        torch.testing.assert_close(codec.pack(model2), theta, rtol=0.0, atol=0.0)

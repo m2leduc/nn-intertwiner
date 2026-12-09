@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from fractions import Fraction
 from types import SimpleNamespace
 from typing import Any
@@ -7,7 +8,6 @@ from typing import Any
 import pytest
 import torch
 
-import intertwiner.rg_beta_generator.solver as rg_solver
 import intertwiner.spin10_yukawa_optimizer.optimizer as opt_mod
 from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis
 from intertwiner.rg_beta_generator.solver import (
@@ -83,9 +83,6 @@ def test_rg_fixed_point_stability_and_guards() -> None:
     with pytest.raises(ValueError, match="max 12 couplings"):
         find_exact_2loop_fixed_points(fake_rg_13)
 
-    # Ensure rg_solver module reference stays used
-    assert hasattr(rg_solver, "find_exact_2loop_fixed_points")
-
 
 def test_spin10_optimizer_helpers_and_flow_warm_start(monkeypatch: pytest.MonkeyPatch) -> None:
     basis = Spin10YukawaBasis(device=torch.device("cpu"))
@@ -109,10 +106,10 @@ def test_spin10_optimizer_helpers_and_flow_warm_start(monkeypatch: pytest.Monkey
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2)
     gen = torch.Generator(device=extractor.device).manual_seed(7)
 
-    # Partial NaN + worst quartile reseeding
+    # Partial NaN + worst quartile reseeding (B=4 -> B//4 == 1 replaced)
     losses = torch.tensor([float("nan"), 10.0, 2.0, 1.0], dtype=torch.float64)
     replaced = _reseed_stalled_candidates(model, opt, losses, noise_scale=0.05, gen=gen)
-    assert replaced >= 1
+    assert replaced == 1
 
     # All-NaN recovery path resets all B candidates
     all_nan = torch.full((4,), float("nan"), dtype=torch.float64)
@@ -148,4 +145,4 @@ def test_spin10_optimizer_helpers_and_flow_warm_start(monkeypatch: pytest.Monkey
         base_target=GUTTargetBenchmarks.nufit60("NO"),
         flow_prior=object(),
     )
-    assert res.chi2_total >= 0.0
+    assert math.isfinite(res.chi2_total) and res.chi2_total >= 0.0

@@ -4,6 +4,7 @@ import math
 from fractions import Fraction
 
 import numpy as np
+import pytest
 import torch
 
 # =============================================================================
@@ -141,10 +142,10 @@ def test_clifford_bivector_spinor_and_yukawa_higgs() -> None:
     Ad_R = alg31.spin_adjoint_matrix(th)
     R_sp = rep31.spin_rotor(th, sector="Dirac")
     with torch.no_grad():
-        assert float(torch.max(torch.abs(biv_layer(x_b @ Ad_R.T) - biv_layer(x_b) @ Ad_R.T))) < 1e-12
+        torch.testing.assert_close(biv_layer(x_b @ Ad_R.T), biv_layer(x_b) @ Ad_R.T, rtol=0.0, atol=1e-12)
         lhs_s = sp_layer.forward_spinor(torch.einsum("ij,...cj->...ci", R_sp, psi), x_b[:, :2] @ Ad_R.T)
         rhs_s = torch.einsum("ij,...cj->...ci", R_sp, sp_layer.forward_spinor(psi, x_b[:, :2]))
-        assert float(torch.max(torch.abs(lhs_s - rhs_s))) < 1e-12
+        torch.testing.assert_close(lhs_s, rhs_s, rtol=0.0, atol=1e-12)
 
     # 2. Real-form obstruction: sl(2,R) rejected in Cl(3,0), accepted in Cl(2,1)
     sl2r = DynamicalInvariantSpec(
@@ -178,8 +179,8 @@ def test_clifford_bivector_spinor_and_yukawa_higgs() -> None:
 
     # Exact Georgi-Jarlskog -3 relation on 126bar_S
     m_126 = sm_ana.extract_fermion_masses(10.0 * sm_ana.M_Sigma_u_126 + 2.0 * sm_ana.M_Sigma_d_126 + 1e14 * sm_ana.M_Delta_R_126)
-    assert abs(m_126.ratio_e_over_d - (-3.0)) < 1e-12
-    assert abs(m_126.ratio_nuD_over_u - (-3.0)) < 1e-12
+    assert m_126.ratio_e_over_d == pytest.approx(-3.0, rel=0.0, abs=1e-12)
+    assert m_126.ratio_nuD_over_u == pytest.approx(-3.0, rel=0.0, abs=1e-12)
 
     u1_y_45 = sm_W[sm_names.index("U1_Y")]
     rep_sm_higgs = analyze_higgs_breaking_pattern(
@@ -217,12 +218,12 @@ def test_equivariant_simplicial_gnn_and_qec_tanner() -> None:
     with torch.no_grad():
         lhs = layer(cplx4, gauge_transform_links(cplx4, U, omega), dt=0.25)
         rhs = gauge_transform_links(cplx4, layer(cplx4, U, dt=0.25), omega)
-        assert float(torch.max(torch.abs(lhs - rhs))) < 1e-13
+        torch.testing.assert_close(lhs, rhs, rtol=0.0, atol=1e-13)
         c2, U_c1 = coarse_grain_su2_2x2(cplx4, lhs)
         _, U_c2 = coarse_grain_su2_2x2(cplx4, rhs)
         _, tr1 = compute_plaquette_holonomies(c2, U_c1)
         _, tr2 = compute_plaquette_holonomies(c2, U_c2)
-        assert float(torch.max(torch.abs(tr1 - tr2))) < 1e-13
+        torch.testing.assert_close(tr1, tr2, rtol=0.0, atol=1e-13)
 
     # SU(2) simplicial RG + zero-shot QEC Tanner transfer d=4 -> d=6
     su2_art = run_su2_simplicial_rg_experiment(

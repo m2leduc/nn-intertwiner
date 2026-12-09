@@ -173,9 +173,9 @@ def test_clifford_real_form_and_yukawa_flow_generator(tmp_path: Path) -> None:
     with torch.no_grad():
         obs_ref = compute_flavor_observables(masses_ref, ordering="NO")
         obs_rec = compute_flavor_observables(m_rec(), ordering="NO")
-        assert float(torch.max(torch.abs(obs_ref.m_u_gev - obs_rec.m_u_gev)).item()) < 1e-9
-        assert float(torch.max(torch.abs(obs_ref.ckm_abs - obs_rec.ckm_abs)).item()) < 1e-10
-        assert float(torch.max(torch.abs(obs_ref.pmns_abs - obs_rec.pmns_abs)).item()) < 1e-10
+        torch.testing.assert_close(obs_ref.m_u_gev, obs_rec.m_u_gev, rtol=0.0, atol=1e-9)
+        torch.testing.assert_close(obs_ref.ckm_abs, obs_rec.ckm_abs, rtol=0.0, atol=1e-10)
+        torch.testing.assert_close(obs_ref.pmns_abs, obs_rec.pmns_abs, rtol=0.0, atol=1e-10)
 
     ing_yk = yk_gen.ingest_feedback(
         counterexamples=[
@@ -204,7 +204,7 @@ def test_clifford_real_form_and_yukawa_flow_generator(tmp_path: Path) -> None:
     c_chk = torch.tensor(np.stack([p.condition for p in sample_p]), dtype=torch.float64, device=dev)
     with torch.no_grad():
         z_chk, _ = flow.forward_to_latent(t_chk, c_chk)
-        assert float(torch.max(torch.abs(t_chk - flow.inverse_from_latent(z_chk, c_chk))).item()) < 1e-12
+        torch.testing.assert_close(t_chk, flow.inverse_from_latent(z_chk, c_chk), rtol=0.0, atol=1e-12)
 
     flow_reload = ConditionalYukawaFlowPrior(theta_dim=yk_gen.codec.dim, hidden_dim=48, n_layers=4)
     ckpt_store.load_into(flow_reload, stats["manifest"].checkpoint_hash, device=dev, verify_hash=True)
