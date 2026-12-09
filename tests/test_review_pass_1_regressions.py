@@ -530,13 +530,13 @@ def test_gap_lie_anomalies_global_u1_and_injection_rejection() -> None:
 
 
 def test_jet_sindy_single_monomial_koopman_and_f2_betti1() -> None:
-    from intertwiner.equivariant_simplicial_gnn import JetSpaceSample
     from intertwiner.jet_sindy_poincare import (
         discover_unnamed_invariants,
         estimate_betti_numbers,
         estimate_koopman_eigenvalues_edmd,
         pack_jet_trajectories,
     )
+    from intertwiner.rg_beta_generator import JetSpaceSample
 
     # 1. Single-monomial invariant: x_0 = const (dx0/dt = 0, dx1/dt = x1) must be preserved
     t = np.linspace(0.0, 1.0, 30)
