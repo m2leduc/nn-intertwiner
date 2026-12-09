@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import argparse
 import asyncio
 import logging
 import os
@@ -205,29 +204,3 @@ class UnifiedAsyncBlackboardWorker(AsyncBlackboardWorker):
             )
             if (cur.rowcount or 0) > 0:
                 await cur.execute("SELECT pg_notify('blackboard_jobs', %s);", (gate_res.target_hash,))
-
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    parser = argparse.ArgumentParser(description="Unified Symbolic + Lean 4 + Yukawa Blackboard Worker")
-    parser.add_argument("--dsn", type=str, required=True, help="PostgreSQL DSN")
-    parser.add_argument("--gap-bin", type=str, default="gap", help="Path to GAP binary")
-    parser.add_argument("--lean-bin", type=str, default="lean", help="Path to Lean 4 binary")
-    parser.add_argument("--lake-dir", type=str, default=None, help="Optional Lake project directory")
-    parser.add_argument("--poll-interval", type=float, default=2.0, help="Queue poll interval in seconds")
-    parser.add_argument("--stale-lock-timeout", type=float, default=300.0, help="Stale RUNNING lock timeout in seconds")
-    parser.add_argument("--no-auto-lean4", action="store_true", help="Disable auto-queuing LEAN4 promotions")
-    args = parser.parse_args()
-
-    dispatcher = UnifiedGateDispatcher(
-        gap_binary=args.gap_bin,
-        lean_binary=args.lean_bin,
-        lake_project_dir=args.lake_dir,
-    )
-    worker = UnifiedAsyncBlackboardWorker(
-        dsn=args.dsn,
-        dispatcher=dispatcher,
-        poll_interval_sec=args.poll_interval,
-        stale_lock_timeout_sec=args.stale_lock_timeout,
-        auto_enqueue_lean4=(not args.no_auto_lean4),
-    )
-    asyncio.run(worker.run_forever())

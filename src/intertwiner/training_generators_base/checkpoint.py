@@ -28,6 +28,16 @@ try:
     _dict_row = _dict_row_fn
 except ImportError:
     pass
+# =============================================================================
+# 3. Content-Addressed Model Checkpoint Store (Outside PostgreSQL)
+# =============================================================================
+from intertwiner._shared import (
+    atomic_write_bytes as _atomic_write_bytes,
+)
+from intertwiner._shared import (
+    canonical_json_bytes as _canonical_json_bytes,
+)
+
 from .models import (
     CheckpointIntegrityError,
     CheckpointManifest,
@@ -40,27 +50,6 @@ from .models import (
 )
 from .replay import CounterexampleReplayBuffer, claim_feedback_from_postgres
 
-# =============================================================================
-# 3. Content-Addressed Model Checkpoint Store (Outside PostgreSQL)
-# =============================================================================
-
-def _canonical_json_bytes(obj: Any) -> bytes:
-    return json.dumps(
-        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
-    ).encode("utf-8")
-
-def _atomic_write_bytes(dest: Path, data: bytes) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / f".tmp_{uuid.uuid4().hex}"
-    try:
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, dest)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
 
 def hash_state_dict(
     state_dict: dict[str, torch.Tensor],

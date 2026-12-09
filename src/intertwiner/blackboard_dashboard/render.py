@@ -11,11 +11,14 @@ from dataclasses import asdict
 
 import numpy as np
 
+from intertwiner._shared import (
+    sanitize_json as _sanitize_json,
+)
 from intertwiner.off_blackboard_store import LocalArtifactStore
 from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 from intertwiner.spin10_yukawa_observables import GUTTargetBenchmarks, NeutrinoOrdering
 
-from .models import DashboardSnapshot, _fmt_bytes, _fmt_num, _render_table, _sanitize_json, _strip_ansi
+from .models import DashboardSnapshot, _fmt_bytes, _fmt_num, _render_table, _strip_ansi
 from .offline_collector import collect_offline_blob_snapshot
 from .pg_collector import collect_postgres_snapshot
 
@@ -271,16 +274,5 @@ async def run_dashboard_cli(args: argparse.Namespace) -> None:
         except TimeoutError:
             pass
 
+
 _run_cli = run_dashboard_cli
-
-def _positive_int(value: str) -> int:
-    iv = int(value)
-    if iv < 1:
-        raise argparse.ArgumentTypeError(f"must be >= 1, got {iv}")
-    return iv
-
-def _non_negative_float(value: str) -> float:
-    fv = float(value)
-    if not math.isfinite(fv) or fv < 0.0:
-        raise argparse.ArgumentTypeError(f"must be a finite float >= 0, got {value!r}")
-    return fv

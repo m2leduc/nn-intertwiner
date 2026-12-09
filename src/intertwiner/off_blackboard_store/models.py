@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import errno
 import hashlib
-import json
 import os
 import re
 import uuid
@@ -12,6 +11,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
+
+from intertwiner._shared import (
+    canonical_json_bytes as _canonical_json_bytes,
+)
 
 pq: Any = None
 try:
@@ -51,15 +54,6 @@ def _validate_blob_hash(blob_hash: str) -> str:
         raise ValueError(f"Invalid blob_hash (expected 64 lowercase hex chars): {blob_hash!r}")
     return blob_hash
 
-def _canonical_json_bytes(obj: Any) -> bytes:
-    return json.dumps(
-        obj,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    ).encode("utf-8")
-
 def _le_bytes(arr: np.ndarray, dtype: Literal["<f8", "<c16", "<i4", "<i8"] = "<f8") -> bytes:
     c = np.ascontiguousarray(arr, dtype=dtype)
     if dtype in ("<f8", "<c16") and not np.all(np.isfinite(c)):
@@ -91,20 +85,6 @@ def _hash_canonical_parts(domain_tag: str, meta: dict[str, Any], buffers: Sequen
         h.update(len(buf).to_bytes(8, "little"))
         h.update(buf)
     return h.hexdigest()
-
-def _atomic_write_bytes(dest: Path, data: bytes) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / f".tmp_{uuid.uuid4().hex}"
-    try:
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, dest)
-    except Exception:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-        raise
 
 def _atomic_create_bytes(dest: Path, data: bytes) -> bool:
     """Atomically create `dest` only if absent. Returns True if created, False if it already existed."""

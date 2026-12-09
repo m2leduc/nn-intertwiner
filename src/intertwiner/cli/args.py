@@ -4,6 +4,13 @@ import argparse
 import math
 from typing import Any, Literal
 
+from intertwiner._shared import (
+    non_negative_float as _non_negative_float,
+)
+from intertwiner._shared import (
+    positive_int as _positive_int,
+)
+
 TrainTarget = Literal["clifford", "yukawa", "su2_gnn", "qec_bp", "sindy", "all"]
 SingleTrainTarget = Literal["clifford", "yukawa", "su2_gnn", "qec_bp", "sindy"]
 ALL_TRAIN_TARGETS: tuple[SingleTrainTarget, ...] = (
@@ -14,23 +21,12 @@ ALL_TRAIN_TARGETS: tuple[SingleTrainTarget, ...] = (
     "sindy",
 )
 
+
 def _non_negative_int(value: str) -> int:
     iv = int(value)
     if iv < 0:
         raise argparse.ArgumentTypeError(f"must be >= 0, got {iv}")
     return iv
-
-def _positive_int(value: str) -> int:
-    iv = int(value)
-    if iv < 1:
-        raise argparse.ArgumentTypeError(f"must be >= 1, got {iv}")
-    return iv
-
-def _non_negative_float(value: str) -> float:
-    fv = float(value)
-    if not math.isfinite(fv) or fv < 0.0:
-        raise argparse.ArgumentTypeError(f"must be a finite float >= 0, got {value!r}")
-    return fv
 
 def _positive_float(value: str) -> float:
     fv = float(value)

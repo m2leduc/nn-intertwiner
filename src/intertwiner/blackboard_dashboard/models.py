@@ -64,15 +64,6 @@ def _first_not_none(*vals: float | None) -> float | None:
 def _finite_or_inf(val: float | None) -> float:
     return val if (val is not None and math.isfinite(val)) else float("inf")
 
-def _sanitize_json(obj: Any) -> Any:
-    """Recursively replace non-finite floats (NaN/Inf) with None for strict RFC 8259 JSON."""
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {k: _sanitize_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_json(v) for v in obj]
-    return obj
 
 # =============================================================================
 # 1. Dashboard Report Dataclasses & Status Classifiers
