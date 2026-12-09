@@ -22,7 +22,8 @@ from intertwiner.clifford_bridge_proposer import (
 from intertwiner.gap_lie_verifier import normalize_structure_constants
 from intertwiner.jet_sindy_poincare import DynamicalInvariantSpec
 
-from .decomposition import SpinorEmbeddingReport, _snap_rational_clean, analyze_spinor_embedding
+from .decomposition import SpinorEmbeddingReport, _snap_rational_clean
+from .embedding_analysis import analyze_spinor_embedding
 from .spinor_rep import CliffordSpinorRepresentation, SpinorSector
 
 # =============================================================================

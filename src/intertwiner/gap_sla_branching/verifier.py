@@ -47,126 +47,16 @@ def _compare_branching_rule(
 # 5. Blackboard Verification Gate: Coset Branching + Anomaly Cancellation
 # =============================================================================
 
-def verify_coset_branching_and_anomalies(
+
+def _evaluate_coset_cartan_branching_and_anomalies(
     spec: CosetAlgebraicSpec,
+    analysis: SlaBranchingAnalysis,
     *,
-    u1_matching: Literal["exact", "up_to_nonzero_scale", "ignore_u1"] = "up_to_nonzero_scale",
-    require_anomaly_free: bool = True,
-    gap_binary: str = "gap",
-    timeout_sec: float = 60.0,
-) -> tuple[VerificationCertificate, SlaBranchingAnalysis | None, AnomalyReport | None]:
-    """
-    Verify an AlgebraicSpec coset embedding G -> H = K (+) u(1)^t using GAP SLA:
-      1. Subalgebra Cartan classification & U(1) centralizer rank match.
-      2. Optional Dynkin embedding index verification.
-      3. Exact Branching(L, K, [cc,] hw) match against spec.branching_rules
-         under a single global U(1) scale across all rules.
-      4. Exact 5-channel 4D gauge/gravitational/Witten anomaly cancellation and
-         declared-anomaly consistency on the branched chiral_spectrum (only
-         claimed in checked_axioms when chiral_spectrum is non-empty).
-    """
-    checked_axioms = ["SLA_SUBALGEBRA_CARTAN_MATCH"]
-    if spec.branching_rules or spec.chiral_spectrum:
-        checked_axioms.append("SLA_PROJECTION_AND_BRANCHING")
-    if spec.chiral_spectrum and require_anomaly_free:
-        checked_axioms.extend([
-            "GAUGE_CUBIC_ANOMALY_FREE",
-            "MIXED_GRAV_U1_ANOMALY_FREE",
-            "WITTEN_Z2_GLOBAL_ANOMALY_FREE",
-        ])
-    elif spec.chiral_spectrum:
-        checked_axioms.append("DECLARED_ANOMALY_CONSISTENCY")
-
-    all_hws = [r.parent_irrep for r in spec.branching_rules] + [
-        m.parent_irrep for m in spec.chiral_spectrum
-    ]
-
-    try:
-        analysis = run_gap_sla_branching(
-            spec.cartan_type,
-            spec.subgroup_cartan,
-            spec.embedding,
-            all_hws,
-            gap_binary=gap_binary,
-            timeout_sec=timeout_sec,
-        )
-    except subprocess.TimeoutExpired:
-        return (
-            VerificationCertificate(
-                target_hash=spec.canonical_hash,
-                verifier_engine="GAP_SLA",
-                verdict="TIMEOUT",
-                checked_axioms=[],
-                proof_or_log_hash=hashlib.sha256(
-                    f"sla_timeout:{spec.canonical_hash}:{timeout_sec}".encode()
-                ).hexdigest(),
-                counterexample_witness={"violation": "GAP_SLA_TIMEOUT", "timeout_sec": timeout_sec},
-            ),
-            None,
-            None,
-        )
-    except GapSlaDefinitiveRejectionError as exc:
-        witness_def = {"violation": exc.violation, "failures": [{"violation": exc.violation, **exc.detail}]}
-        return (
-            VerificationCertificate(
-                target_hash=spec.canonical_hash,
-                verifier_engine="GAP_SLA",
-                verdict="FAIL",
-                checked_axioms=["SLA_SUBALGEBRA_CARTAN_MATCH"],
-                proof_or_log_hash=hashlib.sha256(
-                    f"sla_reject:{spec.canonical_hash}:{exc.violation}".encode()
-                ).hexdigest(),
-                counterexample_witness=witness_def,
-            ),
-            None,
-            None,
-        )
-    except ValueError as exc:
-        witness_val = {"violation": "INVALID_COSET_SPEC", "error": str(exc)}
-        return (
-            VerificationCertificate(
-                target_hash=spec.canonical_hash,
-                verifier_engine="GAP_SLA",
-                verdict="FAIL",
-                checked_axioms=["SLA_SUBALGEBRA_CARTAN_MATCH"],
-                proof_or_log_hash=hashlib.sha256(
-                    f"sla_invalid:{spec.canonical_hash}:{exc}".encode()
-                ).hexdigest(),
-                counterexample_witness=witness_val,
-            ),
-            None,
-            None,
-        )
-    except (FileNotFoundError, RuntimeError, json.JSONDecodeError) as exc:
-        err_msg = str(exc)
-        violation = (
-            "GAP_SLA_PACKAGE_MISSING"
-            if "SLA package" in err_msg
-            else "GAP_SLA_EXECUTION_ERROR"
-        )
-        return (
-            VerificationCertificate(
-                target_hash=spec.canonical_hash,
-                verifier_engine="GAP_SLA",
-                verdict="UNDECIDED",
-                checked_axioms=[],
-                proof_or_log_hash=hashlib.sha256(
-                    f"sla_error:{spec.canonical_hash}:{err_msg}".encode()
-                ).hexdigest(),
-                counterexample_witness={
-                    "violation": violation,
-                    "error_type": type(exc).__name__,
-                    "detail": err_msg,
-                },
-            ),
-            None,
-            None,
-        )
-
-    log_hash = hashlib.sha256(
-        (analysis.gap_script + "\n---\n" + analysis.raw_json).encode("utf-8")
-    ).hexdigest()
-
+    u1_matching: Literal["exact", "up_to_nonzero_scale", "ignore_u1"],
+    require_anomaly_free: bool,
+    checked_axioms: list[str],
+    log_hash: str,
+) -> tuple[VerificationCertificate, SlaBranchingAnalysis, AnomalyReport | None]:
     failures: list[dict[str, Any]] = []
 
     # 1. Verify subgroup Cartan type and U(1) centralizer rank
@@ -319,4 +209,133 @@ def verify_coset_branching_and_anomalies(
         ),
         analysis,
         anomaly_report,
+    )
+
+def verify_coset_branching_and_anomalies(
+    spec: CosetAlgebraicSpec,
+    *,
+    u1_matching: Literal["exact", "up_to_nonzero_scale", "ignore_u1"] = "up_to_nonzero_scale",
+    require_anomaly_free: bool = True,
+    gap_binary: str = "gap",
+    timeout_sec: float = 60.0,
+) -> tuple[VerificationCertificate, SlaBranchingAnalysis | None, AnomalyReport | None]:
+    """
+    Verify an AlgebraicSpec coset embedding G -> H = K (+) u(1)^t using GAP SLA:
+      1. Subalgebra Cartan classification & U(1) centralizer rank match.
+      2. Optional Dynkin embedding index verification.
+      3. Exact Branching(L, K, [cc,] hw) match against spec.branching_rules
+         under a single global U(1) scale across all rules.
+      4. Exact 5-channel 4D gauge/gravitational/Witten anomaly cancellation and
+         declared-anomaly consistency on the branched chiral_spectrum (only
+         claimed in checked_axioms when chiral_spectrum is non-empty).
+    """
+    checked_axioms = ["SLA_SUBALGEBRA_CARTAN_MATCH"]
+    if spec.branching_rules or spec.chiral_spectrum:
+        checked_axioms.append("SLA_PROJECTION_AND_BRANCHING")
+    if spec.chiral_spectrum and require_anomaly_free:
+        checked_axioms.extend([
+            "GAUGE_CUBIC_ANOMALY_FREE",
+            "MIXED_GRAV_U1_ANOMALY_FREE",
+            "WITTEN_Z2_GLOBAL_ANOMALY_FREE",
+        ])
+    elif spec.chiral_spectrum:
+        checked_axioms.append("DECLARED_ANOMALY_CONSISTENCY")
+
+    all_hws = [r.parent_irrep for r in spec.branching_rules] + [
+        m.parent_irrep for m in spec.chiral_spectrum
+    ]
+
+    try:
+        analysis = run_gap_sla_branching(
+            spec.cartan_type,
+            spec.subgroup_cartan,
+            spec.embedding,
+            all_hws,
+            gap_binary=gap_binary,
+            timeout_sec=timeout_sec,
+        )
+    except subprocess.TimeoutExpired:
+        return (
+            VerificationCertificate(
+                target_hash=spec.canonical_hash,
+                verifier_engine="GAP_SLA",
+                verdict="TIMEOUT",
+                checked_axioms=[],
+                proof_or_log_hash=hashlib.sha256(
+                    f"sla_timeout:{spec.canonical_hash}:{timeout_sec}".encode()
+                ).hexdigest(),
+                counterexample_witness={"violation": "GAP_SLA_TIMEOUT", "timeout_sec": timeout_sec},
+            ),
+            None,
+            None,
+        )
+    except GapSlaDefinitiveRejectionError as exc:
+        witness_def = {"violation": exc.violation, "failures": [{"violation": exc.violation, **exc.detail}]}
+        return (
+            VerificationCertificate(
+                target_hash=spec.canonical_hash,
+                verifier_engine="GAP_SLA",
+                verdict="FAIL",
+                checked_axioms=["SLA_SUBALGEBRA_CARTAN_MATCH"],
+                proof_or_log_hash=hashlib.sha256(
+                    f"sla_reject:{spec.canonical_hash}:{exc.violation}".encode()
+                ).hexdigest(),
+                counterexample_witness=witness_def,
+            ),
+            None,
+            None,
+        )
+    except ValueError as exc:
+        witness_val = {"violation": "INVALID_COSET_SPEC", "error": str(exc)}
+        return (
+            VerificationCertificate(
+                target_hash=spec.canonical_hash,
+                verifier_engine="GAP_SLA",
+                verdict="FAIL",
+                checked_axioms=["SLA_SUBALGEBRA_CARTAN_MATCH"],
+                proof_or_log_hash=hashlib.sha256(
+                    f"sla_invalid:{spec.canonical_hash}:{exc}".encode()
+                ).hexdigest(),
+                counterexample_witness=witness_val,
+            ),
+            None,
+            None,
+        )
+    except (FileNotFoundError, RuntimeError, json.JSONDecodeError) as exc:
+        err_msg = str(exc)
+        violation = (
+            "GAP_SLA_PACKAGE_MISSING"
+            if "SLA package" in err_msg
+            else "GAP_SLA_EXECUTION_ERROR"
+        )
+        return (
+            VerificationCertificate(
+                target_hash=spec.canonical_hash,
+                verifier_engine="GAP_SLA",
+                verdict="UNDECIDED",
+                checked_axioms=[],
+                proof_or_log_hash=hashlib.sha256(
+                    f"sla_error:{spec.canonical_hash}:{err_msg}".encode()
+                ).hexdigest(),
+                counterexample_witness={
+                    "violation": violation,
+                    "error_type": type(exc).__name__,
+                    "detail": err_msg,
+                },
+            ),
+            None,
+            None,
+        )
+
+    log_hash = hashlib.sha256(
+        (analysis.gap_script + "\n---\n" + analysis.raw_json).encode("utf-8")
+    ).hexdigest()
+
+    return _evaluate_coset_cartan_branching_and_anomalies(
+        spec,
+        analysis,
+        u1_matching=u1_matching,
+        require_anomaly_free=require_anomaly_free,
+        checked_axioms=checked_axioms,
+        log_hash=log_hash,
     )
