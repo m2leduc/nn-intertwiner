@@ -15,10 +15,12 @@ from intertwiner.gap_sla_branching import (
 from .linalg import coroot_metric_matrix
 from .models import ChainAnalysis, ChainStageReport, SymmetryBreakingChainSpec
 from .step_checks import (
-    _ChainState,
     _compose_step_projection_and_u1,
-    _fetch_chain_step,
     _verify_step_branching_and_anomalies,
+)
+from .step_fetch import (
+    _ChainState,
+    _fetch_chain_step,
     _verify_step_cartan_and_dynkin,
 )
 
