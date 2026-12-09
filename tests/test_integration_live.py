@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -186,3 +187,117 @@ def test_live_postgres_two_stage_worker_and_blob_registration(tmp_path: Path) ->
         await register_blob_in_postgres(dsn, rec, artifact_hash=h_disc, link_role="gut_boundary")
 
     asyncio.run(_run_pg())
+
+
+@pytest.mark.lean4
+def test_live_lean4_rejects_vacuous_zero_denom_and_passes_harmonic_oscillator() -> None:
+    from intertwiner.blackboard_ast import Op, Rat, Sym, sympy_to_ast
+    from intertwiner.lean4_sindy_conservation import (
+        Lean4ConservationPlugin,
+        compile_sindy_conservation_bundle,
+    )
+
+    plugin = Lean4ConservationPlugin()
+
+    x, p = sp.symbols("x p")
+    valid_bundle = compile_sindy_conservation_bundle(
+        vector_field_asts={"x": sympy_to_ast(p), "p": sympy_to_ast(-x)},
+        conserved_invariants=[sympy_to_ast(x**2 + p**2)],
+        phase_symbol_order=["x", "p"],
+    )
+    valid_rep = plugin.run_lean_bundle(valid_bundle)
+    assert valid_rep.ok, f"Expected valid harmonic oscillator proof to pass: {valid_rep.stderr}"
+
+    vacuous_inv = Op("pow", Op("add", Sym("x"), Op("mul", Rat(-1), Sym("x"))), Rat(-1))
+    try:
+        bad_bundle = compile_sindy_conservation_bundle(
+            vector_field_asts={"x": sympy_to_ast(p), "p": sympy_to_ast(-x)},
+            conserved_invariants=[vacuous_inv],
+            phase_symbol_order=["x", "p"],
+        )
+    except ValueError:
+        return
+    bad_rep = plugin.run_lean_bundle(bad_bundle)
+    assert not bad_rep.ok, "Lean 4 must reject vacuous (x - x)^-1 denominator conservation proof"
+
+
+@pytest.mark.postgres
+def test_live_postgres_nan_rejection_and_init_db_idempotence() -> None:
+    import psycopg
+
+    from intertwiner.cli import _cmd_init_db
+
+    dsn = os.environ["BLACKBOARD_TEST_DSN"]
+    _cmd_init_db(dsn)
+    _cmd_init_db(dsn)
+
+    with psycopg.connect(dsn) as conn:
+        with conn.cursor() as cur:
+            with pytest.raises(psycopg.errors.CheckViolation):
+                cur.execute(
+                    """
+                    INSERT INTO blackboard_artifacts (
+                        artifact_id, canonical_hash, artifact_kind, producer_module,
+                        model_version, precision_mode, ood_regime_tag, invariance_class,
+                        epistemic_state, residual_l2, payload
+                    ) VALUES (
+                        %s, %s, 'ALGEBRAIC_SPEC', 'clifford_gatr',
+                        'nan_test', 'fp64', 'nan_test', 'STRICT_INVARIANT',
+                        'CONJECTURED', 'NaN'::DOUBLE PRECISION, '{}'::JSONB
+                    )
+                    """,
+                    (str(uuid.uuid4()), uuid.uuid4().hex + uuid.uuid4().hex),
+                )
+            conn.rollback()
+
+
+@pytest.mark.postgres
+def test_live_postgres_claim_feedback_for_training() -> None:
+    import psycopg
+
+    from intertwiner.blackboard_worker import BlackboardGateway
+    from intertwiner.clifford_bridge_proposer import BridgeMorphism, CommutingCheck
+    from intertwiner.training_generators_base import claim_feedback_from_postgres
+    from intertwiner.unified_blackboard_worker import UnifiedAsyncBlackboardWorker, UnifiedGateDispatcher
+
+    dsn = os.environ["BLACKBOARD_TEST_DSN"]
+
+    async def _run_pg_replay() -> None:
+        gw = BlackboardGateway(dsn)
+        bad_bridge = BridgeMorphism(
+            source_hash="uv_spin10_cl10_0",
+            target_hash=f"pg_train_replay_nonpert_{uuid.uuid4().hex}",
+            morphism_kind="IR_SYMMETRY_ENHANCEMENT",
+            symbol_dictionary={},
+            commuting_checks=[
+                CommutingCheck(
+                    source_op="yukawa_perturbativity_gate",
+                    target_op="max|Y_ij| <= 3.5449",
+                    discrepancy_norm=4.2,
+                    exact_symbolic_match=False,
+                )
+            ],
+        )
+        h_bad = await gw.submit_artifact(
+            artifact_kind="BRIDGE_MORPHISM",
+            payload_obj=bad_bridge,
+            producer_module="bridge_opt",
+            model_version="pytest_replay_seed",
+            precision_mode="fp64",
+            ood_regime_tag="pytest_nonpert_replay",
+            invariance_class="STRICT_INVARIANT",
+        )
+
+        worker = UnifiedAsyncBlackboardWorker(dsn, dispatcher=UnifiedGateDispatcher(), auto_enqueue_lean4=False)
+        async with await psycopg.AsyncConnection.connect(dsn) as conn:
+            while await worker.process_one_job(conn):
+                pass
+
+        claimed = await claim_feedback_from_postgres(dsn, producers=("bridge_opt",), limit=32)
+        matching = [r for r in claimed if r.target_hash == h_bad]
+        assert matching and matching[0].violation_code == "NON_PERTURBATIVE_YUKAWA"
+
+        claimed_again = await claim_feedback_from_postgres(dsn, producers=("bridge_opt",), limit=32)
+        assert all(r.target_hash != h_bad for r in claimed_again)
+
+    asyncio.run(_run_pg_replay())
