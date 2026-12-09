@@ -7,9 +7,8 @@ from .css_codes import (
     build_rotated_surface_css_code,
     build_toric_css_code,
 )
-from .qec_tanner import (
-    QECTannerTrainingGenerator,
-    TannerSyndromeBatch,
+from .qec_tanner import QECTannerTrainingGenerator, TannerSyndromeBatch
+from .qec_tanner_trainer import (
     compute_tanner_coset_loss,
     evaluate_tanner_decoder_metrics,
     train_equivariant_tanner_bp,

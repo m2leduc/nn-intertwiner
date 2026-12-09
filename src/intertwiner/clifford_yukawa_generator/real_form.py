@@ -355,12 +355,18 @@ def train_clifford_bivector_and_feasibility(
          back onto exact Lie-bracket-closed subalgebras while preserving exact equivariance.
     """
     dev = generator.device
-    feas_net = (feas_net or RealFormFeasibilityNet()).to(dev)
-    opt_f = torch.optim.AdamW(feas_net.parameters(), lr=lr)
-
     alg = generator.get_algebra(denoiser_sig)
     sub_dim = _ALGEBRA_KILLING_SIGS[denoiser_subalgebra][0]
-    biv_layer = (biv_layer or SpinEquivariantBivectorLayer(alg, c_in=sub_dim, c_out=sub_dim)).to(dev)
+    if feas_net is None or biv_layer is None:
+        with torch.random.fork_rng(devices=[dev] if dev.type == "cuda" else []):
+            torch.manual_seed(generator.seed)
+            if feas_net is None:
+                feas_net = RealFormFeasibilityNet()
+            if biv_layer is None:
+                biv_layer = SpinEquivariantBivectorLayer(alg, c_in=sub_dim, c_out=sub_dim)
+    feas_net = feas_net.to(dev)
+    opt_f = torch.optim.AdamW(feas_net.parameters(), lr=lr)
+    biv_layer = biv_layer.to(dev)
     opt_b = torch.optim.AdamW(biv_layer.parameters(), lr=lr)
 
     last_feas_acc = 0.0

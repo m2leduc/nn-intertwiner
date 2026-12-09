@@ -178,6 +178,85 @@ class ConditionalYukawaFlowPrior(nn.Module):
         )
         return self.inverse_from_latent(z, c)
 
+def _validate_yukawa_flow_warm_starts(
+    flow: ConditionalYukawaFlowPrior,
+    generator: Spin10YukawaForwardGenerator,
+    dev: torch.device,
+    n_val_samples: int,
+) -> dict[str, dict[str, float]]:
+    warm_val: dict[str, dict[str, float]] = {}
+    pert_limit = math.sqrt(4.0 * math.pi)
+    val_orderings: tuple[NeutrinoOrdering, ...] = generator.orderings or ("NO", "IO")
+    with torch.no_grad():
+        for ord_name in val_orderings:
+            tgt = GUTTargetBenchmarks.nufit60(ord_name)
+            m_flow = warm_start_batched_texture(
+                flow,
+                generator.extractor,
+                tgt,
+                batch_size=n_val_samples,
+                mode=generator.mode,
+                include_type_ii=generator.include_type_ii,
+                flow_fraction=1.0,
+                temperature=0.85,
+                seed=generator.seed + (17 if ord_name == "NO" else 31),
+            )
+            masses_f, d_f = m_flow.forward_with_yukawas()
+            y10_f = d_f["Y10"]
+            y126_f = d_f["Y126"]
+            assert y10_f is not None and y126_f is not None
+            obs_f = compute_flavor_observables(masses_f, ordering=ord_name)
+            chi2_f, _ = compute_gut_chi2_loss(obs_f, tgt, yukawas=d_f, reg_weight=0.0)
+            finite_f = chi2_f[torch.isfinite(chi2_f)]
+            max_y_f = torch.maximum(
+                torch.amax(torch.abs(y10_f), dim=(-2, -1)),
+                torch.amax(torch.abs(y126_f), dim=(-2, -1)),
+            )
+            y120_f = d_f["Y120"]
+            if y120_f is not None:
+                max_y_f = torch.maximum(max_y_f, torch.amax(torch.abs(y120_f), dim=(-2, -1)))
+            theta_f = generator.codec.pack(m_flow)
+            pdist = torch.pdist(theta_f)
+            # Random baseline with identical batch size
+            m_rand = BatchedSpin10YukawaTexture(
+                generator.extractor,
+                batch_size=n_val_samples,
+                mode=generator.mode,
+                include_type_ii=generator.include_type_ii,
+                v_ew_gev=tgt.v_ew_gev,
+                seed=generator.seed + (71 if ord_name == "NO" else 89),
+            ).to(dev)
+            masses_r, d_r = m_rand.forward_with_yukawas()
+            obs_r = compute_flavor_observables(masses_r, ordering=ord_name)
+            chi2_r, _ = compute_gut_chi2_loss(obs_r, tgt, yukawas=d_r, reg_weight=0.0)
+            finite_r = chi2_r[torch.isfinite(chi2_r)]
+
+            # Fair equal-budget 50/50 hybrid draw (B/2 flow + B/2 random = B total candidates)
+            n_half = n_val_samples // 2
+            hybrid_chi2 = torch.cat([chi2_f[:n_half], chi2_r[: n_val_samples - n_half]], dim=0)
+            finite_h = hybrid_chi2[torch.isfinite(hybrid_chi2)]
+
+            warm_val[ord_name] = {
+                "median_chi2_gut": float(torch.median(finite_f).item()) if finite_f.numel() else float("inf"),
+                "best_chi2_gut": float(torch.min(finite_f).item()) if finite_f.numel() else float("inf"),
+                "hybrid_median_chi2_gut": (
+                    float(torch.median(finite_h).item()) if finite_h.numel() else float("inf")
+                ),
+                "hybrid_best_chi2_gut": (
+                    float(torch.min(finite_h).item()) if finite_h.numel() else float("inf")
+                ),
+                "random_median_chi2_gut": (
+                    float(torch.median(finite_r).item()) if finite_r.numel() else float("inf")
+                ),
+                "random_best_chi2_gut": (
+                    float(torch.min(finite_r).item()) if finite_r.numel() else float("inf")
+                ),
+                "perturbative_frac": float((max_y_f < pert_limit).to(torch.float64).mean().item()),
+                "sample_pairwise_l2_std": float(pdist.std().item()) if pdist.numel() > 1 else 0.0,
+            }
+    return warm_val
+
+
 def train_yukawa_flow_prior(
     generator: Spin10YukawaForwardGenerator,
     *,
@@ -298,76 +377,7 @@ def train_yukawa_flow_prior(
     flow.eval()
     warm_val: dict[str, dict[str, float]] = {}
     if validate_warm_starts and n_val_samples >= 4:
-        pert_limit = math.sqrt(4.0 * math.pi)
-        val_orderings: tuple[NeutrinoOrdering, ...] = generator.orderings or ("NO", "IO")
-        with torch.no_grad():
-            for ord_name in val_orderings:
-                tgt = GUTTargetBenchmarks.nufit60(ord_name)
-                m_flow = warm_start_batched_texture(
-                    flow,
-                    generator.extractor,
-                    tgt,
-                    batch_size=n_val_samples,
-                    mode=generator.mode,
-                    include_type_ii=generator.include_type_ii,
-                    flow_fraction=1.0,
-                    temperature=0.85,
-                    seed=generator.seed + (17 if ord_name == "NO" else 31),
-                )
-                masses_f, d_f = m_flow.forward_with_yukawas()
-                y10_f = d_f["Y10"]
-                y126_f = d_f["Y126"]
-                assert y10_f is not None and y126_f is not None
-                obs_f = compute_flavor_observables(masses_f, ordering=ord_name)
-                chi2_f, _ = compute_gut_chi2_loss(obs_f, tgt, yukawas=d_f, reg_weight=0.0)
-                finite_f = chi2_f[torch.isfinite(chi2_f)]
-                max_y_f = torch.maximum(
-                    torch.amax(torch.abs(y10_f), dim=(-2, -1)),
-                    torch.amax(torch.abs(y126_f), dim=(-2, -1)),
-                )
-                y120_f = d_f["Y120"]
-                if y120_f is not None:
-                    max_y_f = torch.maximum(max_y_f, torch.amax(torch.abs(y120_f), dim=(-2, -1)))
-                theta_f = generator.codec.pack(m_flow)
-                pdist = torch.pdist(theta_f)
-                # Random baseline with identical batch size
-                m_rand = BatchedSpin10YukawaTexture(
-                    generator.extractor,
-                    batch_size=n_val_samples,
-                    mode=generator.mode,
-                    include_type_ii=generator.include_type_ii,
-                    v_ew_gev=tgt.v_ew_gev,
-                    seed=generator.seed + (71 if ord_name == "NO" else 89),
-                ).to(dev)
-                masses_r, d_r = m_rand.forward_with_yukawas()
-                obs_r = compute_flavor_observables(masses_r, ordering=ord_name)
-                chi2_r, _ = compute_gut_chi2_loss(obs_r, tgt, yukawas=d_r, reg_weight=0.0)
-                finite_r = chi2_r[torch.isfinite(chi2_r)]
-
-                # Fair equal-budget 50/50 hybrid draw (B/2 flow + B/2 random = B total candidates)
-                n_half = n_val_samples // 2
-                hybrid_chi2 = torch.cat([chi2_f[:n_half], chi2_r[: n_val_samples - n_half]], dim=0)
-                finite_h = hybrid_chi2[torch.isfinite(hybrid_chi2)]
-
-                warm_val[ord_name] = {
-                    "median_chi2_gut": float(torch.median(finite_f).item()) if finite_f.numel() else float("inf"),
-                    "best_chi2_gut": float(torch.min(finite_f).item()) if finite_f.numel() else float("inf"),
-                    "hybrid_median_chi2_gut": (
-                        float(torch.median(finite_h).item()) if finite_h.numel() else float("inf")
-                    ),
-                    "hybrid_best_chi2_gut": (
-                        float(torch.min(finite_h).item()) if finite_h.numel() else float("inf")
-                    ),
-                    "random_median_chi2_gut": (
-                        float(torch.median(finite_r).item()) if finite_r.numel() else float("inf")
-                    ),
-                    "random_best_chi2_gut": (
-                        float(torch.min(finite_r).item()) if finite_r.numel() else float("inf")
-                    ),
-                    "perturbative_frac": float((max_y_f < pert_limit).to(torch.float64).mean().item()),
-                    "sample_pairwise_l2_std": float(pdist.std().item()) if pdist.numel() > 1 else 0.0,
-                }
-
+        warm_val = _validate_yukawa_flow_warm_starts(flow, generator, dev, n_val_samples)
     skipped_mode_blobs = int(getattr(generator, "last_skipped_mode_blobs", 0))
     skipped_high_chi2_blobs = int(getattr(generator, "last_skipped_high_chi2_blobs", 0))
     manifest: CheckpointManifest | None = None
