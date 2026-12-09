@@ -1,0 +1,376 @@
+from __future__ import annotations
+
+import math
+import re
+
+import numpy as np
+import torch
+
+from intertwiner.rg_gauge_yukawa import takagi_factorization
+from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
+from intertwiner.spin10_yukawa_observables import (
+    BatchedSpin10YukawaTexture,
+    DifferentiableSpin10MassExtractor,
+    FlavorObservables,
+    GUTTargetBenchmarks,
+    NeutrinoOrdering,
+    TextureMode,
+)
+
+# =============================================================================
+# PART B: Amortized Spin(10) Yukawa Forward-Inverse Generator & Flow Prior
+# =============================================================================
+
+CONDITION_DIM = 20
+BINARY_CONDITION_INDICES: tuple[int, ...] = (18, 19)
+
+def _parse_ordering_from_label(label: str) -> NeutrinoOrdering:
+    """Parse neutrino mass ordering ('NO' or 'IO') from arbitrary delimited config labels."""
+    tokens = re.split(r"[^A-Z0-9]+", label.upper())
+    if "IO" in tokens or "INVERTED" in tokens:
+        return "IO"
+    return "NO"
+
+class TextureParameterCodec:
+    """
+    Lossless bijection between BatchedSpin10YukawaTexture active parameters
+    (requires_grad=True) and flat FP64 vectors theta in R^{D_theta}.
+    """
+
+    def __init__(
+        self,
+        extractor: DifferentiableSpin10MassExtractor,
+        *,
+        mode: TextureMode = "M1_10_126",
+        include_type_ii: bool = False,
+    ) -> None:
+        self.mode = mode
+        self.include_type_ii = include_type_ii
+        probe = BatchedSpin10YukawaTexture(
+            extractor, batch_size=1, mode=mode, include_type_ii=include_type_ii
+        )
+        self.param_specs: tuple[tuple[str, tuple[int, ...], int], ...] = tuple(
+            (name, tuple(p.shape[1:]), int(p[0].numel()))
+            for name, p in probe.named_parameters()
+            if p.requires_grad
+        )
+        self.dim = sum(sz for _, _, sz in self.param_specs)
+        self.param_names = tuple(name for name, _, _ in self.param_specs)
+
+    def pack(self, model: BatchedSpin10YukawaTexture) -> torch.Tensor:
+        """Pack active model parameters into shape (B, D_theta) float64."""
+        B = model.batch_size
+        p_map = dict(model.named_parameters())
+        chunks = [p_map[name].detach().reshape(B, -1) for name, _, _ in self.param_specs]
+        return torch.cat(chunks, dim=-1)
+
+    def unpack_into(self, model: BatchedSpin10YukawaTexture, theta: torch.Tensor) -> None:
+        """Load flat tensor theta of shape (B, D_theta) directly into `model`."""
+        if theta.ndim == 1:
+            theta = theta.unsqueeze(0)
+        if theta.shape != (model.batch_size, self.dim):
+            raise ValueError(f"Expected theta shape {(model.batch_size, self.dim)}, got {tuple(theta.shape)}.")
+        p_map = dict(model.named_parameters())
+        pos = 0
+        with torch.no_grad():
+            for name, tail_shape, sz in self.param_specs:
+                sl = theta[:, pos : pos + sz].reshape((model.batch_size, *tail_shape))
+                p_map[name].data.copy_(sl.to(device=p_map[name].device, dtype=p_map[name].dtype))
+                pos += sz
+
+def encode_observables_condition(
+    obs: FlavorObservables, *, include_type_ii: bool = False
+) -> torch.Tensor:
+    """
+    Encode batched FlavorObservables into a smooth, scale-balanced 20-D FP64
+    condition vector c for ConditionalYukawaFlowPrior (supports both NO & IO).
+    """
+    eps = 1e-18
+    ord_sign = 1.0 if obs.ordering == "NO" else -1.0
+    t2_flag = 1.0 if include_type_ii else 0.0
+    B_shape = obs.ckm_s12.shape
+    dev = obs.ckm_s12.device
+
+    parts = [
+        torch.log10(torch.clamp(obs.m_u_gev, min=eps)),                           # 3
+        torch.log10(torch.clamp(obs.m_d_gev, min=eps)),                           # 3
+        torch.log10(torch.clamp(obs.m_e_gev, min=eps)),                           # 3
+        obs.ckm_s12.unsqueeze(-1),                                                # 1
+        obs.ckm_s23.unsqueeze(-1),                                                # 1
+        obs.ckm_s13.unsqueeze(-1),                                                # 1
+        torch.asinh(obs.ckm_J * 1e5).unsqueeze(-1),                               # 1
+        torch.log10(torch.clamp(obs.dm21_sq_ev2, min=1e-20)).unsqueeze(-1),       # 1
+        torch.log10(torch.clamp(obs.dm3l_sq_abs_ev2, min=1e-20)).unsqueeze(-1),   # 1
+        obs.pmns_sin2_12.unsqueeze(-1),                                           # 1
+        obs.pmns_sin2_23.unsqueeze(-1),                                           # 1
+        obs.pmns_sin2_13.unsqueeze(-1),                                           # 1
+        torch.full((*B_shape, 1), ord_sign, dtype=torch.float64, device=dev),     # 1
+        torch.full((*B_shape, 1), t2_flag, dtype=torch.float64, device=dev),      # 1
+    ]
+    return torch.cat(parts, dim=-1)  # (..., 20)
+
+def encode_gut_target_condition(
+    target: GUTTargetBenchmarks,
+    *,
+    include_type_ii: bool = False,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Encode a PDG/NuFIT 6.0 GUTTargetBenchmarks into the exact same 20-D condition vector."""
+    dev = device or torch.device("cpu")
+    ord_sign = 1.0 if target.ordering == "NO" else -1.0
+    vals = [
+        *(math.log10(max(m, 1e-18)) for m in target.m_u_gev),
+        *(math.log10(max(m, 1e-18)) for m in target.m_d_gev),
+        *(math.log10(max(m, 1e-18)) for m in target.m_e_gev),
+        target.ckm_s12,
+        target.ckm_s23,
+        target.ckm_s13,
+        math.asinh(target.ckm_J * 1e5),
+        math.log10(max(target.dm21_sq_ev2, 1e-20)),
+        math.log10(max(abs(target.dm3l_sq_ev2), 1e-20)),
+        target.pmns_sin2_12,
+        target.pmns_sin2_23,
+        target.pmns_sin2_13,
+        ord_sign,
+        1.0 if include_type_ii else 0.0,
+    ]
+    return torch.tensor(vals, dtype=torch.float64, device=dev)
+
+def _measure_canonical_vev_constants(
+    extractor: DifferentiableSpin10MassExtractor,
+) -> dict[str, complex]:
+    """Measure exact Brauer-Weyl scalar normalization factors for all 6 neutral M1 VEVs."""
+    dev = extractor.basis.device
+    I3 = torch.eye(3, dtype=torch.complex128, device=dev).unsqueeze(0)
+    with torch.no_grad():
+        m_10u = extractor.extract(extractor.contract_multi_gen(Y10=I3, v10=extractor.v10_Hu.unsqueeze(0)))
+        m_10d = extractor.extract(extractor.contract_multi_gen(Y10=I3, v10=extractor.v10_Hd.unsqueeze(0)))
+        m_su = extractor.extract(extractor.contract_multi_gen(Y126=I3, v126=extractor.v126_Su.unsqueeze(0)))
+        m_sd = extractor.extract(extractor.contract_multi_gen(Y126=I3, v126=extractor.v126_Sd.unsqueeze(0)))
+        m_dr = extractor.extract(extractor.contract_multi_gen(Y126=I3, v126=extractor.v126_DR.unsqueeze(0)))
+        m_dl = extractor.extract(extractor.contract_multi_gen(Y126=I3, v126=extractor.v126_DL.unsqueeze(0)))
+    return {
+        "k_10u": complex(m_10u.M_u[0, 0, 0].item()),
+        "k_10d": complex(m_10d.M_d[0, 0, 0].item()),
+        "k_126u": complex(m_su.M_u[0, 0, 0].item()),
+        "k_126d": complex(m_sd.M_d[0, 0, 0].item()),
+        "k_126R": complex(m_dr.M_R[0, 0, 0].item()),
+        "k_126L": complex(m_dl.M_L[0, 0, 0].item()),
+    }
+
+def invert_m1_boundary_to_theta(
+    boundary: GUTYukawaBoundaryExport,
+    extractor: DifferentiableSpin10MassExtractor,
+    codec: TextureParameterCodec,
+    *,
+    vev_consts: dict[str, complex] | None = None,
+    max_rel_err: float = 1e-2,
+) -> torch.Tensor | None:
+    """
+    Exact closed-form inversion of a minimal M1_10_126 GUTYukawaBoundaryExport
+    into a canonical BatchedSpin10YukawaTexture parameter vector theta (D_theta,):
+      1. Separates 10_S and 126bar_S via exact Georgi-Jarlskog projections
+         H_u = (3 M_u + M_nuD)/4, S_u = (M_u - M_nuD)/4, etc.
+      2. Autonne-Takagi diagonalizes M_R / k_126R to restore diagonal positive Y_126.
+      3. Verifies M1 proportionality, phase compatibility (real H_d/H_u and S_u/D_R
+         ratios), Type-II compatibility, and post-clamp reconstruction accuracy.
+      4. Fixes scaling gauge on the physical EW VEV unit sphere and packs via `codec`.
+    Returns None if the boundary is not faithfully representable in M1_10_126.
+    """
+    if codec.mode != "M1_10_126":
+        return None
+    if float(np.linalg.norm(boundary.M_R_gev)) < 1e-12:
+        return None
+
+    k = vev_consts or _measure_canonical_vev_constants(extractor)
+    v_ew = boundary.v_ew_gev
+
+    M_u = v_ew * boundary.Y_u.astype(np.complex128)
+    M_d = v_ew * boundary.Y_d.astype(np.complex128)
+    M_e = v_ew * boundary.Y_e.astype(np.complex128)
+    M_nuD = v_ew * boundary.Y_nu.astype(np.complex128)
+    M_R = boundary.M_R_gev.astype(np.complex128)
+    M_L = boundary.M_L_gev.astype(np.complex128)
+
+    if not codec.include_type_ii and float(np.linalg.norm(M_L)) > 1e-15:
+        return None
+
+    # Reject textures with non-negligible antisymmetric (120_A) part
+    for mat in (M_u, M_d, M_e, M_nuD):
+        asym = float(np.linalg.norm(mat - mat.T)) / max(1e-15, float(np.linalg.norm(mat)))
+        if asym > 1e-3:
+            return None
+
+    # Exact Takagi rotation putting M_R / k_126R into positive diagonal form
+    C_R = 0.5 * ((M_R / k["k_126R"]) + (M_R / k["k_126R"]).T)
+    U_tak, m_diag = takagi_factorization(C_R)
+    if float(m_diag[0]) <= 1e-30:
+        return None
+
+    def _rot(A: np.ndarray) -> np.ndarray:
+        R = U_tak.conj().T @ A @ U_tak.conj()
+        return 0.5 * (R + R.T)
+
+    M_u_r, M_d_r, M_e_r, M_nu_r = _rot(M_u), _rot(M_d), _rot(M_e), _rot(M_nuD)
+    M_R_r = _rot(M_R)
+    M_L_r = _rot(M_L)
+
+    H_u = 0.25 * (3.0 * M_u_r + M_nu_r) / k["k_10u"]
+    H_d = 0.25 * (3.0 * M_d_r + M_e_r) / k["k_10d"]
+    S_u = 0.25 * (M_u_r - M_nu_r) / k["k_126u"]
+    S_d = 0.25 * (M_d_r - M_e_r) / k["k_126d"]
+
+    D_R = np.diag(m_diag.astype(np.complex128))
+    norm_DR_sq = float(np.sum(m_diag ** 2))
+    norm_Hu_sq = float(np.sum(np.abs(H_u) ** 2))
+    if norm_Hu_sq < 1e-30 or norm_DR_sq < 1e-30:
+        return None
+
+    # Recover scalar ratios relative to v10_u and v_R and verify M1 proportionality & phase rules
+    ratio_10d_over_10u_c = complex(np.vdot(H_u, H_d) / norm_Hu_sq)
+    ratio_su_over_R_c = complex(np.vdot(D_R, S_u) / norm_DR_sq)
+    ratio_sd_over_R_c = complex(np.vdot(D_R, S_d) / norm_DR_sq)
+
+    ratio_10d_over_10u = float(ratio_10d_over_10u_c.real)
+    ratio_su_over_R = float(ratio_su_over_R_c.real)
+
+    # Check both complex-phase mismatch (H_d/H_u and S_u/D_R must be real in M1)
+    # and matrix non-proportionality (e.g. off-diagonal Y126 or distinct 10_H couplings)
+    norm_Hd = float(np.linalg.norm(H_d))
+    if norm_Hd > 1e-12:
+        res_Hd = float(np.linalg.norm(H_d - ratio_10d_over_10u * H_u)) / norm_Hd
+        if res_Hd > max_rel_err:
+            return None
+    norm_Su = float(np.linalg.norm(S_u))
+    if norm_Su > 1e-12:
+        res_Su = float(np.linalg.norm(S_u - ratio_su_over_R * D_R)) / norm_Su
+        if res_Su > max_rel_err:
+            return None
+    norm_Sd = float(np.linalg.norm(S_d))
+    if norm_Sd > 1e-12:
+        res_Sd = float(np.linalg.norm(S_d - ratio_sd_over_R_c * D_R)) / norm_Sd
+        if res_Sd > max_rel_err:
+            return None
+
+    # Choose v_R inside the feasible range so both m_diag[0]/v_R >= exp(-16) and
+    # m_diag[-1]/v_R <= exp(2) hold AND (s126_u^2 + s126_d_mag^2) <= 0.95 on the unit EW sphere,
+    # keeping ew_norm == 1.0 identically without post-clamp drift on v_R or y126_diag.
+    y126_min = math.exp(-16.0)
+    y126_max = math.exp(2.0)
+    v_R_lo = max(1e9, float(m_diag[-1]) / (0.85 * y126_max))
+    v_R_hi = min(10.0 ** 16.5, float(m_diag[0]) / (1.15 * y126_min))
+    r126_sq = (ratio_su_over_R ** 2 + abs(ratio_sd_over_R_c) ** 2) / (v_ew ** 2)
+    v_R_hi_sphere = min(v_R_hi, math.sqrt(0.95 / r126_sq)) if r126_sq > 0.0 else v_R_hi
+
+    if v_R_lo <= v_R_hi_sphere:
+        v_R = min(v_R_hi_sphere, max(v_R_lo, float(m_diag[-1]) / 0.2))
+        y126_diag = np.clip(m_diag / v_R, y126_min, y126_max)
+        s126_u = (ratio_su_over_R * v_R) / v_ew
+        s126_d_c = (ratio_sd_over_R_c * v_R) / v_ew
+        s126_d_mag = abs(s126_d_c)
+        s126_d_ph = float(np.angle(s126_d_c)) if s126_d_mag > 1e-14 else 0.0
+        rem_10_sq = max(1e-6, 1.0 - (s126_u ** 2 + s126_d_mag ** 2))
+        s10_u = math.sqrt(rem_10_sq / (1.0 + ratio_10d_over_10u ** 2))
+        s10_d = s10_u * ratio_10d_over_10u
+        Y10_rec = H_u / (v_ew * s10_u)
+    else:
+        y10_scale = max(float(np.max(np.abs(H_u))) / (0.85 * v_ew), 1e-8)
+        v10_u = float(np.max(np.abs(H_u))) / y10_scale
+        s10_u = v10_u / v_ew
+        s10_d = s10_u * ratio_10d_over_10u
+        Y10_rec = H_u / v10_u
+        if v_R_lo <= v_R_hi:
+            v_R = min(v_R_hi, max(v_R_lo, float(m_diag[-1]) / 0.2))
+        else:
+            v_R = max(1e9, min(10.0 ** 16.5, math.sqrt(float(m_diag[0]) * float(m_diag[-1])) / math.exp(-7.0)))
+        y126_diag = np.clip(m_diag / v_R, y126_min, y126_max)
+        s126_u = (ratio_su_over_R * v_R) / v_ew
+        s126_d_c = (ratio_sd_over_R_c * v_R) / v_ew
+        s126_d_mag = abs(s126_d_c)
+        s126_d_ph = float(np.angle(s126_d_c)) if s126_d_mag > 1e-14 else 0.0
+        ew_norm = math.sqrt(s10_u ** 2 + s10_d ** 2 + s126_u ** 2 + s126_d_mag ** 2)
+        if ew_norm > 1e-15:
+            s10_u /= ew_norm
+            s10_d /= ew_norm
+            s126_u /= ew_norm
+            s126_d_mag /= ew_norm
+            Y10_rec = Y10_rec * ew_norm
+            y126_diag = np.clip(y126_diag * ew_norm, y126_min, y126_max)
+            v_R = v_R / ew_norm
+
+    dev = extractor.basis.device
+    single = BatchedSpin10YukawaTexture(
+        extractor, batch_size=1, mode="M1_10_126", include_type_ii=codec.include_type_ii, v_ew_gev=v_ew
+    ).to(dev)
+    with torch.no_grad():
+        single.log_y126_diag[0] = torch.tensor(np.log(y126_diag), dtype=torch.float64, device=dev)
+        y10_6 = [Y10_rec[0, 0], Y10_rec[1, 1], Y10_rec[2, 2], Y10_rec[0, 1], Y10_rec[0, 2], Y10_rec[1, 2]]
+        single.y10_re[0] = torch.tensor([z.real for z in y10_6], dtype=torch.float64, device=dev)
+        single.y10_im[0] = torch.tensor([z.imag for z in y10_6], dtype=torch.float64, device=dev)
+        single.v10_u_scale[0] = s10_u
+        single.v10_d_scale[0] = s10_d
+        single.v126_u_scale[0] = s126_u
+        single.v126_d_scale[0] = s126_d_mag
+        single.v126_d_phase[0] = s126_d_ph
+        single.log10_vR[0] = math.log10(max(1e-30, v_R))
+        if codec.include_type_ii:
+            C_L = M_L_r / k["k_126L"]
+            norm_CL = float(np.linalg.norm(C_L))
+            if norm_CL < 1e-18:
+                # Set to BatchedSpin10YukawaTexture's lower clamp floor (-14.0 -> 1e-14 GeV)
+                # so vanishing M_L never inherits the -10.5 constructor default (~0.03 eV).
+                single.log10_vL[0] = -14.0
+                single.vL_phase[0] = 0.0
+            else:
+                ratio_L_over_R_c = complex(np.vdot(D_R, C_L) / norm_DR_sq)
+                res_CL = float(np.linalg.norm(C_L - ratio_L_over_R_c * D_R)) / norm_CL
+                if res_CL > max_rel_err:
+                    return None
+                vL_c = ratio_L_over_R_c * v_R
+                if abs(vL_c) <= 1e-15:
+                    single.log10_vL[0] = -14.0
+                    single.vL_phase[0] = 0.0
+                else:
+                    single.log10_vL[0] = math.log10(max(1e-14, min(1e-6, abs(vL_c))))
+                    single.vL_phase[0] = float(np.angle(vL_c))
+
+        # Post-clamp reconstruction audit: verify fermion matrices, per-eigenvalue M_R,
+        # and seesaw M_nu_light_ev so hierarchical clipping never passes silently.
+        rec_masses = single()
+        rec_mr = rec_masses.M_R[0].cpu().numpy()
+        checks: list[tuple[np.ndarray, np.ndarray]] = [
+            (M_u_r, rec_masses.M_u[0].cpu().numpy()),
+            (M_d_r, rec_masses.M_d[0].cpu().numpy()),
+            (M_e_r, rec_masses.M_e[0].cpu().numpy()),
+            (M_nu_r, rec_masses.M_nu_D[0].cpu().numpy()),
+            (M_R_r, rec_mr),
+        ]
+        if codec.include_type_ii and float(np.linalg.norm(M_L_r)) > 1e-15:
+            checks.append((M_L_r, rec_masses.M_L[0].cpu().numpy()))
+        for ref_mat, rec_mat in checks:
+            ref_norm = float(np.linalg.norm(ref_mat))
+            if ref_norm > 1e-15:
+                rel = float(np.linalg.norm(rec_mat - ref_mat)) / ref_norm
+                if not math.isfinite(rel) or rel > max_rel_err:
+                    return None
+
+        # Per-eigenvalue M_R check (catches light M_R1 clipping hidden by large M_R3)
+        s_mr_ref = np.linalg.svd(M_R_r, compute_uv=False)[::-1]
+        s_mr_rec = np.linalg.svd(rec_mr, compute_uv=False)[::-1]
+        for s_ref_i, s_rec_i in zip(s_mr_ref, s_mr_rec, strict=True):
+            if s_ref_i > 1e-30:
+                if abs(float(s_rec_i) - float(s_ref_i)) / float(s_ref_i) > max_rel_err:
+                    return None
+
+        # Seesaw M_nu_light_ev check
+        U_r, s_r, Vh_r = np.linalg.svd(M_R_r)
+        s_inv = s_r / (s_r * s_r + 1e-12)
+        M_R_inv_ref = (Vh_r.conj().T * s_inv[np.newaxis, :]) @ U_r.conj().T
+        M_nu_ref_ev = 1e9 * 0.5 * ((M_L_r - M_nu_r @ M_R_inv_ref @ M_nu_r.T) + (M_L_r - M_nu_r @ M_R_inv_ref @ M_nu_r.T).T)
+        ref_nu_norm = float(np.linalg.norm(M_nu_ref_ev))
+        if ref_nu_norm > 1e-12:
+            rec_nu_ev = rec_masses.M_nu_light_ev[0].cpu().numpy()
+            if float(np.linalg.norm(rec_nu_ev - M_nu_ref_ev)) / ref_nu_norm > max_rel_err:
+                return None
+
+    return codec.pack(single)[0]

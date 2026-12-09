@@ -1,0 +1,334 @@
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from intertwiner.blackboard_ast import ExprAST, Rat, rat_ast_bounded
+from intertwiner.clifford_bridge_proposer import CommutingCheck
+from intertwiner.rg_gauge_yukawa import CoupledRGResult
+from intertwiner.spin10_yukawa_observables import NeutrinoOrdering
+
+if TYPE_CHECKING:
+    from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
+
+try:
+    from scipy.special import kn as _scipy_kn
+except ImportError:
+    _scipy_kn = None
+from .constants import (
+    DESI_DR2_LCDM_SUM_MNU_EV,
+    DESI_DR2_LENSING_SUM_MNU_EV,
+    DESI_DR2_W0WA_SUM_MNU_EV,
+    KAMLAND_ZEN_800_HIGH_MEV,
+    KAMLAND_ZEN_800_LOW_MEV,
+    LEGEND_200_HIGH_MEV,
+    LEGEND_1000_LOW_MEV,
+    MIN_PHYSICAL_SUM_MNU_IO_EV,
+    MIN_PHYSICAL_SUM_MNU_NO_EV,
+    PLANCK_2018_LCDM_SUM_MNU_EV,
+    SUM_MNU_POLICY_LIMITS_EV,
+    BoltzmannSolverMode,
+    CosmoSumMnuStatus,
+    InitialAbundance,
+    SumMnuPolicy,
+    ZeroNuBBStatus,
+)
+from .leptogenesis import LeptogenesisReport, evaluate_flavored_leptogenesis
+
+# =============================================================================
+# 4. DESI DR2 / Planck sum(m_nu) & KamLAND-Zen 800 / LEGEND m_bb Gates
+# =============================================================================
+
+@dataclass(frozen=True)
+class CosmologyAnd0NuBBReport:
+    ordering: NeutrinoOrdering
+    m_nu_ev: tuple[float, float, float]
+    m_lightest_ev: float
+    sum_m_nu_ev: float
+    m_betabeta_mev: float
+    # Cosmological sum(m_nu) gates
+    passes_desi_dr2_lcdm: bool
+    passes_desi_dr2_lensing: bool
+    passes_planck_2018: bool
+    passes_desi_dr2_w0wa: bool
+    sum_mnu_status: CosmoSumMnuStatus
+    # 0nu2beta m_bb gates
+    passes_kamland_zen_conservative: bool
+    passes_kamland_zen_aggressive: bool
+    passes_legend_200_conservative: bool
+    testable_by_legend_1000: bool
+    zero_nubb_status: ZeroNuBBStatus
+
+def evaluate_cosmology_and_0nubb(
+    boundary: GUTYukawaBoundaryExport,
+    *,
+    rg_result: CoupledRGResult | None = None,
+    ordering: NeutrinoOrdering = "NO",
+) -> CosmologyAnd0NuBBReport:
+    """
+    Evaluate DESI DR2 / Planck sum(m_nu) bounds and KamLAND-Zen 800 / LEGEND-200 /
+    LEGEND-1000 m_bb gates from IR `rg_result` (preferred) or `boundary`.
+    """
+    if rg_result is not None and "m_nu_ev" in rg_result.final_observables:
+        obs = rg_result.final_observables
+        m_nu_raw = [float(x) for x in obs["m_nu_ev"]]
+        obs_ord = obs.get("ordering")
+        if obs_ord == ordering:
+            m_nu = m_nu_raw
+        else:
+            # Re-order into requested PDG ordering (NO: ascending, IO: [m1, m2, m3] with m3 lightest)
+            m_asc = sorted(m_nu_raw)
+            m_nu = m_asc if ordering == "NO" else [m_asc[1], m_asc[2], m_asc[0]]
+        m_bb_mev = 1e3 * float(obs["m_betabeta_ev"])
+    else:
+        # Reconstruct from boundary directly
+        M_nu_ev = boundary.M_nu_light_ev
+        if float(np.max(np.abs(M_nu_ev))) < 1e-25 and float(np.linalg.norm(boundary.M_R_gev)) > 0:
+            M_nu_D = boundary.v_ew_gev * boundary.Y_nu
+            U_r, s_r, Vh_r = np.linalg.svd(boundary.M_R_gev.astype(np.complex128))
+            s_inv = s_r / (s_r * s_r + 1e-12)
+            M_R_inv = (Vh_r.conj().T * s_inv[np.newaxis, :]) @ U_r.conj().T
+            M_nu_gev = boundary.M_L_gev - M_nu_D @ M_R_inv @ M_nu_D.T
+            M_nu_ev = 1e9 * 0.5 * (M_nu_gev + M_nu_gev.T)
+
+        Ue_desc, _, _ = np.linalg.svd(boundary.Y_e)
+        Ue = Ue_desc[:, ::-1]
+        s_asc = np.linalg.svd(M_nu_ev, compute_uv=False)[::-1]
+        m_nu = [float(x) for x in (s_asc if ordering == "NO" else s_asc[[1, 2, 0]])]
+        m_bb_mev = 1e3 * float(np.abs((Ue.conj().T @ M_nu_ev @ Ue.conj())[0, 0]))
+
+    sum_mnu = float(sum(m_nu))
+    m_lightest = float(min(m_nu))
+
+    phys_floor_ev = MIN_PHYSICAL_SUM_MNU_IO_EV if ordering == "IO" else MIN_PHYSICAL_SUM_MNU_NO_EV
+    meets_floor = math.isfinite(sum_mnu) and (sum_mnu >= phys_floor_ev)
+
+    p_desi = meets_floor and (sum_mnu <= DESI_DR2_LCDM_SUM_MNU_EV)
+    p_lens = meets_floor and (sum_mnu <= DESI_DR2_LENSING_SUM_MNU_EV)
+    p_planck = meets_floor and (sum_mnu <= PLANCK_2018_LCDM_SUM_MNU_EV)
+    p_w0wa = meets_floor and (sum_mnu <= DESI_DR2_W0WA_SUM_MNU_EV)
+
+    if not meets_floor:
+        c_status: CosmoSumMnuStatus = "BELOW_OSCILLATION_FLOOR"
+    elif p_desi:
+        c_status = "PASSES_DESI_DR2_LCDM"
+    elif p_lens:
+        c_status = "PASSES_DESI_LENSING_ONLY"
+    elif p_planck:
+        c_status = "PASSES_PLANCK_2018_ONLY"
+    elif p_w0wa:
+        c_status = "PASSES_W0WA_CDM_ONLY"
+    else:
+        c_status = "EXCLUDED_BY_COSMOLOGY"
+
+    p_klz_cons = m_bb_mev <= KAMLAND_ZEN_800_HIGH_MEV
+    p_klz_agg = m_bb_mev <= KAMLAND_ZEN_800_LOW_MEV
+    p_l200_cons = m_bb_mev <= LEGEND_200_HIGH_MEV
+    l1000_test = LEGEND_1000_LOW_MEV <= m_bb_mev <= KAMLAND_ZEN_800_HIGH_MEV
+
+    if not p_klz_cons:
+        bb_status: ZeroNuBBStatus = "EXCLUDED_BY_KAMLAND_ZEN_CONSERVATIVE"
+    elif not p_klz_agg:
+        bb_status = "IN_KAMLAND_ZEN_NME_BAND"
+    elif m_bb_mev >= LEGEND_1000_LOW_MEV:
+        bb_status = "TESTABLE_BY_LEGEND_1000"
+    else:
+        bb_status = "BELOW_LEGEND_1000_REACH"
+
+    return CosmologyAnd0NuBBReport(
+        ordering=ordering,
+        m_nu_ev=(m_nu[0], m_nu[1], m_nu[2]),
+        m_lightest_ev=m_lightest,
+        sum_m_nu_ev=sum_mnu,
+        m_betabeta_mev=m_bb_mev,
+        passes_desi_dr2_lcdm=p_desi,
+        passes_desi_dr2_lensing=p_lens,
+        passes_planck_2018=p_planck,
+        passes_desi_dr2_w0wa=p_w0wa,
+        sum_mnu_status=c_status,
+        passes_kamland_zen_conservative=p_klz_cons,
+        passes_kamland_zen_aggressive=p_klz_agg,
+        passes_legend_200_conservative=p_l200_cons,
+        testable_by_legend_1000=l1000_test,
+        zero_nubb_status=bb_status,
+    )
+
+# =============================================================================
+# 5. Blackboard BridgeMorphism Gates & Rational Symbol Dictionary Builder
+# =============================================================================
+
+@dataclass(frozen=True)
+class LeptogenesisCosmoGateConfig:
+    enforce_leptogenesis_sign: bool = True
+    enforce_leptogenesis_magnitude: bool = True
+    eta_b_min_ratio: float = 0.25
+    eta_b_max_ratio: float = 4.0
+    sum_mnu_policy: SumMnuPolicy = "desi_dr2_lcdm"
+    enforce_kamland_zen_strict: bool = False  # False -> 122 meV (conservative NME); True -> 28 meV
+
+def build_leptogenesis_cosmo_bridge_checks(
+    lepto: LeptogenesisReport,
+    cosmo: CosmologyAnd0NuBBReport,
+    *,
+    gate_cfg: LeptogenesisCosmoGateConfig | None = None,
+) -> tuple[list[CommutingCheck], dict[str, ExprAST]]:
+    """
+    Emit canonical CommutingChecks & ExactRational ExprASTs to attach onto any
+    RG_FLOW_LIFT BridgeMorphism in spin10_yukawa_blackboard.py.
+    """
+    cfg = gate_cfg or LeptogenesisCosmoGateConfig()
+    checks: list[CommutingCheck] = []
+
+    # 1. Leptogenesis baryon-asymmetry sign gate (eta_B > 0)
+    ratio = lepto.eta_B_ratio
+    ratio_fin = math.isfinite(ratio)
+    if cfg.enforce_leptogenesis_sign:
+        sign_ok = ratio_fin and lepto.has_correct_sign
+        checks.append(
+            CommutingCheck(
+                source_op="leptogenesis_eta_b_sign_gate",
+                target_op="eta_B > 0 (matter over antimatter)",
+                discrepancy_norm=0.0 if sign_ok else (abs(ratio) if ratio_fin else 1e12),
+                exact_symbolic_match=sign_ok,
+            )
+        )
+
+    # 2. Leptogenesis magnitude gate (eta_B within [min_ratio, max_ratio] * 6.12e-10)
+    if cfg.enforce_leptogenesis_magnitude:
+        mag_ok = ratio_fin and (cfg.eta_b_min_ratio <= ratio <= cfg.eta_b_max_ratio)
+        if not ratio_fin:
+            disc = 1e12
+        elif ratio < cfg.eta_b_min_ratio:
+            disc = cfg.eta_b_min_ratio - ratio
+        elif ratio > cfg.eta_b_max_ratio:
+            disc = ratio - cfg.eta_b_max_ratio
+        else:
+            disc = 0.0
+        checks.append(
+            CommutingCheck(
+                source_op="leptogenesis_eta_b_magnitude_gate",
+                target_op=f"{cfg.eta_b_min_ratio:.2f} <= eta_B / 6.12e-10 <= {cfg.eta_b_max_ratio:.2f}",
+                discrepancy_norm=0.0 if mag_ok else abs(disc),
+                exact_symbolic_match=mag_ok,
+            )
+        )
+
+    # 3. Cosmological sum(m_nu) gates: active policy (DESI DR2 / lensing / Planck / w0wa)
+    lim_ev = SUM_MNU_POLICY_LIMITS_EV[cfg.sum_mnu_policy]
+    phys_floor_ev = (
+        MIN_PHYSICAL_SUM_MNU_IO_EV if cosmo.ordering == "IO" else MIN_PHYSICAL_SUM_MNU_NO_EV
+    )
+    sum_fin = math.isfinite(cosmo.sum_m_nu_ev)
+    pol_ok = sum_fin and (phys_floor_ev <= cosmo.sum_m_nu_ev <= lim_ev)
+    if not sum_fin:
+        pol_disc = 1e12
+    elif cosmo.sum_m_nu_ev < phys_floor_ev:
+        pol_disc = phys_floor_ev - cosmo.sum_m_nu_ev
+    elif cosmo.sum_m_nu_ev > lim_ev:
+        pol_disc = cosmo.sum_m_nu_ev - lim_ev
+    else:
+        pol_disc = 0.0
+    op_name = (
+        "cosmo_desi_sum_mnu_gate"
+        if cfg.sum_mnu_policy in ("desi_dr2_lcdm", "desi_dr2_lensing", "desi_dr2_w0wa")
+        else "cosmo_planck_sum_mnu_gate"
+    )
+    checks.append(
+        CommutingCheck(
+            source_op=op_name,
+            target_op=f"{phys_floor_ev:.3f} <= sum(m_nu) <= {lim_ev:.3f} eV ({cfg.sum_mnu_policy})",
+            discrepancy_norm=pol_disc,
+            exact_symbolic_match=pol_ok,
+        )
+    )
+
+    # Always include conservative Planck 2018 0.120 eV baseline check if policy is tighter
+    if cfg.sum_mnu_policy != "planck_2018":
+        planck_ok = sum_fin and cosmo.passes_planck_2018
+        if not sum_fin:
+            planck_disc = 1e12
+        elif cosmo.sum_m_nu_ev < phys_floor_ev:
+            planck_disc = phys_floor_ev - cosmo.sum_m_nu_ev
+        elif cosmo.sum_m_nu_ev > PLANCK_2018_LCDM_SUM_MNU_EV:
+            planck_disc = cosmo.sum_m_nu_ev - PLANCK_2018_LCDM_SUM_MNU_EV
+        else:
+            planck_disc = 0.0
+        checks.append(
+            CommutingCheck(
+                source_op="cosmo_planck_sum_mnu_gate",
+                target_op=f"{phys_floor_ev:.3f} <= sum(m_nu) <= {PLANCK_2018_LCDM_SUM_MNU_EV:.3f} eV (Planck 2018)",
+                discrepancy_norm=planck_disc,
+                exact_symbolic_match=planck_ok,
+            )
+        )
+
+    # 4. 0nu2beta KamLAND-Zen 800 & LEGEND-200 gates
+    mbb_fin = math.isfinite(cosmo.m_betabeta_mev)
+    klz_lim = KAMLAND_ZEN_800_LOW_MEV if cfg.enforce_kamland_zen_strict else KAMLAND_ZEN_800_HIGH_MEV
+    klz_ok = mbb_fin and (cosmo.m_betabeta_mev <= klz_lim)
+    checks.append(
+        CommutingCheck(
+            source_op="cosmo_kamland_zen_mbb_gate",
+            target_op=f"m_bb <= {klz_lim:.1f} meV (KamLAND-Zen 800)",
+            discrepancy_norm=0.0 if klz_ok else ((cosmo.m_betabeta_mev - klz_lim) if mbb_fin else 1e12),
+            exact_symbolic_match=klz_ok,
+        )
+    )
+    l200_ok = mbb_fin and cosmo.passes_legend_200_conservative
+    checks.append(
+        CommutingCheck(
+            source_op="cosmo_legend_200_mbb_gate",
+            target_op=f"m_bb <= {LEGEND_200_HIGH_MEV:.1f} meV (LEGEND-200)",
+            discrepancy_norm=0.0
+            if l200_ok
+            else ((cosmo.m_betabeta_mev - LEGEND_200_HIGH_MEV) if mbb_fin else 1e12),
+            exact_symbolic_match=l200_ok,
+        )
+    )
+
+    regime_int = {"1_flavor": 1, "2_flavor": 2, "3_flavor": 3}[lepto.flavor_regime]
+    max_abs_eps1 = max(abs(v) for v in lepto.cp_report.eps_1_by_flavor.values())
+    mr1_raw = lepto.cp_report.m_R_gev[0]
+    log10_mr1 = math.log10(max(mr1_raw, 1.0)) if math.isfinite(mr1_raw) else float("nan")
+
+    sym_dict: dict[str, ExprAST] = {
+        "Lepto_Flavor_Regime": Rat(regime_int),
+        "Lepto_Log10_MR1_GeV": rat_ast_bounded(log10_mr1, max_denom=1000, allow_nonfinite=True),
+        "Lepto_Eta_B_x1e10": rat_ast_bounded(lepto.eta_B_total * 1e10, max_denom=1000, allow_nonfinite=True),
+        "Lepto_Eta_B_N1_x1e10": rat_ast_bounded(lepto.eta_B_n1 * 1e10, max_denom=1000, allow_nonfinite=True),
+        "Lepto_Eta_B_N2_x1e10": rat_ast_bounded(lepto.eta_B_n2_est * 1e10, max_denom=1000, allow_nonfinite=True),
+        "Lepto_Max_Abs_Eps1_x1e6": rat_ast_bounded(max_abs_eps1 * 1e6, max_denom=1000, allow_nonfinite=True),
+        "Lepto_K1_Total": rat_ast_bounded(lepto.cp_report.K_1_total, max_denom=100, allow_nonfinite=True),
+        "Cosmo_Sum_Mnu_meV": rat_ast_bounded(cosmo.sum_m_nu_ev * 1e3, max_denom=1000, allow_nonfinite=True),
+        "Cosmo_M_Lightest_meV": rat_ast_bounded(cosmo.m_lightest_ev * 1e3, max_denom=1000, allow_nonfinite=True),
+        "Cosmo_M_BetaBeta_meV": rat_ast_bounded(cosmo.m_betabeta_mev, max_denom=1000, allow_nonfinite=True),
+    }
+    return checks, sym_dict
+
+def evaluate_leptogenesis_and_cosmo(
+    boundary: GUTYukawaBoundaryExport,
+    *,
+    rg_result: CoupledRGResult | None = None,
+    ordering: NeutrinoOrdering = "NO",
+    gate_cfg: LeptogenesisCosmoGateConfig | None = None,
+    solver_mode: BoltzmannSolverMode = "boltzmann_ode",
+    initial_abundance: InitialAbundance = "thermal",
+) -> tuple[LeptogenesisReport, CosmologyAnd0NuBBReport, list[CommutingCheck], dict[str, ExprAST]]:
+    """Single-call convenience entrypoint returning reports + ready-to-merge BridgeMorphism gates."""
+    cfg = gate_cfg or LeptogenesisCosmoGateConfig()
+    lepto = evaluate_flavored_leptogenesis(
+        boundary,
+        rg_result=rg_result,
+        solver_mode=solver_mode,
+        initial_abundance=initial_abundance,
+        eta_b_min_ratio=cfg.eta_b_min_ratio,
+        eta_b_max_ratio=cfg.eta_b_max_ratio,
+    )
+    cosmo = evaluate_cosmology_and_0nubb(
+        boundary, rg_result=rg_result, ordering=ordering
+    )
+    checks, sym_dict = build_leptogenesis_cosmo_bridge_checks(lepto, cosmo, gate_cfg=cfg)
+    return lepto, cosmo, checks, sym_dict

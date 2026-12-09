@@ -1,0 +1,383 @@
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import math
+import tempfile
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import torch
+
+from intertwiner.blackboard_controller import (
+    ArmStats,
+    BlackboardArtifactRow,
+    BlackboardStore,
+    ControllerRoundSummary,
+    CounterexampleRow,
+    InMemoryBlackboardStore,
+    OuterSearchController,
+    PostgresBlackboardStore,
+    RepairTicket,
+)
+from intertwiner.clifford_bridge_proposer import (
+    BridgeMorphism,
+    CommutingCheck,
+    hash_bridge_morphism,
+)
+from intertwiner.spin10_yukawa_optimizer import (
+    OptimizerConfig,
+)
+
+if TYPE_CHECKING:
+    from intertwiner.off_blackboard_store import BlobRecord, LocalArtifactStore
+from .dispatcher import _YUKAWA_OP_TO_VIOLATION, YukawaAwareGateDispatcher
+from .models import _rat_ast
+from .proposal import YukawaAdaptiveHyperparams, YukawaProposalAddon
+
+# =============================================================================
+# 4. 4-Arm YukawaOuterSearchController (16 NO/IO + Blob Store + 2-Loop Shooting)
+# =============================================================================
+
+class YukawaOuterSearchController(OuterSearchController):
+    """
+    4-arm outer search controller unifying:
+      - All 16 Spin(10) (M1/M3 x NO/IO x Type-I/Type-I+II x delta_pred/Jcp) configs
+      - Automatic 2-loop UV-to-IR target shooting & RG_FLOW_LIFT BridgeMorphism emission
+      - Content-addressed LocalArtifactStore persistence (GUT boundary, RG states, Jets)
+      - Automatic PostgreSQL artifact_blobs/artifact_blob_links registration when DSN active
+    """
+
+    def __init__(
+        self,
+        store: BlackboardStore,
+        *,
+        blob_store: LocalArtifactStore | None = None,
+        blob_root_dir: str | Path | None = None,
+        ckpt_root_dir: str | Path | None = None,
+        pg_dsn: str | None = None,
+        yukawa_hyperparams: YukawaAdaptiveHyperparams | None = None,
+        exploration_c: float = 1.35,
+        seed: int = 42,
+        device: torch.device | None = None,
+    ) -> None:
+        super().__init__(store, exploration_c=exploration_c, seed=seed, device=device)
+        self.memory.arms["yukawa_fit"] = ArmStats()  # type: ignore[index]
+        self.ckpt_root_dir = Path(ckpt_root_dir) if ckpt_root_dir is not None else None
+        self.yukawa_addon = YukawaProposalAddon(
+            hyperparams=yukawa_hyperparams,
+            ckpt_root_dir=self.ckpt_root_dir,
+            seed=seed,
+            device=device,
+        )
+
+        # Auto-resolve PostgreSQL DSN from PostgresBlackboardStore when not passed explicitly
+        if pg_dsn is None and isinstance(store, PostgresBlackboardStore):
+            pg_dsn = store.dsn
+        self.pg_dsn = pg_dsn
+
+        if blob_store is not None:
+            self.blob_store: LocalArtifactStore | None = blob_store
+        elif blob_root_dir is not None:
+            from intertwiner.off_blackboard_store import LocalArtifactStore
+
+            self.blob_store = LocalArtifactStore(blob_root_dir)
+        else:
+            self.blob_store = None
+
+        # Tracks (artifact_hash -> [(link_role, blob_hash)]) for inspection & offline tests
+        self.blob_links: dict[str, list[tuple[str, str]]] = {}
+        self._pending_round_signals: tuple[list[BlackboardArtifactRow], int, int] | None = None
+        self._pending_round_selection: tuple[Any, RepairTicket | None] | None = None
+        self._pending_yukawa_niches: dict[str, tuple[Any, ...]] = {}
+
+    def _compile_repair_ticket(
+        self, fb: CounterexampleRow, failed_row: BlackboardArtifactRow | None
+    ) -> RepairTicket | None:
+        code = fb.violation_code
+        yukawa_rg_codes = set(_YUKAWA_OP_TO_VIOLATION.values())
+
+        if code not in yukawa_rg_codes:
+            for f in fb.witness.get("failures", []):
+                src_op = f.get("source_op")
+                if isinstance(src_op, str) and src_op in _YUKAWA_OP_TO_VIOLATION:
+                    code = _YUKAWA_OP_TO_VIOLATION[src_op]
+                    break
+
+        if code in yukawa_rg_codes:
+            patch_hint: dict[str, Any] = {"witness": fb.witness}
+            if failed_row is not None:
+                tag_u = f"{failed_row.ood_regime_tag}".upper()
+                if "M3_10_126_120_SCPV" in tag_u:
+                    patch_hint["mode"] = "M3_10_126_120_scpv"
+                elif "FULL_10_126_120" in tag_u:
+                    patch_hint["mode"] = "full_10_126_120"
+                elif "M1_10_126" in tag_u:
+                    patch_hint["mode"] = "M1_10_126"
+                if "_IO_" in tag_u or "|IO|" in tag_u or tag_u.endswith("_IO"):
+                    patch_hint["ordering"] = "IO"
+                elif "_NO_" in tag_u or "|NO|" in tag_u or tag_u.endswith("_NO"):
+                    patch_hint["ordering"] = "NO"
+                if "TYPEI+II" in tag_u:
+                    patch_hint["include_type_ii"] = True
+                elif "TYPEI_" in tag_u or "|TYPEI|" in tag_u:
+                    patch_hint["include_type_ii"] = False
+            return RepairTicket(
+                source_feedback_id=fb.feedback_id,
+                failed_hash=fb.target_hash,
+                violation_code=code,
+                target_arm="yukawa_fit",  # type: ignore[arg-type]
+                patch_hint=patch_hint,
+            )
+
+        return super()._compile_repair_ticket(fb, failed_row)
+
+    async def _persist_and_link_blob(
+        self,
+        rec: BlobRecord,
+        artifact_hash: str,
+        link_role: str,
+    ) -> None:
+        self.blob_links.setdefault(artifact_hash, []).append((link_role, rec.blob_hash))
+        if self.pg_dsn is not None:
+            from intertwiner.off_blackboard_store import register_blob_in_postgres
+
+            await register_blob_in_postgres(
+                self.pg_dsn, rec, artifact_hash=artifact_hash, link_role=link_role
+            )
+
+    async def ingest_blackboard_signals(self) -> tuple[list[BlackboardArtifactRow], int, int]:
+        if self._pending_round_signals is not None:
+            cached = self._pending_round_signals
+            self._pending_round_signals = None
+            return cached
+        verified, n_fb, n_matches = await super().ingest_blackboard_signals()
+        verified_hashes = {r.canonical_hash for r in verified}
+        for h_y in list(self._pending_yukawa_niches.keys()):
+            if h_y in verified_hashes:
+                niche = self._pending_yukawa_niches.pop(h_y)
+                if niche not in self.memory.discovered_niches:
+                    self.memory.discovered_niches.add(niche)
+                    self.memory.arms["yukawa_fit"].reward_sum += 0.5  # type: ignore[index]
+            elif h_y in self.memory.refuted_hashes:
+                self._pending_yukawa_niches.pop(h_y, None)
+        return verified, n_fb, n_matches
+
+    def _select_arm(self) -> tuple[Any, RepairTicket | None]:
+        if self._pending_round_selection is not None:
+            cached = self._pending_round_selection
+            self._pending_round_selection = None
+            return cached
+        return super()._select_arm()
+
+    async def run_one_round(self, round_index: int) -> ControllerRoundSummary:
+        verified, n_fb, n_matches = await self.ingest_blackboard_signals()
+        arm_name, repair = self._select_arm()
+
+        if arm_name != "yukawa_fit":
+            # Delegate base arms cleanly to OuterSearchController (no DRY drift)
+            self._pending_round_signals = (verified, n_fb, n_matches)
+            self._pending_round_selection = (arm_name, repair)
+            try:
+                return await super().run_one_round(round_index)
+            finally:
+                self._pending_round_signals = None
+                self._pending_round_selection = None
+
+        # --- Execute 'yukawa_fit' Arm (16 NO/IO + 2-Loop Shooting + Off-Blackboard Blobs) ---
+        self.memory.arms["yukawa_fit"].pulls += 1  # type: ignore[index]
+        shot = await asyncio.to_thread(
+            self.yukawa_addon.propose_with_shooting,
+            verified,
+            self.memory.refuted_hashes,
+            repair=repair,
+        )
+
+        pkg = shot.uv_package
+        fit = shot.fit
+        rt = shot.round_trip
+
+        # 1. Submit UV Spin(10) Yukawa BridgeMorphism
+        uv_model_ver = (
+            self.yukawa_addon._last_flow_version_tag
+            or f"spin10_yukawa_{fit.config.mode}_{fit.config.ordering}"
+        )
+        h_uv = await self.store.submit(
+            artifact_kind="BRIDGE_MORPHISM",
+            payload=pkg.bridge.model_dump(mode="json"),
+            producer_module="bridge_opt",
+            model_version=uv_model_ver,
+            precision_mode="fp64",
+            ood_regime_tag=shot.ood_regime_tag,
+            invariance_class="STRICT_INVARIANT",
+            parent_hashes=shot.parent_hashes,
+            residual_l2=(fit.chi2_total if math.isfinite(fit.chi2_total) else None),
+        )
+
+        # 2. Anchor IR RG_FLOW_LIFT BridgeMorphism to h_uv BEFORE hashing & submission
+        #    so rt.bridge_hash matches the submitted payload's canonical hash.
+        anchored_rg_bridge = rt.bridge.model_copy(update={"source_hash": h_uv})
+        rt = dataclasses.replace(
+            rt,
+            bridge=anchored_rg_bridge,
+            bridge_hash=hash_bridge_morphism(anchored_rg_bridge),
+        )
+        rg_bridge_payload = anchored_rg_bridge.model_dump(mode="json")
+        h_rg = await self.store.submit(
+            artifact_kind="BRIDGE_MORPHISM",
+            payload=rg_bridge_payload,
+            producer_module="rg_generator",
+            model_version=f"coupled_rg_loop{rt.rg_result.loop_order}_{fit.config.ordering}",
+            precision_mode="fp64",
+            ood_regime_tag=f"{shot.ood_regime_tag}_mz",
+            invariance_class="STRICT_INVARIANT",
+            parent_hashes=[h_uv],
+            residual_l2=(rt.chi2_mz_total if math.isfinite(rt.chi2_mz_total) else None),
+        )
+
+        self._pending_yukawa_niches[h_uv] = pkg.niche
+        self.memory.submitted_by_arm[h_uv] = "yukawa_fit"  # type: ignore[assignment]
+        self.memory.submitted_by_arm[h_rg] = "yukawa_fit"  # type: ignore[assignment]
+        weight_map: dict[str, float] | None = getattr(self.memory, "submitted_weight_by_hash", None)
+        if weight_map is not None:
+            weight_map[h_uv] = 0.5
+            weight_map[h_rg] = 0.5
+        anchored_boundary = dataclasses.replace(pkg.boundary_export, bridge_hash=h_uv)
+        self.yukawa_addon.config_by_hash[h_uv] = fit.config
+        self.yukawa_addon.config_by_hash[h_rg] = fit.config
+        self.yukawa_addon.last_boundary_exports[h_uv] = anchored_boundary
+        # Bound long-running daemon caches to 2048 entries (FIFO eviction)
+        cache_maps: tuple[dict[str, Any], ...] = (
+            self.yukawa_addon.config_by_hash,
+            self.yukawa_addon.last_boundary_exports,
+            self.blob_links,
+        )
+        for cache_map in cache_maps:
+            while len(cache_map) > 2048:
+                cache_map.pop(next(iter(cache_map)))
+
+        # 3. Persist off-blackboard numerical blobs via LocalArtifactStore (+ PG registration)
+        if self.blob_store is not None:
+            rec_b = await asyncio.to_thread(self.blob_store.put_gut_boundary, anchored_boundary)
+            rec_rg = await asyncio.to_thread(self.blob_store.put_coupled_rg_result, rt.rg_result)
+            await self._persist_and_link_blob(rec_b, h_uv, "gut_boundary")
+            await self._persist_and_link_blob(rec_rg, h_rg, "rg_states")
+
+            jet_segs = [list(seg) for seg in rt.jet_segments if seg]
+            if not jet_segs and rt.jet_samples:
+                jet_segs = [list(rt.jet_samples)]
+            if jet_segs:
+                rec_j = await asyncio.to_thread(self.blob_store.put_jet_trajectories, jet_segs)
+                await self._persist_and_link_blob(rec_j, h_rg, "sindy_jets")
+
+        return ControllerRoundSummary(
+            round_index=round_index,
+            selected_arm="yukawa_fit",  # type: ignore[arg-type]
+            was_repair=(repair is not None),
+            submitted_hashes=(h_uv, h_rg),
+            counterexamples_ingested=n_fb,
+            cross_model_matches=n_matches,
+            discovered_niches_total=len(self.memory.discovered_niches),
+        )
+
+# =============================================================================
+# 5. End-to-End Smoke Test: 16 NO/IO Grid, Blob Store, 2-Loop Shooting & RG Repair
+# =============================================================================
+
+async def _run_full_shooting_and_blob_test(rounds: int = 6) -> None:
+    from intertwiner.off_blackboard_store import LocalArtifactStore
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dispatcher = YukawaAwareGateDispatcher()
+    store = InMemoryBlackboardStore(dispatcher=dispatcher)
+
+    with tempfile.TemporaryDirectory(prefix="yukawa_ctrl_blobs_") as tmpdir:
+        blob_store = LocalArtifactStore(tmpdir)
+        fast_hp = YukawaAdaptiveHyperparams(
+            batch_size=10,
+            adam_steps=140,
+            top_k_polish=2,
+            lbfgs_steps=25,
+            basin_hops=1,
+            shooting_rounds=2,
+            rg_points_per_segment=20,
+            lam_gut=0.04,
+            max_chi2_accept=500.0,     # Loose smoke-test budget; tighten to 25.0 in production
+            max_mz_chi2_accept=1000.0, # Loose smoke-test budget; tighten to 35.0 in production
+        )
+        ctrl = YukawaOuterSearchController(
+            store,
+            blob_store=blob_store,
+            yukawa_hyperparams=fast_hp,
+            seed=42,
+            device=dev,
+        )
+
+        # 1. Confirm complete 16-configuration NO/IO sweep grid
+        assert len(ctrl.yukawa_addon._grid) == 16
+        assert {k[1] for k in ctrl.yukawa_addon._grid} == {"NO", "IO"}
+        print(f"[PASS] 16-configuration NO/IO grid verified (device={dev}).")
+
+        # 2. Inject a deliberate RG_HIGGS_INSTABILITY counterexample -> verify automatic repair
+        bad_rg_bridge = BridgeMorphism(
+            source_hash="uv_spin10_cl10_0",
+            target_hash="ir_mz_NO_loop2_bad_lambda",
+            morphism_kind="RG_FLOW_LIFT",
+            symbol_dictionary={"RG_Min_Higgs_Lambda": _rat_ast(-0.25)},
+            commuting_checks=[
+                CommutingCheck(
+                    source_op="coupled_rg_higgs_stability_bound",
+                    target_op="min_mu lambda(mu) >= -0.050",
+                    discrepancy_norm=0.20,
+                    exact_symbolic_match=False,
+                )
+            ],
+        )
+        bad_h = await store.submit(
+            artifact_kind="BRIDGE_MORPHISM",
+            payload=bad_rg_bridge.model_dump(mode="json"),
+            producer_module="rg_generator",
+            model_version="deliberate_instability_test",
+            precision_mode="fp64",
+            ood_regime_tag="seed_rg_instability",
+            invariance_class="STRICT_INVARIANT",
+        )
+        assert store.artifacts[bad_h].epistemic_state == "REFUTED"
+        assert store.feedback_rows[0][0].violation_code == "RG_HIGGS_INSTABILITY"
+        ctrl.yukawa_addon.config_by_hash[bad_h] = OptimizerConfig(mode="M1_10_126", ordering="IO")
+
+        # 3. Run 4-arm controller: Round 1 repairs RG_HIGGS_INSTABILITY (escalating lam_gut)
+        #    and executes 2-loop UV->IR shooting on IO, persisting all 3 blobs!
+        summaries = await ctrl.run(max_rounds=rounds)
+        assert summaries[0].was_repair and summaries[0].selected_arm == "yukawa_fit"
+        assert len(summaries[0].submitted_hashes) == 2
+        assert ctrl.yukawa_addon.hp.lam_gut > 0.04, "Repair failed to raise lam_gut!"
+
+        # 4. Verify LocalArtifactStore integrity & linked blobs
+        scrub = blob_store.verify_all()
+        assert scrub["verified_count"] >= 3 and scrub["corrupt_count"] == 0, scrub
+        h_uv_0, h_rg_0 = summaries[0].submitted_hashes
+        assert ("gut_boundary" in [r for r, _ in ctrl.blob_links[h_uv_0]])
+        rg_roles = {r for r, _ in ctrl.blob_links[h_rg_0]}
+        assert rg_roles == {"rg_states", "sindy_jets"}, rg_roles
+
+        # Reload persisted GUT boundary and verify exact matrix preservation
+        b_hash_0 = ctrl.blob_links[h_uv_0][0][1]
+        loaded_b = blob_store.load_gut_boundary(b_hash_0, verify_hash=True)
+        assert np.array_equal(loaded_b.Y_u, ctrl.yukawa_addon.last_boundary_exports[h_uv_0].Y_u)
+
+        print("\n--- Updated YukawaOuterSearchController Summary ---")
+        print(
+            f"[PASS] Repaired RG_HIGGS_INSTABILITY (lam_gut: 0.04 -> {ctrl.yukawa_addon.hp.lam_gut:.2f}); "
+            f"shooting refined {len(ctrl.yukawa_addon.targets_by_config)} config target(s)."
+        )
+        print(
+            f"[PASS] LocalArtifactStore verified {scrub['verified_count']} blobs "
+            f"(corrupt={scrub['corrupt_count']}); linked artifacts={len(ctrl.blob_links)}"
+        )
+        for arm_name, st in ctrl.memory.arms.items():
+            print(
+                f"  Arm {arm_name:11s}: pulls={st.pulls}, passes={st.passes}, "
+                f"fails={st.fails}, reward={st.reward_sum:.2f}"
+            )

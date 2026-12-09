@@ -1,0 +1,248 @@
+from __future__ import annotations
+
+import dataclasses
+import itertools
+import math
+import time
+from collections.abc import Sequence
+from typing import Any
+
+import torch
+
+from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis
+from intertwiner.spin10_yukawa_observables import (
+    BatchedSpin10YukawaTexture,
+    DifferentiableSpin10MassExtractor,
+    GUTTargetBenchmarks,
+    NeutrinoOrdering,
+    TextureMode,
+    compute_flavor_observables,
+    compute_gut_chi2_loss,
+)
+
+from .helpers import (
+    _clip_grad_per_candidate,
+    _extract_single_candidate,
+    _package_fit_result,
+    _perturb_single_model,
+    _polish_lbfgs,
+    _reseed_stalled_candidates,
+)
+from .models import OptimizerConfig, YukawaFitResult
+
+# =============================================================================
+# 5. Main 3-Stage Single-GPU Optimizer & Multi-Config Sweep Driver
+# =============================================================================
+
+def optimize_spin10_yukawa_texture(
+    extractor: DifferentiableSpin10MassExtractor,
+    config: OptimizerConfig,
+    *,
+    base_target: GUTTargetBenchmarks | None = None,
+    flow_prior: Any | None = None,
+) -> YukawaFitResult:
+    """
+    Fit one Spin(10) Yukawa configuration in 3 stages on GPU/CPU:
+      Stage 1: Batched parallel AdamW (B candidates) + cosine LR + elitist reseeding.
+      Stage 2: Top-K candidate extraction & FP64 strong-Wolfe L-BFGS polish.
+      Stage 3: Controlled basin-hopping around the best minimum + L-BFGS re-polish.
+    """
+    t0 = time.perf_counter()
+    dev = extractor.device
+    base = (
+        base_target.with_ordering(config.ordering)
+        if base_target is not None
+        else GUTTargetBenchmarks.nufit60(config.ordering)
+    )
+    target = dataclasses.replace(base, weight_pmns_J=config.weight_pmns_J)
+    gen = torch.Generator(device=dev).manual_seed(config.seed + 1009)
+
+    # --- Stage 1: Batched Multi-Start AdamW (Hybrid Top-B when flow_prior provided) ---
+    if flow_prior is not None:
+        from intertwiner.clifford_yukawa_generator import TextureParameterCodec, warm_start_batched_texture
+
+        m_flow = warm_start_batched_texture(
+            flow_prior,
+            extractor,
+            target,
+            batch_size=config.batch_size,
+            mode=config.mode,
+            include_type_ii=config.include_type_ii,
+            flow_fraction=1.0,
+            seed=config.seed,
+        )
+        m_rand = BatchedSpin10YukawaTexture(
+            extractor,
+            batch_size=config.batch_size,
+            mode=config.mode,
+            include_type_ii=config.include_type_ii,
+            v_ew_gev=target.v_ew_gev,
+            seed=config.seed + 313,
+        ).to(dev)
+        with torch.no_grad():
+            masses_f, d_f = m_flow.forward_with_yukawas()
+            c_f, _ = compute_gut_chi2_loss(
+                compute_flavor_observables(masses_f, ordering=target.ordering),
+                target,
+                yukawas=d_f,
+                reg_weight=config.reg_weight,
+            )
+            masses_r, d_r = m_rand.forward_with_yukawas()
+            c_r, _ = compute_gut_chi2_loss(
+                compute_flavor_observables(masses_r, ordering=target.ordering),
+                target,
+                yukawas=d_r,
+                reg_weight=config.reg_weight,
+            )
+            codec = TextureParameterCodec(
+                extractor, mode=config.mode, include_type_ii=config.include_type_ii
+            )
+            all_theta = torch.cat([codec.pack(m_flow), codec.pack(m_rand)], dim=0)
+            all_chi2 = torch.cat([c_f, c_r], dim=0)
+            all_chi2 = torch.where(torch.isfinite(all_chi2), all_chi2, torch.full_like(all_chi2, 1e30))
+            _, top_idx = torch.topk(all_chi2, k=config.batch_size, largest=False)
+            codec.unpack_into(m_flow, all_theta[top_idx])
+        batched = m_flow
+    else:
+        batched = BatchedSpin10YukawaTexture(
+            extractor,
+            batch_size=config.batch_size,
+            mode=config.mode,
+            include_type_ii=config.include_type_ii,
+            v_ew_gev=target.v_ew_gev,
+            seed=config.seed,
+        ).to(dev)
+
+    active_params = [p for p in batched.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(active_params, lr=config.adam_lr, weight_decay=0.0)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=max(1, config.adam_steps), eta_min=config.adam_lr * 0.05
+    )
+
+    last_loss_vec = torch.full((config.batch_size,), float("inf"), dtype=torch.float64, device=dev)
+
+    for step in range(1, config.adam_steps + 1):
+        opt.zero_grad(set_to_none=True)
+        masses, d = batched.forward_with_yukawas()
+        obs = compute_flavor_observables(masses, ordering=target.ordering)
+        # Mild regularizer ramp during first 20% of Adam lets hierarchy align first
+        ramp = min(1.0, step / max(1.0, 0.2 * config.adam_steps))
+        loss_vec, _ = compute_gut_chi2_loss(
+            obs, target, yukawas=d, reg_weight=config.reg_weight * ramp
+        )
+        last_loss_vec = loss_vec.detach()
+
+        safe_loss = torch.where(torch.isfinite(loss_vec), loss_vec, torch.zeros_like(loss_vec))
+        safe_loss.sum().backward()
+        _clip_grad_per_candidate(batched, config.max_grad_norm)
+        opt.step()
+        sched.step()
+
+        if config.reseed_every > 0 and (step % config.reseed_every == 0) and step < config.adam_steps:
+            _reseed_stalled_candidates(
+                batched, opt, last_loss_vec, noise_scale=config.reseed_noise_scale, gen=gen
+            )
+
+    # Rank final Adam candidates with full regularizer weight
+    with torch.no_grad():
+        masses_fin, d_fin = batched.forward_with_yukawas()
+        obs_fin = compute_flavor_observables(masses_fin, ordering=target.ordering)
+        final_vec, _ = compute_gut_chi2_loss(
+            obs_fin, target, yukawas=d_fin, reg_weight=config.reg_weight
+        )
+        ranking_vals = torch.where(torch.isfinite(final_vec), final_vec, torch.full_like(final_vec, 1e30))
+        top_indices = torch.argsort(ranking_vals)[: max(1, min(config.top_k_polish, config.batch_size))].tolist()
+
+    # --- Stage 2: Top-K High-Precision L-BFGS Polish ---
+    best_model: BatchedSpin10YukawaTexture | None = None
+    best_loss = float("inf")
+
+    for idx in top_indices:
+        cand = _extract_single_candidate(batched, int(idx))
+        val = _polish_lbfgs(cand, target, max_iter=config.lbfgs_steps, reg_weight=config.reg_weight)
+        if val < best_loss or best_model is None:
+            best_loss = val
+            best_model = cand
+
+    assert best_model is not None
+
+    # --- Stage 3: Basin-Hopping Perturbation + L-BFGS Re-Polish ---
+    for hop in range(config.basin_hops):
+        hop_scale = config.hop_noise_scale * (0.7 ** hop)
+        hopped = _perturb_single_model(best_model, hop_scale, gen)
+        val = _polish_lbfgs(
+            hopped, target, max_iter=max(20, config.lbfgs_steps // 2), reg_weight=config.reg_weight
+        )
+        if val < best_loss:
+            best_loss = val
+            best_model = hopped
+
+    elapsed = time.perf_counter() - t0
+    return _package_fit_result(best_model, config, target, elapsed)
+
+def run_spin10_texture_sweep(
+    *,
+    modes: Sequence[TextureMode] = ("M1_10_126", "M3_10_126_120_scpv"),
+    orderings: Sequence[NeutrinoOrdering] = ("NO", "IO"),
+    seesaw_type_ii_flags: Sequence[bool] = (False, True),
+    pmns_cp_weights: Sequence[float] = (0.0, 1.0),
+    batch_size: int = 64,
+    adam_steps: int = 600,
+    top_k_polish: int = 4,
+    lbfgs_steps: int = 80,
+    basin_hops: int = 3,
+    base_target: GUTTargetBenchmarks | None = None,
+    seed: int = 42,
+    device: torch.device | None = None,
+) -> list[YukawaFitResult]:
+    """
+    Sweep all requested combinations of (TextureMode, NeutrinoOrdering, Type-I vs
+    Type-I+II, free vs constrained delta_CP) on a single shared Cl(10,0)
+    Spin10YukawaBasis, returning results ranked by physical viability first, then
+    lowest chi2_total.
+    """
+    dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    basis = Spin10YukawaBasis(device=dev)
+    extractor = DifferentiableSpin10MassExtractor(basis).to(dev)
+
+    results: list[YukawaFitResult] = []
+    for run_idx, (mode, ordering, use_t2, w_cp) in enumerate(
+        itertools.product(modes, orderings, seesaw_type_ii_flags, pmns_cp_weights)
+    ):
+        cfg = OptimizerConfig(
+            mode=mode,
+            ordering=ordering,
+            include_type_ii=use_t2,
+            weight_pmns_J=w_cp,
+            batch_size=batch_size,
+            adam_steps=adam_steps,
+            top_k_polish=top_k_polish,
+            lbfgs_steps=lbfgs_steps,
+            basin_hops=basin_hops,
+            seed=seed + 37 * run_idx,
+        )
+        results.append(optimize_spin10_yukawa_texture(extractor, cfg, base_target=base_target))
+
+    results.sort(
+        key=lambda r: (
+            0 if r.viability.all_gates_passed else 1,
+            r.chi2_total if math.isfinite(r.chi2_total) else float("inf"),
+        )
+    )
+    return results
+
+def format_sweep_table(results: Sequence[YukawaFitResult]) -> str:
+    header = (
+        f"{'Configuration':42s} | {'chi2':>8s} | {'dof':>4s} | {'viable':>6s} | "
+        f"{'max|Y|':>6s} | {'sum_mnu':>10s} | {'dCP_l(deg)':>10s} | {'m_bb(meV)':>9s} | {'t(s)':>5s}"
+    )
+    lines = [header, "-" * len(header)]
+    for r in results:
+        v, obs = r.viability, r.observables_summary
+        chi2_str = f"{r.chi2_total:8.2f}" if math.isfinite(r.chi2_total) else f"{'NaN':>8s}"
+        lines.append(
+            f"{r.config.label:42s} | {chi2_str} | {r.dof:4d} | {str(v.all_gates_passed):>6s} | "
+            f"{v.max_yukawa_abs:6.2f} | {1e3 * v.sum_m_nu_ev:7.1f}meV | "
+            f"{obs['pmns_delta_deg']:10.1f} | {1e3 * obs['m_betabeta_ev']:9.2f} | {r.elapsed_sec:5.1f}"
+        )
+    return "\n".join(lines)
