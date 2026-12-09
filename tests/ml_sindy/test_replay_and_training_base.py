@@ -31,7 +31,7 @@ from intertwiner.training_generators_base import (
 )
 
 
-def test_replay_buffer_eviction_sampling_and_postgres_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_replay_buffer_eviction_and_sampling() -> None:
     buf = CounterexampleReplayBuffer(max_negatives=2, max_positives=2, seed=7)
     assert len(buf) == 0
     assert buf.sample_negatives(2) == []
@@ -55,7 +55,8 @@ def test_replay_buffer_eviction_sampling_and_postgres_mocked(monkeypatch: pytest
     neg_sample = buf.sample_negatives(1)
     assert len(neg_sample) == 1 and neg_sample[0].sample_id in {"n2", "n3"}
 
-    # Missing psycopg raises ImportError
+
+def test_replay_postgres_import_guard_and_empty_ack(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(replay_mod, "psycopg", None)
     with pytest.raises(ImportError, match="Install psycopg v3"):
         asyncio.run(claim_feedback_from_postgres("postgresql://x", producers=["RG_SOLVER"]))
@@ -64,9 +65,11 @@ def test_replay_buffer_eviction_sampling_and_postgres_mocked(monkeypatch: pytest
     with pytest.raises(ImportError, match="Install psycopg v3"):
         asyncio.run(ack_feedback_watermark_in_postgres("postgresql://x", {"RG_SOLVER": 10}))
 
-    # Empty ack short-circuits cleanly
     assert asyncio.run(ack_feedback_in_postgres("postgresql://x", [])) == 0
     assert asyncio.run(ack_feedback_watermark_in_postgres("postgresql://x", {"RG_SOLVER": 0})) == 0
+
+
+def test_replay_postgres_claim_and_ack_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
 
     executed: list[tuple[str, Any]] = []
 
@@ -126,29 +129,20 @@ def test_replay_buffer_eviction_sampling_and_postgres_mocked(monkeypatch: pytest
     monkeypatch.setattr(replay_mod, "dict_row", object())
 
     expected_row = CounterexampleRow(
-        feedback_id=11,
-        target_hash="a" * 64,
-        target_producer="RG_SOLVER",
-        violation_code="V1",
-        witness={"w": 1},
+        feedback_id=11, target_hash="a" * 64, target_producer="RG_SOLVER", violation_code="V1", witness={"w": 1}
     )
-    rows_claimed = asyncio.run(
+    assert asyncio.run(
         claim_feedback_from_postgres("postgresql://fake", producers=["RG_SOLVER"], mark_consumed=True)
-    )
-    assert rows_claimed == [expected_row]
-
-    rows_peek = asyncio.run(
+    ) == [expected_row]
+    assert asyncio.run(
         claim_feedback_from_postgres(
             "postgresql://fake", producers=["RG_SOLVER"], mark_consumed=False, only_unconsumed=False
         )
-    )
-    assert rows_peek == [expected_row]
-
-    acked = asyncio.run(ack_feedback_watermark_in_postgres("postgresql://fake", {"RG_SOLVER": 12}))
-    assert acked == 2
+    ) == [expected_row]
+    assert asyncio.run(ack_feedback_watermark_in_postgres("postgresql://fake", {"RG_SOLVER": 12})) == 2
 
 
-def test_replay_buffer_curriculum_and_checkpoint_integrity(tmp_path: Path) -> None:
+def test_replay_buffer_priority_eviction_and_curriculum() -> None:
     buf = CounterexampleReplayBuffer(max_negatives=4, max_positives=3, seed=7)
     for idx in range(6):
         buf.add_negative(
@@ -168,40 +162,25 @@ def test_replay_buffer_curriculum_and_checkpoint_integrity(tmp_path: Path) -> No
         promoted = cur.update(loss=0.2, pass_rate=0.95) or promoted
     assert promoted and cur.stage >= 1 and cur.difficulty > 0.0
 
+
+def test_checkpoint_store_roundtrip_and_tamper_detection(tmp_path: Path) -> None:
+    cur = CurriculumState(stage=1, max_stage=3)
     cstore = ContentAddressedCheckpointStore(tmp_path)
-    m1 = nn.Sequential(
-        nn.Linear(4, 8, dtype=torch.float64),
-        nn.SiLU(),
-        nn.Linear(8, 2, dtype=torch.float64),
-    )
+    m1 = nn.Sequential(nn.Linear(4, 8, dtype=torch.float64), nn.SiLU(), nn.Linear(8, 2, dtype=torch.float64))
     man1 = cstore.save(
-        m1,
-        model_family="unit_net",
-        producer_module="bridge_opt",
-        step=5,
-        metrics={"loss": 0.12},
-        curriculum=cur,
-        arch_config={"hidden": 8},
+        m1, model_family="unit_net", producer_module="bridge_opt", step=5,
+        metrics={"loss": 0.12}, curriculum=cur, arch_config={"hidden": 8},
     )
     man2 = cstore.save(
-        m1,
-        model_family="unit_net",
-        producer_module="bridge_opt",
-        step=5,
-        metrics={"loss": 0.12},
-        curriculum=cur,
-        arch_config={"hidden": 8},
+        m1, model_family="unit_net", producer_module="bridge_opt", step=5,
+        metrics={"loss": 0.12}, curriculum=cur, arch_config={"hidden": 8},
     )
     assert (not man1.already_existed) and man2.already_existed
     assert man1.checkpoint_hash == man2.checkpoint_hash
     assert man1.model_version_tag == f"unit_net@{man1.checkpoint_hash[:8]}"
     assert cstore.get_latest_hash("unit_net") == man1.checkpoint_hash
 
-    m2 = nn.Sequential(
-        nn.Linear(4, 8, dtype=torch.float64),
-        nn.SiLU(),
-        nn.Linear(8, 2, dtype=torch.float64),
-    )
+    m2 = nn.Sequential(nn.Linear(4, 8, dtype=torch.float64), nn.SiLU(), nn.Linear(8, 2, dtype=torch.float64))
     cstore.load_into(m2, man1.checkpoint_hash, verify_hash=True)
     for p1, p2 in zip(m1.parameters(), m2.parameters(), strict=True):
         assert torch.equal(p1, p2)
@@ -214,7 +193,7 @@ def test_replay_buffer_curriculum_and_checkpoint_integrity(tmp_path: Path) -> No
         cstore.load_into(m2, man1.checkpoint_hash, verify_hash=True)
 
 
-def test_training_base_replay_checkpoint_and_witness_contracts(tmp_path: Path) -> None:
+def test_checkpoint_metadata_tamper_and_state_dict_hashing(tmp_path: Path) -> None:
     buf = CounterexampleReplayBuffer(seed=42)
     for i in range(10):
         buf.add_negative(f"n{i}", "HIGH_CHI2_FIT", {"i": i}, priority=float(i + 1))
@@ -228,6 +207,14 @@ def test_training_base_replay_checkpoint_and_witness_contracts(tmp_path: Path) -
     with pytest.raises(CheckpointIntegrityError):
         cs.load_into(nn.Linear(2, 2), man.checkpoint_hash)
 
+    assert hash_state_dict({"w": torch.tensor([0.0, 1.0], dtype=torch.float64)}, model_family="t") == (
+        hash_state_dict({"w": torch.tensor([-0.0, 1.0], dtype=torch.float64)}, model_family="t")
+    )
+    with pytest.raises(ValueError):
+        hash_state_dict({"w": torch.tensor([float("nan")], dtype=torch.float64)}, model_family="t")
+
+
+def test_base_training_generator_and_witness_formatting() -> None:
     class _DummyGen(BaseTrainingGenerator[int]):
         def sample_synthetic(self, batch_size: int, *, difficulty: float | None = None) -> list[int]:
             return list(range(batch_size))
@@ -248,18 +235,10 @@ def test_training_base_replay_checkpoint_and_witness_contracts(tmp_path: Path) -
     mb0 = dg.mix_batch(0)
     assert mb0.synthetic == [] and mb0.counterexamples == []
 
-    assert hash_state_dict({"w": torch.tensor([0.0, 1.0], dtype=torch.float64)}, model_family="t") == (
-        hash_state_dict({"w": torch.tensor([-0.0, 1.0], dtype=torch.float64)}, model_family="t")
-    )
-    with pytest.raises(ValueError):
-        hash_state_dict({"w": torch.tensor([float("nan")], dtype=torch.float64)}, model_family="t")
-
     cl_gen = CliffordRealFormGenerator(device=torch.device("cpu"))
     fmt_cl = cl_gen.format_counterexample(
         CounterexampleRow(
-            feedback_id=1,
-            target_hash="a" * 64,
-            target_producer="clifford_gatr",
+            feedback_id=1, target_hash="a" * 64, target_producer="clifford_gatr",
             violation_code="NON_COMPACT_REAL_FORM",
             witness={
                 "discovered_killing_signature": [2, 1, 0],
@@ -273,11 +252,8 @@ def test_training_base_replay_checkpoint_and_witness_contracts(tmp_path: Path) -
     yk_gen = Spin10YukawaForwardGenerator(ex, mode="M1_10_126", include_type_ii=False)
     fmt_yk = yk_gen.format_counterexample(
         CounterexampleRow(
-            feedback_id=2,
-            target_hash="b" * 64,
-            target_producer="rg_generator",
-            violation_code="RG_MZ_CHI2_TOO_HIGH",
-            witness={"ordering": "NO"},
+            feedback_id=2, target_hash="b" * 64, target_producer="rg_generator",
+            violation_code="RG_MZ_CHI2_TOO_HIGH", witness={"ordering": "NO"},
         )
     )
     assert fmt_yk is not None

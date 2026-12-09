@@ -35,7 +35,7 @@ from intertwiner.spin10_yukawa_observables import (
 from intertwiner.training_generators_base import ContentAddressedCheckpointStore
 
 
-def test_clifford_spin10_higgs_vev_and_layer_regressions() -> None:
+def test_spin10_vector_rotation_and_yukawa_layer_state_dict() -> None:
     basis = Spin10YukawaBasis(device=torch.device("cpu"))
     O_zero = basis.vector_rotation_matrix(torch.zeros(45, dtype=torch.float64))
     torch.testing.assert_close(O_zero, torch.eye(10, dtype=torch.float64), rtol=0.0, atol=1e-13)
@@ -45,7 +45,11 @@ def test_clifford_spin10_higgs_vev_and_layer_regressions() -> None:
     O_rot = basis.vector_rotation_matrix(theta)
     torch.testing.assert_close(O_rot.T @ O_rot, torch.eye(10, dtype=torch.float64), rtol=0.0, atol=1e-12)
     assert float(torch.linalg.det(O_rot).item()) == pytest.approx(1.0, rel=0.0, abs=1e-12)
+    assert "_E10_t" not in Spin10YukawaLayer(basis).state_dict()
 
+
+def test_spin10_sm_neutral_vevs_126_and_120_hypercharge() -> None:
+    basis = Spin10YukawaBasis(device=torch.device("cpu"))
     analyzer = Spin10SMMassAnalyzer(basis)
     subspaces = analyzer.find_su3_u1em_neutral_vev_subspaces()
     assert subspaces["126bar_S"].shape == (4, 126)
@@ -57,36 +61,33 @@ def test_clifford_spin10_higgs_vev_and_layer_regressions() -> None:
     rho_Y = analyzer.rep.lift_bivectors([sm_W[idx_map["U1_Y"]]], sector="S+").to(torch.device("cpu"))[0]
 
     for k in range(subspaces["126bar_S"].shape[0]):
-        v_126 = torch.tensor(subspaces["126bar_S"][k], dtype=torch.complex128)
-        M_126 = basis.contract_vev(v126=v_126)
+        M_126 = basis.contract_vev(v126=torch.tensor(subspaces["126bar_S"][k], dtype=torch.complex128))
         for gen in rho_unb:
-            defect = float(torch.linalg.norm(gen.T @ M_126 + M_126 @ gen).item())
-            assert defect < 1e-12
+            assert float(torch.linalg.norm(gen.T @ M_126 + M_126 @ gen).item()) < 1e-12
 
     assert subspaces["120_A"].shape == (4, 120)
     y_eigs_seen: set[float] = set()
     for k in range(subspaces["120_A"].shape[0]):
-        v_120 = torch.tensor(subspaces["120_A"][k], dtype=torch.complex128)
-        M_120 = basis.contract_vev(v120=v_120)
+        M_120 = basis.contract_vev(v120=torch.tensor(subspaces["120_A"][k], dtype=torch.complex128))
         delta_M = rho_Y.T @ M_120 + M_120 @ rho_Y
         denom = float(torch.linalg.norm(M_120).item())
         assert denom > 1e-10
         ratio = torch.vdot(M_120.reshape(-1), delta_M.reshape(-1)) / (denom**2)
-        resid = float(torch.linalg.norm(delta_M - ratio * M_120).item()) / denom
-        assert resid < 1e-12
-        eig_mag = abs(complex(ratio.item()))
-        assert eig_mag == pytest.approx(0.5, rel=0.0, abs=1e-11)
+        assert (float(torch.linalg.norm(delta_M - ratio * M_120).item()) / denom) < 1e-12
+        assert abs(complex(ratio.item())) == pytest.approx(0.5, rel=0.0, abs=1e-11)
         y_eigs_seen.add(round(float(ratio.imag if abs(ratio.imag) > abs(ratio.real) else ratio.real), 3))
     assert {-0.5, 0.5}.issubset(y_eigs_seen)
 
+
+def test_spin10_higgs_breaking_unbroken_dims_and_hermiticity() -> None:
+    basis = Spin10YukawaBasis(device=torch.device("cpu"))
+    analyzer = Spin10SMMassAnalyzer(basis)
     extractor = DifferentiableSpin10MassExtractor(basis=basis)
-    tex = BatchedSpin10YukawaTexture(extractor, batch_size=2, mode="M3_10_126_120_scpv", seed=7)
-    yv = tex.build_yukawas_and_vevs()
-    Y10, Y126, Y120 = yv["Y10"], yv["Y126"], yv["Y120"]
-    assert Y10 is not None and Y126 is not None and Y120 is not None
-    torch.testing.assert_close(Y10, Y10.conj().transpose(-1, -2), rtol=0.0, atol=1e-13)
-    torch.testing.assert_close(Y126, Y126.conj().transpose(-1, -2), rtol=0.0, atol=1e-13)
-    torch.testing.assert_close(Y120, Y120.conj().transpose(-1, -2), rtol=0.0, atol=1e-13)
+    yv = BatchedSpin10YukawaTexture(extractor, batch_size=2, mode="M3_10_126_120_scpv", seed=7).build_yukawas_and_vevs()
+    for key in ("Y10", "Y126", "Y120"):
+        mat = yv[key]
+        assert mat is not None
+        torch.testing.assert_close(mat, mat.conj().transpose(-1, -2), rtol=0.0, atol=1e-13)
 
     rep_so10 = analyze_higgs_breaking_pattern(basis, stage_name="unbroken", yukawa_vev_matrices=[])
     assert rep_so10.unbroken_dim == 45 and rep_so10.witten_su2_parity == 0
@@ -105,9 +106,6 @@ def test_clifford_spin10_higgs_vev_and_layer_regressions() -> None:
         == 24
     )
 
-    lay = Spin10YukawaLayer(basis)
-    assert "_E10_t" not in lay.state_dict()
-
 
 def test_texture_parameter_codec_full_mode_roundtrip() -> None:
     basis = Spin10YukawaBasis(device=torch.device("cpu"))
@@ -122,11 +120,9 @@ def test_texture_parameter_codec_full_mode_roundtrip() -> None:
         torch.testing.assert_close(codec.pack(model2), theta, rtol=0.0, atol=0.0)
 
 
-def test_clifford_real_form_and_yukawa_flow_generator(tmp_path: Path) -> None:
+def test_clifford_real_form_generator_feedback_and_bivector_equivariance(tmp_path: Path) -> None:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpt_store = ContentAddressedCheckpointStore(tmp_path / "ckpts")
-    blob_store = LocalArtifactStore(tmp_path / "blobs")
-
     cl_gen = CliffordRealFormGenerator(seed=42, device=dev)
     ing_cl = cl_gen.ingest_feedback([
         CounterexampleRow(
@@ -155,6 +151,10 @@ def test_clifford_real_form_and_yukawa_flow_generator(tmp_path: Path) -> None:
             biv_layer(W_probe @ Ad_R.T), biv_layer(W_probe) @ Ad_R.T, rtol=0.0, atol=1e-12
         )
 
+
+def test_spin10_yukawa_m1_inversion_roundtrip_and_feedback(tmp_path: Path) -> None:
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    blob_store = LocalArtifactStore(tmp_path / "blobs")
     extractor = DifferentiableSpin10MassExtractor(Spin10YukawaBasis(device=dev)).to(dev)
     yk_gen = Spin10YukawaForwardGenerator(extractor, mode="M1_10_126", include_type_ii=False, seed=7)
 
@@ -199,6 +199,13 @@ def test_clifford_real_form_and_yukawa_flow_generator(tmp_path: Path) -> None:
         blob_store=blob_store,
     )
     assert ing_yk["negatives_ingested"] == 2 and ing_yk["positives_ingested"] == 1
+
+
+def test_conditional_yukawa_flow_prior_training_and_warm_start(tmp_path: Path) -> None:
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ckpt_store = ContentAddressedCheckpointStore(tmp_path / "ckpts")
+    extractor = DifferentiableSpin10MassExtractor(Spin10YukawaBasis(device=dev)).to(dev)
+    yk_gen = Spin10YukawaForwardGenerator(extractor, mode="M1_10_126", include_type_ii=False, seed=7)
 
     flow, stats = train_yukawa_flow_prior(
         yk_gen, steps=45, batch_size=24, hidden_dim=48, n_layers=4, checkpoint_store=ckpt_store

@@ -119,13 +119,9 @@ def test_blackboard_gateway_validation_and_submit(monkeypatch: pytest.MonkeyPatc
     ]
 
 
-def test_async_blackboard_worker_transactions(monkeypatch: pytest.MonkeyPatch) -> None:
-    orig_pg = worker_mod.psycopg
-    monkeypatch.setattr(worker_mod, "psycopg", None)
-    with pytest.raises(ImportError, match="Install psycopg v3"):
-        AsyncBlackboardWorker("postgresql://fake")
-    monkeypatch.setattr(worker_mod, "psycopg", orig_pg)
-
+def _install_fake_worker_psycopg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[tuple[str, Any]], list[Any], VerificationGateDispatcher, AsyncBlackboardWorker, _FakeConn]:
     executed: list[tuple[str, Any]] = []
     script: list[Any] = []
 
@@ -141,18 +137,23 @@ def test_async_blackboard_worker_transactions(monkeypatch: pytest.MonkeyPatch) -
 
     dispatcher = VerificationGateDispatcher()
     worker = AsyncBlackboardWorker("postgresql://fake", dispatcher=dispatcher, worker_id="w1")
-    conn = _FakeConn(script, executed)
+    return executed, script, dispatcher, worker, _FakeConn(script, executed)
 
-    # 1. Reclaim stale jobs
-    reclaimed = asyncio.run(worker._reclaim_stale_jobs(conn))
-    assert reclaimed == 1
 
-    # 2. Claim returns False when no pending job
+def test_async_worker_import_reclaim_and_claim_missing_artifact(monkeypatch: pytest.MonkeyPatch) -> None:
+    orig_pg = worker_mod.psycopg
+    monkeypatch.setattr(worker_mod, "psycopg", None)
+    with pytest.raises(ImportError, match="Install psycopg v3"):
+        AsyncBlackboardWorker("postgresql://fake")
+    monkeypatch.setattr(worker_mod, "psycopg", orig_pg)
+
+    executed, script, _, worker, conn = _install_fake_worker_psycopg(monkeypatch)
+    assert asyncio.run(worker._reclaim_stale_jobs(conn)) == 1
+
     script.clear()
     script.append(None)
     assert asyncio.run(worker._claim_job_and_parents(conn)) is False
 
-    # 3. Claim returns True and marks job FAILED when artifact missing
     script.clear()
     script.extend([
         {"job_id": 7, "target_hash": "a" * 64, "requested_gate": "AUTO", "attempts": 1, "max_attempts": 3},
@@ -161,11 +162,10 @@ def test_async_blackboard_worker_transactions(monkeypatch: pytest.MonkeyPatch) -
     assert asyncio.run(worker._claim_job_and_parents(conn)) is True
     assert any("UPDATE verification_jobs" in sql and "FAILED" in sql for sql, _ in executed)
 
-    # 4. _load_job_parents deduplicates BRIDGE_MORPHISM endpoints
-    executed.clear()
-    script.clear()
-    p_hash = "b" * 64
-    ep_hash = "c" * 64
+
+def test_async_worker_load_job_parents_deduplicates_bridge_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    executed, script, _, worker, _ = _install_fake_worker_psycopg(monkeypatch)
+    p_hash, ep_hash = "b" * 64, "c" * 64
     script.extend([
         [{"canonical_hash": p_hash, "artifact_kind": "ALGEBRAIC_SPEC", "epistemic_state": "SYMBOLIC_PASS", "payload": {}}],
         [
@@ -185,104 +185,47 @@ def test_async_blackboard_worker_transactions(monkeypatch: pytest.MonkeyPatch) -
         {"canonical_hash": ep_hash, "artifact_kind": "DYNAMICAL_INVARIANT", "epistemic_state": "SYMBOLIC_PASS", "payload": {}},
     ]
 
-    # 5. process_one_job end-to-end PASS path
-    executed.clear()
-    script.clear()
-    script.extend([
-        {"job_id": 9, "target_hash": "a" * 64, "requested_gate": "AUTO", "attempts": 1, "max_attempts": 3},
-        {
-            "canonical_hash": "a" * 64,
-            "artifact_kind": "ALGEBRAIC_SPEC",
-            "epistemic_state": "CONJECTURED",
-            "invariance_class": "STRICT_INVARIANT",
-            "precision_floor": None,
-            "payload": {},
-        },
-        [],  # provenance parents
-    ])
+
+def test_async_worker_process_one_job_pass_and_retry_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    executed, script, dispatcher, worker, conn = _install_fake_worker_psycopg(monkeypatch)
+    art_row = {
+        "canonical_hash": "a" * 64,
+        "artifact_kind": "ALGEBRAIC_SPEC",
+        "epistemic_state": "CONJECTURED",
+        "invariance_class": "STRICT_INVARIANT",
+        "precision_floor": None,
+        "payload": {},
+    }
+    script.extend([{"job_id": 9, "target_hash": "a" * 64, "requested_gate": "AUTO", "attempts": 1, "max_attempts": 3}, art_row, []])
     monkeypatch.setattr(
         dispatcher,
         "evaluate",
         lambda **_kw: GateEvaluationResult(
-            target_hash="a" * 64,
-            verdict="PASS",
-            granted_state="SYMBOLIC_PASS",
-            verifier_engine="GAP",
-            checked_axioms=["AX"],
-            proof_or_log_hash="d" * 64,
-            counterexample_witness=None,
-            elapsed_ms=1.0,
+            target_hash="a" * 64, verdict="PASS", granted_state="SYMBOLIC_PASS",
+            verifier_engine="GAP", checked_axioms=["AX"], proof_or_log_hash="d" * 64,
+            counterexample_witness=None, elapsed_ms=1.0,
         ),
     )
-    did_work = asyncio.run(worker.process_one_job(conn))
-    assert did_work is True
+    assert asyncio.run(worker.process_one_job(conn)) is True
     assert [(sql.split()[0], sql.split()[1]) for sql, _ in executed] == [
-        ("WITH", "next_job"),
-        ("SELECT", "canonical_hash,"),
-        ("SELECT", "a.canonical_hash,"),
-        ("UPDATE", "verification_jobs"),
-        ("INSERT", "INTO"),
+        ("WITH", "next_job"), ("SELECT", "canonical_hash,"), ("SELECT", "a.canonical_hash,"),
+        ("UPDATE", "verification_jobs"), ("INSERT", "INTO"),
     ]
 
-    # 6. process_one_job failure path marks retryable job PENDING
     executed.clear()
     script.clear()
-    script.extend([
-        {"job_id": 10, "target_hash": "a" * 64, "requested_gate": "AUTO", "attempts": 1, "max_attempts": 3},
-        {
-            "canonical_hash": "a" * 64,
-            "artifact_kind": "ALGEBRAIC_SPEC",
-            "epistemic_state": "CONJECTURED",
-            "invariance_class": "STRICT_INVARIANT",
-            "precision_floor": None,
-            "payload": {},
-        },
-        [],
-    ])
-    monkeypatch.setattr(
-        dispatcher,
-        "evaluate",
-        lambda **_kw: (_ for _ in ()).throw(RuntimeError("gate boom")),
-    )
-    did_work_err = asyncio.run(worker.process_one_job(conn))
-    assert did_work_err is True
+    script.extend([{"job_id": 10, "target_hash": "a" * 64, "requested_gate": "AUTO", "attempts": 1, "max_attempts": 3}, art_row, []])
+    monkeypatch.setattr(dispatcher, "evaluate", lambda **_kw: (_ for _ in ()).throw(RuntimeError("gate boom")))
+    assert asyncio.run(worker.process_one_job(conn)) is True
     assert [(sql.split()[0], sql.split()[1]) for sql, _ in executed] == [
-        ("WITH", "next_job"),
-        ("SELECT", "canonical_hash,"),
-        ("SELECT", "a.canonical_hash,"),
+        ("WITH", "next_job"), ("SELECT", "canonical_hash,"), ("SELECT", "a.canonical_hash,"),
         ("UPDATE", "verification_jobs"),
     ]
 
 
-def test_unified_worker_lean4_eligibility_and_gate_rejections(monkeypatch: pytest.MonkeyPatch) -> None:
-    import intertwiner.unified_blackboard_worker as ubw_mod
-
-    class _FakePsycopg:
-        pass
-
-    monkeypatch.setattr(worker_mod, "psycopg", _FakePsycopg)
-    disp = ubw_mod.UnifiedGateDispatcher(auto_promote_to_lean4=True)
-    monkeypatch.setattr(disp.lean_plugin, "is_available", lambda: True)
-    worker = ubw_mod.UnifiedAsyncBlackboardWorker(
-        "postgresql://fake",
-        dispatcher=disp,
-        worker_id="uw1",
-        auto_enqueue_lean4=True,
-    )
-
-    gate_pass = GateEvaluationResult(
-        target_hash="a" * 64,
-        verdict="PASS",
-        granted_state="SYMBOLIC_PASS",
-        verifier_engine="SYMPY",
-        checked_axioms=["AX"],
-        proof_or_log_hash="c" * 64,
-        counterexample_witness=None,
-        elapsed_ms=1.0,
-    )
-
-    # Verify exact LEAN4 promotion eligibility per artifact_kind & payload
-    cases: list[tuple[str, dict[str, Any], bool]] = [
+@pytest.mark.parametrize(
+    ("kind", "payload", "should_enqueue"),
+    [
         ("BRIDGE_MORPHISM", {"validity_constraints": [{"op": "eq"}]}, True),
         ("BRIDGE_MORPHISM", {"validity_constraints": [{"op": "le"}]}, False),
         ("ALGEBRAIC_SPEC", {"invariant_basis": [{"expr": {"op": "eq"}}]}, True),
@@ -290,7 +233,25 @@ def test_unified_worker_lean4_eligibility_and_gate_rejections(monkeypatch: pytes
         ("DYNAMICAL_INVARIANT", {"vector_field_ast": {"x": {"op": "sym", "value": "x"}}}, True),
         ("DYNAMICAL_INVARIANT", {"structure_constants": {"J1,J2->J3": {"p": 1, "q": 1}}}, True),
         ("DISCRETE_COMPLEX", {}, True),
-    ]
+    ],
+)
+def test_unified_worker_lean4_promotion_eligibility(
+    monkeypatch: pytest.MonkeyPatch, kind: str, payload: dict[str, Any], should_enqueue: bool
+) -> None:
+    import intertwiner.unified_blackboard_worker as ubw_mod
+
+    monkeypatch.setattr(worker_mod, "psycopg", type("_FakePsycopg", (), {})())
+    disp = ubw_mod.UnifiedGateDispatcher(auto_promote_to_lean4=True)
+    monkeypatch.setattr(disp.lean_plugin, "is_available", lambda: True)
+    worker = ubw_mod.UnifiedAsyncBlackboardWorker(
+        "postgresql://fake", dispatcher=disp, worker_id="uw1", auto_enqueue_lean4=True
+    )
+    gate_pass = GateEvaluationResult(
+        target_hash="a" * 64, verdict="PASS", granted_state="SYMBOLIC_PASS",
+        verifier_engine="SYMPY", checked_axioms=["AX"], proof_or_log_hash="c" * 64,
+        counterexample_witness=None, elapsed_ms=1.0,
+    )
+
     class _Cur:
         rowcount = 1
 
@@ -300,27 +261,30 @@ def test_unified_worker_lean4_eligibility_and_gate_rejections(monkeypatch: pytes
         async def execute(self, sql: str, _params: Any = None) -> None:
             self._out.append(sql.strip())
 
-    for kind, payload, should_enqueue in cases:
-        executed: list[str] = []
-
-        asyncio.run(
-            worker._on_certificate_persisted(
-                _Cur(executed),
-                job={"requested_gate": "AUTO"},
-                artifact={"canonical_hash": "a" * 64, "artifact_kind": kind, "payload": payload},
-                gate_res=gate_pass,
-            )
+    executed: list[str] = []
+    asyncio.run(
+        worker._on_certificate_persisted(
+            _Cur(executed),
+            job={"requested_gate": "AUTO"},
+            artifact={"canonical_hash": "a" * 64, "artifact_kind": kind, "payload": payload},
+            gate_res=gate_pass,
         )
-        if should_enqueue:
-            assert [sql.split()[0] for sql in executed] == ["INSERT", "SELECT"], (
-                f"Expected INSERT + SELECT pg_notify for {(kind, payload)}"
-            )
-            assert executed[1] == "SELECT pg_notify('blackboard_jobs', %s);"
-        else:
-            assert executed == [], f"Unexpected LEAN4 enqueue for ineligible {(kind, payload)}"
+    )
+    if should_enqueue:
+        assert [sql.split()[0] for sql in executed] == ["INSERT", "SELECT"]
+        assert executed[1] == "SELECT pg_notify('blackboard_jobs', %s);"
+    else:
+        assert executed == []
 
-    # Gate rejection contracts: DISCRETE_COMPLEX with d1 @ d2 != 0 and DYNAMICAL_INVARIANT with non-antisymmetric bracket
+
+def test_unified_gate_rejects_nonzero_boundary_squared_and_symmetric_bracket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import intertwiner.unified_blackboard_worker as ubw_mod
     from intertwiner.equivariant_simplicial_gnn import DiscreteComplexSpec, SparseMatrixCSR
+
+    monkeypatch.setattr(worker_mod, "psycopg", type("_FakePsycopg", (), {})())
+    disp = ubw_mod.UnifiedGateDispatcher(auto_promote_to_lean4=True)
 
     bad_complex = DiscreteComplexSpec(
         complex_type="TANNER_QEC",
@@ -331,47 +295,23 @@ def test_unified_worker_lean4_eligibility_and_gate_rejections(monkeypatch: pytes
             2: SparseMatrixCSR(shape=(1, 1), field="Z", row_ptr=[0, 1], col_idx=[0], vals=[1]),
         },
     ).model_dump(mode="json")
-    res_cx = disp.evaluate(
-        canonical_hash="e" * 64,
-        artifact_kind="DISCRETE_COMPLEX",
-        payload=bad_complex,
-        parents=(),
-    )
-    assert res_cx.verdict == "FAIL"
-    assert res_cx.granted_state is None
-    assert res_cx.counterexample_witness is not None
+    res_cx = disp.evaluate(canonical_hash="e" * 64, artifact_kind="DISCRETE_COMPLEX", payload=bad_complex, parents=())
+    assert res_cx.verdict == "FAIL" and res_cx.granted_state is None and res_cx.counterexample_witness is not None
     assert res_cx.counterexample_witness["violation"] == "BOUNDARY_SQUARED_NONZERO"
 
     res_dyn = disp.evaluate(
         canonical_hash="d" * 64,
         artifact_kind="DYNAMICAL_INVARIANT",
-        payload={
-            "phase_symbols": [],
-            "conserved_invariants": [],
-            "structure_constants": {"X,X->X": {"p": 1, "q": 1}},
-        },
+        payload={"phase_symbols": [], "conserved_invariants": [], "structure_constants": {"X,X->X": {"p": 1, "q": 1}}},
         parents=(),
     )
-    assert res_dyn.verdict == "FAIL"
-    assert res_dyn.granted_state is None
-    assert res_dyn.counterexample_witness is not None
+    assert res_dyn.verdict == "FAIL" and res_dyn.granted_state is None and res_dyn.counterexample_witness is not None
 
 
-def test_epistemic_dispatcher_soundness_guards() -> None:
-    import sympy as sp
-
-    from intertwiner.blackboard_ast import ExactRational, Op, Rat, Sym, sympy_to_ast
+def test_dispatcher_rejects_forged_spec_and_nan_bridge() -> None:
     from intertwiner.blackboard_worker import VerificationGateDispatcher
-    from intertwiner.jet_sindy_poincare import (
-        CandidateInvariant,
-        DynamicalInvariantSpec,
-        SymbolDecl,
-        SymmetryGenerator,
-    )
 
     disp = VerificationGateDispatcher()
-    x, y = sp.symbols("x y")
-
     alg_res = disp.evaluate(
         canonical_hash="a" * 64,
         artifact_kind="ALGEBRAIC_SPEC",
@@ -388,31 +328,34 @@ def test_epistemic_dispatcher_soundness_guards() -> None:
             "morphism_kind": "DUALITY_INTERTWINER",
             "symbol_dictionary": {"x": {"op": "sym", "value": "x", "args": []}},
             "commuting_checks": [
-                {
-                    "source_op": "T1",
-                    "target_op": "B1",
-                    "discrepancy_norm": float("nan"),
-                    "exact_symbolic_match": True,
-                },
+                {"source_op": "T1", "target_op": "B1", "discrepancy_norm": float("nan"), "exact_symbolic_match": True},
             ],
         },
     )
-    assert bridge_res.verdict == "FAIL"
-    assert bridge_res.granted_state != "SYMBOLIC_PASS"
+    assert bridge_res.verdict == "FAIL" and bridge_res.granted_state != "SYMBOLIC_PASS"
     assert bridge_res.counterexample_witness is not None
     assert bridge_res.counterexample_witness["violation"] == "COMMUTING_DIAGRAM_DISCREPANCY"
 
+
+def test_dispatcher_rejects_trivial_zero_vf_and_fake_symmetry() -> None:
+    import sympy as sp
+
+    from intertwiner.blackboard_ast import Op, Rat, Sym, sympy_to_ast
+    from intertwiner.blackboard_worker import VerificationGateDispatcher
+    from intertwiner.jet_sindy_poincare import (
+        CandidateInvariant,
+        DynamicalInvariantSpec,
+        SymbolDecl,
+        SymmetryGenerator,
+    )
+
+    disp = VerificationGateDispatcher()
+    x, y = sp.symbols("x y")
     zero_vf = DynamicalInvariantSpec(
         phase_symbols=[SymbolDecl(name="x"), SymbolDecl(name="y")],
-        jet_order=1,
-        ambient_dim=2,
-        intrinsic_dim_est=1.0,
-        invariant_count_gap=1,
-        noise_scale_plateau=(0.01, 0.1),
-        vector_field_ast={"x": Rat(0), "y": Rat(0)},
-        conserved_invariants=[
-            CandidateInvariant(expr=sympy_to_ast(x**2 + y**2), complexity_nodes=5, max_drift_dh_dt=0.0)
-        ],
+        jet_order=1, ambient_dim=2, intrinsic_dim_est=1.0, invariant_count_gap=1,
+        noise_scale_plateau=(0.01, 0.1), vector_field_ast={"x": Rat(0), "y": Rat(0)},
+        conserved_invariants=[CandidateInvariant(expr=sympy_to_ast(x**2 + y**2), complexity_nodes=5, max_drift_dh_dt=0.0)],
     ).model_dump(mode="json")
     r_zero = disp.evaluate(canonical_hash="a" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=zero_vf)
     assert r_zero.verdict == "FAIL" and r_zero.counterexample_witness is not None
@@ -420,33 +363,29 @@ def test_epistemic_dispatcher_soundness_guards() -> None:
 
     bad_sym = DynamicalInvariantSpec(
         phase_symbols=[SymbolDecl(name="x"), SymbolDecl(name="y")],
-        jet_order=1,
-        ambient_dim=2,
-        intrinsic_dim_est=1.0,
-        invariant_count_gap=1,
+        jet_order=1, ambient_dim=2, intrinsic_dim_est=1.0, invariant_count_gap=1,
         noise_scale_plateau=(0.01, 0.1),
         vector_field_ast={"x": Sym("y"), "y": Op("mul", Rat(-1), Sym("x"))},
-        conserved_invariants=[
-            CandidateInvariant(expr=sympy_to_ast(x**2 + y**2), complexity_nodes=5, max_drift_dh_dt=0.0)
-        ],
+        conserved_invariants=[CandidateInvariant(expr=sympy_to_ast(x**2 + y**2), complexity_nodes=5, max_drift_dh_dt=0.0)],
         symmetry_generators=[
             SymmetryGenerator(name="L_fake", vector_field_ast={"x": Sym("x"), "y": Rat(0)}, commutator_residual_inf=0.0)
         ],
     ).model_dump(mode="json")
     assert disp.evaluate(canonical_hash="b" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=bad_sym).verdict == "FAIL"
 
+
+def test_dispatcher_undecided_without_gap_and_fails_missing_anomaly_fields() -> None:
+    from intertwiner.blackboard_ast import ExactRational
+    from intertwiner.blackboard_worker import VerificationGateDispatcher
+    from intertwiner.jet_sindy_poincare import DynamicalInvariantSpec, SymbolDecl
+
     disp_nogap = VerificationGateDispatcher(gap_binary="nonexistent_gap_bin_xyz")
     su2_dyn = DynamicalInvariantSpec(
         phase_symbols=[SymbolDecl(name="x")],
-        jet_order=1,
-        ambient_dim=1,
-        intrinsic_dim_est=1.0,
-        invariant_count_gap=0,
+        jet_order=1, ambient_dim=1, intrinsic_dim_est=1.0, invariant_count_gap=0,
         noise_scale_plateau=(0.01, 0.1),
         structure_constants={
-            "T1,T2->T3": ExactRational(p=1),
-            "T2,T3->T1": ExactRational(p=1),
-            "T3,T1->T2": ExactRational(p=1),
+            "T1,T2->T3": ExactRational(p=1), "T2,T3->T1": ExactRational(p=1), "T3,T1->T2": ExactRational(p=1),
         },
     ).model_dump(mode="json")
     r_ng = disp_nogap.evaluate(
@@ -457,7 +396,7 @@ def test_epistemic_dispatcher_soundness_guards() -> None:
     )
     assert r_ng.verdict == "UNDECIDED"
 
-    r_coset = disp.evaluate(
+    r_coset = VerificationGateDispatcher().evaluate(
         canonical_hash="2" * 64,
         artifact_kind="ALGEBRAIC_SPEC",
         payload={"cartan_type": "A4", "subgroup_cartan": "A2 + A1 + U1", "embedding": {"mode": "regular_levi", "omit_bourbaki_roots": [3]}},

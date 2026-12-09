@@ -108,7 +108,7 @@ def test_jet_sindy_single_monomial_koopman_and_f2_betti1() -> None:
     assert estimate_betti_numbers(k8_pts, max_points=60)[:2] == [1, 0]
 
 
-def test_sindy_multiscale_and_generator_guards(tmp_path: Path) -> None:
+def test_sindy_multiscale_and_nonuniform_edmd() -> None:
     t = np.linspace(0.0, 10.0, 120)
     X_fp = np.column_stack([np.sin(t), -1e7 * np.cos(t)])
     dX_fp = np.column_stack([np.cos(t), 1e7 * np.sin(t)])
@@ -151,6 +151,8 @@ def test_sindy_multiscale_and_generator_guards(tmp_path: Path) -> None:
     )
     assert any(abs(abs(im) - 1.0) < 0.05 for _, im in eigs)
 
+
+def test_sindy_generator_families_and_poincare_denoiser_guards(tmp_path: Path) -> None:
     gen = SINDyTrajectoryGenerator(n_points=72, seed=42)
     for fam in ("henon_heiles_4d", "osc_incomm_6d"):
         tr = gen.generate_family_sample(fam, noise_level=0.0)

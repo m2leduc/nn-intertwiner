@@ -30,90 +30,53 @@ from intertwiner.lean4_verifier_plugin import (
 )
 
 
-def test_lean4_dispatcher_inline_promotion_and_enqueue(monkeypatch: pytest.MonkeyPatch) -> None:
+def _make_gate_result(
+    verdict: str,
+    granted_state: str | None,
+    verifier_engine: str,
+    elapsed_ms: float,
+    *,
+    derived_exprs: dict[str, Any] | None = None,
+    counterexample_witness: dict[str, Any] | None = None,
+) -> GateEvaluationResult:
+    return GateEvaluationResult(
+        target_hash="a" * 64,
+        verdict=verdict,
+        granted_state=granted_state,
+        verifier_engine=verifier_engine,
+        checked_axioms=["AX1"] if verifier_engine == "SYMPY" else ["LEAN4_KERNEL"],
+        proof_or_log_hash="0" * 64,
+        counterexample_witness=counterexample_witness,
+        derived_exprs=derived_exprs or {},
+        elapsed_ms=elapsed_ms,
+    )
+
+
+def test_lean4_dispatcher_inline_promotion_verdicts(monkeypatch: pytest.MonkeyPatch) -> None:
     plugin = Lean4VerifierPlugin()
     dispatcher = Lean4EnabledGateDispatcher(lean_plugin=plugin, auto_promote_to_lean4=True)
+    sym_pass = _make_gate_result("PASS", "SYMBOLIC_PASS", "SYMPY", 2.0, derived_exprs={"k": "v"})
 
-    sym_pass = GateEvaluationResult(
-        target_hash="a" * 64,
-        verdict="PASS",
-        granted_state="SYMBOLIC_PASS",
-        verifier_engine="SYMPY",
-        checked_axioms=["AX1"],
-        proof_or_log_hash="0" * 64,
-        counterexample_witness=None,
-        derived_exprs={"k": "v"},
-        elapsed_ms=2.0,
-    )
-
-    # Mock parent Stage-1 gate evaluation
-    monkeypatch.setattr(
-        lean_disp_mod.VerificationGateDispatcher,
-        "evaluate",
-        lambda *_a, **_kw: sym_pass,
-    )
+    monkeypatch.setattr(lean_disp_mod.VerificationGateDispatcher, "evaluate", lambda *_a, **_kw: sym_pass)
     monkeypatch.setattr(plugin, "is_available", lambda: True)
 
-    # Inline promotion PASS merges derived_exprs & elapsed_ms
-    lean_pass = GateEvaluationResult(
-        target_hash="a" * 64,
-        verdict="PASS",
-        granted_state="FORMALLY_PROVEN",
-        verifier_engine="LEAN4",
-        checked_axioms=["LEAN4_KERNEL"],
-        proof_or_log_hash="1" * 64,
-        counterexample_witness=None,
-        elapsed_ms=5.0,
-    )
+    lean_pass = _make_gate_result("PASS", "FORMALLY_PROVEN", "LEAN4", 5.0)
     monkeypatch.setattr(plugin, "verify_artifact", lambda **_kw: lean_pass)
-    out_pass = dispatcher.evaluate(
-        canonical_hash="a" * 64,
-        artifact_kind="ALGEBRAIC_SPEC",
-        payload={},
-    )
+    out_pass = dispatcher.evaluate(canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload={})
     assert out_pass.granted_state == "FORMALLY_PROVEN"
     assert out_pass.derived_exprs == {"k": "v"}
     assert out_pass.elapsed_ms == 7.0
 
-    # Inline promotion FAIL returns lean_res
-    lean_fail = GateEvaluationResult(
-        target_hash="a" * 64,
-        verdict="FAIL",
-        granted_state="REFUTED",
-        verifier_engine="LEAN4",
-        checked_axioms=["LEAN4_KERNEL"],
-        proof_or_log_hash="2" * 64,
-        counterexample_witness={"reason": "bad"},
-        elapsed_ms=1.0,
-    )
+    lean_fail = _make_gate_result("FAIL", "REFUTED", "LEAN4", 1.0, counterexample_witness={"reason": "bad"})
     monkeypatch.setattr(plugin, "verify_artifact", lambda **_kw: lean_fail)
-    out_fail = dispatcher.evaluate(
-        canonical_hash="a" * 64,
-        artifact_kind="ALGEBRAIC_SPEC",
-        payload={},
-    )
-    assert out_fail.verdict == "FAIL"
+    assert dispatcher.evaluate(canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload={}).verdict == "FAIL"
 
-    # Inline promotion UNDECIDED keeps Stage-1 SYMBOLIC_PASS
-    lean_undecided = GateEvaluationResult(
-        target_hash="a" * 64,
-        verdict="UNDECIDED",
-        granted_state=None,
-        verifier_engine="LEAN4",
-        checked_axioms=[],
-        proof_or_log_hash="3" * 64,
-        counterexample_witness={"reason": "timeout"},
-        elapsed_ms=1.0,
+    lean_und = _make_gate_result("UNDECIDED", None, "LEAN4", 1.0, counterexample_witness={"reason": "timeout"})
+    monkeypatch.setattr(plugin, "verify_artifact", lambda **_kw: lean_und)
+    assert (
+        dispatcher.evaluate(canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload={}).granted_state
+        == "SYMBOLIC_PASS"
     )
-    monkeypatch.setattr(plugin, "verify_artifact", lambda **_kw: lean_undecided)
-    out_und = dispatcher.evaluate(
-        canonical_hash="a" * 64,
-        artifact_kind="ALGEBRAIC_SPEC",
-        payload={},
-    )
-    assert out_und.granted_state == "SYMBOLIC_PASS"
-
-    # requested_gate='LEAN4' calls verify_artifact directly
     out_direct = dispatcher.evaluate(
         canonical_hash="a" * 64,
         artifact_kind="ALGEBRAIC_SPEC",
@@ -123,12 +86,12 @@ def test_lean4_dispatcher_inline_promotion_and_enqueue(monkeypatch: pytest.Monke
     )
     assert out_direct.verdict == "UNDECIDED"
 
-    # enqueue_lean4_promotions missing psycopg -> ImportError
+
+def test_enqueue_lean4_promotions_missing_psycopg_and_mocked_pg(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(lean_disp_mod, "psycopg", None)
     with pytest.raises(ImportError, match="Install psycopg v3"):
         asyncio.run(enqueue_lean4_promotions("postgresql://fake", limit=5))
 
-    # enqueue_lean4_promotions mocked psycopg path with pg_notify
     executed_sql: list[str] = []
 
     class _FakeCur:
@@ -187,7 +150,21 @@ def test_lean4_conservation_plugin_fallback_path(monkeypatch: pytest.MonkeyPatch
     assert res_obj == "DELEGATED_BUNDLE"
 
 
-def test_lean4_soundness_dos_and_sanitization_guards() -> None:
+def _base_algebraic_payload() -> dict[str, Any]:
+    eq_ok = Op("eq", Op("add", Sym("x"), Rat(0)), Sym("x")).model_dump(mode="json")
+    return {
+        "clifford_signature": [3, 0, 0],
+        "cartan_type": "A1",
+        "subgroup_cartan": None,
+        "symbols": [{"name": "x", "domain": "real"}],
+        "invariant_basis": [{"label": "id", "grade": 0, "degree": 1, "expr": eq_ok}],
+        "anomaly_cubic_gauge": {"p": 0, "q": 1},
+        "anomaly_mixed_grav": {"p": 0, "q": 1},
+        "witten_su2_parity": 0,
+    }
+
+
+def test_lean4_identifier_and_generator_sanitization() -> None:
     assert _sanitize_lean_ident("theorem") == "id_theorem"
     assert _sanitize_lean_ident("def") == "id_def"
 
@@ -210,25 +187,21 @@ def test_lean4_soundness_dos_and_sanitization_guards() -> None:
     assert "axiom backdoor" not in bundle.lean_source
     assert ": False" not in bundle.lean_source
 
-    plugin = Lean4VerifierPlugin()
-    eq_ok = Op("eq", Op("add", Sym("x"), Rat(0)), Sym("x")).model_dump(mode="json")
-    base_alg: dict[str, Any] = {
-        "clifford_signature": [3, 0, 0],
-        "cartan_type": "A1",
-        "subgroup_cartan": None,
-        "symbols": [{"name": "x", "domain": "real"}],
-        "invariant_basis": [{"label": "id", "grade": 0, "degree": 1, "expr": eq_ok}],
-        "anomaly_cubic_gauge": {"p": 0, "q": 1},
-        "anomaly_mixed_grav": {"p": 0, "q": 1},
-        "witten_su2_parity": 0,
-    }
-    patches: list[dict[str, Any]] = [
+
+@pytest.mark.parametrize(
+    "patch",
+    [
         {"anomaly_cubic_gauge": {"p": 0.9, "q": 1}},
         {"anomaly_cubic_gauge": {"p": False, "q": 1}},
         {"witten_su2_parity": -2},
         {
             "invariant_basis": [
-                {"label": "id", "grade": 0, "degree": 1, "expr": eq_ok},
+                {
+                    "label": "id",
+                    "grade": 0,
+                    "degree": 1,
+                    "expr": Op("eq", Op("add", Sym("x"), Rat(0)), Sym("x")).model_dump(mode="json"),
+                },
                 {
                     "label": "bad",
                     "grade": 0,
@@ -238,15 +211,21 @@ def test_lean4_soundness_dos_and_sanitization_guards() -> None:
             ]
         },
         {"invariant_basis": [123]},
-    ]
-    for patch in patches:
-        res = plugin.verify_artifact(
-            canonical_hash="a" * 64,
-            artifact_kind="ALGEBRAIC_SPEC",
-            payload={**base_alg, **patch},
-        )
-        assert res.verdict != "PASS", (patch, res)
+    ],
+)
+def test_lean4_rejects_malformed_or_false_algebraic_patches(patch: dict[str, Any]) -> None:
+    plugin = Lean4VerifierPlugin()
+    res = plugin.verify_artifact(
+        canonical_hash="a" * 64,
+        artifact_kind="ALGEBRAIC_SPEC",
+        payload={**_base_algebraic_payload(), **patch},
+    )
+    assert res.verdict != "PASS", (patch, res)
 
+
+def test_lean4_rejects_bad_jacobi_and_nested_pow_dos() -> None:
+    plugin = Lean4VerifierPlugin()
+    x = sp.Symbol("x")
     bad_dyn = DynamicalInvariantSpec(
         source_complex_hash="b" * 64,
         phase_symbols=[SymbolDecl(name="x")],
@@ -264,38 +243,20 @@ def test_lean4_soundness_dos_and_sanitization_guards() -> None:
             CandidateInvariant(expr=sympy_to_ast(x**2), complexity_nodes=3, max_drift_dh_dt=0.0)
         ],
     ).model_dump(mode="json")
-    assert (
-        plugin.verify_artifact(
-            canonical_hash="b" * 64,
-            artifact_kind="DYNAMICAL_INVARIANT",
-            payload=bad_dyn,
-        ).verdict
-        == "UNDECIDED"
-    )
+    assert plugin.verify_artifact(canonical_hash="b" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=bad_dyn).verdict == "UNDECIDED"
 
     nested = Op("add", Sym("x"), Rat(1))
     for _ in range(3):
         nested = Op("pow", nested, Rat(64))
     dos_alg = {
-        **base_alg,
-        "invariant_basis": [
-            {
-                "label": "dos",
-                "grade": 0,
-                "degree": 1,
-                "expr": Op("eq", nested, Rat(0)).model_dump(mode="json"),
-            }
-        ],
+        **_base_algebraic_payload(),
+        "invariant_basis": [{"label": "dos", "grade": 0, "degree": 1, "expr": Op("eq", nested, Rat(0)).model_dump(mode="json")}],
     }
-    assert (
-        plugin.verify_artifact(
-            canonical_hash="c" * 64,
-            artifact_kind="ALGEBRAIC_SPEC",
-            payload=dos_alg,
-        ).verdict
-        == "UNDECIDED"
-    )
+    assert plugin.verify_artifact(canonical_hash="c" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=dos_alg).verdict == "UNDECIDED"
 
+
+def test_lean4_sindy_conservation_guards_and_bridge_promotion_gate() -> None:
+    x, y = sp.symbols("x y")
     with pytest.raises(ValueError, match="undeclared"):
         compile_sindy_conservation_bundle({"x": Sym("typo_var")}, [sympy_to_ast(x**2)])
 
@@ -315,29 +276,19 @@ def test_lean4_soundness_dos_and_sanitization_guards() -> None:
         target_hash="f" * 64,
         morphism_kind="DUALITY_INTERTWINER",
         symbol_dictionary={"k": Rat(1)},
-        commuting_checks=[
-            CommutingCheck(source_op="a", target_op="b", discrepancy_norm=0.0, exact_symbolic_match=True)
-        ],
+        commuting_checks=[CommutingCheck(source_op="a", target_op="b", discrepancy_norm=0.0, exact_symbolic_match=True)],
         validity_constraints=[Op("eq", sympy_to_ast((x + y) ** 2), sympy_to_ast(x**2 + 2 * x * y + y**2))],
     ).model_dump(mode="json")
-    assert (
-        cons_plugin.verify_artifact(
-            canonical_hash="1" * 64,
-            artifact_kind="BRIDGE_MORPHISM",
-            payload=fake_bridge,
-            current_epistemic_state="NUMERICAL_PASS",
-        ).verdict
-        == "UNDECIDED"
-    )
-    assert (
-        cons_plugin.verify_artifact(
-            canonical_hash="1" * 64,
-            artifact_kind="BRIDGE_MORPHISM",
-            payload=fake_bridge,
-            current_epistemic_state="SYMBOLIC_PASS",
-        ).verdict
-        == "UNDECIDED"
-    )
+    for state in ("NUMERICAL_PASS", "SYMBOLIC_PASS"):
+        assert (
+            cons_plugin.verify_artifact(
+                canonical_hash="1" * 64,
+                artifact_kind="BRIDGE_MORPHISM",
+                payload=fake_bridge,
+                current_epistemic_state=state,
+            ).verdict
+            == "UNDECIDED"
+        )
 
     with pytest.raises(ValueError, match="Imaginary unit"):
         compile_sindy_conservation_bundle({"x": Sym("x")}, [Op("mul", Sym("I"), Sym("x"))])

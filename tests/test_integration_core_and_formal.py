@@ -58,7 +58,7 @@ def test_blackboard_ast_dedup_and_cas_roundtrips() -> None:
 # 2. gap_lie_verifier.py, gap_sla_branching.py, gap_sla_chain.py (Offline Exact)
 # =============================================================================
 
-def test_gap_lie_sla_branching_and_e6_chain_offline() -> None:
+def test_gap_lie_inertia_jacobi_and_sm_anomalies_offline() -> None:
     from intertwiner.blackboard_ast import ExactRational
     from intertwiner.gap_lie_verifier import (
         canonicalize_cartan_spec,
@@ -69,9 +69,48 @@ def test_gap_lie_sla_branching_and_e6_chain_offline() -> None:
     )
     from intertwiner.gap_sla_branching import (
         BranchingTerm,
+        compute_reductive_anomalies,
+        fundamental_weight_gram_matrix,
+    )
+
+    F = Fraction
+    assert exact_symmetric_inertia([
+        [F(0), F(4), F(0)],
+        [F(4), F(0), F(0)],
+        [F(0), F(0), F(8)],
+    ]) == (2, 1, 0)
+    assert so_killing_signature(3, 1) == (3, 3, 0)
+    assert canonicalize_cartan_spec("D2") == (("A1", "A1"), 0)
+    assert canonicalize_cartan_spec("A2 + A1 + U1") == (("A1", "A2"), 1)
+
+    bad_sc = {
+        "T1,T2->T3": ExactRational(p=1, q=1),
+        "T2,T3->T1": ExactRational(p=1, q=1),
+        "T3,T1->T1": ExactRational(p=1, q=1),
+    }
+    _, tensor, antisym_w = normalize_structure_constants(bad_sc, ["T1", "T2", "T3"])
+    assert antisym_w is None
+    assert compute_jacobiator(tensor, 3, 1, 2, 3) != {}
+
+    sm_grams = [
+        fundamental_weight_gram_matrix([[F(2), F(-1)], [F(-1), F(2)]]),
+        fundamental_weight_gram_matrix([[F(2)]]),
+    ]
+    sm_gen = [
+        BranchingTerm(((1, 0), (1,)), (3, 2), (F(1, 6),), 1),
+        BranchingTerm(((0, 1), (0,)), (3, 1), (F(-2, 3),), 1),
+        BranchingTerm(((0, 1), (0,)), (3, 1), (F(1, 3),), 1),
+        BranchingTerm(((0, 0), (1,)), (1, 2), (F(-1, 2),), 1),
+        BranchingTerm(((0, 0), (0,)), (1, 1), (F(1, 1),), 1),
+    ]
+    anom = compute_reductive_anomalies([("A", 2), ("A", 1)], sm_grams, 1, sm_gen)
+    assert anom.all_local_vanish and anom.all_global_vanish
+
+
+def test_gap_sla_e6_chain_offline() -> None:
+    from intertwiner.gap_sla_branching import (
         ChiralMultiplet,
         CosetEmbeddingSpec,
-        compute_reductive_anomalies,
         fundamental_weight_gram_matrix,
     )
     from intertwiner.gap_sla_chain import (
@@ -83,42 +122,6 @@ def test_gap_lie_sla_branching_and_e6_chain_offline() -> None:
     )
 
     F = Fraction
-
-    # Exact Killing inertia & Cartan low-rank isomorphisms
-    assert exact_symmetric_inertia([
-        [F(0), F(4), F(0)],
-        [F(4), F(0), F(0)],
-        [F(0), F(0), F(8)],
-    ]) == (2, 1, 0)
-    assert so_killing_signature(3, 1) == (3, 3, 0)
-    assert canonicalize_cartan_spec("D2") == (("A1", "A1"), 0)
-    assert canonicalize_cartan_spec("A2 + A1 + U1") == (("A1", "A2"), 1)
-
-    # Jacobi defect witness
-    bad_sc = {
-        "T1,T2->T3": ExactRational(p=1, q=1),
-        "T2,T3->T1": ExactRational(p=1, q=1),
-        "T3,T1->T1": ExactRational(p=1, q=1),
-    }
-    _, tensor, antisym_w = normalize_structure_constants(bad_sc, ["T1", "T2", "T3"])
-    assert antisym_w is None
-    assert compute_jacobiator(tensor, 3, 1, 2, 3) != {}
-
-    # 5-channel SM 1-generation anomaly cancellation
-    b_a2 = [[F(2), F(-1)], [F(-1), F(2)]]
-    b_a1 = [[F(2)]]
-    sm_grams = [fundamental_weight_gram_matrix(b_a2), fundamental_weight_gram_matrix(b_a1)]
-    sm_gen = [
-        BranchingTerm(((1, 0), (1,)), (3, 2), (F(1, 6),), 1),
-        BranchingTerm(((0, 1), (0,)), (3, 1), (F(-2, 3),), 1),
-        BranchingTerm(((0, 1), (0,)), (3, 1), (F(1, 3),), 1),
-        BranchingTerm(((0, 0), (1,)), (1, 2), (F(-1, 2),), 1),
-        BranchingTerm(((0, 0), (0,)), (1, 1), (F(1, 1),), 1),
-    ]
-    anom = compute_reductive_anomalies([("A", 2), ("A", 1)], sm_grams, 1, sm_gen)
-    assert anom.all_local_vanish and anom.all_global_vanish
-
-    # Offline 3-step E6 -> SO(10)xU1 -> SU(5)xU1^2 -> SMxU1^2 chain verification
     e6_spec = SymmetryBreakingChainSpec(
         canonical_hash="test_e6_chain",
         uv_cartan_type="E6",
@@ -165,11 +168,9 @@ def test_gap_lie_sla_branching_and_e6_chain_offline() -> None:
 #    blackboard_worker.py, blackboard_controller.py & spin10_yukawa_blackboard.py
 # =============================================================================
 
-def test_unified_dispatcher_lean4_compilation_and_4arm_controller_offline(tmp_path: Path) -> None:
+def test_unified_dispatcher_lean4_bundle_compilation_offline() -> None:
     from intertwiner.blackboard_ast import sympy_to_ast
-    from intertwiner.blackboard_controller import InMemoryBlackboardStore
     from intertwiner.blackboard_worker import canonical_payload_hash
-    from intertwiner.clifford_bridge_proposer import BridgeMorphism, CommutingCheck
     from intertwiner.equivariant_simplicial_gnn import DiscreteComplexSpec, TorusCellComplex2D
     from intertwiner.jet_sindy_poincare import (
         CandidateInvariant,
@@ -177,20 +178,11 @@ def test_unified_dispatcher_lean4_compilation_and_4arm_controller_offline(tmp_pa
         SymbolDecl,
     )
     from intertwiner.lean4_sindy_conservation import Lean4ConservationPlugin
-    from intertwiner.off_blackboard_store import LocalArtifactStore
-    from intertwiner.spin10_yukawa_blackboard import (
-        YukawaAdaptiveHyperparams,
-        YukawaOuterSearchController,
-        _rat_ast,
-    )
-    from intertwiner.spin10_yukawa_optimizer import OptimizerConfig
     from intertwiner.unified_blackboard_worker import UnifiedGateDispatcher
 
-    # 1. Verify UnifiedGateDispatcher MRO combines Lean 4 + Yukawa/RG violation mapping
     dispatcher = UnifiedGateDispatcher()
     assert isinstance(dispatcher.lean_plugin, Lean4ConservationPlugin)
 
-    # Compile offline Lean 4 bundles across all 4 artifact kinds
     cplx = TorusCellComplex2D(4)
     disc_payload = DiscreteComplexSpec(
         complex_type="CELL_GAUGE_COMPLEX",
@@ -203,7 +195,6 @@ def test_unified_dispatcher_lean4_compilation_and_4arm_controller_offline(tmp_pa
     disc_bundle = dispatcher.lean_plugin.compile_artifact_bundle("DISCRETE_COMPLEX", disc_payload)
     assert "boundary_sq_zero_d1_d2" in disc_bundle.theorem_names
 
-    # SINDy Laurent RG conservation bundle compilation
     a1, a2 = sp.symbols("a1 a2")
     dyn_payload = DynamicalInvariantSpec(
         source_complex_hash=h_disc,
@@ -221,11 +212,22 @@ def test_unified_dispatcher_lean4_compilation_and_4arm_controller_offline(tmp_pa
     rg_lean_bundle = dispatcher.lean_plugin.compile_artifact_bundle("DYNAMICAL_INVARIANT", dyn_payload)
     assert "sindy_quot_conservation_inv_0" in rg_lean_bundle.theorem_names
 
-    # 2. End-to-end 4-arm YukawaOuterSearchController with UnifiedGateDispatcher + BlobStore
-    store = InMemoryBlackboardStore(dispatcher=dispatcher)
+
+def test_4arm_controller_repair_and_blob_store_offline(tmp_path: Path) -> None:
+    from intertwiner.blackboard_controller import InMemoryBlackboardStore
+    from intertwiner.clifford_bridge_proposer import BridgeMorphism, CommutingCheck
+    from intertwiner.off_blackboard_store import LocalArtifactStore
+    from intertwiner.spin10_yukawa_blackboard import (
+        YukawaAdaptiveHyperparams,
+        YukawaOuterSearchController,
+        _rat_ast,
+    )
+    from intertwiner.spin10_yukawa_optimizer import OptimizerConfig
+    from intertwiner.unified_blackboard_worker import UnifiedGateDispatcher
+
+    store = InMemoryBlackboardStore(dispatcher=UnifiedGateDispatcher())
     blob_store = LocalArtifactStore(tmp_path / "ctrl_blobs")
 
-    # Inject RG_HIGGS_INSTABILITY counterexample -> confirm UnifiedGateDispatcher maps it
     bad_bridge = BridgeMorphism(
         source_hash="uv_spin10_cl10_0",
         target_hash="ir_mz_IO_loop2_bad_lam",

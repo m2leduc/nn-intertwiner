@@ -66,7 +66,7 @@ def test_clifford_u1_embedding_and_small_scale_snapping() -> None:
     assert emb_b.exact_symbolic_verified and emb_b.W_rational is not None
 
 
-def test_clifford_witten_su2_parity_and_spinor_bridge() -> None:
+def test_clifford_witten_su2_parity_and_boost_invariance() -> None:
     s1 = np.array([[0, 1], [1, 0]], dtype=np.complex128)
     s2 = np.array([[0, -1j], [1j, 0]], dtype=np.complex128)
     s3 = np.array([[1, 0], [0, -1]], dtype=np.complex128)
@@ -79,19 +79,10 @@ def test_clifford_witten_su2_parity_and_spinor_bridge() -> None:
     for c in (0.0, 1.0, 5.0):
         rho_anom = np.stack([T[0] + c * Z, T[1], T[2], Z], axis=0)
         f_c = np.zeros((4, 4, 4), dtype=np.float64)
-        f_c[0, 1, 2] = 1.0
-        f_c[1, 0, 2] = -1.0
-        f_c[2, 0, 1] = 1.0
-        f_c[0, 2, 1] = -1.0
-        f_c[1, 2, 0] = 1.0
-        f_c[2, 1, 0] = -1.0
-        f_c[1, 2, 3] = -c
-        f_c[2, 1, 3] = c
+        f_c[0, 1, 2] = f_c[1, 2, 0] = f_c[2, 0, 1] = 1.0
+        f_c[1, 0, 2] = f_c[0, 2, 1] = f_c[2, 1, 0] = -1.0
+        f_c[1, 2, 3], f_c[2, 1, 3] = -c, c
         assert _compute_witten_su2_parity(rho_anom, f_c, True) == 1
-
-    rep4 = CliffordSpinorRepresentation(CliffordBivectorAlgebra(4, 0))
-    r0 = analyze_spinor_embedding(rep4, [], [], {}, sector="S+")
-    assert r0.sector_dim == 2 and r0.weyl_commutator_err == 0.0
 
     alg5 = CliffordBivectorAlgebra(5, 0)
     rep5 = CliffordSpinorRepresentation(alg5)
@@ -110,6 +101,12 @@ def test_clifford_witten_su2_parity_and_spinor_bridge() -> None:
     f_su2[0, 1, 2] = f_su2[1, 2, 0] = f_su2[2, 0, 1] = 1.0
     f_su2[1, 0, 2] = f_su2[2, 1, 0] = f_su2[0, 2, 1] = -1.0
     assert _compute_witten_su2_parity(rho_boost, f_su2, False) == 1
+
+
+def test_clifford_chiral_spinor_bridge_empty_and_so4_obstruction() -> None:
+    rep4 = CliffordSpinorRepresentation(CliffordBivectorAlgebra(4, 0))
+    r0 = analyze_spinor_embedding(rep4, [], [], {}, sector="S+")
+    assert r0.sector_dim == 2 and r0.weyl_commutator_err == 0.0
 
     so4_spec = DynamicalInvariantSpec(
         phase_symbols=[SymbolDecl(name="x")],

@@ -32,44 +32,47 @@ from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 from intertwiner.spin10_yukawa_observables import GUTTargetBenchmarks
 
 
-def test_rg_fixed_point_stability_and_guards() -> None:
-    assert _classify_fixed_point_stability(["g1"], [Fraction(-1, 2)], [[Fraction(1)]], False)[1] == "UNPHYSICAL"
-    assert _classify_fixed_point_stability(["g1"], [Fraction(1, 2)], [[Fraction(2)]], True)[1] == "IR_ATTRACTIVE"
-    assert _classify_fixed_point_stability(["g1"], [Fraction(1, 2)], [[Fraction(-2)]], True)[1] == "UV_ATTRACTIVE"
-    assert _classify_fixed_point_stability(["g1"], [Fraction(1, 2)], [[Fraction(0)]], True)[1] == "MARGINAL"
-    assert (
-        _classify_fixed_point_stability(
-            ["g1"], [Fraction(1, 2)], [[Fraction(2)]], True, inactive_b_eff=[Fraction(-1)]
-        )[1]
-        == "SADDLE"
-    )
-    assert (
-        _classify_fixed_point_stability(
-            ["g1"], [Fraction(1, 2)], [[Fraction(2)]], True, inactive_b_eff=[Fraction(0)]
-        )[1]
-        == "MARGINAL"
-    )
-    assert (
-        _classify_fixed_point_stability(
+@pytest.mark.parametrize(
+    ("names", "a_star", "jac", "is_phys", "inactive_b", "expected"),
+    [
+        (["g1"], [Fraction(-1, 2)], [[Fraction(1)]], False, (), "UNPHYSICAL"),
+        (["g1"], [Fraction(1, 2)], [[Fraction(2)]], True, (), "IR_ATTRACTIVE"),
+        (["g1"], [Fraction(1, 2)], [[Fraction(-2)]], True, (), "UV_ATTRACTIVE"),
+        (["g1"], [Fraction(1, 2)], [[Fraction(0)]], True, (), "MARGINAL"),
+        (["g1"], [Fraction(1, 2)], [[Fraction(2)]], True, [Fraction(-1)], "SADDLE"),
+        (["g1"], [Fraction(1, 2)], [[Fraction(2)]], True, [Fraction(0)], "MARGINAL"),
+        (
             ["g1", "g2"],
             [Fraction(1, 2), Fraction(1, 2)],
             [[Fraction(2), Fraction(0)], [Fraction(0), Fraction(-2)]],
             True,
-        )[1]
-        == "SADDLE"
-    )
-    assert (
-        _classify_fixed_point_stability(
+            (),
+            "SADDLE",
+        ),
+        (
             ["g1", "g2"],
             [Fraction(-1, 2), Fraction(1, 2)],
             [[Fraction(2), Fraction(0)], [Fraction(0), Fraction(2)]],
             False,
-        )[1]
-        == "UNPHYSICAL"
-    )
+            (),
+            "UNPHYSICAL",
+        ),
+        (["a"], [Fraction(1, 10**7)], [[Fraction(1, 1)]], True, (), "IR_ATTRACTIVE"),
+    ],
+)
+def test_classify_fixed_point_stability(
+    names: list[str],
+    a_star: list[Fraction],
+    jac: list[list[Fraction]],
+    is_phys: bool,
+    inactive_b: tuple[Fraction, ...] | list[Fraction],
+    expected: str,
+) -> None:
+    _, stab = _classify_fixed_point_stability(names, a_star, jac, is_phys, inactive_b_eff=inactive_b)
+    assert stab == expected
 
-    _, stab = _classify_fixed_point_stability(["a"], [Fraction(1, 10**7)], [[Fraction(1, 1)]], True)
-    assert stab == "IR_ATTRACTIVE"
+
+def test_fixed_point_candidate_json_and_validation_guards() -> None:
     fp = FixedPointCandidate(
         active_couplings=["a"],
         a_star={"a": ExactRational(p=-1, q=1)},
@@ -129,98 +132,60 @@ def test_rg_beta_generator_dynkin_index_and_saddle_stability() -> None:
     assert bz_sub.stability == "SADDLE"
 
 
-def test_rg_coupled_2loop_betas_covariance_and_rhn_decoupling() -> None:
+def _rand_cmat(rng: np.random.Generator, scale: float = 0.25) -> np.ndarray:
+    return scale * (rng.normal(size=(3, 3)) + 1j * rng.normal(size=(3, 3)))
+
+
+def _rand_unitary(rng: np.random.Generator) -> np.ndarray:
+    Q, R = np.linalg.qr(_rand_cmat(rng, 1.0))
+    d = np.diag(R)
+    return Q * (d / np.abs(d))
+
+
+def test_coupled_betas_flavor_covariance_and_noncommuting_2loop() -> None:
     rng = np.random.default_rng(2026)
-
-    def _rand_cmat(scale: float = 0.25) -> np.ndarray:
-        return scale * (rng.normal(size=(3, 3)) + 1j * rng.normal(size=(3, 3)))
-
-    def _rand_unitary() -> np.ndarray:
-        Q, R = np.linalg.qr(_rand_cmat(1.0))
-        d = np.diag(R)
-        return Q * (d / np.abs(d))
-
-    Y_u = _rand_cmat(0.4)
-    Y_d = _rand_cmat(0.15)
-    Y_e = _rand_cmat(0.12)
-    Y_nu = _rand_cmat(0.2)
-    M_R_raw = _rand_cmat(1e12)
+    Y_u, Y_d, Y_e, Y_nu = _rand_cmat(rng, 0.4), _rand_cmat(rng, 0.15), _rand_cmat(rng, 0.12), _rand_cmat(rng, 0.2)
+    M_R_raw = _rand_cmat(rng, 1e12)
     M_R = 0.5 * (M_R_raw + M_R_raw.T)
-    W_raw = _rand_cmat(1e-13)
+    W_raw = _rand_cmat(rng, 1e-13)
     W_nu = 0.5 * (W_raw + W_raw.T)
-    U_L = _rand_unitary()
+    U_L = _rand_unitary(rng)
+    U_Q = _rand_unitary(rng)
 
     st = CoupledRGState(
-        scale_log_mu=math.log(1e10),
-        g1=0.48,
-        g2=0.58,
-        g3=0.72,
-        lam=0.13,
-        Y_u=Y_u,
-        Y_d=Y_d,
-        Y_e=Y_e,
-        Y_nu=Y_nu,
-        M_R=M_R,
-        W_nu=W_nu,
+        scale_log_mu=math.log(1e10), g1=0.48, g2=0.58, g3=0.72, lam=0.13,
+        Y_u=Y_u, Y_d=Y_d, Y_e=Y_e, Y_nu=Y_nu, M_R=M_R, W_nu=W_nu,
     )
     st_rot = CoupledRGState(
-        scale_log_mu=st.scale_log_mu,
-        g1=st.g1,
-        g2=st.g2,
-        g3=st.g3,
-        lam=st.lam,
-        Y_u=Y_u,
-        Y_d=Y_d,
-        Y_e=U_L @ Y_e,
-        Y_nu=U_L @ Y_nu,
-        M_R=M_R,
-        W_nu=U_L @ W_nu @ U_L.T,
+        scale_log_mu=st.scale_log_mu, g1=st.g1, g2=st.g2, g3=st.g3, lam=st.lam,
+        Y_u=Y_u, Y_d=Y_d, Y_e=U_L @ Y_e, Y_nu=U_L @ Y_nu, M_R=M_R, W_nu=U_L @ W_nu @ U_L.T,
     )
     beta_W = compute_coupled_betas(st, loop_order=1)[9]
     beta_W_rot = compute_coupled_betas(st_rot, loop_order=1)[9]
     expected_rot = U_L @ beta_W @ U_L.T
     assert float(np.linalg.norm(beta_W_rot - expected_rot) / np.linalg.norm(expected_rot)) < 1e-14
 
-    U_Q = _rand_unitary()
     st_q = CoupledRGState(
-        scale_log_mu=st.scale_log_mu,
-        g1=st.g1,
-        g2=st.g2,
-        g3=st.g3,
-        lam=st.lam,
-        Y_u=U_Q @ Y_u,
-        Y_d=U_Q @ Y_d,
-        Y_e=Y_e,
-        Y_nu=Y_nu,
-        M_R=M_R,
-        W_nu=W_nu,
+        scale_log_mu=st.scale_log_mu, g1=st.g1, g2=st.g2, g3=st.g3, lam=st.lam,
+        Y_u=U_Q @ Y_u, Y_d=U_Q @ Y_d, Y_e=Y_e, Y_nu=Y_nu, M_R=M_R, W_nu=W_nu,
     )
     b_yu = compute_coupled_betas(st, loop_order=2)[4]
     b_yu_q = compute_coupled_betas(st_q, loop_order=2)[4]
     assert float(np.linalg.norm(b_yu_q - U_Q @ b_yu) / np.linalg.norm(b_yu)) < 1e-13
-    Hu = Y_u @ Y_u.conj().T
-    Hd = Y_d @ Y_d.conj().T
+    Hu, Hd = Y_u @ Y_u.conj().T, Y_d @ Y_d.conj().T
     assert float(np.linalg.norm(Hu @ Hd - Hd @ Hu)) > 1e-4
 
     st_t = CoupledRGState(
-        scale_log_mu=st.scale_log_mu,
-        g1=st.g1,
-        g2=st.g2,
-        g3=st.g3,
-        lam=st.lam,
-        Y_u=Y_u,
-        Y_d=Y_d.T,
-        Y_e=Y_e,
-        Y_nu=Y_nu,
-        M_R=M_R,
-        W_nu=W_nu,
+        scale_log_mu=st.scale_log_mu, g1=st.g1, g2=st.g2, g3=st.g3, lam=st.lam,
+        Y_u=Y_u, Y_d=Y_d.T, Y_e=Y_e, Y_nu=Y_nu, M_R=M_R, W_nu=W_nu,
     )
     b_yu_1 = compute_coupled_betas(st, loop_order=1)[4]
     b_yu_t1 = compute_coupled_betas(st_t, loop_order=1)[4]
     b_yu_t2 = compute_coupled_betas(st_t, loop_order=2)[4]
     assert float(np.linalg.norm((b_yu - b_yu_1) - (b_yu_t2 - b_yu_t1))) > 1e-7
 
-    # Independent 2-loop SM+nuSM beta_lambda^(2), beta_Ynu^(2), beta_MR^(2) analytic assertions
+
+def test_coupled_2loop_analytic_beta_lambda_and_neutrino_sector() -> None:
     yt, ytau, ynu, g1, g2, g3, lam, m3 = 0.935, 0.015, 0.30, 0.46, 0.65, 1.16, 0.126, 1e12
     st_lam = CoupledRGState(
         scale_log_mu=0.0, g1=0.0, g2=0.0, g3=g3, lam=lam,
@@ -262,13 +227,12 @@ def test_rg_coupled_2loop_betas_covariance_and_rhn_decoupling() -> None:
     )
     assert bynu2_num == pytest.approx(bynu2_ref, rel=0.0, abs=1e-12)
 
-    # Type-II seesaw M_L evolution & rank-2 RHN decoupling & UV-IR shooting ratio
+
+def test_type_ii_seesaw_ml_evolution_rhn_decoupling_and_target_refinement() -> None:
     v_ew = 174.104
     M_L_gut = np.diag([1e-11, 2e-11, 5e-11]).astype(np.complex128)
     boundary = GUTYukawaBoundaryExport(
-        bridge_hash="c" * 64,
-        config_label="type2_rg_test",
-        v_ew_gev=v_ew,
+        bridge_hash="c" * 64, config_label="type2_rg_test", v_ew_gev=v_ew,
         Y_u=np.diag([1e-5, 3e-3, 0.55]).astype(np.complex128),
         Y_d=np.diag([2e-5, 5e-4, 1.5e-2]).astype(np.complex128),
         Y_e=np.diag([2e-6, 5e-4, 1.0e-2]).astype(np.complex128),

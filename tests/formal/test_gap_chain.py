@@ -26,17 +26,41 @@ from intertwiner.gap_sla_chain import (
 )
 
 
-def test_gap_sla_chain_linalg_and_step_fetch_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Exact rational linalg guards
+def test_gap_chain_rational_linalg_and_u1_orthogonalization() -> None:
     assert matmul_q([], []) == []
     with pytest.raises(ValueError, match="Matrix dimension mismatch"):
         matmul_q([[Fraction(1)]], [[Fraction(1)], [Fraction(2)]])
     with pytest.raises(ValueError, match="matvec_q row"):
         matvec_q([[Fraction(1), Fraction(2)]], [Fraction(1)])
+    with pytest.raises(ValueError):
+        orthogonalize_and_scale_new_u1_rows(
+            [[Fraction(1), Fraction(0)], [Fraction(2), Fraction(0)]],
+            [[Fraction(2), Fraction(0)], [Fraction(0), Fraction(2)]],
+        )
 
     g_coroot = coroot_metric_matrix([[Fraction(2), Fraction(-1)], [Fraction(-1), Fraction(2)]])
     assert g_coroot[0][0] == Fraction(2)
 
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_verdict", "expected_violation"),
+    [
+        (lambda: subprocess.TimeoutExpired(["gap"], 1.0), "TIMEOUT", None),
+        (
+            lambda: GapSlaDefinitiveRejectionError("SUBALGEBRA_NOT_FOUND_IN_SLA_DB", detail={"ok": False}),
+            None,
+            "SUBALGEBRA_NOT_FOUND_IN_SLA_DB",
+        ),
+        (lambda: ValueError("bad rank"), None, "INVALID_CHAIN_STEP_SPEC"),
+        (lambda: json.JSONDecodeError("bad", "", 0), "UNDECIDED", None),
+    ],
+)
+def test_gap_chain_step_fetch_error_branches(
+    monkeypatch: pytest.MonkeyPatch,
+    exc_factory: Any,
+    expected_verdict: str | None,
+    expected_violation: str | None,
+) -> None:
     spec = SymmetryBreakingChainSpec(
         canonical_hash="f" * 64,
         uv_cartan_type="A2",
@@ -49,62 +73,23 @@ def test_gap_sla_chain_linalg_and_step_fetch_errors(monkeypatch: pytest.MonkeyPa
             )
         ],
     )
-    step = spec.steps[0]
 
-    # Timeout
-    def raise_to(*_a: Any, **_kw: Any) -> Any:
-        raise subprocess.TimeoutExpired(["gap"], 1.0)
+    def _raise(*_a: Any, **_kw: Any) -> Any:
+        raise exc_factory()
 
-    monkeypatch.setattr(step_fetch_mod, "run_gap_sla_step", raise_to)
+    monkeypatch.setattr(step_fetch_mod, "run_gap_sla_step", _raise)
     failures: list[dict[str, Any]] = []
     res, cert, stop = step_fetch_mod._fetch_chain_step(
-        spec, step, 1, "A", 2, [(1, 0)], None, "gap", 1.0, failures
+        spec, spec.steps[0], 1, "A", 2, [(1, 0)], None, "gap", 1.0, failures
     )
-    assert res is None and cert is not None and cert.verdict == "TIMEOUT" and stop is True
-
-    # Definitive rejection
-    def raise_def(*_a: Any, **_kw: Any) -> Any:
-        raise GapSlaDefinitiveRejectionError("SUBALGEBRA_NOT_FOUND_IN_SLA_DB", detail={"ok": False})
-
-    monkeypatch.setattr(step_fetch_mod, "run_gap_sla_step", raise_def)
-    failures.clear()
-    res, cert, stop = step_fetch_mod._fetch_chain_step(
-        spec, step, 1, "A", 2, [(1, 0)], None, "gap", 1.0, failures
-    )
-    assert cert is None and stop is True and failures[0]["violation"] == "SUBALGEBRA_NOT_FOUND_IN_SLA_DB"
-
-    # ValueError -> INVALID_CHAIN_STEP_SPEC
-    def raise_val(*_a: Any, **_kw: Any) -> Any:
-        raise ValueError("bad rank")
-
-    monkeypatch.setattr(step_fetch_mod, "run_gap_sla_step", raise_val)
-    failures.clear()
-    _, _, stop = step_fetch_mod._fetch_chain_step(
-        spec, step, 1, "A", 2, [(1, 0)], None, "gap", 1.0, failures
-    )
-    assert stop is True and failures[0]["violation"] == "INVALID_CHAIN_STEP_SPEC"
-
-    # RuntimeError / JSONDecodeError -> GAP_SLA_EXECUTION_OR_PARSE_ERROR
-    def raise_json(*_a: Any, **_kw: Any) -> Any:
-        raise json.JSONDecodeError("bad", "", 0)
-
-    monkeypatch.setattr(step_fetch_mod, "run_gap_sla_step", raise_json)
-    failures.clear()
-    _, cert_err, stop = step_fetch_mod._fetch_chain_step(
-        spec, step, 1, "A", 2, [(1, 0)], None, "gap", 1.0, failures
-    )
-    assert stop is True and cert_err is not None and cert_err.verdict == "UNDECIDED"
+    assert res is None and stop is True
+    if expected_verdict is not None:
+        assert cert is not None and cert.verdict == expected_verdict
+    if expected_violation is not None:
+        assert cert is None and failures[0]["violation"] == expected_violation
 
 
-def test_gap_chain_orthogonalize_and_anomaly_toggle_hardening() -> None:
-    with pytest.raises(ValueError):
-        matvec_q([[Fraction(1), Fraction(2)]], [Fraction(1)])
-    with pytest.raises(ValueError):
-        orthogonalize_and_scale_new_u1_rows(
-            [[Fraction(1), Fraction(0)], [Fraction(2), Fraction(0)]],
-            [[Fraction(2), Fraction(0)], [Fraction(0), Fraction(2)]],
-        )
-
+def test_gap_chain_anomaly_toggle_dynkin_mismatch_and_d2_fail() -> None:
     steps = _make_offline_e6_chain_steps()
     spec_no_anom = SymmetryBreakingChainSpec(
         canonical_hash="no_anom_chain",

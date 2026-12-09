@@ -12,7 +12,7 @@ import intertwiner.blackboard_dashboard.pg_collector as pg_coll
 import intertwiner.cli.commands as cli_cmds
 
 
-def test_cli_init_db_and_dispatch_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_init_db_migrations_and_sqlstate_handling(monkeypatch: pytest.MonkeyPatch) -> None:
     executed: list[str] = []
 
     class _FakePgError(Exception):
@@ -25,7 +25,6 @@ def test_cli_init_db_and_dispatch_mocked(monkeypatch: pytest.MonkeyPatch) -> Non
             self.already_applied = already_applied
             self.fail_state = fail_state
             self.missing_sentinel = missing_sentinel
-            self.last_sql = ""
 
         def __enter__(self) -> _FakeCur:
             return self
@@ -34,15 +33,12 @@ def test_cli_init_db_and_dispatch_mocked(monkeypatch: pytest.MonkeyPatch) -> Non
             return None
 
         def execute(self, sql: str, params: Any = None) -> None:
-            self.last_sql = sql.strip()
-            executed.append(self.last_sql)
+            executed.append(sql.strip())
             if self.fail_state and ("BEGIN" in sql or "CREATE TABLE" in sql) and "intertwiner_schema_migrations" not in sql:
                 raise _FakePgError(self.fail_state)
 
         def fetchall(self) -> list[tuple[str]]:
-            if self.already_applied:
-                return [("01_blackboard_schema.sql",), ("02_artifact_blobs_migration.sql",)]
-            return []
+            return [("01_blackboard_schema.sql",), ("02_artifact_blobs_migration.sql",)] if self.already_applied else []
 
         def fetchone(self) -> tuple[str | None]:
             return (None,) if self.missing_sentinel else ("ok",)
@@ -58,36 +54,30 @@ def test_cli_init_db_and_dispatch_mocked(monkeypatch: pytest.MonkeyPatch) -> Non
             def cursor(self) -> _FakeCur:
                 return cur
 
-        fake_mod = SimpleNamespace(Error=_FakePgError, connect=lambda _dsn, **_kw: _FakeConn())
-        monkeypatch.setitem(sys.modules, "psycopg", fake_mod)
+        monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(Error=_FakePgError, connect=lambda _dsn, **_kw: _FakeConn()))
 
-    # 1. Fresh migration application
-    executed.clear()
     _install_fake_psycopg(_FakeCur())
     cli_cmds.main(["init-db", "--dsn", "postgresql://fake"])
     assert any("INSERT INTO intertwiner_schema_migrations" in s for s in executed)
 
-    # 2. Already applied skips migrations
     executed.clear()
     _install_fake_psycopg(_FakeCur(already_applied=True))
     cli_cmds._cmd_init_db("postgresql://fake")
     assert not any("INSERT INTO intertwiner_schema_migrations" in s for s in executed)
 
-    # 3. 42P07 with all sentinels present succeeds idempotently
     _install_fake_psycopg(_FakeCur(fail_state="42P07", missing_sentinel=False))
     cli_cmds._cmd_init_db("postgresql://fake")
 
-    # 4. 42P07 with missing sentinel raises RuntimeError
     _install_fake_psycopg(_FakeCur(fail_state="42P07", missing_sentinel=True))
     with pytest.raises(RuntimeError, match="required objects are missing"):
         cli_cmds._cmd_init_db("postgresql://fake")
 
-    # 5. Non-idempotent SQLSTATE re-raises
     _install_fake_psycopg(_FakeCur(fail_state="42000"))
     with pytest.raises(_FakePgError):
         cli_cmds._cmd_init_db("postgresql://fake")
 
-    # 6. _cmd_worker calls UnifiedAsyncBlackboardWorker.run_forever via asyncio.run
+
+def test_cli_worker_dispatch_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
     import intertwiner.unified_blackboard_worker as ubw
 
     monkeypatch.setattr(ubw, "UnifiedGateDispatcher", lambda **_kw: object())
@@ -103,14 +93,15 @@ def test_cli_init_db_and_dispatch_mocked(monkeypatch: pytest.MonkeyPatch) -> Non
     cli_cmds.main(["worker", "--dsn", "postgresql://fake"])
 
 
-def test_dashboard_pg_collector_import_guard_and_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dashboard_pg_collector_import_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     orig_pg = pg_coll.psycopg
     monkeypatch.setattr(pg_coll, "psycopg", None)
     with pytest.raises(ImportError, match="Install psycopg v3"):
         asyncio.run(pg_coll.collect_postgres_snapshot("postgresql://fake"))
     monkeypatch.setattr(pg_coll, "psycopg", orig_pg)
 
-    # Mocked async snapshot collection
+
+def test_dashboard_pg_collector_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
     class _FakeCur:
         def __init__(self) -> None:
             self.last_sql = ""
@@ -350,44 +341,28 @@ def test_cli_resume_skips_legacy_clifford_feasibility_checkpoint(
     assert new_meta["arch_config"].get("use_layernorm") is True
 
 
-def test_cli_cursors_flags_and_dashboard_redaction(tmp_path: Path) -> None:
+def test_dashboard_dsn_redaction_and_nonfinite_rollup(tmp_path: Path) -> None:
     from intertwiner.blackboard_dashboard import (
         YukawaFitRow,
         _compute_pheno_rollup,
         _redact_dsn,
         collect_offline_blob_snapshot,
     )
-    from intertwiner.cli import _load_feedback_cursors, _save_feedback_cursors, build_parser
     from intertwiner.off_blackboard_store import LocalArtifactStore
 
-    uri_redacted = _redact_dsn("postgresql://user:supersecret@127.0.0.1:5432/db")
-    assert "supersecret" not in uri_redacted
-    kv_redacted = _redact_dsn("host=127.0.0.1 port=5432 user=admin password=my_kv_secret dbname=bb")
-    assert "my_kv_secret" not in kv_redacted
-    kv_quoted = _redact_dsn("host=localhost password='quoted secret' dbname=bb")
-    assert "quoted secret" not in kv_quoted
+    assert "supersecret" not in _redact_dsn("postgresql://user:supersecret@127.0.0.1:5432/db")
+    assert "my_kv_secret" not in _redact_dsn("host=127.0.0.1 port=5432 user=admin password=my_kv_secret dbname=bb")
+    assert "quoted secret" not in _redact_dsn("host=localhost password='quoted secret' dbname=bb")
     red = _redact_dsn("postgresql://alice:s3cr3t@host:badport/db?password=leak")
     assert "s3cr3t" not in red and "leak" not in red
     assert "s3cr3t" not in _redact_dsn("host=localhost sslpassword=s3cr3t dbname=bb")
     assert "[::1]:5432" in _redact_dsn("postgresql://u:pw@[::1]:5432/bb")
 
     inf_row = YukawaFitRow(
-        artifact_hash="a" * 64,
-        ordering="NO",
-        epistemic_state="NUMERICAL_PASS",
-        model_version="v1",
-        ood_regime_tag="t",
-        chi2_gut=1.0,
-        chi2_mz=1.0,
-        max_abs_y=1.0,
-        type_ii_frac=0.0,
-        log10_mr1=10.0,
-        sum_mnu_mev=60.0,
-        m_bb_mev=2.0,
-        delta_cp_deg=0.0,
-        min_lambda=0.0,
-        linked_blobs=0,
-        eta_b_x1e10=float("inf"),
+        artifact_hash="a" * 64, ordering="NO", epistemic_state="NUMERICAL_PASS", model_version="v1",
+        ood_regime_tag="t", chi2_gut=1.0, chi2_mz=1.0, max_abs_y=1.0, type_ii_frac=0.0,
+        log10_mr1=10.0, sum_mnu_mev=60.0, m_bb_mev=2.0, delta_cp_deg=0.0, min_lambda=0.0,
+        linked_blobs=0, eta_b_x1e10=float("inf"),
     )
     assert _compute_pheno_rollup([inf_row], [])["NO"]["eta_b_pos"] == 0
 
@@ -395,8 +370,11 @@ def test_cli_cursors_flags_and_dashboard_redaction(tmp_path: Path) -> None:
     bad_meta = bs_bad.blobs_dir / "aa" / "aa" / ("a" * 64 + ".meta.json")
     bad_meta.parent.mkdir(parents=True, exist_ok=True)
     bad_meta.write_text("{corrupt json", encoding="utf-8")
-    snap = collect_offline_blob_snapshot(tmp_path / "corrupt_blobs")
-    assert snap.blob_summary["corrupt_count"] == 1
+    assert collect_offline_blob_snapshot(tmp_path / "corrupt_blobs").blob_summary["corrupt_count"] == 1
+
+
+def test_cli_feedback_cursors_merge_and_parser_flags(tmp_path: Path) -> None:
+    from intertwiner.cli import _load_feedback_cursors, _save_feedback_cursors, build_parser
 
     assert build_parser().parse_args(["train", "all", "--device", "cuda:0"]).device == "cuda:0"
     _save_feedback_cursors(tmp_path, {"yukawa": 128, "sindy": 96})
@@ -411,11 +389,7 @@ def test_cli_cursors_flags_and_dashboard_redaction(tmp_path: Path) -> None:
         "sindy": 20,
     }
 
-    ns_s = build_parser().parse_args(
-        ["search", "--device", "cpu", "--chain", "LR_3221", "--sum-mnu-policy-io", "desi_dr2_w0wa"]
-    )
+    ns_s = build_parser().parse_args(["search", "--device", "cpu", "--chain", "LR_3221", "--sum-mnu-policy-io", "desi_dr2_w0wa"])
     assert ns_s.chain == "LR_3221" and ns_s.sum_mnu_policy_io == "desi_dr2_w0wa"
-    ns_w = build_parser().parse_args(
-        ["worker", "--dsn", "postgresql://localhost/bb", "--poll-interval", "1.5", "--stale-lock-timeout", "120"]
-    )
+    ns_w = build_parser().parse_args(["worker", "--dsn", "postgresql://localhost/bb", "--poll-interval", "1.5", "--stale-lock-timeout", "120"])
     assert ns_w.poll_interval == 1.5 and ns_w.stale_lock_timeout == 120.0

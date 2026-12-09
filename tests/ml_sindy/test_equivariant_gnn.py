@@ -29,7 +29,7 @@ from intertwiner.gnn_training_generator import (
 from intertwiner.training_generators_base import ContentAddressedCheckpointStore
 
 
-def test_gnn_su2_rg_and_multicode_qec_tanner_generators(tmp_path: Path) -> None:
+def test_su2_simplicial_rg_generator_and_checkpoint(tmp_path: Path) -> None:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpt_store = ContentAddressedCheckpointStore(tmp_path / "gnn_ckpts")
 
@@ -50,6 +50,10 @@ def test_gnn_su2_rg_and_multicode_qec_tanner_generators(tmp_path: Path) -> None:
     reloaded_rg = GaugeEquivariantSimplicialLayer(hidden_dim=16)
     ckpt_store.load_into(reloaded_rg, rg_stats["manifest"].checkpoint_hash, device=dev, verify_hash=True)
 
+
+def test_qec_tanner_bp_multicode_training_and_hgp58_equivariance(tmp_path: Path) -> None:
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ckpt_store = ContentAddressedCheckpointStore(tmp_path / "qec_ckpts")
     qec_gen = QECTannerTrainingGenerator(shots_per_batch=24, seed=7, device=dev)
     assert {"toric_d4", "surface_d3", "surface_d5", "hgp_34_4_3"} == set(qec_gen.code_names)
     assert qec_gen.codes["hgp_34_4_3"].n == 34 and qec_gen.codes["hgp_34_4_3"].k == 4
@@ -67,8 +71,7 @@ def test_gnn_su2_rg_and_multicode_qec_tanner_generators(tmp_path: Path) -> None:
     qldpc58 = build_default_qldpc_codes(dev)["hgp_58_16_3"]
     assert qldpc58.n == 58 and qldpc58.k == 16
     rng = np.random.default_rng(13)
-    p_c = rng.permutation(qldpc58.hz_dense.shape[0])
-    p_v = rng.permutation(qldpc58.n)
+    p_c, p_v = rng.permutation(qldpc58.hz_dense.shape[0]), rng.permutation(qldpc58.n)
     inv_c, inv_v = np.argsort(p_c), np.argsort(p_v)
     hz_perm = SparseMatrixCSR.from_coo(
         qldpc58.hz_csr.shape,
