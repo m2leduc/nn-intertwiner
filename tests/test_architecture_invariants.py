@@ -74,3 +74,14 @@ def test_all_json_dumps_disallow_nan() -> None:
                 ):
                     violations.append(f"{path.relative_to(src_root)}:{node.lineno}")
     assert violations == [], f"json.dumps calls missing allow_nan=False: {violations}"
+
+
+def test_no_type_ignore_in_src() -> None:
+    """Enforce zero `# type: ignore` escape hatches across src/intertwiner."""
+    src_root = Path(__file__).resolve().parents[1] / "src" / "intertwiner"
+    hits: list[str] = []
+    for path in sorted(src_root.rglob("*.py")):
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            if "type: ignore" in line:
+                hits.append(f"{path.relative_to(src_root)}:{lineno}")
+    assert hits == [], f"Found # type: ignore comments in src/intertwiner: {hits}"
