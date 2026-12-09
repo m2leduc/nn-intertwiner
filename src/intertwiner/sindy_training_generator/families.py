@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Any, Literal
 
 import numpy as np
@@ -234,8 +235,8 @@ class _FamilyGeneratorMixin:
 
         def _rhs_rg(x: np.ndarray) -> np.ndarray:
             if not is_2l:
-                return 2.0 * _SM_B1 * (x * x)
-            return 2.0 * (x * x) * (_SM_B1 + _SM_B2 @ x)
+                return np.asarray(2.0 * _SM_B1 * (x * x), dtype=np.float64)
+            return np.asarray(2.0 * (x * x) * (_SM_B1 + _SM_B2 @ x), dtype=np.float64)
 
         t, X, dX = _rk4_integrate(_rhs_rg, x0, (math.log(1e3), math.log(1e15)), self.n_points)
         X_n, dX_n = self._add_noise(t, X, dX, nl, relative=True)
@@ -522,7 +523,7 @@ class _FamilyGeneratorMixin:
         )
 
     def _dispatch_family_sample(self, family: Any, nl: float) -> SINDyTrajectorySample:
-        dispatch: dict[str, Any] = {
+        dispatch: dict[str, Callable[[], SINDyTrajectorySample]] = {
             "duffing_2d": lambda: self._sample_duffing_2d(nl),
             "lotka_volterra_2d": lambda: self._sample_lotka_volterra_2d(nl),
             "euler_rigid_3d": lambda: self._sample_euler_rigid_3d(nl),

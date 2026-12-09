@@ -225,8 +225,8 @@ def _bdp_efficiency_analytic(
     if initial_abundance == "thermal":
         arg = 0.5 * K_pos * z_B
         if arg < 1e-6:
-            return 1.0 - 0.5 * arg
-        return (2.0 / (K_pos * z_B)) * (1.0 - math.exp(-min(arg, 700.0)))
+            return float(1.0 - 0.5 * arg)
+        return float((2.0 / (K_pos * z_B)) * (1.0 - math.exp(-min(arg, 700.0))))
 
     # Zero initial abundance: overflow-free form with exact O(K^2) weak-washout scaling
     # and smooth approach to 2 / (K * z_B) in strong washout (K >> 1).
@@ -238,7 +238,7 @@ def _bdp_efficiency_analytic(
     else:
         kap_plus = (2.0 / (K_pos * z_B)) * (1.0 - math.exp(-min(arg_p, 700.0)))
     kap_minus = -n_bar * math.exp(-min((3.0 / 16.0) * math.pi * K_pos, 700.0))
-    return max(0.0, kap_plus + kap_minus)
+    return float(max(0.0, kap_plus + kap_minus))
 
 def select_flavor_regime(m_r1_gev: float) -> FlavorRegime:
     if m_r1_gev > 1.0e12:

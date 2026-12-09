@@ -61,8 +61,8 @@ def _solve_ridge_lstsq(A: np.ndarray, b: np.ndarray, ridge_alpha: float) -> np.n
         n_cols = A.shape[1]
         A_aug = np.vstack([A, math.sqrt(ridge_alpha) * np.eye(n_cols, dtype=np.float64)])
         b_aug = np.concatenate([b, np.zeros(n_cols, dtype=np.float64)])
-        return np.linalg.lstsq(A_aug, b_aug, rcond=None)[0]
-    return np.linalg.lstsq(A, b, rcond=None)[0]
+        return np.asarray(np.linalg.lstsq(A_aug, b_aug, rcond=None)[0], dtype=np.float64)
+    return np.asarray(np.linalg.lstsq(A, b, rcond=None)[0], dtype=np.float64)
 
 def fit_jet_sindy(
     dataset: JetDataset,

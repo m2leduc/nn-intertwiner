@@ -103,10 +103,11 @@ class Spin10SMMassAnalyzer:
         B4 = (g01 + g23 + g45) @ g89
 
         def _pm(k: int, sign: int) -> np.ndarray:
-            return 0.5 * (g[2 * k] + (1.0j if sign > 0 else -1.0j) * g[2 * k + 1])
+            return np.asarray(0.5 * (g[2 * k] + (1.0j if sign > 0 else -1.0j) * g[2 * k + 1]), dtype=np.complex128)
 
         def _unit_fro(mat: torch.Tensor) -> torch.Tensor:
-            return mat / torch.linalg.norm(mat)
+            out: torch.Tensor = mat / torch.linalg.norm(mat)
+            return out
 
         # 10_H electroweak neutral Higgs VEV matrices (16 x 16, ||M||_F == 1)
         self.M_Hu_10 = _unit_fro(self.basis.from_dirac_operator(_pm(3, -1)))
@@ -214,7 +215,7 @@ class Spin10SMMassAnalyzer:
             if abs(ref) > 1e-12:
                 vec = vec * np.exp(-1.0j * np.angle(ref))
             V4_canon[k] = vec
-        return V4_canon
+        return np.asarray(V4_canon, dtype=np.complex128)
 
     def canonical_vev_coords(
         self,

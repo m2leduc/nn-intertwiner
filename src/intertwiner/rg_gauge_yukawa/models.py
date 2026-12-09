@@ -23,7 +23,7 @@ def _safe_mr_solve(M_R: np.ndarray, rhs: np.ndarray, *, rcond: float = 1e-14) ->
     if float(s[-1]) > rcond * s_max:
         return np.linalg.solve(M_R, rhs)
     s_inv = np.where(s > rcond * s_max, 1.0 / np.maximum(s, 1e-300), 0.0)
-    return (Vh.conj().T * s_inv[np.newaxis, :]) @ (U.conj().T @ rhs)
+    return np.asarray((Vh.conj().T * s_inv[np.newaxis, :]) @ (U.conj().T @ rhs), dtype=np.complex128)
 
 # =============================================================================
 # 1. RG State, Threshold Record & Trajectory Output Containers
@@ -76,7 +76,7 @@ class CoupledRGState:
             return self.W_nu.copy()
         W_tree = self.Y_nu @ _safe_mr_solve(self.M_R, self.Y_nu.T)
         W_tot = self.W_nu + W_tree
-        return 0.5 * (W_tot + W_tot.T)
+        return np.asarray(0.5 * (W_tot + W_tot.T), dtype=np.complex128)
 
 @dataclass(frozen=True)
 class ThresholdDecouplingEvent:

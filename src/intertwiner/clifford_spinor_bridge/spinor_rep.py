@@ -142,7 +142,8 @@ class CliffordSpinorRepresentation:
         """
         sig = self.sector_sigmas(sector)
         gen = torch.einsum("a,aij->ij", theta.to(device=self.device, dtype=torch.complex128), sig)
-        return torch.linalg.matrix_exp(gen)
+        res: torch.Tensor = torch.linalg.matrix_exp(gen)
+        return res
 
     def lift_bivectors(
         self,

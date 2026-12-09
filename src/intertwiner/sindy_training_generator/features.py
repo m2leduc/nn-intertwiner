@@ -17,12 +17,12 @@ def _estimate_fd_derivatives(t_grid: np.ndarray, X: np.ndarray) -> np.ndarray:
     T = len(t_grid)
     if T < 5:
         if T >= 3:
-            return np.gradient(X, t_grid, axis=0, edge_order=2)
-        return np.gradient(X, t_grid, axis=0, edge_order=1)
+            return np.asarray(np.gradient(X, t_grid, axis=0, edge_order=2), dtype=np.float64)
+        return np.asarray(np.gradient(X, t_grid, axis=0, edge_order=1), dtype=np.float64)
     dts = np.diff(t_grid)
     h = float(np.mean(dts))
     if abs(h) < 1e-15 or float(np.max(np.abs(dts - h))) > 1e-6 * abs(h):
-        return np.gradient(X, t_grid, axis=0, edge_order=2)
+        return np.asarray(np.gradient(X, t_grid, axis=0, edge_order=2), dtype=np.float64)
 
     dX = np.empty_like(X, dtype=np.float64)
     # 4th-order central interior stencil
@@ -237,7 +237,7 @@ def build_sindy_term_items(
         A_n = A / scales[None, :]
         reg = 1e-10 * np.eye(A.shape[1], dtype=np.float64)
         Xi_n = np.linalg.solve(A_n.T @ A_n + reg, A_n.T @ B)
-        return Xi_n / scales[:, None]
+        return np.asarray(Xi_n / scales[:, None], dtype=np.float64)
 
     # Column-normalized ridge-stabilized full & split-half least squares
     Xi_full = _col_norm_ridge(Theta, dX)

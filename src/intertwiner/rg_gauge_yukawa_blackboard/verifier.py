@@ -383,7 +383,7 @@ def refine_gut_targets_from_ir(
         uv_implied = uv_val * (ir_tgt / ir_pred)
         step_ratio = uv_implied / cur_tgt
         clamped = min(max_step_ratio, max(1.0 / max_step_ratio, step_ratio))
-        return cur_tgt * (clamped ** damping)
+        return float(cur_tgt * (clamped ** damping))
 
     base_t = current_gut_targets.with_ordering(ordering)
     yu_uv = np.linalg.svd(boundary.Y_u, compute_uv=False)[::-1]

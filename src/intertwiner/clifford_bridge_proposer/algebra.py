@@ -150,7 +150,8 @@ class CliffordBivectorAlgebra:
         th = theta.to(device=self.device, dtype=torch.float64)
         # (ad_theta)[c, b] = sum_a theta[a] * S[a, b, c]
         ad_mat = torch.einsum("a,abc->cb", th, self.S_t)
-        return torch.linalg.matrix_exp(ad_mat)
+        res: torch.Tensor = torch.linalg.matrix_exp(ad_mat)
+        return res
 
     def exact_rational_bracket(
         self, u: Sequence[Fraction], v: Sequence[Fraction]
@@ -230,4 +231,5 @@ class SpinEquivariantBivectorLayer(nn.Module):
         u = torch.einsum("oi,...im->...om", self.u_proj, x_t)
         v = torch.einsum("oi,...im->...om", self.v_proj, x_t)
         comm = torch.einsum("...a,...b,abc->...c", u, v, self._S_t)
-        return y_lin + gates * comm
+        out: torch.Tensor = y_lin + gates * comm
+        return out

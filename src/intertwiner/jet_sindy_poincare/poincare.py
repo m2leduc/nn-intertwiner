@@ -25,7 +25,8 @@ class NoiseConditionedDenoiser(nn.Module):
 
     def forward(self, x_noisy: torch.Tensor, log10_L: torch.Tensor) -> torch.Tensor:
         inp = torch.cat([x_noisy, log10_L], dim=-1)
-        return x_noisy + self.net(inp)
+        out: torch.Tensor = x_noisy + self.net(inp)
+        return out
 
 @dataclass(frozen=True)
 class AIPoincareResult:

@@ -141,7 +141,7 @@ def rref_sparsify(mat: np.ndarray, tol: float = 1e-8) -> np.ndarray:
         if r_max > 0.0:
             A[i, np.abs(A[i]) < tol * r_max] = 0.0
     keep = np.linalg.norm(A, axis=1) > tol
-    return A[keep]
+    return np.asarray(A[keep], dtype=np.float64)
 
 def float_to_rational_safe(
     val: float, *, strict_tol: float = 1e-6, max_denom: int = 10**4

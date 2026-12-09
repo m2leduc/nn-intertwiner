@@ -209,7 +209,7 @@ def invert_m1_boundary_to_theta(
 
     def _rot(A: np.ndarray) -> np.ndarray:
         R = U_tak.conj().T @ A @ U_tak.conj()
-        return 0.5 * (R + R.T)
+        return np.asarray(0.5 * (R + R.T), dtype=np.complex128)
 
     M_u_r, M_d_r, M_e_r, M_nu_r = _rot(M_u), _rot(M_d), _rot(M_e), _rot(M_nuD)
     M_R_r = _rot(M_R)

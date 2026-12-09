@@ -157,7 +157,8 @@ class AmortizedAIPoincareEstimator(nn.Module):
                 gate_lin.bias.fill_(2.0)
 
     def encode_context(self, geom_feats: torch.Tensor) -> torch.Tensor:
-        return self.geom_encoder(geom_feats)
+        out: torch.Tensor = self.geom_encoder(geom_feats)
+        return out
 
     def predict_intrinsic_dim(
         self,
@@ -219,7 +220,8 @@ class AmortizedAIPoincareEstimator(nn.Module):
         gate = torch.sigmoid(self.nbr_gate(torch.cat([log_sig_norm, ctx], dim=-1)))
         inp = torch.cat([x_tilde, x_tilde * x_tilde, delta_nbr, mask, log_sig_norm, ctx], dim=-1)
         delta = gate * delta_nbr + sigma * self.denoiser(inp)
-        return (x_tilde + delta * mask) * mask
+        out: torch.Tensor = (x_tilde + delta * mask) * mask
+        return out
 
     @torch.no_grad()
     def estimate_trajectory_manifold(
@@ -303,10 +305,12 @@ class SINDyPrunerNet(nn.Module):
         )
 
     def invariant_logits(self, feats: torch.Tensor) -> torch.Tensor:
-        return self.inv_head(feats).squeeze(-1)
+        out: torch.Tensor = self.inv_head(feats).squeeze(-1)
+        return out
 
     def term_logits(self, feats: torch.Tensor) -> torch.Tensor:
-        return self.term_head(feats).squeeze(-1)
+        out: torch.Tensor = self.term_head(feats).squeeze(-1)
+        return out
 
     @torch.no_grad()
     def predict_invariant_exact_prob(self, feats: np.ndarray | torch.Tensor) -> np.ndarray:
