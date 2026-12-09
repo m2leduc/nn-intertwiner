@@ -46,6 +46,7 @@ packages = ["src/intertwiner"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "gap: requires live GAP + SLA binary on PATH",
     "lean4: requires live Lean 4 binary on PATH",

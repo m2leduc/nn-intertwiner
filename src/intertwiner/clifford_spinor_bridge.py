@@ -339,6 +339,7 @@ class SpinorEmbeddingReport:
     is_anomaly_free: bool
     checks: tuple[CommutingCheck, ...]
     witten_su2_parity: int = 0
+    schur_completeness_ok: bool = True
 
 @dataclass(frozen=True)
 class SpinorDecompositionResult:
@@ -424,17 +425,21 @@ def _classify_irrep_reality(rho_sub: np.ndarray) -> IrrepReality:
     c_real = float(np.real(np.trace(JJstar)) / rho_sub.shape[1])
     return "real" if c_real > 0 else "pseudoreal"
 
-def _decompose_compact_semisimple_ideals(f_ss: np.ndarray) -> list[np.ndarray]:
+def _decompose_compact_semisimple_ideals(
+    f_ss: np.ndarray,
+) -> list[tuple[np.ndarray, int, int, int]]:
     """
     Decompose a compact semisimple Lie algebra (in a Killing-orthonormal basis)
     into its simple ideals in O(d_ss^3) time via a generic Cartan subalgebra
     and connected components of the root non-orthogonality graph.
+
+    Returns list of (Q_ideal, rank, n_long_roots, n_short_roots) per simple ideal.
     """
     d_ss = f_ss.shape[0]
     if d_ss < 3:
         return []
     if d_ss == 3:
-        return [np.eye(3, dtype=np.float64)]
+        return [(np.eye(3, dtype=np.float64), 1, 2, 0)]
 
     ad_ss = np.transpose(f_ss, (0, 2, 1))  # (d_ss, d_ss, d_ss), real skew-symmetric
     rng_w = np.random.default_rng(7)
@@ -442,7 +447,7 @@ def _decompose_compact_semisimple_ideals(f_ss: np.ndarray) -> list[np.ndarray]:
     root_vecs: list[np.ndarray] = []
     root_eigvecs: list[np.ndarray] = []
 
-    for _ in range(8):
+    for _ in range(24):
         x = rng_w.normal(size=d_ss)
         A_x = np.tensordot(x, ad_ss, axes=(0, 0))
         H_x = 0.5j * (A_x - A_x.T)
@@ -477,14 +482,14 @@ def _decompose_compact_semisimple_ideals(f_ss: np.ndarray) -> list[np.ndarray]:
         break
 
     if H_cartan is None or not root_vecs:
-        return [np.eye(d_ss, dtype=np.float64)]
+        return [(np.eye(d_ss, dtype=np.float64), 0, 0, 0)]
 
     R_mat = np.stack(root_vecs, axis=0)
     dots = R_mat @ R_mat.T
     r_scale = max(float(np.max(np.abs(dots))), 1.0)
     n_roots = len(root_vecs)
     visited = np.zeros(n_roots, dtype=bool)
-    ideals: list[np.ndarray] = []
+    ideals: list[tuple[np.ndarray, int, int, int]] = []
     for start in range(n_roots):
         if visited[start]:
             continue
@@ -499,6 +504,15 @@ def _decompose_compact_semisimple_ideals(f_ss: np.ndarray) -> list[np.ndarray]:
                 visited[int(nb)] = True
                 queue.append(int(nb))
         vecs: list[np.ndarray] = []
+        comp_norms_sq = np.array([float(dots[idx_c, idx_c]) for idx_c in comp], dtype=np.float64)
+        max_nsq = float(np.max(comp_norms_sq))
+        n_long = int(np.sum(comp_norms_sq > 0.75 * max_nsq))
+        n_short = len(comp) - n_long
+        # Ideal rank = rank of spanned root vectors in Cartan space
+        R_comp = R_mat[comp]
+        s_rk = np.linalg.svd(R_comp, compute_uv=False)
+        rk_ideal = int(np.sum(s_rk > 1e-6 * max(float(s_rk[0]), 1.0))) if s_rk.size else 0
+
         for idx_c in comp:
             vecs.append(H_cartan @ root_vecs[idx_c])
             v = root_eigvecs[idx_c]
@@ -508,7 +522,7 @@ def _decompose_compact_semisimple_ideals(f_ss: np.ndarray) -> list[np.ndarray]:
         U_c, s_c, _ = np.linalg.svd(M_comp, full_matrices=False)
         s_c_ref = max(float(s_c[0]), 1.0)
         dim_m = int(np.sum(s_c > 1e-7 * s_c_ref))
-        ideals.append(U_c[:, :dim_m])
+        ideals.append((U_c[:, :dim_m], rk_ideal, n_long, n_short))
     return ideals
 
 def _compute_witten_su2_parity(
@@ -517,13 +531,17 @@ def _compute_witten_su2_parity(
     is_unitary: bool,
 ) -> int:
     """
-    Detect non-perturbative Witten SU(2) global anomaly (pi_4(SU(2)) = Z_2):
-    returns 1 if any compact SU(2) simple ideal of the gauge algebra has an odd
-    number of chiral Weyl fermion irreps with dim == 2 (mod 4) (i.e. j = 1/2, 5/2, ...),
-    and 0 otherwise.
+    Detect non-perturbative 4D Witten Z_2 global anomaly (pi_4(Sp(2n)) = Z_2):
+    returns 1 if any compact Sp(2n) simple ideal (A_1 = SU(2), B_2 = Sp(4),
+    or C_n = Sp(2n)) of the gauge algebra has odd 2*T(R) (mod 2), and 0 otherwise.
+
+    Uses exact compact-ideal isolation (V_- cap ker(ad(V_+))) and similarity-invariant
+    trace ratio 2*T(R) = 2*h^vee * (-sum_a Tr(rho(e_a)^2)) / d_I, so boosted compact
+    factors inside non-compact Cl(p, q) are handled accurately even when is_unitary=False.
     """
+    _ = is_unitary
     d = f_np.shape[0]
-    if not is_unitary or d < 3:
+    if d < 3:
         return 0
 
     # Project strictly onto the derived subalgebra [g, g] = im(M_br) first so central
@@ -546,13 +564,36 @@ def _compute_witten_su2_parity(
     k_scale = max(float(np.max(np.abs(k_evals))), 1e-30)
     # Compact semisimple part has strictly negative Killing eigenvalues
     neg_idx = np.flatnonzero(k_evals < -1e-7 * k_scale)
-    d_ss = len(neg_idx)
-    if d_ss < 3:
+    pos_idx = np.flatnonzero(k_evals > 1e-7 * k_scale)
+    if len(neg_idx) < 3:
         return 0
 
+    V_neg = k_evecs[:, neg_idx]  # (r_der, n_neg)
+    if len(pos_idx) > 0:
+        # Isolate compact simple ideals: {x in V_- : [x, V_+] = 0} excludes compact subalgebras
+        # of non-compact simple factors (such as so(3) inside so(3,1)).
+        V_pos = k_evecs[:, pos_idx]  # (r_der, n_pos)
+        comm_np = np.einsum("ap,bq,abc->qcp", V_neg, V_pos, f_der, optimize=True)
+        M_cent = comm_np.reshape(len(pos_idx) * r_der, len(neg_idx))
+        _, s_cent, Vt_cent = np.linalg.svd(M_cent, full_matrices=True)
+        s_c_ref = max(float(s_cent[0]), 1.0) if s_cent.size else 1.0
+        rk_cent = int(np.sum(s_cent > 1e-7 * s_c_ref))
+        if len(neg_idx) - rk_cent < 3:
+            return 0
+        Q_comp = V_neg @ Vt_cent[rk_cent:].T  # (r_der, d_ss)
+        K_comp = Q_comp.T @ K_der @ Q_comp
+        K_comp = 0.5 * (K_comp + K_comp.T)
+        kc_evals, kc_evecs = np.linalg.eigh(K_comp)
+        kc_neg = np.flatnonzero(kc_evals < -1e-7 * k_scale)
+        if len(kc_neg) < 3:
+            return 0
+        B_der_ss = (Q_comp @ kc_evecs[:, kc_neg]) / np.sqrt(-kc_evals[kc_neg])[None, :]
+        P_der_ss = np.sqrt(-kc_evals[kc_neg])[:, None] * (Q_comp @ kc_evecs[:, kc_neg]).T
+    else:
+        B_der_ss = V_neg / np.sqrt(-k_evals[neg_idx])[None, :]  # (r_der, d_ss)
+        P_der_ss = np.sqrt(-k_evals[neg_idx])[:, None] * V_neg.T  # (d_ss, r_der)
+
     # Transform to Killing-orthonormal basis of the compact semisimple ideal: g_{ab} = -K_{ab} = delta_{ab}
-    B_der_ss = k_evecs[:, neg_idx] / np.sqrt(-k_evals[neg_idx])[None, :]  # (r_der, d_ss)
-    P_der_ss = np.sqrt(-k_evals[neg_idx])[:, None] * k_evecs[:, neg_idx].T  # (d_ss, r_der)
     B_ss = Q_der @ B_der_ss  # (d, d_ss) in original generator coordinates
 
     # Structure constants in orthonormal semisimple basis: f_ss[p, q, r]
@@ -562,38 +603,31 @@ def _compute_witten_su2_parity(
     # Lift original spinor generators into Killing-orthonormal semisimple generators
     rho_ss = np.einsum("ap,aij->pij", B_ss, rho_np)  # (d_ss, D_s, D_s)
 
-    for Q_ideal in ideals:
-        if Q_ideal.shape[1] != 3:
+    for Q_ideal, rk_ideal, n_long, n_short in ideals:
+        d_I = int(Q_ideal.shape[1])
+        # Identify compact Sp(2n) simple ideals (A_1: d=3, B_2=C_2: d=10, C_n (n>=3): d=n(2n+1), n_long=2n < n_short)
+        if d_I == 3:
+            h_vee = 2
+        elif d_I == 10:
+            h_vee = 3
+        elif (
+            rk_ideal >= 3
+            and d_I == rk_ideal * (2 * rk_ideal + 1)
+            and n_long == 2 * rk_ideal
+            and n_short == 2 * rk_ideal * (rk_ideal - 1)
+        ):
+            h_vee = rk_ideal + 1
+        else:
             continue
-        # 3D compact simple ideal => su(2). Normalize [e1, e2] = +/- e3.
-        e1, e2 = Q_ideal[:, 0], Q_ideal[:, 1]
-        br12 = np.einsum("p,q,pqr->r", e1, e2, f_ss)
-        alpha = float(np.linalg.norm(br12))
-        if alpha < 1e-9:
+
+        # Similarity-invariant Dynkin index: 2*T(R) = 2*h^vee * (-sum_a Tr(rho(e_a)^2)) / d_I
+        rho_ideal = np.einsum("pk,pij->kij", Q_ideal, rho_ss)  # (d_I, D_s, D_s)
+        tr_sq_sum = complex(np.einsum("kij,kji->", rho_ideal, rho_ideal))
+        if abs(tr_sq_sum.imag) > 1e-4 * max(1.0, abs(tr_sq_sum.real)):
             continue
-        # Rescaled generators E_k = Q_ideal[:, k] / alpha satisfy [E_1, E_2] = +/- E_3
-        rho_su2 = np.einsum("pk,pij->kij", Q_ideal / alpha, rho_ss)  # (3, D_s, D_s)
-        # Casimir C_2 = -sum_k rho(E_k)^2 has eigenvalues j(j+1) with multiplicity 2j+1
-        C2 = -sum(rho_su2[k] @ rho_su2[k] for k in range(3))
-        C2 = 0.5 * (C2 + C2.conj().T)
-        c_evals = np.linalg.eigvalsh(C2)
-
-        doublet_parity = 0
-        idx = 0
-        n_ev = len(c_evals)
-        while idx < n_ev:
-            end = idx
-            while end + 1 < n_ev and abs(c_evals[end + 1] - c_evals[idx]) < 1e-4:
-                end += 1
-            lam = max(float(np.mean(c_evals[idx : end + 1])), 0.0)
-            mult = end - idx + 1
-            dim_j = round(math.sqrt(1.0 + 4.0 * lam))
-            if dim_j >= 2 and (dim_j % 4 == 2):
-                n_copies = round(mult / dim_j)
-                doublet_parity = (doublet_parity + n_copies) % 2
-            idx = end + 1
-
-        if doublet_parity % 2 == 1:
+        two_t_val = 2.0 * float(h_vee) * (-tr_sq_sum.real) / float(d_I)
+        two_t_int = round(two_t_val)
+        if abs(two_t_val - two_t_int) < 1e-3 * max(1.0, abs(two_t_val)) and (two_t_int % 2 == 1):
             return 1
     return 0
 
@@ -883,7 +917,7 @@ def analyze_spinor_embedding(
         rho_sec_t, generator_names, f_np, tol=tol, seed=seed
     )
 
-    checks = (
+    checks_list = [
         CommutingCheck(
             source_op=f"spinor_{sector}_homomorphism",
             target_op="[rho(La), rho(Lb)] = f^c_ab rho(Lc)",
@@ -914,7 +948,16 @@ def analyze_spinor_embedding(
             discrepancy_norm=float(decomp.witten_su2_parity),
             exact_symbolic_match=(decomp.witten_su2_parity == 0),
         ),
-    )
+    ]
+    if not decomp.schur_completeness_ok:
+        checks_list.append(
+            CommutingCheck(
+                source_op=f"spinor_{sector}_schur_decomposition",
+                target_op="complete invariant Schur decomposition",
+                discrepancy_norm=max(decomp.schur_invariance_err, 1e-3),
+                exact_symbolic_match=False,
+            )
+        )
 
     return SpinorEmbeddingReport(
         signature=(spinor_rep.p, spinor_rep.q, 0),
@@ -929,8 +972,9 @@ def analyze_spinor_embedding(
         anomaly_grav_max=decomp.anomaly_grav_max,
         anomaly_cubic_max=decomp.anomaly_cubic_max,
         is_anomaly_free=decomp.is_anomaly_free,
-        checks=checks,
+        checks=tuple(checks_list),
         witten_su2_parity=decomp.witten_su2_parity,
+        schur_completeness_ok=decomp.schur_completeness_ok,
     )
 
 # =============================================================================
@@ -988,10 +1032,41 @@ def propose_chiral_clifford_bridge(
         dynamical_spec.structure_constants or {}, generator_names=gen_names_opt
     )
 
-    W_use = biv_rep.embedding.W_rational if biv_rep.embedding.W_rational is not None else biv_rep.embedding.W_float
-    spinor_report = analyze_spinor_embedding(
-        spin_rep, gen_names, W_use, tensor_1b, sector=sector, seed=seed
-    )
+    if (
+        not biv_rep.accepted
+        and biv_rep.embedding.W_rational is None
+        and (biv_rep.embedding.W_float.size == 0 or float(np.linalg.norm(biv_rep.embedding.W_float)) < 1e-12)
+    ):
+        D_s = spin_rep.dirac_dim if (sector == "Dirac" or not spin_rep.is_even_dim) else spin_rep.weyl_dim
+        spinor_report = SpinorEmbeddingReport(
+            signature=(p, q, 0),
+            sector=sector,
+            sector_dim=D_s,
+            homomorphism_err=float("inf"),
+            weyl_commutator_err=0.0,
+            is_unitary_compact=(q == 0),
+            irrep_components=(),
+            irrep_dims_sorted=(),
+            is_net_chiral=False,
+            anomaly_grav_max=0.0,
+            anomaly_cubic_max=0.0,
+            is_anomaly_free=False,
+            checks=(
+                CommutingCheck(
+                    source_op=f"spinor_{sector}_homomorphism",
+                    target_op="requires non-trivial bivector embedding",
+                    discrepancy_norm=1.0,
+                    exact_symbolic_match=False,
+                ),
+            ),
+            witten_su2_parity=0,
+            schur_completeness_ok=False,
+        )
+    else:
+        W_use = biv_rep.embedding.W_rational if biv_rep.embedding.W_rational is not None else biv_rep.embedding.W_float
+        spinor_report = analyze_spinor_embedding(
+            spin_rep, gen_names, W_use, tensor_1b, sector=sector, seed=seed
+        )
 
     # Enrich BridgeMorphism with spinor checks & canonical sector dimension
     sym_dict = dict(biv_rep.bridge.symbol_dictionary)

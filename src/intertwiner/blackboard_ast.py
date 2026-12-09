@@ -118,6 +118,8 @@ class ExprAST(BaseModel):
         elif self.op == "trace":
             if len(self.args) != 1:
                 raise ValueError("op='trace' requires exactly 1 arg.")
+        if self.op not in {"sym", "rat"} and self.value is not None:
+            raise ValueError(f"op={self.op!r} must not carry a literal value (got {self.value!r}).")
         return self
 
 # Convenience constructors
@@ -152,9 +154,9 @@ def rat_ast_bounded(
     if abs(fval) <= zero_tol:
         return Rat(0)
     frac = Fraction(fval).limit_denominator(max_denom)
-    if frac == 0 and abs(fval) < 1.0 / max_denom:
-        scale_exp = math.ceil(-math.log10(abs(fval)))
-        scaled_den = min(10 ** (scale_exp + 4), 10**18)
+    if frac == 0 or (abs(fval) < 1.0 and abs(float(frac) - fval) > 1e-3 * abs(fval)):
+        scale_exp = max(0, math.ceil(-math.log10(abs(fval))))
+        scaled_den = min(max(max_denom, 10 ** (scale_exp + 4)), 10**18)
         frac = Fraction(fval).limit_denominator(scaled_den)
     return ExprAST(op="rat", value=ExactRational.from_fraction(frac))
 
@@ -165,7 +167,7 @@ def rat_ast_bounded(
 def _canonical_json_bytes(node: ExprAST) -> bytes:
     payload = node.model_dump(mode="json")
     return json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
     ).encode("utf-8")
 
 def _sort_key(node: ExprAST) -> str:
@@ -174,14 +176,22 @@ def _sort_key(node: ExprAST) -> str:
 def _is_commutative_polynomial(node: ExprAST) -> bool:
     if node.op not in POLYNOMIAL_OPS:
         return False
-    if node.op in {"sym", "rat"}:
+    if node.op == "sym":
+        return node.value != "I"
+    if node.op == "rat":
         return True
     if node.op == "pow":
         base, exp = node.args
         if exp.op != "rat" or not isinstance(exp.value, ExactRational):
             return False
-        if exp.value.q != 1 or exp.value.p < 0:
+        if exp.value.q != 1:
             return False
+        if exp.value.p < 0:
+            return (
+                base.op == "rat"
+                and isinstance(base.value, ExactRational)
+                and not base.value.is_zero()
+            )
         return _is_commutative_polynomial(base)
     return all(_is_commutative_polynomial(a) for a in node.args)
 
@@ -290,7 +300,10 @@ def canonicalize_ast(node: ExprAST, *, make_monic: bool = True) -> ExprAST:
                 if c != 0 and abs(c) != 1:
                     inv_c = Fraction(1, 1) / abs(c)
                     norm_residual = canonicalize_ast(
-                        Op("mul", ExprAST(op="rat", value=ExactRational.from_fraction(inv_c)), norm_residual),
+                        ExprAST(
+                            op="add",
+                            args=[_scale_ast(inv_c, term) for term in norm_residual.args],
+                        ),
                         make_monic=False,
                     )
             else:
@@ -333,11 +346,43 @@ def canonicalize_ast(node: ExprAST, *, make_monic: bool = True) -> ExprAST:
             return Rat(0)
         if not flat:
             return ExprAST(op="rat", value=ExactRational.from_fraction(coeff))
-        flat.sort(key=_sort_key)
+        # Fold repeated positive-exponent factors (e.g. Trace(F) * Trace(F) -> pow(Trace(F), 2))
+        pow_bucket: dict[str, tuple[ExprAST, int]] = {}
+        other_factors: list[ExprAST] = []
+        for item in flat:
+            if (
+                item.op == "pow"
+                and item.args[1].op == "rat"
+                and isinstance(item.args[1].value, ExactRational)
+                and item.args[1].value.q == 1
+                and item.args[1].value.p > 0
+            ):
+                base = item.args[0]
+                exp_i = item.args[1].value.p
+            elif item.op != "pow":
+                base = item
+                exp_i = 1
+            else:
+                other_factors.append(item)
+                continue
+            bkey = _sort_key(base)
+            if bkey in pow_bucket:
+                prev_base, prev_exp = pow_bucket[bkey]
+                pow_bucket[bkey] = (prev_base, prev_exp + exp_i)
+            else:
+                pow_bucket[bkey] = (base, exp_i)
+
+        folded: list[ExprAST] = list(other_factors)
+        for base, total_exp in pow_bucket.values():
+            folded.append(base if total_exp == 1 else Op("pow", base, Rat(total_exp)))
+        folded.sort(key=_sort_key)
+        if len(folded) == 1:
+            if make_monic:
+                return canonicalize_ast(folded[0], make_monic=True)
+            return _scale_ast(coeff, folded[0])
         if make_monic:
             coeff = Fraction(1, 1)
-        core = flat[0] if len(flat) == 1 else ExprAST(op="mul", args=flat)
-        return _scale_ast(coeff, core)
+        return _scale_ast(coeff, ExprAST(op="mul", args=folded))
 
     if node.op == "ncmul":
         # Non-commutative associative product: pull rational scalars out, preserve factor order
@@ -792,19 +837,22 @@ class _CASParser:
             if op_str == "*":
                 left = Op("mul", left, right)
             else:
-                if (
-                    left.op == "rat" and right.op == "rat"
-                    and isinstance(left.value, ExactRational)
-                    and isinstance(right.value, ExactRational)
-                ):
+                if right.op == "rat" and isinstance(right.value, ExactRational):
                     if right.value.is_zero():
                         raise ValueError("Division by zero in CAS expression.")
-                    left = ExprAST(
-                        op="rat",
-                        value=ExactRational.from_fraction(
-                            left.value.to_fraction() / right.value.to_fraction()
-                        ),
-                    )
+                    if left.op == "rat" and isinstance(left.value, ExactRational):
+                        left = ExprAST(
+                            op="rat",
+                            value=ExactRational.from_fraction(
+                                left.value.to_fraction() / right.value.to_fraction()
+                            ),
+                        )
+                    else:
+                        inv_right = ExprAST(
+                            op="rat",
+                            value=ExactRational.from_fraction(Fraction(1, 1) / right.value.to_fraction()),
+                        )
+                        left = Op("mul", left, inv_right)
                 else:
                     left = Op("mul", left, Op("pow", right, Rat(-1)))
         return left

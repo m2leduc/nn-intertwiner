@@ -230,7 +230,9 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
             mean_p = float(w11.mean().item())
             # Exact RK3 Lüscher Wilson-flow target on the SAME ensemble (common random numbers)
             U_wf = rk3_wilson_flow_su2(cplx, U, flow_tau=self.target_flow_tau, n_steps=self.rk3_steps)
-            coarse_wf, U_wf_c = coarse_grain_su2_2x2(cplx, U_wf)
+            coarse_wf, U_wf_c = coarse_grain_su2_2x2(
+                cplx, U_wf, coarse_complex=self.get_complex(L // 2)
+            )
             _, p_wf_c = compute_plaquette_holonomies(coarse_wf, U_wf_c)
             p_tgt = float(p_wf_c.mean().item())
             if coarse_wf.L >= 3:
@@ -315,6 +317,8 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
                 if has_flow_scale:
                     tau0 = math.exp(-2.0 * t0) / 8.0
                     e0 = (6.0 * (math.pi ** 2) * a0) / max(tau0 * tau0, 1e-12)
+                    # Compensate leading 2D Wilson-flow smoothing decay E(tau) ~ E(0) / (1 + 4*tau)
+                    e0 = min(0.95, e0 * (1.0 + 4.0 * tau0))
                 else:
                     e0 = 6.0 * (math.pi ** 2) * a0
                 beta_est = su2_2d_invert_plaquette_to_beta(1.0 - e0, self.beta_range)
@@ -368,8 +372,8 @@ def train_gauge_equivariant_simplicial_rg(
     """
     Train GaugeEquivariantSimplicialLayer so `n_smear_steps` of covariant L-Exp
     smearing followed by 2x2 block-spin decimation matches:
-      1. Exact 2D SU(2) Wilson area-law blocking target <P_coarse> = u(beta)^4, and
-      2. Coarse 2x1 Wilson-rectangle / 1x1 plaquette area-law consistency <W_{2x1}> = <P>^2.
+      1. Exact RK3 Lüscher Wilson-flowed 2x2 block-spin plaquette target <P_coarse>, and
+      2. Coarse 2x1 Wilson-rectangle consistency <W_{2x1}> on the same flowed ensemble.
     Audits exact SU(2) gauge equivariance and zero-shot OOD transfer to `ood_eval_L`.
     """
     dev = generator.device
@@ -383,7 +387,9 @@ def train_gauge_equivariant_simplicial_rg(
         U_cur = s.U_fine
         for _ in range(n_smear_steps):
             U_cur = model(fine, U_cur, dt=smear_dt)
-        coarse, U_c = coarse_grain_su2_2x2(fine, U_cur)
+        coarse, U_c = coarse_grain_su2_2x2(
+            fine, U_cur, coarse_complex=generator.get_complex(s.L // 2)
+        )
         _, p_c = compute_plaquette_holonomies(coarse, U_c)
 
         mean_p_c = p_c.mean()
@@ -1302,11 +1308,20 @@ def train_equivariant_tanner_bp(
         if mine_every > 0 and (step == 1 or step % mine_every == 0):
             mined_total += generator.mine_stalled_syndromes(bp, p_phys=0.06, n_probe=64, max_store=12)
 
-        mb = generator.mix_batch(codes_per_step, negative_replay_ratio=0.4, positive_replay_ratio=0.0)
-        batches = list(mb.synthetic) + generator._assemble_replay_batch(mb.counterexamples)
+        mb = generator.mix_batch(codes_per_step, negative_replay_ratio=0.0, positive_replay_ratio=0.0)
+        n_neg_shots = min(
+            generator.replay.num_negatives,
+            max(
+                1 if generator.replay.num_negatives > 0 else 0,
+                int(round(codes_per_step * generator.shots_per_batch * 0.25)),
+            ),
+        )
+        neg_samples = generator.replay.sample_negatives(n_neg_shots)
+        batches = list(mb.synthetic) + generator._assemble_replay_batch(neg_samples)
 
         opt.zero_grad(set_to_none=True)
         total_loss = torch.tensor(0.0, dtype=torch.float64, device=dev)
+        total_shot_weight = 0.0
         syn_vals: list[float] = []
 
         for b in batches:
@@ -1315,10 +1330,12 @@ def train_equivariant_tanner_bp(
             l_b, parts = compute_tanner_coset_loss(
                 code, post_llr, b.syndrome, b.true_error, b.importance_weights
             )
-            total_loss = total_loss + (1.25 if b.is_hard_tail else 1.0) * l_b
+            shot_w = float(b.true_error.shape[0]) * (1.25 if b.is_hard_tail else 1.0)
+            total_loss = total_loss + shot_w * l_b
+            total_shot_weight += shot_w
             syn_vals.append(parts["loss_syn"])
 
-        mean_loss = total_loss / max(1, len(batches))
+        mean_loss = total_loss / max(1.0, total_shot_weight)
         mean_loss.backward()
         torch.nn.utils.clip_grad_norm_(bp.parameters(), max_norm=5.0)
         opt.step()

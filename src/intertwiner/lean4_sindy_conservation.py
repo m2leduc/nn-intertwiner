@@ -149,6 +149,8 @@ end PhysicsBlackboard
 MAX_PEXPR_NODES = 4096
 MAX_PEXPR_SRC_LEN = 65536
 MAX_INT_BITS = 2048
+MAX_LEAN_BUNDLE_CHARS = 512 * 1024
+MAX_LEAN_THEOREMS = 256
 
 def _is_laurent_expr_ast(node: ExprAST) -> bool:
     """True for polynomial or rational/Laurent ExprASTs (allowing negative integer powers)."""
@@ -214,6 +216,10 @@ def _compile_laurent_ast_structural(
     """
     if node.op == "sym":
         assert isinstance(node.value, str)
+        if node.value == "I":
+            raise ValueError(
+                "Imaginary unit symbol 'I' cannot be compiled into integer Lean 4 PExpr obligations."
+            )
         idx, lvar = var_index[node.value]
         return _charge_pexpr_budget(_p_var(idx, lvar), budget), _p_const(1), 1
 
@@ -260,12 +266,20 @@ def _compile_laurent_ast_structural(
         base, exp = node.args
         assert exp.op == "rat" and isinstance(exp.value, ExactRational) and exp.value.q == 1
         k = exp.value.p
+        if abs(k) > MAX_PEXPR_EXPONENT:
+            raise ValueError(
+                f"Exponent {k} outside allowed Laurent PExpr range [-{MAX_PEXPR_EXPONENT}, {MAX_PEXPR_EXPONENT}]."
+            )
         # Always compile base first (even when k == 0) so inner negative-power denominators
         # such as ((x - x)^(-1))^0 are still recorded in required_nonzero_dens.
         bn, bd, bq = _compile_laurent_ast_structural(base, var_index, required_nonzero_dens, budget)
         if k == 0:
             return _p_const(1), _p_const(1), 1
         if k > 0:
+            if bq > 1 and k * bq.bit_length() > MAX_INT_BITS:
+                raise ValueError(
+                    f"Power denominator exceeds {MAX_INT_BITS}-bit cap (base_denom_bits={bq.bit_length()}, exp={k})."
+                )
             q_pow = bq ** k
             return (
                 _charge_pexpr_budget(_p_pow_clean(bn, k, budget), budget, q_pow),
@@ -278,6 +292,10 @@ def _compile_laurent_ast_structural(
         if not _p_is_one(bn):
             required_nonzero_dens.append(bn)
         ak = -k
+        if bq > 1 and ak * bq.bit_length() > MAX_INT_BITS:
+            raise ValueError(
+                f"Negative-power numerator scale exceeds {MAX_INT_BITS}-bit cap (base_denom_bits={bq.bit_length()}, exp={k})."
+            )
         q_ak = bq ** ak
         new_num = _charge_pexpr_budget(_p_mul_clean(_p_const(q_ak), _p_pow_clean(bd, ak, budget)), budget, q_ak)
         new_den = _charge_pexpr_budget(_p_pow_clean(bn, ak, budget), budget)
@@ -363,12 +381,20 @@ def compile_sindy_conservation_bundle(
     declared_syms: set[str] = set(vector_field_asts.keys())
     if not declared_syms:
         raise ValueError("Cannot emit conservation proofs for an empty phase space.")
+    if "I" in declared_syms:
+        raise ValueError(
+            "Imaginary unit symbol 'I' cannot enter integer Lean 4 conservation obligations."
+        )
 
     # Reject any undeclared symbol in vector_field_ast, conserved_invariants, or symmetry_generators
     # so typos can never silently default to d(v)/dt = 0 and pass Lean 4.
     vf_val_syms: set[str] = set()
     for ast_i in vector_field_asts.values():
         _collect_ast_symbols(ast_i, vf_val_syms)
+    if "I" in vf_val_syms:
+        raise ValueError(
+            "Imaginary unit symbol 'I' cannot enter integer Lean 4 conservation obligations."
+        )
     if vf_val_syms - declared_syms:
         raise ValueError(
             f"vector_field_ast references undeclared symbol(s): {sorted(vf_val_syms - declared_syms)}"
@@ -380,6 +406,10 @@ def compile_sindy_conservation_bundle(
     for idx, h_ast in enumerate(inv_asts):
         h_syms: set[str] = set()
         _collect_ast_symbols(h_ast, h_syms)
+        if "I" in h_syms:
+            raise ValueError(
+                "Imaginary unit symbol 'I' cannot enter integer Lean 4 conservation obligations."
+            )
         if h_syms - declared_syms:
             raise ValueError(
                 f"Invariant #{idx} references undeclared symbol(s) not in vector_field_ast: "
@@ -427,14 +457,17 @@ def compile_sindy_conservation_bundle(
     theorems: list[str] = list(extra_theorems)
     axioms: list[str] = list(extra_axioms)
 
-    # Verify D_F > 0 so clearing denominator preserves exact zero-equivalence over Z
+    # Verify D_F > 0 and sindy_vf != 0 so clearing denominator is non-vacuous over Z
     thm_df = "sindy_vf_common_denom_pos"
+    thm_vfnz = "sindy_vf_nonzero"
     blocks.extend([
         f"theorem {thm_df} : ({D_F} : Int) > 0 := by decide",
         f"#print axioms {thm_df}",
+        f"theorem {thm_vfnz} : PExpr.vfIsNonZero sindy_vf = true := by decide",
+        f"#print axioms {thm_vfnz}",
     ])
-    theorems.append(thm_df)
-    axioms.append("LEAN4_ALGEBRAIC_Z_VF_DENOM_POS")
+    theorems.extend([thm_df, thm_vfnz])
+    axioms.extend(["LEAN4_ALGEBRAIC_Z_VF_DENOM_POS", "LEAN4_ALGEBRAIC_Z_VF_NONZERO"])
 
     # 1. Emit algebraic Lie-derivative cancellation + non-vacuity theorems for EVERY invariant
     n_inv_emitted = 0
@@ -599,6 +632,8 @@ def compile_sindy_conservation_bundle(
                     if f_abc is not None and f_abc != 0:
                         coeffs_ab.append((c, f_abc))
                         M_ab = math.lcm(M_ab, compiled_gens[c][4] * f_abc.denominator)
+                        if M_ab.bit_length() > MAX_INT_BITS:
+                            raise ValueError(f"Cleared Lie-closure scale exceeds {MAX_INT_BITS}-bit cap.")
                 scale_ab = M_ab // (D_a * D_b)
                 if scale_ab <= 0 or M_ab.bit_length() > MAX_INT_BITS:
                     raise ValueError(f"Invalid cleared Lie-closure scale for ({safe_a}, {safe_b}).")
@@ -616,6 +651,8 @@ def compile_sindy_conservation_bundle(
                         rhs_tree = rhs_terms[0]
                         for t in rhs_terms[1:]:
                             rhs_tree = _p_add(rhs_tree, t)
+                        if len(rhs_tree.pexpr_src) > MAX_PEXPR_SRC_LEN:
+                            raise ValueError("Lie-closure RHS PExpr exceeds source size budget.")
                     rhs_def = f"sindy_lie_rhs_{a}_{b}_c{comp_i}"
                     thm_cl = f"sindy_lie_closure_{a}_{b}_{safe_a}_{safe_b}_c{comp_i}_{safe_c_name}"
                     compA_src = trees_a[comp_i].pexpr_src
@@ -645,6 +682,14 @@ def compile_sindy_conservation_bundle(
         + "\n\n".join(blocks)
         + "\n"
     )
+    if len(theorems) > MAX_LEAN_THEOREMS:
+        raise ValueError(
+            f"Lean 4 conservation bundle has {len(theorems)} theorems, exceeding cap {MAX_LEAN_THEOREMS}."
+        )
+    if len(src) > MAX_LEAN_BUNDLE_CHARS:
+        raise ValueError(
+            f"Lean 4 conservation bundle size ({len(src)} chars) exceeds cap {MAX_LEAN_BUNDLE_CHARS}."
+        )
     return LeanObligationBundle(src, tuple(theorems), tuple(axioms))
 
 # =============================================================================

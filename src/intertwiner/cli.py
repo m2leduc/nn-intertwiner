@@ -9,11 +9,20 @@ import os
 import signal
 import sys
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from importlib import resources
 from pathlib import Path
 from typing import Any, Literal
+
+_fcntl: Any = None
+try:
+    import fcntl as _fcntl_mod
+
+    _fcntl = _fcntl_mod
+except ImportError:
+    pass
 
 logger = logging.getLogger(__name__)
 
@@ -79,9 +88,16 @@ def _resolve_device(device_arg: str) -> Any:
         raise RuntimeError(f"Requested device '{device_arg}', but CUDA is not available.")
     return torch.device(device_arg)
 
-_MIGRATION_SENTINELS: dict[str, str] = {
-    "01_blackboard_schema.sql": "blackboard_artifacts",
-    "02_artifact_blobs_migration.sql": "artifact_blobs",
+_MIGRATION_SENTINELS: dict[str, tuple[str, ...]] = {
+    "01_blackboard_schema.sql": (
+        "blackboard_artifacts",
+        "verification_certificates",
+        "verification_jobs",
+        "counterexample_feedback",
+        "expr_ast_index",
+        "v_cross_module_invariant_matches",
+    ),
+    "02_artifact_blobs_migration.sql": ("artifact_blobs", "artifact_blob_links"),
 }
 
 def _cmd_init_db(dsn: str) -> None:
@@ -119,15 +135,18 @@ def _cmd_init_db(dsn: str) -> None:
                         pass
                     # Handle idempotent bootstrap against an already-initialized database
                     if exc.sqlstate in ("42710", "42P07"):
-                        sentinel = _MIGRATION_SENTINELS.get(script.name)
-                        if sentinel is not None:
+                        sentinels = _MIGRATION_SENTINELS.get(script.name, ())
+                        missing_objs: list[str] = []
+                        for sentinel in sentinels:
                             cur.execute("SELECT to_regclass(%s)", (sentinel,))
                             row_s = cur.fetchone()
                             if row_s is None or row_s[0] is None:
-                                raise RuntimeError(
-                                    f"Migration {script.name} failed with {exc.sqlstate}, "
-                                    f"and sentinel table {sentinel!r} does not exist."
-                                ) from exc
+                                missing_objs.append(sentinel)
+                        if missing_objs:
+                            raise RuntimeError(
+                                f"Migration {script.name} failed with {exc.sqlstate}, "
+                                f"and required objects are missing: {missing_objs}."
+                            ) from exc
                         logger.info(
                             "Migration %s objects already exist (sqlstate=%s); recording as applied.",
                             script.name,
@@ -159,6 +178,8 @@ def _cmd_worker(args: argparse.Namespace) -> None:
     worker = UnifiedAsyncBlackboardWorker(
         dsn=args.dsn,
         dispatcher=dispatcher,
+        poll_interval_sec=args.poll_interval,
+        stale_lock_timeout_sec=args.stale_lock_timeout,
         auto_enqueue_lean4=(not args.no_auto_lean4),
     )
     asyncio.run(worker.run_forever())
@@ -178,18 +199,23 @@ def _cmd_search(args: argparse.Namespace) -> None:
         return
 
     store = PostgresBlackboardStore(args.dsn)
+    device = _resolve_device(args.device)
     hp = YukawaAdaptiveHyperparams(
         batch_size=args.batch_size,
         adam_steps=args.adam_steps,
         shooting_rounds=args.shooting_rounds,
         max_chi2_accept=args.max_chi2,
         max_mz_chi2_accept=args.max_mz_chi2,
+        intermediate_chain=None if args.chain == "none" else args.chain,
+        sum_mnu_policy=args.sum_mnu_policy,
+        sum_mnu_policy_io=args.sum_mnu_policy_io,
     )
     ctrl = YukawaOuterSearchController(
         store,
         blob_root_dir=args.blob_dir,
         ckpt_root_dir=args.ckpt_dir,
         yukawa_hyperparams=hp,
+        device=device,
     )
     max_r = None if args.rounds <= 0 else args.rounds
     asyncio.run(ctrl.run(max_rounds=max_r, sleep_sec=args.sleep))
@@ -222,11 +248,29 @@ def _save_feedback_cursors(ckpt_dir: str | Path, cursors: dict[str, int]) -> Non
     root = Path(ckpt_dir)
     root.mkdir(parents=True, exist_ok=True)
     path = root / _FEEDBACK_CURSORS_FILENAME
-    tmp_path = root / f".{_FEEDBACK_CURSORS_FILENAME}.{os.getpid()}.tmp"
-    tmp_path.write_text(
-        json.dumps(cursors, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
-    )
-    os.replace(tmp_path, path)
+    lock_path = root / f".{_FEEDBACK_CURSORS_FILENAME}.lock"
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        if _fcntl is not None:
+            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+        try:
+            # Merge monotonically with on-disk cursors so concurrent trainers never clobber each other
+            merged = _load_feedback_cursors(root)
+            for k, v in cursors.items():
+                merged[k] = max(merged.get(k, 0), int(v))
+            tmp_path = root / f".{_FEEDBACK_CURSORS_FILENAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(merged, indent=2, sort_keys=True, allow_nan=False) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, path)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            cursors.update(merged)
+        finally:
+            if _fcntl is not None:
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
 
 async def _ingest_replay_sources(
     gen: Any,
@@ -361,6 +405,7 @@ async def run_training_targets(
     results: dict[str, Any] = {}
     t_start = time.perf_counter()
 
+    yukawa_cursor_key = f"yukawa_flow_{yukawa_mode}_{'t2' if include_type_ii else 't1'}"
     for idx, fam in enumerate(targets):
         fam_seed = seed + 101 * idx
         t0 = time.perf_counter()
@@ -460,8 +505,9 @@ async def run_training_targets(
                 max_replay_chi2=250.0,
                 seed=fam_seed,
             )
-            ing, cursors[fam] = await _ingest_replay_sources(
-                gen_yk, dsn=dsn, blob_store=blob_store, limit=feedback_limit, after_id=fam_cursor
+            yk_after = cursors.get(yukawa_cursor_key, cursors.get("yukawa", 0))
+            ing, cursors[yukawa_cursor_key] = await _ingest_replay_sources(
+                gen_yk, dsn=dsn, blob_store=blob_store, limit=feedback_limit, after_id=yk_after
             )
             flow = None
             if resume:
@@ -704,7 +750,15 @@ async def run_training_targets(
                 "final_inv_acc": stats["final_inv_acc"],
                 "final_term_acc": stats["final_term_acc"],
             }
-            for extra_k in ("cegar_2loop_fp_rate", "term_precision", "term_recall"):
+            for extra_k in (
+                "cegar_2loop_fp_rate",
+                "high_noise_cegar_2loop_fp_rate",
+                "term_precision",
+                "term_recall",
+                "unseen_family_dim_mae",
+                "unseen_family_inv_acc",
+                "unseen_family_term_acc",
+            ):
                 if extra_k in stats:
                     sindy_metrics[extra_k] = stats[extra_k]
             results["sindy"] = {
@@ -714,15 +768,22 @@ async def run_training_targets(
                 "elapsed_sec": round(time.perf_counter() - t0, 3),
             }
 
+        # Persist feedback cursor immediately after each family completes so mid-`all` crashes never lose progress
+        if dsn is not None and cursors:
+            _save_feedback_cursors(ckpt_dir, cursors)
+
     if dsn is not None and cursors:
         _save_feedback_cursors(ckpt_dir, cursors)
         from intertwiner.blackboard_controller import ProducerName
         from intertwiner.training_generators_base import ack_feedback_watermark_in_postgres
 
+        yukawa_keys = tuple(sorted(k for k in cursors if k.startswith("yukawa_flow_"))) or (
+            yukawa_cursor_key,
+        )
         producer_families: dict[ProducerName, tuple[str, ...]] = {
             "clifford_gatr": ("clifford",),
-            "bridge_opt": ("clifford", "yukawa"),
-            "rg_generator": ("yukawa", "sindy"),
+            "bridge_opt": ("clifford", *yukawa_keys),
+            "rg_generator": (*yukawa_keys, "sindy"),
             "equivariant_gnn": ("su2_gnn", "qec_bp"),
             "jet_sindy": ("su2_gnn", "sindy"),
         }
@@ -833,6 +894,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_work.add_argument("--gap-bin", default="gap")
     p_work.add_argument("--lean-bin", default="lean")
     p_work.add_argument("--lake-dir", default=None)
+    p_work.add_argument("--poll-interval", type=_positive_float, default=2.0)
+    p_work.add_argument("--stale-lock-timeout", type=_positive_float, default=300.0)
     p_work.add_argument("--no-auto-lean4", action="store_true")
 
     p_search = sub.add_parser("search", help="Run 4-arm NO/IO shooting outer controller")
@@ -841,11 +904,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--ckpt-dir", default="./blackboard_checkpoints")
     p_search.add_argument("--rounds", type=_non_negative_int, default=0, help="0 = infinite in PG mode")
     p_search.add_argument("--sleep", type=_non_negative_float, default=2.0)
+    p_search.add_argument("--device", default="auto", type=_device_arg)
     p_search.add_argument("--batch-size", type=_positive_int, default=64)
     p_search.add_argument("--adam-steps", type=_non_negative_int, default=600)
     p_search.add_argument("--shooting-rounds", type=_positive_int, default=2)
     p_search.add_argument("--max-chi2", type=_positive_float, default=25.0)
     p_search.add_argument("--max-mz-chi2", type=_positive_float, default=35.0)
+    p_search.add_argument(
+        "--chain",
+        default="PS_422",
+        choices=["PS_422", "PS_422D", "LR_3221", "LR_3221D", "none"],
+        help="Two-stage intermediate breaking chain (or 'none' for 1-stage SM)",
+    )
+    p_search.add_argument(
+        "--sum-mnu-policy",
+        default="desi_dr2_lcdm",
+        choices=["desi_dr2_lcdm", "desi_dr2_lensing", "planck_2018", "desi_dr2_w0wa"],
+    )
+    p_search.add_argument(
+        "--sum-mnu-policy-io",
+        default="planck_2018",
+        choices=["desi_dr2_lcdm", "desi_dr2_lensing", "planck_2018", "desi_dr2_w0wa"],
+    )
 
     p_dash = sub.add_parser("dashboard", help="Inspect PostgreSQL blackboard or offline blobs")
     p_dash.add_argument("--dsn", default=None)

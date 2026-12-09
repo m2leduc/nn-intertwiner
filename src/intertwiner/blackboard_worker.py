@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import random
 import shutil
 import signal
 import threading
@@ -129,6 +130,23 @@ def _safe_json_sha256(obj: Any) -> str:
     raw = json.dumps(_sanitize_for_hash(obj), sort_keys=True, default=str, allow_nan=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
+_MAX_STAGE1_AST_NODES = 4096
+
+def _ast_node_count(node: ExprAST) -> int:
+    return 1 + sum(_ast_node_count(a) for a in node.args)
+
+def _is_sympy_zero(expr: sp.Basic) -> bool:
+    """Fast exact zero check for polynomial/Laurent SymPy expressions without heuristic hangs."""
+    expanded = sp.expand(expr)
+    if expanded == 0:
+        return True
+    try:
+        if sp.cancel(expanded) == 0:
+            return True
+    except Exception:
+        return bool(sp.simplify(expanded) == 0)
+    return False
+
 def extract_indexed_exprs(
     artifact_kind: ArtifactKind, payload: dict[str, Any]
 ) -> list[IndexedExpr]:
@@ -245,6 +263,26 @@ class VerificationGateDispatcher:
     ) -> GateEvaluationResult:
         # Check whether this AlgebraicSpec carries a coset embedding for GAP SLA
         if "embedding" in payload and payload.get("subgroup_cartan"):
+            missing_anom = [
+                k
+                for k in ("anomaly_cubic_gauge", "anomaly_mixed_grav", "witten_su2_parity")
+                if k not in payload
+            ]
+            if missing_anom:
+                witness: dict[str, Any] = {
+                    "violation": "MISSING_DECLARED_ANOMALY_FIELDS",
+                    "missing_fields": missing_anom,
+                }
+                return GateEvaluationResult(
+                    target_hash=target_hash,
+                    verifier_engine="GAP_SLA",
+                    verdict="FAIL",
+                    granted_state=None,
+                    checked_axioms=["ALGEBRAIC_SPEC_SCHEMA"],
+                    proof_or_log_hash=_safe_json_sha256(witness),
+                    counterexample_witness=witness,
+                    elapsed_ms=0,
+                )
             try:
                 spec = CosetAlgebraicSpec.model_validate({**payload, "canonical_hash": target_hash})
             except (ValidationError, ValueError, TypeError) as exc:
@@ -501,6 +539,9 @@ class VerificationGateDispatcher:
         if spec.rg_trajectory:
             expected_keys = set(spec.rg_trajectory[0].couplings.keys())
             for idx, sample in enumerate(spec.rg_trajectory):
+                if not math.isfinite(sample.scale_log_mu):
+                    failures.append({"violation": "RG_NONFINITE_SCALE", "sample_index": idx})
+                    break
                 if set(sample.couplings.keys()) != expected_keys:
                     failures.append({"violation": "RG_KEY_DRIFT", "sample_index": idx})
                     break
@@ -564,7 +605,7 @@ class VerificationGateDispatcher:
         failures: list[dict[str, Any]] = []
         axioms = ["INVARIANT_AST_CANONICAL"]
 
-        if not spec.conserved_invariants and not spec.structure_constants:
+        if not spec.conserved_invariants and not spec.structure_constants and not spec.symmetry_generators:
             empty_witness: dict[str, Any] = {"violation": "EMPTY_DYNAMICAL_INVARIANT"}
             return GateEvaluationResult(
                 target_hash=target_hash,
@@ -617,6 +658,8 @@ class VerificationGateDispatcher:
         sc_engine: VerifierEngine = "SYMPY"
         sc_axioms: list[str] = []
         sc_log_hash = ""
+        sc_names: list[str] = []
+        sc_tensor: dict[tuple[int, int, int], Fraction] = {}
         if spec.structure_constants:
             gen_names = [g.name for g in spec.symmetry_generators] or None
             try:
@@ -646,19 +689,33 @@ class VerificationGateDispatcher:
                     counterexample_witness=antisym_w,
                     elapsed_ms=0,
                 )
+            sc_names = names
+            sc_tensor = tensor
 
             # Check if any parent artifact is an AlgebraicSpec to compare Cartan type against
             alg_parent = next((p for p in parents if p.get("artifact_kind") == "ALGEBRAIC_SPEC"), None)
-            if (
-                self._has_gap
-                and alg_parent is not None
+            has_alg_cartan = (
+                alg_parent is not None
                 and isinstance(alg_parent.get("payload"), dict)
                 and "cartan_type" in alg_parent["payload"]
-            ):
+            )
+            if self._has_gap and has_alg_cartan:
+                assert alg_parent is not None
                 alg_p = alg_parent["payload"]
+                raw_sig = alg_p.get("clifford_signature", (0, 0, 0))
+                sig_tup = (
+                    (int(raw_sig[0]), int(raw_sig[1]), int(raw_sig[2]))
+                    if isinstance(raw_sig, (list, tuple)) and len(raw_sig) == 3
+                    else (0, 0, 0)
+                )
+                rf_policy: Literal["compact", "lorentzian_clifford"] = (
+                    "lorentzian_clifford"
+                    if (sig_tup[0] > 0 and sig_tup[1] > 0 and sig_tup[2] == 0)
+                    else "compact"
+                )
                 alg_ref = AlgebraicSpecRef(
                     canonical_hash=alg_parent["canonical_hash"],
-                    clifford_signature=tuple(alg_p.get("clifford_signature", (0, 0, 0))),
+                    clifford_signature=sig_tup,
                     cartan_type=alg_p["cartan_type"],
                     subgroup_cartan=alg_p.get("subgroup_cartan"),
                 )
@@ -668,7 +725,11 @@ class VerificationGateDispatcher:
                     structure_constants=spec.structure_constants,
                 )
                 cert, _ = verify_structure_constants_against_algebraic_spec(
-                    dyn_ref, alg_ref, gap_binary=self.gap_binary, timeout_sec=self.gap_timeout_sec
+                    dyn_ref,
+                    alg_ref,
+                    real_form_policy=rf_policy,
+                    gap_binary=self.gap_binary,
+                    timeout_sec=self.gap_timeout_sec,
                 )
                 if cert.verdict != "PASS":
                     return GateEvaluationResult(
@@ -710,6 +771,18 @@ class VerificationGateDispatcher:
                                     counterexample_witness=jac_witness,
                                     elapsed_ms=0,
                                 )
+
+                if has_alg_cartan and not self._has_gap:
+                    return GateEvaluationResult(
+                        target_hash=target_hash,
+                        verifier_engine="GAP",
+                        verdict="UNDECIDED",
+                        granted_state=None,
+                        checked_axioms=axioms + ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY", "GAP_BINARY_AVAILABLE"],
+                        proof_or_log_hash=hashlib.sha256(b"gap_missing_cartan").hexdigest(),
+                        counterexample_witness={"violation": "GAP_BINARY_NOT_FOUND"},
+                        elapsed_ms=0,
+                    )
 
                 if self._has_gap:
                     gap_an = run_gap_lie_analysis(
@@ -758,7 +831,7 @@ class VerificationGateDispatcher:
                     sc_axioms = ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"]
                     sc_log_hash = hashlib.sha256(f"sympy_lie:{target_hash}".encode("ascii")).hexdigest()
 
-            if not spec.conserved_invariants:
+            if not spec.conserved_invariants and not spec.symmetry_generators:
                 return GateEvaluationResult(
                     target_hash=target_hash,
                     verifier_engine=sc_engine,
@@ -770,22 +843,75 @@ class VerificationGateDispatcher:
                     elapsed_ms=0,
                 )
 
-        # 3. Verify conserved_invariants against vector_field_ast when provided
+        # 3. Verify conserved_invariants & symmetry_generators against vector_field_ast
         base_axioms = axioms + sc_axioms
         if spec.vector_field_ast:
             try:
+                for vf_k, vf_node in spec.vector_field_ast.items():
+                    if _ast_node_count(vf_node) > _MAX_STAGE1_AST_NODES:
+                        failures.append({
+                            "violation": "AST_COMPLEXITY_EXCEEDED",
+                            "field": f"vector_field_ast[{vf_k!r}]",
+                        })
                 vf_sym: dict[sp.Symbol, sp.Expr] = {
                     sp.Symbol(k): ast_to_sympy(v) for k, v in spec.vector_field_ast.items()
                 }
                 declared_sym_set = set(vf_sym.keys())
+                declared_name_set = set(spec.vector_field_ast.keys())
+                for vf_s, f_expr in vf_sym.items():
+                    vf_unknown = f_expr.free_symbols - declared_sym_set
+                    if vf_unknown:
+                        failures.append({
+                            "violation": "UNDECLARED_VECTOR_FIELD_SYMBOL",
+                            "component": vf_s.name,
+                            "undeclared_symbols": sorted(s.name for s in vf_unknown),
+                        })
+                if not failures and not any(not _is_sympy_zero(f_expr) for f_expr in vf_sym.values()):
+                    failures.append({"violation": "TRIVIAL_ZERO_VECTOR_FIELD"})
+
                 all_exact_zero = True
                 max_probe_drift = 0.0
                 sym_list = sorted(vf_sym.keys(), key=lambda s: s.name)
+                rng_probe = random.Random(20260101)
                 probe_pts = [
-                    {s: 0.37 + 0.13 * (i + 1) + 0.07 * p for i, s in enumerate(sym_list)}
-                    for p in range(5)
+                    {s: rng_probe.uniform(0.25, 1.85) for s in sym_list}
+                    for _ in range(8)
                 ]
+
+                def _probe_rel_drift(
+                    resid_expr: sp.Basic,
+                    scale_terms: Sequence[sp.Basic],
+                    fallback_expr: sp.Basic | None,
+                    nonfinite_code: str,
+                    meta: dict[str, Any],
+                ) -> None:
+                    nonlocal max_probe_drift
+                    for pt in probe_pts:
+                        val = complex(resid_expr.evalf(subs=pt))
+                        if not (math.isfinite(val.real) and math.isfinite(val.imag)):
+                            failures.append({"violation": nonfinite_code, **meta})
+                            return
+                        term_scale = 0.0
+                        for t_expr in scale_terms:
+                            t_val = complex(t_expr.evalf(subs=pt))
+                            if math.isfinite(t_val.real) and math.isfinite(t_val.imag):
+                                term_scale += abs(t_val)
+                        if term_scale <= 1e-30:
+                            if fallback_expr is not None:
+                                fb_val = complex(fallback_expr.evalf(subs=pt))
+                                term_scale = (
+                                    max(1.0, abs(fb_val))
+                                    if (math.isfinite(fb_val.real) and math.isfinite(fb_val.imag))
+                                    else 1.0
+                                )
+                            else:
+                                term_scale = 1.0
+                        max_probe_drift = max(max_probe_drift, abs(val) / term_scale)
+
                 for idx, inv in enumerate(spec.conserved_invariants):
+                    if _ast_node_count(inv.expr) > _MAX_STAGE1_AST_NODES:
+                        failures.append({"violation": "AST_COMPLEXITY_EXCEEDED", "invariant_index": idx})
+                        continue
                     h_expr = ast_to_sympy(inv.expr)
                     unknown_syms = h_expr.free_symbols - declared_sym_set
                     if unknown_syms:
@@ -796,35 +922,123 @@ class VerificationGateDispatcher:
                         })
                         continue
                     partials = {sym_var: sp.diff(h_expr, sym_var) for sym_var in vf_sym}
-                    if not any(sp.simplify(d_expr) != 0 for d_expr in partials.values()):
+                    if not any(not _is_sympy_zero(d_expr) for d_expr in partials.values()):
                         failures.append({
                             "violation": "TRIVIAL_CONSTANT_INVARIANT",
                             "invariant_index": idx,
                         })
                         continue
-                    lie_deriv = sp.Integer(0)
-                    for sym_var, f_expr in vf_sym.items():
-                        lie_deriv += partials[sym_var] * f_expr
-                    simplified = sp.simplify(lie_deriv)
-                    if simplified != 0:
+                    term_list = [partials[sym_var] * f_expr for sym_var, f_expr in vf_sym.items()]
+                    lie_deriv = sp.Add(*term_list) if term_list else sp.Integer(0)
+                    if not _is_sympy_zero(lie_deriv):
                         all_exact_zero = False
-                        for pt in probe_pts:
-                            val = complex(simplified.evalf(subs=pt))
-                            if not (math.isfinite(val.real) and math.isfinite(val.imag)):
+                        _probe_rel_drift(
+                            sp.expand(lie_deriv),
+                            term_list,
+                            h_expr,
+                            "LIE_DERIVATIVE_NONFINITE",
+                            {"invariant_index": idx},
+                        )
+
+                # Validate symmetry generators [L_a, F] = 0 and optional [L_a, L_b] = f^c_{ab} L_c
+                compiled_sym_vfs: list[tuple[str, dict[sp.Symbol, sp.Expr]]] = []
+                if spec.symmetry_generators and not failures:
+                    vf_jac = {
+                        s_out: {s_in: sp.diff(vf_sym[s_out], s_in) for s_in in sym_list}
+                        for s_out in sym_list
+                    }
+                    for g_idx, gen in enumerate(spec.symmetry_generators):
+                        if not math.isfinite(gen.commutator_residual_inf) or gen.commutator_residual_inf < 0.0:
+                            failures.append({
+                                "violation": "INVALID_SYMMETRY_RESIDUAL",
+                                "generator": gen.name,
+                            })
+                            continue
+                        bad_keys = set(gen.vector_field_ast.keys()) - declared_name_set
+                        if bad_keys:
+                            failures.append({
+                                "violation": "UNDECLARED_SYMMETRY_SYMBOL",
+                                "generator": gen.name,
+                                "undeclared_symbols": sorted(bad_keys),
+                            })
+                            continue
+                        g_sym: dict[sp.Symbol, sp.Expr] = {}
+                        gen_bad = False
+                        for s_var in sym_list:
+                            raw_g = gen.vector_field_ast.get(s_var.name)
+                            if raw_g is None:
+                                g_sym[s_var] = sp.Integer(0)
+                                continue
+                            if _ast_node_count(raw_g) > _MAX_STAGE1_AST_NODES:
                                 failures.append({
-                                    "violation": "LIE_DERIVATIVE_NONFINITE",
-                                    "invariant_index": idx,
+                                    "violation": "AST_COMPLEXITY_EXCEEDED",
+                                    "generator": gen.name,
                                 })
+                                gen_bad = True
                                 break
-                            term_scale = 0.0
-                            for sym_var, f_expr in vf_sym.items():
-                                t_val = complex((partials[sym_var] * f_expr).evalf(subs=pt))
-                                if math.isfinite(t_val.real) and math.isfinite(t_val.imag):
-                                    term_scale += abs(t_val)
-                            if term_scale <= 1e-30:
-                                h_val = complex(h_expr.evalf(subs=pt))
-                                term_scale = max(1.0, abs(h_val)) if math.isfinite(h_val.real) and math.isfinite(h_val.imag) else 1.0
-                            max_probe_drift = max(max_probe_drift, abs(val) / term_scale)
+                            expr_g = ast_to_sympy(raw_g)
+                            unk_g = expr_g.free_symbols - declared_sym_set
+                            if unk_g:
+                                failures.append({
+                                    "violation": "UNDECLARED_SYMMETRY_SYMBOL",
+                                    "generator": gen.name,
+                                    "undeclared_symbols": sorted(s.name for s in unk_g),
+                                })
+                                gen_bad = True
+                                break
+                            g_sym[s_var] = expr_g
+                        if gen_bad:
+                            continue
+                        if not any(not _is_sympy_zero(g_expr) for g_expr in g_sym.values()):
+                            failures.append({
+                                "violation": "TRIVIAL_ZERO_SYMMETRY_GENERATOR",
+                                "generator": gen.name,
+                            })
+                            continue
+                        compiled_sym_vfs.append((gen.name, g_sym))
+                        for s_out in sym_list:
+                            c_terms = [
+                                *(g_sym[s_k] * vf_jac[s_out][s_k] for s_k in sym_list),
+                                *(-vf_sym[s_k] * sp.diff(g_sym[s_out], s_k) for s_k in sym_list),
+                            ]
+                            comm_j = sp.Add(*c_terms) if c_terms else sp.Integer(0)
+                            if not _is_sympy_zero(comm_j):
+                                all_exact_zero = False
+                                _probe_rel_drift(
+                                    sp.expand(comm_j),
+                                    c_terms,
+                                    None,
+                                    "SYMMETRY_COMMUTATOR_NONFINITE",
+                                    {"generator": gen.name, "component": s_out.name, "generator_index": g_idx},
+                                )
+
+                    if sc_passed and sc_tensor and not failures and len(compiled_sym_vfs) == len(sc_names):
+                        for a in range(len(compiled_sym_vfs)):
+                            name_a, vf_a = compiled_sym_vfs[a]
+                            for b in range(a + 1, len(compiled_sym_vfs)):
+                                name_b, vf_b = compiled_sym_vfs[b]
+                                for s_out in sym_list:
+                                    lhs_terms = [
+                                        *(vf_a[s_k] * sp.diff(vf_b[s_out], s_k) for s_k in sym_list),
+                                        *(-vf_b[s_k] * sp.diff(vf_a[s_out], s_k) for s_k in sym_list),
+                                    ]
+                                    rhs_terms = [
+                                        -sp.Rational(sc_tensor[(a + 1, b + 1, c + 1)].numerator, sc_tensor[(a + 1, b + 1, c + 1)].denominator)
+                                        * compiled_sym_vfs[c][1][s_out]
+                                        for c in range(len(compiled_sym_vfs))
+                                        if (a + 1, b + 1, c + 1) in sc_tensor
+                                    ]
+                                    all_t = lhs_terms + rhs_terms
+                                    diff_ab = sp.Add(*all_t) if all_t else sp.Integer(0)
+                                    if not _is_sympy_zero(diff_ab):
+                                        all_exact_zero = False
+                                        _probe_rel_drift(
+                                            sp.expand(diff_ab),
+                                            all_t,
+                                            None,
+                                            "LIE_CLOSURE_NONFINITE",
+                                            {"generators": [name_a, name_b], "component": s_out.name},
+                                        )
                 if failures:
                     return GateEvaluationResult(
                         target_hash=target_hash,
@@ -941,8 +1155,6 @@ class VerificationGateDispatcher:
         # 2. Require explicit commuting_checks (mirrors SQL chk_bridge_requires_commuting_checks)
         if not bridge.commuting_checks:
             failures.append({"violation": "MISSING_COMMUTING_CHECKS"})
-        elif not bridge.symbol_dictionary and not bridge.validity_constraints:
-            pass
 
         # 3. Validate every commuting_check (guard NaN/Inf and negative norms)
         for chk in bridge.commuting_checks:
@@ -994,19 +1206,35 @@ class VerificationGateDispatcher:
             axioms.append("SPIN10_PAYLOAD_INVARIANT_SCREEN")
             # Validate Spin(10) algebraic bounds on actual payload values
             for dim_key in ("Unbroken_Dim", "Unbroken_Gauge_Dim", "unbroken_dim"):
-                if dim_key in rational_vals and not (0.0 <= rational_vals[dim_key] <= 45.0):
-                    failures.append({
-                        "violation": "SPIN10_UNBROKEN_DIM_OUT_OF_RANGE",
-                        "symbol": dim_key,
-                        "value": rational_vals[dim_key],
-                    })
+                if dim_key in rational_vals:
+                    v_dim = rational_vals[dim_key]
+                    if abs(v_dim - round(v_dim)) > 1e-9:
+                        failures.append({
+                            "violation": "SPIN10_NON_INTEGER_DIM",
+                            "symbol": dim_key,
+                            "value": v_dim,
+                        })
+                    elif not (0.0 <= v_dim <= 45.0):
+                        failures.append({
+                            "violation": "SPIN10_UNBROKEN_DIM_OUT_OF_RANGE",
+                            "symbol": dim_key,
+                            "value": v_dim,
+                        })
             for u1_key in ("U1_Center_Dim", "u1_center_dim"):
-                if u1_key in rational_vals and not (0.0 <= rational_vals[u1_key] <= 5.0):
-                    failures.append({
-                        "violation": "SPIN10_U1_RANK_OUT_OF_RANGE",
-                        "symbol": u1_key,
-                        "value": rational_vals[u1_key],
-                    })
+                if u1_key in rational_vals:
+                    v_u1 = rational_vals[u1_key]
+                    if abs(v_u1 - round(v_u1)) > 1e-9:
+                        failures.append({
+                            "violation": "SPIN10_NON_INTEGER_DIM",
+                            "symbol": u1_key,
+                            "value": v_u1,
+                        })
+                    elif not (0.0 <= v_u1 <= 5.0):
+                        failures.append({
+                            "violation": "SPIN10_U1_RANK_OUT_OF_RANGE",
+                            "symbol": u1_key,
+                            "value": v_u1,
+                        })
             if "Yukawa_Chi2_Total" in rational_vals and rational_vals["Yukawa_Chi2_Total"] < 0.0:
                 failures.append({
                     "violation": "NEGATIVE_YUKAWA_CHI2",
@@ -1084,7 +1312,11 @@ class BlackboardGateway:
             else dict(payload_obj)
         )
         c_hash = canonical_payload_hash(artifact_kind, payload)
-        indexed_exprs = extract_indexed_exprs(artifact_kind, payload)
+        indexed_exprs = (
+            []
+            if invariance_class == "GAUGE_FIXED_REP"
+            else extract_indexed_exprs(artifact_kind, payload)
+        )
 
         async with await psycopg.AsyncConnection.connect(self.dsn) as conn:
             async with conn.transaction():
@@ -1192,9 +1424,10 @@ class AsyncBlackboardWorker:
                            available_at = now(),
                            finished_at = CASE WHEN attempts < max_attempts THEN NULL ELSE now() END
                      WHERE status = 'RUNNING'
+                       AND requested_gate = ANY(%s)
                        AND locked_at < now() - (%s || ' seconds')::INTERVAL
                     """,
-                    (str(self.stale_lock_timeout_sec),),
+                    (list(self.allowed_gates), str(self.stale_lock_timeout_sec)),
                 )
                 reclaimed = int(cur.rowcount or 0)
         if reclaimed > 0:
@@ -1292,7 +1525,8 @@ class AsyncBlackboardWorker:
 
                 await cur.execute(
                     """
-                    SELECT canonical_hash, artifact_kind, epistemic_state, precision_floor, payload
+                    SELECT canonical_hash, artifact_kind, epistemic_state,
+                           invariance_class, precision_floor, payload
                       FROM blackboard_artifacts
                      WHERE canonical_hash = %s
                     """,
@@ -1378,10 +1612,7 @@ class AsyncBlackboardWorker:
             if isinstance(gate_res.counterexample_witness, dict)
             else ""
         )
-        transient_undecided = violation_code in {
-            "NOT_AT_SYMBOLIC_PASS",
-            "SEMISIMPLE_TYPE_IDENTIFICATION_FAILED",
-        }
+        transient_undecided = violation_code == "NOT_AT_SYMBOLIC_PASS"
         if (
             (gate_res.verdict == "TIMEOUT" or (gate_res.verdict == "UNDECIDED" and transient_undecided))
             and int(job["attempts"]) < int(job["max_attempts"])
@@ -1435,7 +1666,10 @@ class AsyncBlackboardWorker:
                             gate_res.elapsed_ms,
                         ),
                     )
-                    for expr in gate_res.derived_exprs:
+                    derived_to_index = (
+                        () if artifact.get("invariance_class") == "GAUGE_FIXED_REP" else gate_res.derived_exprs
+                    )
+                    for expr in derived_to_index:
                         await cur.execute(
                             """
                             INSERT INTO expr_ast_index (
@@ -1456,6 +1690,30 @@ class AsyncBlackboardWorker:
                         cur, job=job, artifact=artifact, gate_res=gate_res
                     )
         except Exception as exc:
+            err_msg = str(exc)
+            if any(
+                tok in err_msg
+                for tok in ("already FORMALLY_PROVEN", "already REFUTED", "Terminal epistemic_state")
+            ):
+                logger.info(
+                    "[%s] Artifact for job %s already reached terminal state; closing job cleanly.",
+                    self.worker_id,
+                    job["job_id"],
+                )
+                try:
+                    async with conn.transaction():
+                        async with conn.cursor() as cur:
+                            await cur.execute(
+                                """
+                                UPDATE verification_jobs
+                                   SET status = 'DONE', finished_at = now(), error_text = NULL
+                                 WHERE job_id = %s AND worker_id = %s AND status = 'RUNNING'
+                                """,
+                                (job["job_id"], self.worker_id),
+                            )
+                except Exception as close_exc:
+                    logger.warning("[%s] Could not close terminal job %s: %s", self.worker_id, job["job_id"], close_exc)
+                return True
             logger.exception(
                 "[%s] Certificate persistence failed for job %s: %s", self.worker_id, job["job_id"], exc
             )

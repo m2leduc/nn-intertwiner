@@ -102,6 +102,9 @@ class YukawaFitResult:
     n_effective_params: int = 0
     dof: int = 0
     is_underconstrained: bool = False
+    v126_ew: np.ndarray | None = None
+    v126_dr: np.ndarray | None = None
+    v126_dl: np.ndarray | None = None
 
 # =============================================================================
 # 2. Per-Candidate Gradient Clipping, Reseeding & State Utilities
@@ -153,7 +156,28 @@ def _reseed_stalled_candidates(
         finite_mask = torch.isfinite(loss_vec)
         finite_idx = torch.nonzero(finite_mask, as_tuple=False).squeeze(-1)
         if finite_idx.numel() == 0:
-            return 0
+            # Recover from an all-NaN batch via fresh reinitialization and full Adam moment reset
+            fresh_seed = int(torch.randint(1, 1_000_000, (1,), device=loss_vec.device, generator=gen).item())
+            fresh = BatchedSpin10YukawaTexture(
+                model.extractor,
+                batch_size=B,
+                mode=model.mode,
+                include_type_ii=model.include_type_ii,
+                v_ew_gev=model.v_ew_gev,
+                seed=fresh_seed,
+            ).to(model.extractor.device)
+            model.y126_diag_signs.copy_(fresh.y126_diag_signs)
+            model.vL_sign.copy_(fresh.vL_sign)
+            for p_dst, p_src in zip(model.parameters(), fresh.parameters(), strict=True):
+                if p_dst.requires_grad:
+                    p_dst.data.copy_(p_src.data)
+                    st = opt.state.get(p_dst)
+                    if st is not None:
+                        if "exp_avg" in st:
+                            st["exp_avg"].zero_()
+                        if "exp_avg_sq" in st:
+                            st["exp_avg_sq"].zero_()
+            return B
 
         finite_losses = loss_vec[finite_idx]
         sorted_order = torch.argsort(finite_losses)
@@ -177,6 +201,9 @@ def _reseed_stalled_candidates(
         src_choices = elites[
             torch.randint(0, elites.numel(), (replace_idx.numel(),), device=dev, generator=gen)
         ]
+
+        model.y126_diag_signs[replace_idx] = model.y126_diag_signs[src_choices]
+        model.vL_sign[replace_idx] = model.vL_sign[src_choices]
 
         for name, p in model.named_parameters():
             if not p.requires_grad:
@@ -219,8 +246,10 @@ def _extract_single_candidate(
         mode=batched.mode,
         include_type_ii=batched.include_type_ii,
         v_ew_gev=batched.v_ew_gev,
-    ).to(batched.extractor.basis.device)
+    ).to(batched.extractor.device)
     with torch.no_grad():
+        single.y126_diag_signs.copy_(batched.y126_diag_signs[idx : idx + 1])
+        single.vL_sign.copy_(batched.vL_sign[idx : idx + 1])
         for p_dst, p_src in zip(single.parameters(), batched.parameters(), strict=True):
             p_dst.data.copy_(p_src.data[idx : idx + 1])
             p_dst.requires_grad_(p_src.requires_grad)
@@ -231,7 +260,7 @@ def _perturb_single_model(
 ) -> BatchedSpin10YukawaTexture:
     """Clone a batch_size=1 model and jitter only active (requires_grad=True) parameters."""
     dst = _extract_single_candidate(src, 0)
-    dev = dst.extractor.basis.device
+    dev = dst.extractor.device
     with torch.no_grad():
         for name, p in dst.named_parameters():
             if not p.requires_grad:
@@ -460,6 +489,9 @@ def _package_fit_result(
         n_effective_params=n_eff,
         dof=dof,
         is_underconstrained=is_underconstrained,
+        v126_ew=d["v126_ew"][0].cpu().numpy() if d["v126_ew"] is not None else None,
+        v126_dr=d["v126_dr"][0].cpu().numpy() if d["v126_dr"] is not None else None,
+        v126_dl=d["v126_dl"][0].cpu().numpy() if d["v126_dl"] is not None else None,
     )
 
 # =============================================================================
@@ -480,7 +512,7 @@ def optimize_spin10_yukawa_texture(
       Stage 3: Controlled basin-hopping around the best minimum + L-BFGS re-polish.
     """
     t0 = time.perf_counter()
-    dev = extractor.basis.device
+    dev = extractor.device
     base = (
         base_target.with_ordering(config.ordering)
         if base_target is not None

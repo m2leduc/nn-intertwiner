@@ -22,8 +22,10 @@ from intertwiner.gap_sla_branching import (
     BranchingTerm,
     ChiralMultiplet,
     CosetEmbeddingSpec,
+    GapSlaDefinitiveRejectionError,
     ReductiveBranchingRule,
     StepGapResult,
+    _canonical_factor_index_pairs,
     build_gap_sla_step_script,
     compare_branching_rules_global,
     compute_reductive_anomalies,
@@ -420,6 +422,7 @@ def verify_symmetry_breaking_chain(
         return (
             VerificationCertificate(
                 target_hash=spec.canonical_hash,
+                verifier_engine="GAP_SLA_CHAIN",
                 verdict="FAIL",
                 checked_axioms=[],
                 proof_or_log_hash=empty_hash,
@@ -436,7 +439,24 @@ def verify_symmetry_breaking_chain(
             f"expected {len(spec.steps)} to match spec.steps."
         )
 
-    uv_fam, uv_rk = parse_simple_cartan(spec.uv_cartan_type)
+    try:
+        uv_fam, uv_rk = parse_simple_cartan(spec.uv_cartan_type)
+    except ValueError as exc:
+        return (
+            VerificationCertificate(
+                target_hash=spec.canonical_hash,
+                verifier_engine="GAP_SLA_CHAIN",
+                verdict="FAIL",
+                checked_axioms=["CHAIN_SUBALGEBRA_CARTAN_MATCH"],
+                proof_or_log_hash=hashlib.sha256(
+                    f"chain_invalid_uv:{spec.canonical_hash}:{exc}".encode()
+                ).hexdigest(),
+                counterexample_witness={
+                    "failures": [{"violation": "INVALID_UV_CARTAN_TYPE", "error": str(exc)}]
+                },
+            ),
+            None,
+        )
     all_uv_hws: list[tuple[int, ...]] = sorted({
         *(tuple(m.parent_irrep) for m in spec.chiral_spectrum),
         *(tuple(r.parent_irrep) for st in spec.steps for r in st.expected_branching_rules),
@@ -503,6 +523,7 @@ def verify_symmetry_breaking_chain(
                 return (
                     VerificationCertificate(
                         target_hash=spec.canonical_hash,
+                        verifier_engine="GAP_SLA_CHAIN",
                         verdict="TIMEOUT",
                         checked_axioms=[],
                         proof_or_log_hash=hashlib.sha256(
@@ -515,6 +536,20 @@ def verify_symmetry_breaking_chain(
                     ),
                     None,
                 )
+            except GapSlaDefinitiveRejectionError as exc:
+                failures.append({
+                    "step": step.step_name,
+                    "violation": exc.violation,
+                    **exc.detail,
+                })
+                break
+            except ValueError as exc:
+                failures.append({
+                    "step": step.step_name,
+                    "violation": "INVALID_CHAIN_STEP_SPEC",
+                    "error": str(exc),
+                })
+                break
             except (FileNotFoundError, RuntimeError, json.JSONDecodeError) as exc:
                 err_msg = str(exc)
                 violation = (
@@ -525,6 +560,7 @@ def verify_symmetry_breaking_chain(
                 return (
                     VerificationCertificate(
                         target_hash=spec.canonical_hash,
+                        verifier_engine="GAP_SLA_CHAIN",
                         verdict="UNDECIDED",
                         checked_axioms=[],
                         proof_or_log_hash=hashlib.sha256(
@@ -549,7 +585,15 @@ def verify_symmetry_breaking_chain(
             uv_parent_dims = dict(step_res.parent_dims_by_hw)
 
         # 1. Verify subgroup Cartan type and U(1) centralizer count for this step
-        exp_simple, exp_u1 = canonicalize_cartan_spec(step.target_subgroup_cartan)
+        try:
+            exp_simple, exp_u1 = canonicalize_cartan_spec(step.target_subgroup_cartan)
+        except ValueError as exc:
+            failures.append({
+                "step": step.step_name,
+                "violation": "INVALID_TARGET_SUBGROUP_CARTAN",
+                "error": str(exc),
+            })
+            break
         try:
             got_simple, _ = canonicalize_cartan_spec(step_res.subgroup_semisimple_type_raw)
         except ValueError as exc:
@@ -572,8 +616,15 @@ def verify_symmetry_breaking_chain(
             break
 
         if step.embedding.expected_embedding_indices is not None:
+            exp_factors_parsed = sorted(
+                (parse_simple_cartan(t) for t in exp_simple),
+                key=lambda t: (-t[1], t[0]),
+            )
             exp_idx = tuple(x.to_fraction() for x in step.embedding.expected_embedding_indices)
-            if step_res.dynkin_embedding_indices != exp_idx:
+            if len(exp_idx) != len(step_res.child_simple_factors) or (
+                _canonical_factor_index_pairs(step_res.child_simple_factors, step_res.dynkin_embedding_indices)
+                != _canonical_factor_index_pairs(exp_factors_parsed, exp_idx)
+            ):
                 failures.append({
                     "step": step.step_name,
                     "violation": "DYNKIN_INDEX_MISMATCH",
@@ -664,10 +715,12 @@ def verify_symmetry_breaking_chain(
                 dup_labels.append(lbl)
             seen_step.add(lbl)
         if dup_labels:
-            raise ValueError(
-                f"Duplicate U(1) label(s) {dup_labels} at step {step.step_name!r}; "
-                "all U(1) labels across a symmetry-breaking chain must be unique."
-            )
+            failures.append({
+                "step": step.step_name,
+                "violation": "DUPLICATE_U1_LABELS",
+                "duplicate_labels": dup_labels,
+            })
+            break
         u1_labels.extend(step_u1_names)
 
         # 3. Check UV Killing-form orthogonality of ALL accumulated U(1) generators
@@ -768,6 +821,13 @@ def verify_symmetry_breaking_chain(
                             "projected_dynkin": list(proj_k_ints),
                             "projected_u1": [str(q) for q in proj_u1],
                         })
+                else:
+                    failures.append({
+                        "step": step.step_name,
+                        "violation": "PROJECTED_HIGHEST_WEIGHT_INVALID",
+                        "uv_irrep": list(uv_hw),
+                        "projected_dynkin": [str(x) for x in proj_k],
+                    })
 
         if branch_step_failed:
             break
@@ -852,6 +912,7 @@ def verify_symmetry_breaking_chain(
         return (
             VerificationCertificate(
                 target_hash=spec.canonical_hash,
+                verifier_engine="GAP_SLA_CHAIN",
                 verdict="FAIL",
                 checked_axioms=checked_axioms,
                 proof_or_log_hash=combined_hash,
@@ -863,6 +924,7 @@ def verify_symmetry_breaking_chain(
     return (
         VerificationCertificate(
             target_hash=spec.canonical_hash,
+            verifier_engine="GAP_SLA_CHAIN",
             verdict="PASS",
             checked_axioms=checked_axioms,
             proof_or_log_hash=combined_hash,

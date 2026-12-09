@@ -101,6 +101,7 @@ class CouplingSymbolDecl(BaseModel):
     factor_kind: Literal["simple", "u1"]
     cartan_label: str
     gut_normalization_k: ExactRational | None = None
+    dynkin_embedding_index: ExactRational | None = None
 
 class RGFlowSample(BaseModel):
     """Matches DiscreteComplexSpec.rg_trajectory schema."""
@@ -258,7 +259,16 @@ class RGSystemSpec:
         into initial GUT-normalized loop couplings a_i = g_i^2 / (16 pi^2).
         """
         a_gut = alpha_gut / (4.0 * math.pi)
-        return {c.name: a_gut for c in self.couplings}
+        out: dict[str, float] = {}
+        for c in self.couplings:
+            if c.factor_kind == "simple" and c.dynkin_embedding_index is not None:
+                j_val = float(c.dynkin_embedding_index.to_fraction())
+                if j_val <= 0.0:
+                    raise ValueError(f"Non-positive Dynkin embedding index {j_val} for {c.name}.")
+                out[c.name] = a_gut / j_val
+            else:
+                out[c.name] = a_gut
+        return out
 
     def raw_gauge_couplings_g(self, a_map: dict[str, float]) -> dict[str, float]:
         """Convert GUT-normalized a_i back to physical g_i (undoing sqrt(k_alpha) on U(1))."""
@@ -339,12 +349,20 @@ def build_rg_system_from_stage(
 
     # 1. Assemble canonical coupling declarations
     couplings: list[CouplingSymbolDecl] = []
+    stage_d_idx = stage.active_dynkin_embedding_indices
     for idx, (fam, rk) in enumerate(simple_factors):
+        j_rat: ExactRational | None = None
+        if len(stage_d_idx) == n_simple:
+            j_frac = stage_d_idx[idx]
+            if j_frac <= 0:
+                raise ValueError(f"Non-positive Dynkin embedding index {j_frac} for {fam}{rk}_{idx}.")
+            j_rat = ExactRational.from_fraction(j_frac)
         couplings.append(
             CouplingSymbolDecl(
                 name=f"{coupling_name_prefix}{fam}{rk}_{idx}",
                 factor_kind="simple",
                 cartan_label=f"{fam}{rk}",
+                dynkin_embedding_index=j_rat,
             )
         )
     u1_k_fracs: list[Fraction] = []
@@ -491,7 +509,7 @@ def build_rg_system_from_stage(
         (all_names[n_simple + u1], all_names[n_simple + u2]): val
         for (u1, u2), val in km_raw.items()
     }
-    has_km = any(v != 0 for v in km_map.values())
+    has_km = (not stage.is_u1_orthogonal) or any(v != 0 for v in km_map.values())
 
     # 5. Emit canonical ExprAST & SHA-256 content hashes for 1-loop and 2-loop betas
     asts_1l: dict[str, ExprAST] = {}
@@ -537,14 +555,17 @@ def _classify_fixed_point_stability(
     sol: Sequence[Fraction],
     sub_B: Sequence[Sequence[Fraction]],
     all_pos: bool,
+    *,
+    inactive_b_eff: Sequence[Fraction] = (),
 ) -> tuple[
     list[float],
     Literal["IR_ATTRACTIVE", "UV_ATTRACTIVE", "SADDLE", "MARGINAL", "UNPHYSICAL"],
 ]:
     """
     Compute real parts of eigenvalues of the active-subspace 2-loop Jacobian
-    J_ij = d(beta_i)/d(a_j)|_{a*} = 2 (a_i*)^2 B_ij and classify stability
-    (for t = ln(mu): Re(lambda) > 0 => IR-attractive, Re(lambda) < 0 => UV-attractive).
+    J_ij = d(beta_i)/d(a_j)|_{a*} = 2 (a_i*)^2 B_ij and classify full-space stability
+    including inactive couplings' effective 1-loop slopes b_k^eff = b_k + sum_j B_kj a_j*
+    (for t = ln(mu): Re(lambda), b_k^eff > 0 => IR-attractive; < 0 => UV-attractive).
     """
     m = len(subset)
     J = [
@@ -556,27 +577,38 @@ def _classify_fixed_point_stability(
         if not all_pos:
             return eig_reals, "UNPHYSICAL"
         exact_j = Fraction(2, 1) * (sol[0] ** 2) * sub_B[0][0]
-        if exact_j > 0:
-            return eig_reals, "IR_ATTRACTIVE"
-        if exact_j < 0:
-            return eig_reals, "UV_ATTRACTIVE"
-        return eig_reals, "MARGINAL"
+        has_ir = exact_j > 0
+        has_uv = exact_j < 0
+        has_zero = exact_j == 0
     else:
         import numpy as np
 
         eigs = np.linalg.eigvals(np.array(J, dtype=np.float64))
         eig_reals = sorted(float(ev.real) for ev in eigs)
+        if not all_pos:
+            return eig_reals, "UNPHYSICAL"
+        max_eig = max(abs(x) for x in eig_reals)
+        tol = 1e-12 * max_eig if max_eig > 0.0 else 0.0
+        has_ir = any(x > tol for x in eig_reals)
+        has_uv = any(x < -tol for x in eig_reals)
+        has_zero = any(abs(x) <= tol for x in eig_reals)
 
-    if not all_pos:
-        return eig_reals, "UNPHYSICAL"
-    max_eig = max(abs(x) for x in eig_reals)
-    tol = 1e-12 * max_eig if max_eig > 0.0 else 0.0
-    if all(x > tol for x in eig_reals):
-        return eig_reals, "IR_ATTRACTIVE"
-    if all(x < -tol for x in eig_reals):
-        return eig_reals, "UV_ATTRACTIVE"
-    if any(x > tol for x in eig_reals) and any(x < -tol for x in eig_reals):
+    for b_k in inactive_b_eff:
+        if b_k > 0:
+            has_ir = True
+        elif b_k < 0:
+            has_uv = True
+        else:
+            has_zero = True
+
+    if has_ir and has_uv:
         return eig_reals, "SADDLE"
+    if has_zero:
+        return eig_reals, "MARGINAL"
+    if has_ir:
+        return eig_reals, "IR_ATTRACTIVE"
+    if has_uv:
+        return eig_reals, "UV_ATTRACTIVE"
     return eig_reals, "MARGINAL"
 
 
@@ -599,6 +631,10 @@ def find_exact_2loop_fixed_points(
             "Pass allow_diagonal_approximation=True to explicitly force the diagonal approximation."
         )
     names = rg.coupling_names
+    if len(names) > 12:
+        raise ValueError(
+            f"find_exact_2loop_fixed_points refuses 2^{len(names)} subset enumeration (max 12 couplings)."
+        )
     coupling_by_name = {c.name: c for c in rg.couplings}
     results: list[FixedPointCandidate] = []
 
@@ -628,7 +664,19 @@ def find_exact_2loop_fixed_points(
                         g_star_map[n] = g_gut
                 else:
                     g_star_map[n] = None
-            eig_reals, stability = _classify_fixed_point_stability(subset, sol, sub_B, all_pos)
+            active_set = set(subset)
+            inactive_b_eff = [
+                rg.one_loop_b[k]
+                + sum(
+                    (rg.two_loop_B[k][j] * val for j, val in zip(subset, sol, strict=True)),
+                    Fraction(0),
+                )
+                for k in names
+                if k not in active_set
+            ]
+            eig_reals, stability = _classify_fixed_point_stability(
+                subset, sol, sub_B, all_pos, inactive_b_eff=inactive_b_eff
+            )
             results.append(
                 FixedPointCandidate(
                     active_couplings=list(subset),

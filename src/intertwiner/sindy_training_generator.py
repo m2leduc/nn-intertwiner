@@ -438,26 +438,33 @@ def build_sindy_term_items(
     rng: np.random.Generator | None = None,
 ) -> tuple[SINDyTermTrainingItem, ...]:
     """
-    Fit column-normalized degree-<=2 SINDy least-squares on (X, dX) across 2
+    Fit column-normalized degree-<=max_degree (up to 3) SINDy least-squares on (X, dX) across 2
     trajectory halves and extract 8-D term features for training SINDyTermPrunerHead.
     Column normalization before ridge ensures `1e-10 * I` never swamps small-coupling
     RG libraries (e.g. a_1^4 ~ 5e-10).
     """
     T, D = X.shape
-    if D > 4 or T < 16:
+    eff_deg = max_degree if D <= 3 else min(max_degree, 2)
+    if D > 7 or T < 16:
         return ()
 
-    # Build monomial library [1, x_i, x_i x_j]
+    # Build monomial library [1, x_i, x_i x_j, (x_i x_j x_k)]
     cols = [np.ones(T, dtype=np.float64)]
     degs = [0]
     for i in range(D):
         cols.append(X[:, i])
         degs.append(1)
-    if max_degree >= 2:
+    if eff_deg >= 2:
         for i in range(D):
             for j in range(i, D):
                 cols.append(X[:, i] * X[:, j])
                 degs.append(2)
+    if eff_deg >= 3:
+        for i in range(D):
+            for j in range(i, D):
+                for k in range(j, D):
+                    cols.append(X[:, i] * X[:, j] * X[:, k])
+                    degs.append(3)
     Theta = np.column_stack(cols)
     n_lib = Theta.shape[1]
 
@@ -836,6 +843,15 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
                 ))
                 # Lib for D=3: a1^2=4, a2^2=7, a3^2=9
                 term_items = build_sindy_term_items(X_n, dX_n, [(0, 4), (1, 7), (2, 9)], rng=rng)
+            else:
+                # Degree-3 2-loop SM gauge terms for D=3 (12 nonzero monomials: a_i^2 and a_i^2 a_j)
+                term_items = build_sindy_term_items(
+                    X_n,
+                    dX_n,
+                    [(0, 4), (0, 10), (0, 11), (0, 12), (1, 7), (1, 13), (1, 16), (1, 17), (2, 9), (2, 15), (2, 18), (2, 19)],
+                    max_degree=3,
+                    rng=rng,
+                )
 
         elif family == "osc_incomm_4d":
             w1, w2 = 1.0, math.sqrt(2.0)
@@ -1050,6 +1066,30 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
                 ]),
                 X_n, dX_n, t, complexity_nodes=7, is_laurent=True,
             ))
+            if not is_2l:
+                # Exact degree-2 1-loop 7D coupled SM support (a1=0, a2=1, a3=2, alam=3, at=4, ab=5, atau=6)
+                pair_idx: dict[tuple[int, int], int] = {}
+                p_cur = 1 + 7
+                for i_m in range(7):
+                    for j_m in range(i_m, 7):
+                        pair_idx[(i_m, j_m)] = p_cur
+                        p_cur += 1
+                supp_7d = [
+                    (0, pair_idx[(0, 0)]),
+                    (1, pair_idx[(1, 1)]),
+                    (2, pair_idx[(2, 2)]),
+                    (3, pair_idx[(3, 3)]), (3, pair_idx[(0, 3)]), (3, pair_idx[(1, 3)]),
+                    (3, pair_idx[(0, 0)]), (3, pair_idx[(0, 1)]), (3, pair_idx[(1, 1)]),
+                    (3, pair_idx[(3, 4)]), (3, pair_idx[(3, 5)]), (3, pair_idx[(3, 6)]),
+                    (3, pair_idx[(4, 4)]), (3, pair_idx[(5, 5)]), (3, pair_idx[(6, 6)]),
+                    (4, pair_idx[(4, 4)]), (4, pair_idx[(4, 5)]), (4, pair_idx[(4, 6)]),
+                    (4, pair_idx[(0, 4)]), (4, pair_idx[(1, 4)]), (4, pair_idx[(2, 4)]),
+                    (5, pair_idx[(5, 5)]), (5, pair_idx[(4, 5)]), (5, pair_idx[(5, 6)]),
+                    (5, pair_idx[(0, 5)]), (5, pair_idx[(1, 5)]), (5, pair_idx[(2, 5)]),
+                    (6, pair_idx[(6, 6)]), (6, pair_idx[(4, 6)]), (6, pair_idx[(5, 6)]),
+                    (6, pair_idx[(0, 6)]), (6, pair_idx[(1, 6)]),
+                ]
+                term_items = build_sindy_term_items(X_n, dX_n, supp_7d, max_degree=2, rng=rng)
 
         return SINDyTrajectorySample(
             system_family=family,
@@ -1135,6 +1175,7 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
 
     def ingest_verified_blobs(self, blob_store: LocalArtifactStore, *, limit: int = 32) -> int:
         """Load stored JET_TRAJECTORY_ENSEMBLE Parquet/NPZ blobs into positive replay."""
+        preferred_sm_syms = ("a_1", "a_2", "a_3", "a_lam", "a_t", "a_b", "a_tau", "a_nu")
         ingested = 0
         for h in blob_store.list_blob_hashes():
             if ingested >= limit:
@@ -1143,36 +1184,44 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
             if rec.blob_kind != "JET_TRAJECTORY_ENSEMBLE":
                 continue
             trajs = blob_store.load_jet_trajectories(h, verify_hash=True)
-            if not trajs or len(trajs[0]) < 12:
+            if not trajs:
                 continue
-            traj = trajs[0]
-            all_syms = sorted(traj[0].jets.keys())
-            if len(all_syms) > MAX_AMBIENT_DIM:
-                continue
-            syms = all_syms
-            t = np.array([s.scale_log_mu for s in traj], dtype=np.float64)
-            X = np.array([[s.jets[k][0] for k in syms] for s in traj], dtype=np.float64)
-            dX = np.array(
-                [[s.jets[k][1] if len(s.jets[k]) > 1 else 0.0 for k in syms] for s in traj],
-                dtype=np.float64,
-            )
-            if not (np.all(np.isfinite(X)) and np.all(np.isfinite(dX))):
-                continue
-            raw_dim = int(rec.metadata.get("true_intrinsic_dim", 1))
-            true_dim = max(1, min(len(syms), raw_dim))
-            self.replay.add_positive(
-                sample_id=f"jet_blob:{h}",
-                payload={
-                    "system_family": "blob_rg_replay",
-                    "symbol_names": syms,
-                    "true_intrinsic_dim": true_dim,
-                    "t_grid": t.tolist(),
-                    "X": X.tolist(),
-                    "dX": dX.tolist(),
-                },
-                priority=1.5,
-            )
-            ingested += 1
+            for seg_idx, traj in enumerate(trajs):
+                if ingested >= limit:
+                    break
+                if len(traj) < 12:
+                    continue
+                all_syms = sorted(traj[0].jets.keys())
+                if len(all_syms) > MAX_AMBIENT_DIM:
+                    proj = [k for k in preferred_sm_syms if k in all_syms]
+                    if len(proj) < 2 or len(proj) > MAX_AMBIENT_DIM:
+                        continue
+                    syms = proj
+                else:
+                    syms = all_syms
+                t = np.array([s.scale_log_mu for s in traj], dtype=np.float64)
+                X = np.array([[s.jets[k][0] for k in syms] for s in traj], dtype=np.float64)
+                dX = np.array(
+                    [[s.jets[k][1] if len(s.jets[k]) > 1 else 0.0 for k in syms] for s in traj],
+                    dtype=np.float64,
+                )
+                if not (np.all(np.isfinite(X)) and np.all(np.isfinite(dX))):
+                    continue
+                raw_dim = int(rec.metadata.get("true_intrinsic_dim", 1))
+                true_dim = max(1, min(len(syms), raw_dim))
+                self.replay.add_positive(
+                    sample_id=f"jet_blob:{h}:s{seg_idx}" if len(trajs) > 1 else f"jet_blob:{h}",
+                    payload={
+                        "system_family": "blob_rg_replay",
+                        "symbol_names": syms,
+                        "true_intrinsic_dim": true_dim,
+                        "t_grid": t.tolist(),
+                        "X": X.tolist(),
+                        "dX": dX.tolist(),
+                    },
+                    priority=1.5,
+                )
+                ingested += 1
         return ingested
 
     def format_counterexample(self, row: CounterexampleRow) -> dict[str, Any] | None:
@@ -1204,12 +1253,12 @@ class SINDyTrajectoryGenerator(BaseTrainingGenerator[SINDyTrajectorySample]):
                 "cegar_tag": f"pg_{row.violation_code.lower()}",
             }
 
+        # Do not poison inv_head with unrelated Lie-bracket JACOBI_IDENTITY_FAILED rows
+        if row.violation_code == "JACOBI_IDENTITY_FAILED":
+            return None
+
         # Otherwise synthesize the canonical CEGAR hard negative matching the violation family
-        fam: SystemFamily = (
-            "coupled_sm_rg_2loop_7d"
-            if row.violation_code in {"LEAN4_PROOF_REJECTED", "INVARIANT_DRIFT_EXCEEDED"}
-            else "iso_anharm_6d"
-        )
+        fam: SystemFamily = "coupled_sm_rg_2loop_7d"
         s = self.generate_family_sample(fam, noise_level=1e-4)
         neg_item = next((it for it in s.invariant_items if not it.is_exact), s.invariant_items[0])
         return {
@@ -1388,15 +1437,19 @@ class AmortizedAIPoincareEstimator(nn.Module):
         return self.geom_encoder(geom_feats)
 
     def predict_intrinsic_dim(
-        self, geom_feats: torch.Tensor, ambient_dim: torch.Tensor
+        self,
+        geom_feats: torch.Tensor,
+        ambient_dim: torch.Tensor,
+        *,
+        ctx: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Predict continuous intrinsic dimension directly via non-saturating softplus
         (independent of ambient_dim so dim_head has a canonical scale across D=2..7),
         upper-bounded by ambient_dim.
         """
-        ctx = self.encode_context(geom_feats)
-        raw = self.dim_head(torch.cat([ctx, geom_feats], dim=-1)).squeeze(-1)
+        c = self.encode_context(geom_feats) if ctx is None else ctx
+        raw = self.dim_head(torch.cat([c, geom_feats], dim=-1)).squeeze(-1)
         d_pred = 0.5 + F_nn.softplus(raw + 1.0)
         return torch.minimum(d_pred, ambient_dim)
 
@@ -1633,8 +1686,10 @@ def train_sindy_and_amortized_poincare(
             geom_list.append(compute_multiscale_pca_spectrum(tr.X_noisy, max_dim=p_net.max_dim))
             amb_list.append(float(tr.ambient_dim))
             d_true_list.append(float(tr.true_intrinsic_dim))
-            # Use contiguous trajectory window so local temporal spacing matches inference
-            x_clean_list.append(X_clean_pad[: min(48, len(X_clean_pad))])
+            # Sample a random contiguous window across long trajectories (full phase coverage)
+            win_len = min(48, len(X_clean_pad))
+            start_w = int(generator.rng.integers(0, len(X_clean_pad) - win_len + 1)) if len(X_clean_pad) > win_len else 0
+            x_clean_list.append(X_clean_pad[start_w : start_w + win_len])
             mask_list.append(mask_np)
 
         geom_t = torch.tensor(np.stack(geom_list, axis=0), dtype=torch.float64, device=dev)      # (B, G)
@@ -1643,7 +1698,7 @@ def train_sindy_and_amortized_poincare(
 
         opt_p.zero_grad(set_to_none=True)
         ctx = p_net.encode_context(geom_t)                                                       # (B, C)
-        d_pred_t = p_net.predict_intrinsic_dim(geom_t, amb_t)
+        d_pred_t = p_net.predict_intrinsic_dim(geom_t, amb_t, ctx=ctx)
         loss_dim = F_nn.smooth_l1_loss(d_pred_t, d_true_t, beta=0.25)
 
         # Multi-scale denoising loss across log-uniform sigma in [0.005, 0.30]
@@ -1817,6 +1872,14 @@ def train_sindy_and_amortized_poincare(
                 elif (not pred_t) and t_it.is_true_term:
                     val_fn += 1.0
 
+    # Audit high-noise CEGAR 2-loop FP rate at upper noise regime (5e-3)
+    hi_noise_2l_fps: list[float] = []
+    for _ in range(val_draws):
+        tr_hi = val_gen.generate_family_sample("sm_rg_2loop_3d", noise_level=5e-3)
+        for item in tr_hi.invariant_items:
+            if (not item.is_exact) and ("2loop" in item.cegar_tag):
+                hi_noise_2l_fps.append(1.0 if float(s_net.predict_invariant_exact_prob(item.features)[0]) > 0.5 else 0.0)
+
     unseen_dim_errs: list[float] = []
     unseen_inv_correct: list[float] = []
     unseen_term_correct: list[float] = []
@@ -1849,6 +1912,7 @@ def train_sindy_and_amortized_poincare(
     term_precision = (val_tp / max(1.0, val_tp + val_fp)) if (val_tp + val_fp) > 0.0 else 0.0
     term_recall = (val_tp / max(1.0, val_tp + val_fn)) if (val_tp + val_fn) > 0.0 else 0.0
     cegar_2loop_fp_rate = float(np.mean(val_cegar_2l_fps)) if val_cegar_2l_fps else 0.0
+    high_noise_cegar_2loop_fp_rate = float(np.mean(hi_noise_2l_fps)) if hi_noise_2l_fps else 0.0
     initial_dim_mae = dim_mae_hist[0] if dim_mae_hist else final_dim_mae
 
     manifests: dict[str, CheckpointManifest] = {}
@@ -1882,6 +1946,7 @@ def train_sindy_and_amortized_poincare(
                 "term_precision": term_precision,
                 "term_recall": term_recall,
                 "cegar_2loop_fp_rate": cegar_2loop_fp_rate,
+                "high_noise_cegar_2loop_fp_rate": high_noise_cegar_2loop_fp_rate,
                 "unseen_family_inv_acc": unseen_family_inv_acc,
                 "unseen_family_term_acc": unseen_family_term_acc,
             },
@@ -1905,6 +1970,7 @@ def train_sindy_and_amortized_poincare(
         "term_precision": term_precision,
         "term_recall": term_recall,
         "cegar_2loop_fp_rate": cegar_2loop_fp_rate,
+        "high_noise_cegar_2loop_fp_rate": high_noise_cegar_2loop_fp_rate,
         "manifests": manifests,
     }
 

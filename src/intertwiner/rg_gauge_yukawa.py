@@ -2,14 +2,31 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
+if TYPE_CHECKING:
+    from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 
 INV_16PI2 = 1.0 / (16.0 * (math.pi ** 2))
 INV_16PI2_SQ = INV_16PI2 * INV_16PI2
+
+def _safe_mr_solve(M_R: np.ndarray, rhs: np.ndarray, *, rcond: float = 1e-14) -> np.ndarray:
+    """
+    Solve M_R @ X = rhs cleanly for both full-rank and rank-deficient (e.g. rank-2
+    seesaw with M_{R1} = 0) complex symmetric M_R matrices without crashing on LinAlgError.
+    """
+    if M_R.shape[0] == 0:
+        return np.zeros((0, rhs.shape[1]), dtype=np.complex128)
+    U, s, Vh = np.linalg.svd(M_R)
+    s_max = float(s[0]) if s.size else 0.0
+    if s_max <= 0.0:
+        return np.zeros((M_R.shape[0], rhs.shape[1]), dtype=np.complex128)
+    if float(s[-1]) > rcond * s_max:
+        return np.linalg.solve(M_R, rhs)
+    s_inv = np.where(s > rcond * s_max, 1.0 / np.maximum(s, 1e-300), 0.0)
+    return (Vh.conj().T * s_inv[np.newaxis, :]) @ (U.conj().T @ rhs)
 
 # =============================================================================
 # 1. RG State, Threshold Record & Trajectory Output Containers
@@ -60,7 +77,7 @@ class CoupledRGState:
         """Total effective Weinberg operator W_eff = W_nu + Y_nu M_R^-1 Y_nu^T."""
         if self.n_active_rhn == 0:
             return self.W_nu.copy()
-        W_tree = self.Y_nu @ np.linalg.solve(self.M_R, self.Y_nu.T)
+        W_tree = self.Y_nu @ _safe_mr_solve(self.M_R, self.Y_nu.T)
         W_tot = self.W_nu + W_tree
         return 0.5 * (W_tot + W_tot.T)
 
@@ -887,6 +904,11 @@ def run_coupled_gut_to_ir_rg(
     if intermediate_chain is not None:
         from intertwiner.spin10_unification_proton import run_two_stage_coupled_gut_to_ir_rg
 
+        if abs(mu_ir_gev - 91.1876) > 1e-3:
+            raise ValueError(
+                f"intermediate_chain={intermediate_chain!r} matches gauge unification at M_Z=91.1876 GeV; "
+                f"custom mu_ir_gev={mu_ir_gev} is not supported in two-stage mode."
+            )
         two_st = run_two_stage_coupled_gut_to_ir_rg(
             boundary,
             chain=intermediate_chain,
@@ -985,6 +1007,8 @@ def run_coupled_gut_to_ir_rg(
 # =============================================================================
 
 if __name__ == "__main__":
+    from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
+
     # --- Test 1: Exact 2-Loop SM Top/Bottom/Tau & Gauge Coefficients (Buttazzo / Luo-Xiao) ---
     yt, yb, ytau, ynu = 0.935, 0.017, 0.010, 0.25
     g1, g2, g3, lam = 0.46, 0.65, 1.16, 0.126

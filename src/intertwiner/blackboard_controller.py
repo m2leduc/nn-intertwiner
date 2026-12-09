@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import math
+import os
 import random
 import signal
+import uuid
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 import numpy as np
@@ -527,6 +531,26 @@ class InMemoryBlackboardStore:
             }
             for p_h in self.parents[c_hash]
         ]
+        if artifact_kind == "BRIDGE_MORPHISM" and isinstance(payload, dict):
+            seen_p = {p["canonical_hash"] for p in parent_dicts}
+            for ep_key in ("source_hash", "target_hash"):
+                ep_h = payload.get(ep_key)
+                if (
+                    isinstance(ep_h, str)
+                    and ep_h.strip() in self.artifacts
+                    and ep_h.strip() not in seen_p
+                ):
+                    ep_row = self.artifacts[ep_h.strip()]
+                    parent_dicts.append(
+                        {
+                            "canonical_hash": ep_row.canonical_hash,
+                            "artifact_kind": ep_row.artifact_kind,
+                            "epistemic_state": ep_row.epistemic_state,
+                            "payload": ep_row.payload,
+                        }
+                    )
+                    seen_p.add(ep_row.canonical_hash)
+
         gate_res: GateEvaluationResult = await asyncio.to_thread(
             self.dispatcher.evaluate,
             canonical_hash=c_hash,
@@ -583,10 +607,18 @@ class InMemoryBlackboardStore:
 class ProposalEngine:
     """Generates executable physics hypotheses backed by the 9-module local stack."""
 
-    def __init__(self, *, seed: int = 42, device: torch.device | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        seed: int = 42,
+        device: torch.device | None = None,
+        ckpt_root_dir: str | Path | None = None,
+    ) -> None:
         self.rng = random.Random(seed)
         self.np_rng = np.random.default_rng(seed)
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.ckpt_root_dir: Path | None = Path(ckpt_root_dir) if ckpt_root_dir is not None else None
+        self._last_rg_model_version: str = "simplicial_gnn_v1"
 
         # Lazy-initialized Spin(10) Yukawa/Higgs engine (reused across rounds)
         self._spin10_basis: Spin10YukawaBasis | None = None
@@ -711,6 +743,56 @@ class ProposalEngine:
         assert self._spin10_sm is not None and self._adjoint_45_library is not None
         return self._spin10_basis, self._spin10_sm, self._adjoint_45_library
 
+    def _load_trained_su2_layer(self) -> tuple[Any | None, str]:
+        if self.ckpt_root_dir is None or not self.ckpt_root_dir.exists():
+            return None, "simplicial_gnn_v1"
+        from intertwiner.equivariant_simplicial_gnn import GaugeEquivariantSimplicialLayer
+        from intertwiner.training_generators_base import (
+            CheckpointIntegrityError,
+            ContentAddressedCheckpointStore,
+        )
+
+        try:
+            cstore = ContentAddressedCheckpointStore(self.ckpt_root_dir)
+            latest_h = cstore.get_latest_hash("su2_simplicial_rg")
+            if latest_h is None:
+                return None, "simplicial_gnn_v1"
+            meta = cstore.load_metadata(latest_h)
+            arch = meta.get("arch_config", {})
+            layer = GaugeEquivariantSimplicialLayer(hidden_dim=int(arch.get("hidden_dim", 16)))
+            man = cstore.load_into(layer, latest_h, device=self.device, verify_hash=True)
+            return layer, man.model_version_tag
+        except CheckpointIntegrityError:
+            raise
+        except (OSError, json.JSONDecodeError, KeyError, ValueError, RuntimeError) as exc:
+            logger.warning("Skipping optional su2_simplicial_rg checkpoint: %s", exc)
+            return None, "simplicial_gnn_v1"
+
+    def _load_trained_qec_decoder(self) -> tuple[Any | None, str]:
+        if self.ckpt_root_dir is None or not self.ckpt_root_dir.exists():
+            return None, "tanner_bp_v1"
+        from intertwiner.equivariant_simplicial_gnn import EquivariantTannerNeuralBP
+        from intertwiner.training_generators_base import (
+            CheckpointIntegrityError,
+            ContentAddressedCheckpointStore,
+        )
+
+        try:
+            cstore = ContentAddressedCheckpointStore(self.ckpt_root_dir)
+            latest_h = cstore.get_latest_hash("qec_tanner_neural_bp")
+            if latest_h is None:
+                return None, "tanner_bp_v1"
+            meta = cstore.load_metadata(latest_h)
+            arch = meta.get("arch_config", {})
+            bp = EquivariantTannerNeuralBP(n_iters=int(arch.get("n_iters", 8)))
+            man = cstore.load_into(bp, latest_h, device=self.device, verify_hash=True)
+            return bp, man.model_version_tag
+        except CheckpointIntegrityError:
+            raise
+        except (OSError, json.JSONDecodeError, KeyError, ValueError, RuntimeError) as exc:
+            logger.warning("Skipping optional qec_tanner_neural_bp checkpoint: %s", exc)
+            return None, "tanner_bp_v1"
+
     # -------------------------------------------------------------------------
     # Proposal Track A: Coset Embeddings & Symmetry-Breaking Chains
     # -------------------------------------------------------------------------
@@ -761,15 +843,6 @@ class ProposalEngine:
         entry = self._coset_catalog[self._coset_cursor % len(self._coset_catalog)]
         self._coset_cursor += 1
         gen_scale = cycle_idx + 1
-
-        if entry["kind"] == "ALGEBRAIC_SPEC_STANDALONE":
-            payload_copy = dict(entry["payload"])
-            if cycle_idx > 0:
-                payload_copy["symbols"] = [
-                    *payload_copy.get("symbols", []),
-                    {"name": f"a_su2_gen_{gen_scale}", "domain": "real"},
-                ]
-            return "ALGEBRAIC_SPEC", payload_copy, "clifford_gatr", f"{entry['tag']}_g{gen_scale}"
 
         scaled_spectrum = [
             ChiralMultiplet(
@@ -928,6 +1001,8 @@ class ProposalEngine:
         if mode == "su2":
             alg_hash = a1_parent.canonical_hash if a1_parent is not None else "alg_a1_compact"
             alg_ref = AlgebraicSpecRef(canonical_hash=alg_hash, cartan_type="A1")
+            trained_layer, su2_ver = self._load_trained_su2_layer()
+            self._last_rg_model_version = su2_ver
             betas = [round(float(self.np_rng.uniform(1.8, 3.2)), 2) for _ in range(3)]
             jet_trajs = []
             last_art = None
@@ -940,6 +1015,7 @@ class ProposalEngine:
                     flow_steps=36,
                     flow_dt=memory.rg_flow_dt,
                     coarse_steps=1,
+                    layer=trained_layer,
                     seed=self.rng.randint(1, 50_000) + idx,
                     device=self.device,
                 )
@@ -951,10 +1027,13 @@ class ProposalEngine:
             parent_hashes = [a1_parent.canonical_hash] if a1_parent is not None else []
         else:
             alg_ref = AlgebraicSpecRef(canonical_hash="alg_z2_toric", cartan_type="U1")
+            trained_decoder, qec_ver = self._load_trained_qec_decoder()
+            self._last_rg_model_version = qec_ver
             qec_art = run_qec_tanner_rg_experiment(
                 alg_ref,
                 L=L_val,
                 n_shots=128,
+                decoder=trained_decoder,
                 seed=self.rng.randint(1, 50_000),
                 device=self.device,
             )
@@ -1036,17 +1115,64 @@ class OuterSearchController:
         exploration_c: float = 1.35,
         seed: int = 42,
         device: torch.device | None = None,
+        ckpt_root_dir: str | Path | None = None,
     ) -> None:
         self.store = store
         self.exploration_c = exploration_c
         self.memory = SearchMemory()
-        self.proposer = ProposalEngine(seed=seed, device=device)
+        self.ckpt_root_dir: Path | None = Path(ckpt_root_dir) if ckpt_root_dir is not None else None
+        self._cursor_loaded_from: Path | None = None
+        self.proposer = ProposalEngine(seed=seed, device=device, ckpt_root_dir=self.ckpt_root_dir)
+        self._sync_ckpt_root_dir()
+
+    def _cursor_file_path(self) -> Path | None:
+        if self.ckpt_root_dir is None:
+            return None
+        return self.ckpt_root_dir / "controller_feedback_cursor.json"
+
+    def _sync_ckpt_root_dir(self) -> None:
+        if self.ckpt_root_dir is not None:
+            self.proposer.ckpt_root_dir = self.ckpt_root_dir
+        cpath = self._cursor_file_path()
+        if cpath is not None and self._cursor_loaded_from != cpath:
+            self._cursor_loaded_from = cpath
+            if cpath.is_file():
+                try:
+                    raw = json.loads(cpath.read_text(encoding="utf-8"))
+                    saved_id = raw.get("last_seen_feedback_id") if isinstance(raw, dict) else None
+                    if isinstance(saved_id, int) and not isinstance(saved_id, bool) and saved_id > 0:
+                        self.memory.last_seen_feedback_id = max(
+                            self.memory.last_seen_feedback_id, saved_id
+                        )
+                except (OSError, json.JSONDecodeError) as exc:
+                    logger.warning("Failed to load controller feedback cursor %s: %s", cpath, exc)
+
+    def _persist_feedback_cursor(self) -> None:
+        cpath = self._cursor_file_path()
+        if cpath is None:
+            return
+        try:
+            cpath.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cpath.parent / f".{cpath.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            tmp.write_text(
+                json.dumps(
+                    {"last_seen_feedback_id": int(self.memory.last_seen_feedback_id)},
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp, cpath)
+        except OSError as exc:
+            logger.warning("Failed to persist controller feedback cursor %s: %s", cpath, exc)
 
     async def ingest_blackboard_signals(self) -> tuple[list[BlackboardArtifactRow], int, int]:
         """
         Pull latest artifacts, score newly settled or upgraded proposals for UCB1,
         reward genuine cross-arm ExprAST matches, and compile unconsumed counterexamples.
         """
+        self._sync_ckpt_root_dir()
         all_rows = await self.store.fetch_artifacts(limit=250)
         verified = [r for r in all_rows if r.epistemic_state in _PASS_STATES]
         by_hash = {r.canonical_hash: r for r in all_rows}
@@ -1140,6 +1266,7 @@ class OuterSearchController:
 
         # 3. Compile repair tickets from newly observed counterexamples
         new_fb_count = 0
+        prev_cursor_id = self.memory.last_seen_feedback_id
         for fb in feedback_batch:
             if fb.feedback_id in self.memory.seen_feedback_ids:
                 continue
@@ -1152,6 +1279,20 @@ class OuterSearchController:
             ticket = self._compile_repair_ticket(fb, failed_row)
             if ticket is not None:
                 self.memory.repair_queue.append(ticket)
+
+        if self.memory.last_seen_feedback_id > prev_cursor_id:
+            self._persist_feedback_cursor()
+
+        # Bound in-memory tracking tables for long-running --rounds 0 daemons
+        if len(self.memory.seen_feedback_ids) > 4096:
+            self.memory.seen_feedback_ids = {
+                fid for fid in self.memory.seen_feedback_ids if fid >= self.memory.last_seen_feedback_id
+            }
+        if len(self.memory.submitted_by_arm) > 8192:
+            for sh in list(self.memory.submitted_by_arm.keys())[:-4096]:
+                if self.memory.scored_state_by_hash.get(sh) in terminal_states:
+                    self.memory.submitted_by_arm.pop(sh, None)
+                    self.memory.submitted_weight_by_hash.pop(sh, None)
 
         return verified, new_fb_count, len(matches)
 
@@ -1271,12 +1412,19 @@ class OuterSearchController:
                 artifact_kind="DISCRETE_COMPLEX",
                 payload=cplx_payload,
                 producer_module="equivariant_gnn",
-                model_version="simplicial_gnn_v1",
+                model_version=self.proposer._last_rg_model_version,
                 precision_mode="fp64",
                 ood_regime_tag=tag,
                 invariance_class="STRICT_INVARIANT",
                 parent_hashes=parent_hashes,
             )
+            # Only attach direct A1 AlgebraicSpec parents to h_dyn (avoid A4/A2 Cartan mismatch)
+            verified_by_h = {p.canonical_hash: p for p in verified}
+            dyn_alg_parents = [
+                p_h
+                for p_h in parent_hashes
+                if p_h in verified_by_h and verified_by_h[p_h].payload.get("cartan_type") == "A1"
+            ]
             # Construct a fresh payload dict with h_cplx before hashing/submission (no post-dump mutation)
             dyn_payload_bound = {**dyn_payload, "source_complex_hash": h_cplx}
             h_dyn = await self.store.submit(
@@ -1287,7 +1435,7 @@ class OuterSearchController:
                 precision_mode="fp64",
                 ood_regime_tag=tag,
                 invariance_class="STRICT_INVARIANT",
-                parent_hashes=[h_cplx, *parent_hashes],
+                parent_hashes=[h_cplx, *dyn_alg_parents],
                 precision_floor=1e-4,
             )
             # Split per-pull weight (0.5 + 0.5 = 1.0) so rg_sindy does not earn 2x UCB1 reward
@@ -1298,8 +1446,8 @@ class OuterSearchController:
             self.memory.pending_niche_by_hash[h_dyn] = niche
             submitted.extend([h_cplx, h_dyn])
 
-        # Avoid diluting UCB1 pull average on duplicate-hash repair submissions
-        if repair is None or any(h not in prior_submitted for h in submitted):
+        # Avoid diluting UCB1 pull average on any duplicate-hash submission
+        if any(h not in prior_submitted for h in submitted):
             self.memory.arms[arm_name].pulls += 1
 
         return ControllerRoundSummary(

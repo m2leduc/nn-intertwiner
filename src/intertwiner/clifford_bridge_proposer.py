@@ -191,8 +191,9 @@ class CliffordBivectorAlgebra:
         Exact Lie-algebra automorphism Ad_R = exp(ad_theta) of shape (m, m),
         representing R X R~ for R = exp(1/2 * sum_a theta_a B_a) in Spin(p, q).
         """
+        th = theta.to(device=self.device, dtype=torch.float64)
         # (ad_theta)[c, b] = sum_a theta[a] * S[a, b, c]
-        ad_mat = torch.einsum("a,abc->cb", theta, self.S_t)
+        ad_mat = torch.einsum("a,abc->cb", th, self.S_t)
         return torch.linalg.matrix_exp(ad_mat)
 
     def exact_rational_bracket(
@@ -356,6 +357,14 @@ def find_clifford_bivector_embedding(
     for (a1, b1, c1), val in tensor_1based.items():
         f_np[a1 - 1, b1 - 1, c1 - 1] = float(val)
     f_t = torch.tensor(f_np, dtype=torch.float64, device=dev)
+    f_max = float(np.max(np.abs(f_np))) if f_np.size > 0 else 0.0
+    # Only rescale extreme structure-constant scales (preserving exact unit/integer behavior)
+    w_scale = f_max if (f_max > 0.0 and (f_max < 0.5 or f_max > 5.0)) else 1.0
+    f_opt_t = f_t / w_scale
+    hom_tol_eff = hom_tol * (w_scale * w_scale)
+    min_sv_floor = 0.1 * w_scale
+    rat_zero_tol = rat_tol * min(1.0, w_scale)
+    rat_max_den = min(10**6, max(120, int(math.ceil(120.0 / max(w_scale, 1e-4)))))
 
     # Pairs a < b for loss evaluation (explicit torch.long avoids float32 IndexError when d == 1)
     pair_a = torch.tensor(
@@ -365,12 +374,13 @@ def find_clifford_bivector_embedding(
         [b for a in range(d) for b in range(a + 1, d)], dtype=torch.long, device=dev
     )
 
-    def _hom_residual(W_batch: torch.Tensor) -> torch.Tensor:
+    def _hom_residual_opt(W_batch: torch.Tensor) -> torch.Tensor:
+        # Residual in rescaled coordinates W_tilde = W / w_scale against f_opt = f / w_scale
         # W_batch: (..., d, m)
         Wa = W_batch[..., pair_a, :]                                       # (..., P, m)
         Wb = W_batch[..., pair_b, :]                                       # (..., P, m)
         lhs = alg.bivector_bracket(Wa, Wb)                                 # (..., P, m)
-        f_pairs = f_t[pair_a, pair_b, :]                                   # (P, d)
+        f_pairs = f_opt_t[pair_a, pair_b, :]                               # (P, d)
         rhs = torch.einsum("pc,...cm->...pm", f_pairs, W_batch)            # (..., P, m)
         return lhs - rhs
 
@@ -413,9 +423,9 @@ def find_clifford_bivector_embedding(
             snapped = [
                 [
                     Fraction(0)
-                    if abs(float(W_arr[a, idx])) < rat_tol
+                    if abs(float(W_arr[a, idx])) < rat_zero_tol
                     else ExactRational.from_float(
-                        float(W_arr[a, idx]), tol=rat_tol, max_denominator=120
+                        float(W_arr[a, idx]), tol=rat_tol, max_denominator=rat_max_den
                     ).to_fraction()
                     for idx in range(m)
                 ]
@@ -425,7 +435,7 @@ def find_clifford_bivector_embedding(
             return None
         W_rat_np = np.array([[float(x) for x in row] for row in snapped], dtype=np.float64)
         svals_rat = np.linalg.svd(W_rat_np, compute_uv=False)
-        if svals_rat.size != d or float(svals_rat[-1]) <= 0.1:
+        if svals_rat.size != d or float(svals_rat[-1]) <= min_sv_floor:
             return None
         for a in range(d):
             for b in range(a + 1, d):
@@ -449,7 +459,7 @@ def find_clifford_bivector_embedding(
 
     for _step in range(adam_steps):
         opt.zero_grad(set_to_none=True)
-        res = _hom_residual(W_batch)
+        res = _hom_residual_opt(W_batch)
         hom_per_b = torch.sum(res * res, dim=(-2, -1))
         # Guard against collapse to the trivial 0 homomorphism or rank deficiency
         svals = torch.linalg.svdvals(W_batch)  # (B, d)
@@ -459,7 +469,7 @@ def find_clifford_bivector_embedding(
         opt.step()
 
     with torch.no_grad():
-        res_all = _hom_residual(W_batch)
+        res_all = _hom_residual_opt(W_batch)
         hom_scores = torch.sum(res_all * res_all, dim=(-2, -1))
         svals_all = torch.linalg.svdvals(W_batch)
         # Prefer full-rank embeddings
@@ -476,7 +486,7 @@ def find_clifford_bivector_embedding(
 
     def _lbfgs_closure() -> torch.Tensor:
         lbfgs.zero_grad(set_to_none=True)
-        res = _hom_residual(W_single)
+        res = _hom_residual_opt(W_single)
         hom_l = torch.sum(res * res)
         sv = torch.linalg.svdvals(W_single)
         # Keep rank protected without biasing valid embeddings away from zero residual
@@ -495,7 +505,7 @@ def find_clifford_bivector_embedding(
         if not torch.isfinite(W_polished).all():
             W_polished = W_best_init.clone()
         if torch.isfinite(W_polished).all():
-            hom_loss_val = float(torch.sqrt(torch.sum(_hom_residual(W_polished) ** 2)).item())
+            hom_loss_val = float(torch.sqrt(torch.sum(_hom_residual_opt(W_polished) ** 2)).item())
             min_sv = float(torch.linalg.svdvals(W_polished)[-1].item())
         else:
             hom_loss_val = float("inf")
@@ -562,7 +572,7 @@ def find_clifford_bivector_embedding(
                 W_sparse = torch.tensor(
                     _normalize_free_scales(W_sparse.cpu().numpy()), dtype=torch.float64, device=dev
                 )
-            sparse_snaps = _try_snap_exact(W_sparse.cpu().numpy()) is not None
+            sparse_snaps = _try_snap_exact(W_sparse.cpu().numpy() * w_scale) is not None
         if alg.q > 0 and alg.p > 0 and not sparse_snaps and non_free_idx:
             theta_b = nn.Parameter(torch.zeros(m, dtype=torch.float64, device=dev))
             lbfgs_bal = torch.optim.LBFGS(
@@ -596,7 +606,7 @@ def find_clifford_bivector_embedding(
                         W_bal_cand = torch.tensor(
                             _normalize_free_scales(W_bal_cand.cpu().numpy()), dtype=torch.float64, device=dev
                         )
-                    bal_hom = float(torch.sqrt(torch.sum(_hom_residual(W_bal_cand) ** 2)).item())
+                    bal_hom = float(torch.sqrt(torch.sum(_hom_residual_opt(W_bal_cand) ** 2)).item())
                     bal_svals = torch.linalg.svdvals(W_bal_cand)
                     if (
                         math.isfinite(bal_hom)
@@ -609,7 +619,7 @@ def find_clifford_bivector_embedding(
             # Compact-only L1 alignment after boost balancing aligns remaining spatial axes
             # without disturbing the balanced boost norm (e.g. H -> [0, 2, 0] in Cl(2, 1)).
             compact_mask = 1.0 - alg.boost_mask_t
-            if float(torch.sum(compact_mask).item()) > 0.0 and _try_snap_exact(W_sparse.cpu().numpy()) is None:
+            if float(torch.sum(compact_mask).item()) > 0.0 and _try_snap_exact(W_sparse.cpu().numpy() * w_scale) is None:
                 theta_c = nn.Parameter(torch.zeros(m, dtype=torch.float64, device=dev))
                 lbfgs_c = torch.optim.LBFGS(
                     [theta_c], lr=1.0, max_iter=40, line_search_fn="strong_wolfe"
@@ -634,7 +644,7 @@ def find_clifford_bivector_embedding(
                             W_c_cand = torch.tensor(
                                 _normalize_free_scales(W_c_cand.cpu().numpy()), dtype=torch.float64, device=dev
                             )
-                        c_hom = float(torch.sqrt(torch.sum(_hom_residual(W_c_cand) ** 2)).item())
+                        c_hom = float(torch.sqrt(torch.sum(_hom_residual_opt(W_c_cand) ** 2)).item())
                         c_svals = torch.linalg.svdvals(W_c_cand)
                         if math.isfinite(c_hom) and c_hom <= max(hom_tol, 10.0 * hom_loss_val) and float(c_svals[-1].item()) > 0.1:
                             W_sparse = W_c_cand
@@ -642,7 +652,7 @@ def find_clifford_bivector_embedding(
         with torch.no_grad():
             W_aligned = W_sparse
             if torch.isfinite(W_aligned).all():
-                aligned_hom = float(torch.sqrt(torch.sum(_hom_residual(W_aligned) ** 2)).item())
+                aligned_hom = float(torch.sqrt(torch.sum(_hom_residual_opt(W_aligned) ** 2)).item())
                 aligned_svals = torch.linalg.svdvals(W_aligned)
                 aligned_min_sv = float(aligned_svals[-1].item())
                 aligned_max_sv = float(aligned_svals[0].item())
@@ -661,23 +671,29 @@ def find_clifford_bivector_embedding(
         W_norm_np = _normalize_free_scales(W_polished.cpu().numpy())
         W_norm_t = torch.tensor(W_norm_np, dtype=torch.float64, device=dev)
         with torch.no_grad():
-            norm_hom = float(torch.sqrt(torch.sum(_hom_residual(W_norm_t) ** 2)).item())
+            norm_hom = float(torch.sqrt(torch.sum(_hom_residual_opt(W_norm_t) ** 2)).item())
             norm_min_sv = float(torch.linalg.svdvals(W_norm_t)[-1].item())
             if math.isfinite(norm_hom) and norm_hom <= max(hom_tol, 10.0 * hom_loss_val) and norm_min_sv > 0.1:
                 W_polished = W_norm_t
                 hom_loss_val = norm_hom
                 min_sv = norm_min_sv
 
+    # Unscale back to original structure-constant coordinates W = w_scale * W_tilde
+    if w_scale != 1.0:
+        W_polished = W_polished * w_scale
+        hom_loss_val = hom_loss_val * (w_scale * w_scale)
+        min_sv = min_sv * w_scale
+
     W_np = W_polished.cpu().numpy()
 
     # --- Stage 4: Exact Rational Snapping & Commutation Verification ---
     W_rat: list[list[Fraction]] | None = None
     exact_ok = False
-    if hom_loss_val < hom_tol and min_sv > 0.1:
+    if hom_loss_val < hom_tol_eff and min_sv > min_sv_floor:
         W_rat = _try_snap_exact(W_np)
 
     checks: list[CommutingCheck] = []
-    all_brackets_exact = (W_rat is not None) and (min_sv > 0.1)
+    all_brackets_exact = (W_rat is not None) and (min_sv > min_sv_floor)
 
     for a in range(d):
         for b in range(a + 1, d):
@@ -709,11 +725,22 @@ def find_clifford_bivector_embedding(
                 )
             )
 
-    exact_ok = all_brackets_exact and (len(checks) > 0 or (d == 1 and min_sv > 0.1))
+    if d == 1:
+        exact_single = (W_rat is not None) and (min_sv > min_sv_floor)
+        checks.append(
+            CommutingCheck(
+                source_op=f"[{generator_names[0]}, {generator_names[0]}]",
+                target_op=f"injective Phi({generator_names[0]}) in Cl({alg.p},{alg.q})",
+                discrepancy_norm=0.0 if exact_single else (1.0 if min_sv <= min_sv_floor else rat_tol),
+                exact_symbolic_match=exact_single,
+            )
+        )
+
+    exact_ok = all_brackets_exact and len(checks) > 0
 
     # Compute dimension of the centralizer Z_{spin(p,q)}(Phi(g_IR)) = {X in Lambda^2 : [Phi(La), X] = 0}
     cent_dim = 0
-    if hom_loss_val < hom_tol and min_sv > 0.1:
+    if hom_loss_val < hom_tol_eff and min_sv > min_sv_floor:
         # Stack ad(Phi(L_a)) of shape (d*m, m)
         ad_stack = torch.einsum("da,abc->dcb", W_polished, alg.S_t).reshape(d * m, m)
         svals_c = torch.linalg.svdvals(ad_stack).cpu().numpy()
@@ -782,7 +809,7 @@ def synthesize_clifford_casimirs(
 
     # Convert generator vector fields and candidate invariants to SymPy
     gen_vfs: list[list[sp.Expr]] = [
-        [sp.expand(ast_to_sympy(g.vector_field_ast[s.name])) for s in spec.phase_symbols]
+        [sp.expand(ast_to_sympy(g.vector_field_ast.get(s.name, Rat(0)))) for s in spec.phase_symbols]
         for g in spec.symmetry_generators
     ]
     inv_exprs: list[sp.Expr] = [

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -285,6 +286,10 @@ class Spin10YukawaLayer(nn.Module):
         against learnable Higgs VEV parameters (v10 in 10_H, v120 in 120_H, v126 in 126bar_H).
     """
 
+    _E10_t: torch.Tensor
+    _E120_t: torch.Tensor
+    _E126_t: torch.Tensor
+
     def __init__(self, basis: Spin10YukawaBasis) -> None:
         super().__init__()
         self.basis = basis
@@ -292,23 +297,32 @@ class Spin10YukawaLayer(nn.Module):
         self.v10 = nn.Parameter(torch.zeros(10, dtype=torch.complex128, device=dev))
         self.v120 = nn.Parameter(torch.zeros(120, dtype=torch.complex128, device=dev))
         self.v126 = nn.Parameter(torch.zeros(126, dtype=torch.complex128, device=dev))
+        self.register_buffer("_E10_t", basis.E10_t, persistent=False)
+        self.register_buffer("_E120_t", basis.E120_t, persistent=False)
+        self.register_buffer("_E126_t", basis.E126_t, persistent=False)
 
     def bilinears(
         self, psi_1: torch.Tensor, psi_2: torch.Tensor
     ) -> dict[str, torch.Tensor]:
         """Compute exact covariant Yukawa bilinears psi_1^T E_R psi_2 for R in {10, 120, 126}."""
-        p1 = psi_1.to(device=self.basis.device, dtype=torch.complex128)
-        p2 = psi_2.to(device=self.basis.device, dtype=torch.complex128)
+        dev = self.v10.device
+        p1 = psi_1.to(device=dev, dtype=torch.complex128)
+        p2 = psi_2.to(device=dev, dtype=torch.complex128)
         return {
-            "phi_10": torch.einsum("...i,aij,...j->...a", p1, self.basis.E10_t, p2),
-            "phi_120": torch.einsum("...i,aij,...j->...a", p1, self.basis.E120_t, p2),
-            "phi_126": torch.einsum("...i,aij,...j->...a", p1, self.basis.E126_t, p2),
+            "phi_10": torch.einsum("...i,aij,...j->...a", p1, self._E10_t, p2),
+            "phi_120": torch.einsum("...i,aij,...j->...a", p1, self._E120_t, p2),
+            "phi_126": torch.einsum("...i,aij,...j->...a", p1, self._E126_t, p2),
         }
 
     def forward(self, psi_1: torch.Tensor, psi_2: torch.Tensor) -> torch.Tensor:
-        M = self.basis.contract_vev(self.v10, self.v120, self.v126)
-        p1 = psi_1.to(device=self.basis.device, dtype=torch.complex128)
-        p2 = psi_2.to(device=self.basis.device, dtype=torch.complex128)
+        dev = self.v10.device
+        M = (
+            torch.einsum("a,aij->ij", self.v10, self._E10_t)
+            + torch.einsum("a,aij->ij", self.v120, self._E120_t)
+            + torch.einsum("a,aij->ij", self.v126, self._E126_t)
+        )
+        p1 = psi_1.to(device=dev, dtype=torch.complex128)
+        p2 = psi_2.to(device=dev, dtype=torch.complex128)
         return torch.einsum("...i,ij,...j->...", p1, M, p2)
 
 # =============================================================================
@@ -598,8 +612,12 @@ class Spin10SMMassAnalyzer:
         # Type-I + Type-II Seesaw light neutrino mass matrix if M_R is invertible
         M_nu_light: np.ndarray | None = None
         svals_R = np.linalg.svd(M_R, compute_uv=False)
-        if svals_R.size > 0 and float(svals_R[-1]) > seesaw_invert_tol:
-            M_nu_light = M_L - M_nu_D @ np.linalg.inv(M_R) @ M_nu_D.T
+        if (
+            svals_R.size > 0
+            and float(svals_R[-1]) > seesaw_invert_tol
+            and float(svals_R[-1]) > 1e-14 * float(svals_R[0])
+        ):
+            M_nu_light = M_L - M_nu_D @ np.linalg.solve(M_R, M_nu_D.T)
 
         ratio_nu_u: complex | None = None
         if M_u.shape == (1, 1) and abs(M_u[0, 0]) > 1e-12:
@@ -654,6 +672,7 @@ def analyze_higgs_breaking_pattern(
     yukawa_vev_matrices: Sequence[torch.Tensor] = (),
     adjoint_45_vevs: Sequence[torch.Tensor | np.ndarray | Sequence[Fraction]] = (),
     source_hash: str = "uv_spin10_cl10_0",
+    target_hash: str | None = None,
     mass_report: FermionMassSectorReport | None = None,
     tol: float = 1e-8,
     seed: int = 42,
@@ -777,11 +796,19 @@ def analyze_higgs_breaking_pattern(
         "Weyl16_Irrep_Count": Rat(len(irrep_components)),
     }
     if mass_report is not None:
-        if mass_report.ratio_nuD_over_u is not None and abs(mass_report.ratio_nuD_over_u.imag) < 1e-7:
+        if (
+            mass_report.ratio_nuD_over_u is not None
+            and math.isfinite(mass_report.ratio_nuD_over_u.real)
+            and abs(mass_report.ratio_nuD_over_u.imag) < 1e-7
+        ):
             sym_dict["Mass_Ratio_NuD_Over_u"] = ExprAST(
                 op="rat", value=_snap_rational_clean(mass_report.ratio_nuD_over_u.real)
             )
-        if mass_report.ratio_e_over_d is not None and abs(mass_report.ratio_e_over_d.imag) < 1e-7:
+        if (
+            mass_report.ratio_e_over_d is not None
+            and math.isfinite(mass_report.ratio_e_over_d.real)
+            and abs(mass_report.ratio_e_over_d.imag) < 1e-7
+        ):
             sym_dict["Mass_Ratio_e_Over_d"] = ExprAST(
                 op="rat", value=_snap_rational_clean(mass_report.ratio_e_over_d.real)
             )
@@ -821,7 +848,7 @@ def analyze_higgs_breaking_pattern(
 
     bridge = BridgeMorphism(
         source_hash=source_hash,
-        target_hash=f"higgs_broken_{stage_name}_dim{d_unb}",
+        target_hash=target_hash or f"higgs_broken_{stage_name}_dim{d_unb}",
         morphism_kind="UV_TO_IR_SYMMETRY_BREAKING",
         symbol_dictionary=sym_dict,
         commuting_checks=checks,

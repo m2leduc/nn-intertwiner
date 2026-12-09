@@ -75,9 +75,17 @@ CREATE TABLE blackboard_artifacts (
     invariance_class invariance_class_enum NOT NULL,
     epistemic_state  epistemic_state_enum  NOT NULL DEFAULT 'CONJECTURED',
     residual_l2      DOUBLE PRECISION
-        CHECK (residual_l2 IS NULL OR residual_l2 >= 0.0),
+        CHECK (
+            residual_l2 IS NULL
+            OR (residual_l2 >= 0.0 AND residual_l2 <> 'NaN'::DOUBLE PRECISION AND residual_l2 <> 'Infinity'::DOUBLE PRECISION)
+        ),
     precision_floor  DOUBLE PRECISION
-        CHECK (precision_floor IS NULL OR precision_floor >= 0.0),
+        CHECK (
+            precision_floor IS NULL
+            OR (
+                precision_floor >= 0.0 AND precision_floor <> 'NaN'::DOUBLE PRECISION AND precision_floor <> 'Infinity'::DOUBLE PRECISION
+            )
+        ),
     payload          JSONB                 NOT NULL,
     created_at       TIMESTAMPTZ           NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ           NOT NULL DEFAULT now(),
@@ -88,11 +96,14 @@ CREATE TABLE blackboard_artifacts (
 
     -- Raw neural latents are schema-illegal on the blackboard
     CONSTRAINT chk_no_raw_latents
-        CHECK (NOT (
-            payload ? 'raw_latent'
-            OR payload ? 'hidden_state'
-            OR payload ? 'embedding_vector'
-        )),
+        CHECK (
+            NOT (
+                payload ? 'raw_latent'
+                OR payload ? 'hidden_state'
+                OR payload ? 'embedding_vector'
+            )
+            AND payload::TEXT !~ '"(raw_latent|hidden_state|embedding_vector)"[[:space:]]*:'
+        ),
 
     -- AlgebraicSpec cannot hold SYMBOLIC_PASS / FORMALLY_PROVEN with non-zero or missing anomalies (fail-closed)
     CONSTRAINT chk_algebraic_anomaly_free_on_pass
@@ -140,6 +151,9 @@ RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE
     v_cycle BOOLEAN;
 BEGIN
+    -- Serialize concurrent provenance edge inserts to prevent READ COMMITTED 2-cycle races
+    PERFORM pg_advisory_xact_lock(hashtext('artifact_provenance_dag'));
+
     WITH RECURSIVE ancestors(node) AS (
         SELECT ap.parent_hash
           FROM artifact_provenance ap
@@ -165,6 +179,17 @@ CREATE TRIGGER t_enforce_provenance_dag
     BEFORE INSERT OR UPDATE ON artifact_provenance
     FOR EACH ROW EXECUTE FUNCTION trg_enforce_provenance_dag();
 
+CREATE OR REPLACE FUNCTION trg_forbid_provenance_mutation()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'artifact_provenance is strictly append-only (UPDATE/DELETE forbidden).';
+END;
+$$;
+
+CREATE TRIGGER t_forbid_provenance_mutation
+    BEFORE UPDATE OR DELETE ON artifact_provenance
+    FOR EACH ROW EXECUTE FUNCTION trg_forbid_provenance_mutation();
+
 -- ---------------------------------------------------------------------------
 -- 4. Cross-Model Canonical ExprAST Index (O(1) Invariant Collision Joins)
 -- ---------------------------------------------------------------------------
@@ -180,6 +205,17 @@ CREATE TABLE expr_ast_index (
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (expr_hash, artifact_hash, role, label)
 );
+
+CREATE OR REPLACE FUNCTION trg_forbid_expr_ast_mutation()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'expr_ast_index is strictly append-only (UPDATE/DELETE forbidden).';
+END;
+$$;
+
+CREATE TRIGGER t_forbid_expr_ast_mutation
+    BEFORE UPDATE OR DELETE ON expr_ast_index
+    FOR EACH ROW EXECUTE FUNCTION trg_forbid_expr_ast_mutation();
 
 -- ---------------------------------------------------------------------------
 -- 5. Immutable Verification Certificate Audit Trail
@@ -206,6 +242,20 @@ CREATE TABLE verification_certificates (
         CHECK (
             verdict <> 'PASS'
             OR granted_state IN ('NUMERICAL_PASS', 'SYMBOLIC_PASS', 'FORMALLY_PROVEN')
+        ),
+    CONSTRAINT chk_nonpass_forbids_granted_state
+        CHECK (verdict = 'PASS' OR granted_state IS NULL),
+    CONSTRAINT chk_pass_requires_checked_axioms
+        CHECK (verdict <> 'PASS' OR cardinality(checked_axioms) > 0),
+    CONSTRAINT chk_formally_proven_requires_lean4
+        CHECK (
+            granted_state IS DISTINCT FROM 'FORMALLY_PROVEN'
+            OR verifier_engine = 'LEAN4'
+        ),
+    CONSTRAINT chk_symbolic_pass_requires_symbolic_engine
+        CHECK (
+            granted_state IS DISTINCT FROM 'SYMBOLIC_PASS'
+            OR verifier_engine IN ('SYMPY', 'GAP', 'GAP_SLA', 'GAP_SLA_CHAIN', 'CHAIN_COMPLEX')
         )
 );
 
@@ -343,14 +393,13 @@ BEGIN
         RAISE EXCEPTION 'blackboard_artifacts payloads and envelope metadata are strictly immutable.';
     END IF;
 
-    IF NEW.epistemic_state <> OLD.epistemic_state THEN
-        -- Require both internal gate GUC and nested trigger invocation (blocks direct client GUC spoofing).
-        -- In production deployments, also REVOKE UPDATE, DELETE ON blackboard_artifacts from app roles.
-        IF current_setting('blackboard.internal_gate', true) IS DISTINCT FROM 'on'
-           OR pg_trigger_depth() <= 1 THEN
-            RAISE EXCEPTION 'epistemic_state can only be modified via inserting a verification_certificates record.';
-        END IF;
+    -- Require internal gate GUC + nested trigger on ALL updates (blocks direct no-op updated_at bumps)
+    IF current_setting('blackboard.internal_gate', true) IS DISTINCT FROM 'on'
+       OR pg_trigger_depth() <= 1 THEN
+        RAISE EXCEPTION 'blackboard_artifacts can only be updated via inserting a verification_certificates record.';
+    END IF;
 
+    IF NEW.epistemic_state <> OLD.epistemic_state THEN
         IF OLD.epistemic_state IN ('FORMALLY_PROVEN', 'REFUTED') THEN
             RAISE EXCEPTION 'Terminal epistemic_state % cannot transition to %.', OLD.epistemic_state, NEW.epistemic_state;
         END IF;
@@ -474,28 +523,28 @@ BEGIN
                 PERFORM set_config('blackboard.internal_gate', 'off', true);
                 RAISE;
             END;
+
+            v_violation := COALESCE(
+                NEW.counterexample_witness->>'violation',
+                NEW.counterexample_witness->'failures'->0->>'violation',
+                'VERIFICATION_FAILED'
+            );
+
+            INSERT INTO counterexample_feedback (
+                cert_id, target_hash, target_producer, violation_code, witness
+            ) VALUES (
+                NEW.cert_id, NEW.target_hash, v_producer, v_violation, NEW.counterexample_witness
+            );
+
+            PERFORM pg_notify(
+                'blackboard_counterexamples',
+                json_build_object(
+                    'target_hash', NEW.target_hash,
+                    'producer', v_producer,
+                    'violation', v_violation
+                )::TEXT
+            );
         END IF;
-
-        v_violation := COALESCE(
-            NEW.counterexample_witness->>'violation',
-            NEW.counterexample_witness->'failures'->0->>'violation',
-            'VERIFICATION_FAILED'
-        );
-
-        INSERT INTO counterexample_feedback (
-            cert_id, target_hash, target_producer, violation_code, witness
-        ) VALUES (
-            NEW.cert_id, NEW.target_hash, v_producer, v_violation, NEW.counterexample_witness
-        );
-
-        PERFORM pg_notify(
-            'blackboard_counterexamples',
-            json_build_object(
-                'target_hash', NEW.target_hash,
-                'producer', v_producer,
-                'violation', v_violation
-            )::TEXT
-        );
     END IF;
 
     RETURN NEW;
@@ -518,6 +567,7 @@ SELECT
 FROM expr_ast_index e
 JOIN blackboard_artifacts a ON a.canonical_hash = e.artifact_hash
 WHERE a.epistemic_state IN ('NUMERICAL_PASS', 'SYMBOLIC_PASS', 'FORMALLY_PROVEN')
+  AND a.invariance_class <> 'GAUGE_FIXED_REP'
 GROUP BY e.expr_hash
 HAVING COUNT(DISTINCT a.producer_module) >= 2;
 

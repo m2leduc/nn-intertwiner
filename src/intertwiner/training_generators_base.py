@@ -80,6 +80,7 @@ class CurriculumState:
     steps_in_stage: int = 0
     ema_loss: float | None = None
     ema_pass_rate: float = 0.0
+    last_feedback_id: int = 0
 
     def update(
         self,
@@ -127,6 +128,7 @@ class CurriculumState:
         ema_loss = data.get("ema_loss")
         self.ema_loss = None if ema_loss is None else float(ema_loss)
         self.ema_pass_rate = float(data.get("ema_pass_rate", self.ema_pass_rate))
+        self.last_feedback_id = int(data.get("last_feedback_id", self.last_feedback_id))
 
 @dataclass(frozen=True)
 class MixedBatch(Generic[SampleT]):
@@ -294,13 +296,15 @@ async def claim_feedback_from_postgres(
     limit: int = 64,
     after_id: int = 0,
     mark_consumed: bool = True,
+    only_unconsumed: bool = True,
 ) -> list[CounterexampleRow]:
     """
     Fetch counterexample_feedback rows for background training.
       - When `mark_consumed=True` (default): atomically claims unconsumed rows with
         `FOR UPDATE SKIP LOCKED` and `feedback_id > after_id`.
       - When `mark_consumed=False`: non-destructive cursor scan (`feedback_id > after_id`)
-        so multiple model families with overlapping `producers` do not starve each other.
+        so multiple model families with overlapping `producers` do not starve each other
+        (filtering `NOT consumed_by_training` by default so restarts never stall on old acked rows).
     """
     if psycopg is None or dict_row is None:
         raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL replay.")
@@ -332,12 +336,14 @@ async def claim_feedback_from_postgres(
                         (int(after_id), list(producers), int(limit)),
                     )
                 else:
+                    unconsumed_sql = "AND NOT consumed_by_training" if only_unconsumed else ""
                     await cur.execute(
-                        """
+                        f"""
                         SELECT feedback_id, target_hash, target_producer,
                                violation_code, witness
                           FROM counterexample_feedback
                          WHERE feedback_id > %s
+                           {unconsumed_sql}
                            AND target_producer = ANY(%s::producer_module_enum[])
                          ORDER BY feedback_id ASC
                          LIMIT %s
@@ -453,6 +459,21 @@ def hash_state_dict(
 
     for key in sorted(state_dict.keys()):
         t = state_dict[key].detach().cpu().contiguous()
+        if t.is_floating_point():
+            if not torch.isfinite(t).all():
+                raise ValueError(
+                    f"Non-finite values in checkpoint tensor {key!r} cannot be hashed or saved."
+                )
+            if bool((t == 0).any()):
+                t = torch.where(t == 0, torch.zeros_like(t), t)
+        elif t.is_complex():
+            if not (torch.isfinite(t.real).all() and torch.isfinite(t.imag).all()):
+                raise ValueError(
+                    f"Non-finite complex values in checkpoint tensor {key!r} cannot be hashed or saved."
+                )
+            re_t = torch.where(t.real == 0, torch.zeros_like(t.real), t.real)
+            im_t = torch.where(t.imag == 0, torch.zeros_like(t.imag), t.imag)
+            t = torch.complex(re_t, im_t)
         if t.dtype == torch.bfloat16:
             arr = t.view(torch.uint16).numpy()
             dtype_str = "bfloat16"
@@ -745,7 +766,7 @@ class BaseTrainingGenerator(ABC, Generic[SampleT]):
         after_id: int | None = None,
         mark_consumed: bool = False,
     ) -> dict[str, int]:
-        cursor = self._last_feedback_id if after_id is None else int(after_id)
+        cursor = max(self._last_feedback_id, self.curriculum.last_feedback_id) if after_id is None else int(after_id)
         rows = await claim_feedback_from_postgres(
             dsn,
             producers=self.producer_modules,
@@ -755,6 +776,7 @@ class BaseTrainingGenerator(ABC, Generic[SampleT]):
         )
         if rows:
             self._last_feedback_id = max(self._last_feedback_id, *(r.feedback_id for r in rows))
+            self.curriculum.last_feedback_id = max(self.curriculum.last_feedback_id, self._last_feedback_id)
         return await asyncio.to_thread(
             self.ingest_feedback, rows, blob_store=blob_store, blob_limit=limit
         )

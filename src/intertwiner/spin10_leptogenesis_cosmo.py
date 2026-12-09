@@ -26,6 +26,7 @@ InitialAbundance = Literal["thermal", "zero"]
 BoltzmannSolverMode = Literal["boltzmann_ode", "analytic_bdp"]
 SumMnuPolicy = Literal["desi_dr2_lcdm", "desi_dr2_lensing", "planck_2018", "desi_dr2_w0wa"]
 CosmoSumMnuStatus = Literal[
+    "BELOW_OSCILLATION_FLOOR",
     "PASSES_DESI_DR2_LCDM",
     "PASSES_DESI_LENSING_ONLY",
     "PASSES_PLANCK_2018_ONLY",
@@ -66,6 +67,10 @@ ETA_B_PLANCK_OBS = 6.12e-10
 ETA_B_PLANCK_ERR = 0.04e-10
 
 # Cosmological sum(m_nu) 95% CL upper limits (eV)
+# Physical oscillation lower bounds (3-sigma conservative floors):
+#   NO: sqrt(dm21^2) + sqrt(dm31^2) ~ 0.0588 eV  |  IO: ~0.0989 eV
+MIN_PHYSICAL_SUM_MNU_NO_EV = 0.057
+MIN_PHYSICAL_SUM_MNU_IO_EV = 0.097
 DESI_DR2_LCDM_SUM_MNU_EV = 0.064       # DESI DR2 BAO + Planck CMB (LambdaCDM)
 DESI_DR2_LENSING_SUM_MNU_EV = 0.072    # DESI DR2 BAO + ACT DR6 / SPT-3G CMB lensing
 PLANCK_2018_LCDM_SUM_MNU_EV = 0.120    # Planck 2018 TT,TE,EE+lowE+lensing+BAO
@@ -182,6 +187,10 @@ def compute_flavored_cp_asymmetries(
 
     # 2. Exact Autonne-Takagi factorization M_R = U_tak @ diag(M_1, M_2, M_3) @ U_tak^T
     U_tak, m_R = takagi_factorization(M_R_gev.astype(np.complex128))
+    if float(m_R[0]) <= 1e-6:
+        raise ValueError(
+            f"Rank-deficient heavy Majorana matrix M_R: lightest RHN mass {float(m_R[0]):.3e} GeV <= 1e-6 GeV."
+        )
     m_R = np.maximum(m_R, 1e-30)
 
     # 3. Weyl -> Dirac Yukawa in mass basis:
@@ -200,7 +209,8 @@ def compute_flavored_cp_asymmetries(
             if j == i:
                 continue
             x_ji = (m_R[j] / m_R[i]) ** 2
-            a_j = gamma_R[j] / m_R[i]
+            # Exact Pilaftsis-Underwood self-energy regulator: sqrt(x_ji) * Gamma_j / M_i = M_j * Gamma_j / M_i^2
+            a_j = (m_R[j] * gamma_R[j]) / (m_R[i] ** 2)
             g_val, r_val = _loop_g_and_r_regulated(x_ji, a_j)
             for alpha in range(3):
                 c_ai_aj = np.conj(h[alpha, i]) * h[alpha, j]
@@ -376,10 +386,10 @@ def _solve_flavored_boltzmann_ode(
     # Scale z_max with 12 / sqrt(K_tot) in weak washout so N_1 completes out-of-equilibrium
     # decay (preventing mid-decay truncation that flips the sign of eta_B for K << 1).
     z_max = min(
-        2000.0,
-        max(55.0, 20.0 + 6.0 * math.log1p(K_tot), 12.0 / math.sqrt(max(K_tot, 1e-8))),
+        20000.0,
+        max(55.0, 20.0 + 6.0 * math.log1p(K_tot), 12.0 / math.sqrt(max(K_tot, 1e-10))),
     )
-    eff_steps = max(80, n_steps, int(80.0 * math.log(z_max / z_min)))
+    eff_steps = min(2400, max(80, n_steps, int(80.0 * math.log(z_max / z_min))))
     u_grid = np.linspace(math.log(z_min), math.log(z_max), eff_steps, dtype=np.float64)
 
     _, k2_0 = _bessel_k1_k2(z_min)
@@ -518,9 +528,20 @@ def evaluate_flavored_leptogenesis(
         include_higgs_asymmetry=include_higgs_asymmetry,
     )
 
+    # Smooth washout separation factor: 1.0 for M_2 >= 3*M_1, smoothly reduced as M_2 -> M_1.
+    # When M_2 ~ M_1, both N_1 and N_2 wash out simultaneously (K1_eff -> K1 + K2).
+    sep_factor = min(1.0, max(0.0, (cp.m_R_gev[1] - cp.m_R_gev[0]) / max(2.0 * cp.m_R_gev[0], 1e-30)))
+    if include_n2_contribution and cp.K_2_total > 1e-14 and sep_factor < 1.0:
+        _, _, K2_in_reg1_v, _ = _regime_projection(
+            regime, cp.eps_2_by_flavor, cp.K_2_by_flavor, include_higgs_asymmetry=include_higgs_asymmetry
+        )
+        K1_eff_v = K_v + (1.0 - sep_factor) * K2_in_reg1_v
+    else:
+        K1_eff_v = K_v
+
     # Analytic BDP cross-check (diagonal washout |C_{aa}| * K_a)
     kap_bdp = np.array(
-        [_bdp_efficiency_analytic(abs(C_mat[a, a]) * K_v[a], initial_abundance=initial_abundance) for a in range(len(labels))],
+        [_bdp_efficiency_analytic(abs(C_mat[a, a]) * K1_eff_v[a], initial_abundance=initial_abundance) for a in range(len(labels))],
         dtype=np.float64,
     )
     N_del_bdp = -eps_v * kap_bdp
@@ -528,7 +549,7 @@ def evaluate_flavored_leptogenesis(
 
     if solver_mode == "boltzmann_ode":
         N_del, _ = _solve_flavored_boltzmann_ode(
-            eps_v, K_v, C_mat, initial_abundance=initial_abundance
+            eps_v, K1_eff_v, C_mat, initial_abundance=initial_abundance
         )
     else:
         N_del = N_del_bdp
@@ -553,9 +574,6 @@ def evaluate_flavored_leptogenesis(
             reg_2, cp.eps_1_by_flavor, cp.K_1_by_flavor, include_higgs_asymmetry=include_higgs_asymmetry
         )
 
-        # Smooth washout separation factor: 1.0 for M_2 >= 3*M_1, smoothly reduced as M_2 -> M_1
-        # As sep_factor -> 0, N_1 and N_2 wash out simultaneously (K2_eff -> K2 + K1).
-        sep_factor = min(1.0, max(0.0, (cp.m_R_gev[1] - cp.m_R_gev[0]) / max(2.0 * cp.m_R_gev[0], 1e-30)))
         K2_eff_v = K2_v + (1.0 - sep_factor) * K1_reg2_v
         N2_raw = np.array([
             -eps2_v[a]
@@ -704,13 +722,18 @@ def evaluate_cosmology_and_0nubb(
     sum_mnu = float(sum(m_nu))
     m_lightest = float(min(m_nu))
 
-    p_desi = sum_mnu <= DESI_DR2_LCDM_SUM_MNU_EV
-    p_lens = sum_mnu <= DESI_DR2_LENSING_SUM_MNU_EV
-    p_planck = sum_mnu <= PLANCK_2018_LCDM_SUM_MNU_EV
-    p_w0wa = sum_mnu <= DESI_DR2_W0WA_SUM_MNU_EV
+    phys_floor_ev = MIN_PHYSICAL_SUM_MNU_IO_EV if ordering == "IO" else MIN_PHYSICAL_SUM_MNU_NO_EV
+    meets_floor = math.isfinite(sum_mnu) and (sum_mnu >= phys_floor_ev)
 
-    if p_desi:
-        c_status: CosmoSumMnuStatus = "PASSES_DESI_DR2_LCDM"
+    p_desi = meets_floor and (sum_mnu <= DESI_DR2_LCDM_SUM_MNU_EV)
+    p_lens = meets_floor and (sum_mnu <= DESI_DR2_LENSING_SUM_MNU_EV)
+    p_planck = meets_floor and (sum_mnu <= PLANCK_2018_LCDM_SUM_MNU_EV)
+    p_w0wa = meets_floor and (sum_mnu <= DESI_DR2_W0WA_SUM_MNU_EV)
+
+    if not meets_floor:
+        c_status: CosmoSumMnuStatus = "BELOW_OSCILLATION_FLOOR"
+    elif p_desi:
+        c_status = "PASSES_DESI_DR2_LCDM"
     elif p_lens:
         c_status = "PASSES_DESI_LENSING_ONLY"
     elif p_planck:
@@ -814,8 +837,19 @@ def build_leptogenesis_cosmo_bridge_checks(
 
     # 3. Cosmological sum(m_nu) gates: active policy (DESI DR2 / lensing / Planck / w0wa)
     lim_ev = SUM_MNU_POLICY_LIMITS_EV[cfg.sum_mnu_policy]
+    phys_floor_ev = (
+        MIN_PHYSICAL_SUM_MNU_IO_EV if cosmo.ordering == "IO" else MIN_PHYSICAL_SUM_MNU_NO_EV
+    )
     sum_fin = math.isfinite(cosmo.sum_m_nu_ev)
-    pol_ok = sum_fin and (cosmo.sum_m_nu_ev <= lim_ev)
+    pol_ok = sum_fin and (phys_floor_ev <= cosmo.sum_m_nu_ev <= lim_ev)
+    if not sum_fin:
+        pol_disc = 1e12
+    elif cosmo.sum_m_nu_ev < phys_floor_ev:
+        pol_disc = phys_floor_ev - cosmo.sum_m_nu_ev
+    elif cosmo.sum_m_nu_ev > lim_ev:
+        pol_disc = cosmo.sum_m_nu_ev - lim_ev
+    else:
+        pol_disc = 0.0
     op_name = (
         "cosmo_desi_sum_mnu_gate"
         if cfg.sum_mnu_policy in ("desi_dr2_lcdm", "desi_dr2_lensing", "desi_dr2_w0wa")
@@ -824,8 +858,8 @@ def build_leptogenesis_cosmo_bridge_checks(
     checks.append(
         CommutingCheck(
             source_op=op_name,
-            target_op=f"sum(m_nu) <= {lim_ev:.3f} eV ({cfg.sum_mnu_policy})",
-            discrepancy_norm=0.0 if pol_ok else ((cosmo.sum_m_nu_ev - lim_ev) if sum_fin else 1e12),
+            target_op=f"{phys_floor_ev:.3f} <= sum(m_nu) <= {lim_ev:.3f} eV ({cfg.sum_mnu_policy})",
+            discrepancy_norm=pol_disc,
             exact_symbolic_match=pol_ok,
         )
     )
@@ -833,13 +867,19 @@ def build_leptogenesis_cosmo_bridge_checks(
     # Always include conservative Planck 2018 0.120 eV baseline check if policy is tighter
     if cfg.sum_mnu_policy != "planck_2018":
         planck_ok = sum_fin and cosmo.passes_planck_2018
+        if not sum_fin:
+            planck_disc = 1e12
+        elif cosmo.sum_m_nu_ev < phys_floor_ev:
+            planck_disc = phys_floor_ev - cosmo.sum_m_nu_ev
+        elif cosmo.sum_m_nu_ev > PLANCK_2018_LCDM_SUM_MNU_EV:
+            planck_disc = cosmo.sum_m_nu_ev - PLANCK_2018_LCDM_SUM_MNU_EV
+        else:
+            planck_disc = 0.0
         checks.append(
             CommutingCheck(
                 source_op="cosmo_planck_sum_mnu_gate",
-                target_op=f"sum(m_nu) <= {PLANCK_2018_LCDM_SUM_MNU_EV:.3f} eV (Planck 2018)",
-                discrepancy_norm=0.0
-                if planck_ok
-                else ((cosmo.sum_m_nu_ev - PLANCK_2018_LCDM_SUM_MNU_EV) if sum_fin else 1e12),
+                target_op=f"{phys_floor_ev:.3f} <= sum(m_nu) <= {PLANCK_2018_LCDM_SUM_MNU_EV:.3f} eV (Planck 2018)",
+                discrepancy_norm=planck_disc,
                 exact_symbolic_match=planck_ok,
             )
         )

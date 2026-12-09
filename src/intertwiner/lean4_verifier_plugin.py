@@ -44,6 +44,9 @@ MAX_PEXPR_EXPONENT = 64
 MAX_PEXPR_NODES = 4096
 MAX_PEXPR_SRC_LEN = 65536
 MAX_INT_BITS = 2048
+MAX_LIE_DIM = 64
+MAX_CSR_DIM = 4096
+MAX_CSR_NNZ = 65536
 
 # =============================================================================
 # 1. Pure Lean 4 Core Prelude (No Mathlib; Verified Polynomial, CSR & Lie Kernel)
@@ -266,7 +269,13 @@ def scEntry (dim : Nat) (table : Array (List (Nat × Int))) (a b c : Nat) : Int 
 def scRow (dim : Nat) (table : Array (List (Nat × Int))) (a b : Nat) : List (Nat × Int) :=
   table.getD (a * dim + b) []
 
+def lieTableBoundsOk (dim : Nat) (table : Array (List (Nat × Int))) : Bool :=
+  dim > 0
+  && table.size == dim * dim
+  && table.toList.all (fun row => row.all (fun p => p.1 < dim))
+
 def checkLieAntisym (dim : Nat) (table : Array (List (Nat × Int))) : Bool :=
+  lieTableBoundsOk dim table &&
   (List.range dim).all fun a =>
     (List.range dim).all fun b =>
       if a == b then
@@ -287,6 +296,7 @@ def jacobiSparseOk (dim : Nat) (table : Array (List (Nat × Int))) (i j k : Nat)
   acc3.isEmpty
 
 def checkLieJacobi (dim : Nat) (table : Array (List (Nat × Int))) : Bool :=
+  lieTableBoundsOk dim table &&
   (List.range dim).all fun i =>
     (List.range dim).all fun j =>
       if i < j then
@@ -303,11 +313,13 @@ end PhysicsBlackboard
 
 _IDENT_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_]")
 _LEAN4_RESERVED_KEYWORDS = frozenset({
-    "abbrev", "attribute", "axiom", "by", "class", "def", "deriving", "do",
-    "else", "end", "example", "false", "fun", "have", "if", "import", "in",
-    "inductive", "instance", "lemma", "let", "match", "mutual", "namespace",
-    "noncomputable", "open", "partial", "private", "Prop", "protected",
-    "return", "section", "set_option", "show", "Sort", "structure", "syntax",
+    "abbrev", "admit", "Array", "attribute", "axiom", "Bool", "by", "calc",
+    "class", "def", "deriving", "do", "else", "end", "example", "false",
+    "fun", "have", "if", "import", "in", "inductive", "instance", "Int",
+    "lemma", "let", "List", "macro", "match", "mutual", "namespace", "Nat",
+    "noncomputable", "notation", "opaque", "open", "partial", "PExpr",
+    "PhysicsBlackboard", "private", "Prop", "protected", "return", "section",
+    "set_option", "show", "sorry", "Sort", "structure", "suffices", "syntax",
     "then", "theorem", "true", "Type", "universe", "unsafe", "variable",
     "where", "with",
 })
@@ -413,6 +425,10 @@ def _compile_ast_structural(
     budget = _budget if _budget is not None else [0]
     if node.op == "sym":
         assert isinstance(node.value, str)
+        if node.value == "I":
+            raise ValueError(
+                "Imaginary unit symbol 'I' cannot be compiled into integer Lean 4 PExpr obligations."
+            )
         idx, lvar = var_index[node.value]
         return _check_pexpr_budget(_p_var(idx, lvar), budget), 1
 
@@ -493,10 +509,16 @@ def emit_lean_expr_identity_obligation(
     lhs_tree, d_l = _compile_ast_structural(lhs_ast, var_index)
     rhs_tree, d_r = _compile_ast_structural(rhs_ast, var_index)
     D = math.lcm(d_l, d_r)
+    if D.bit_length() > MAX_INT_BITS:
+        raise ValueError(f"Cleared common denominator exceeds {MAX_INT_BITS}-bit cap.")
     if D // d_l != 1:
         lhs_tree = _p_mul(_p_const(D // d_l), lhs_tree)
     if D // d_r != 1:
         rhs_tree = _p_mul(_p_const(D // d_r), rhs_tree)
+    if len(lhs_tree.pexpr_src) > MAX_PEXPR_SRC_LEN or len(rhs_tree.pexpr_src) > MAX_PEXPR_SRC_LEN:
+        raise ValueError(
+            f"PExpr source exceeds {MAX_PEXPR_SRC_LEN}-char budget after denominator clearing."
+        )
 
     lines = [
         f"def {safe_thm}_lhs : PExpr := {lhs_tree.pexpr_src}",
@@ -535,6 +557,12 @@ def _validate_csr_matrix(mat: SparseMatrixCSR, label: str) -> None:
     n_rows, n_cols = mat.shape
     if n_rows <= 0 or n_cols <= 0:
         raise ValueError(f"CSR matrix {label} must have positive shape, got {mat.shape}.")
+    if n_rows > MAX_CSR_DIM or n_cols > MAX_CSR_DIM:
+        raise ValueError(
+            f"CSR matrix {label} shape {mat.shape} exceeds Lean 4 cap ({MAX_CSR_DIM}, {MAX_CSR_DIM})."
+        )
+    if len(mat.vals) > MAX_CSR_NNZ:
+        raise ValueError(f"CSR matrix {label} nnz={len(mat.vals)} exceeds Lean 4 cap {MAX_CSR_NNZ}.")
     if len(mat.row_ptr) != n_rows + 1:
         raise ValueError(
             f"CSR matrix {label} row_ptr length {len(mat.row_ptr)} != shape[0]+1 ({n_rows + 1})."
@@ -546,10 +574,17 @@ def _validate_csr_matrix(mat: SparseMatrixCSR, label: str) -> None:
             raise ValueError(f"CSR matrix {label} has non-monotonic row_ptr at row {r}.")
         for idx in range(mat.row_ptr[r], mat.row_ptr[r + 1]):
             c = mat.col_idx[idx]
+            v = mat.vals[idx]
+            if type(c) is not int or type(v) is not int:
+                raise ValueError(
+                    f"CSR matrix {label} requires strict int indices/values at row {r}."
+                )
             if c < 0 or c >= n_cols:
                 raise ValueError(
                     f"CSR matrix {label} column index {c} out of bounds [0, {n_cols}) at row {r}."
                 )
+            if abs(v).bit_length() > MAX_INT_BITS:
+                raise ValueError(f"CSR matrix {label} value exceeds {MAX_INT_BITS}-bit cap.")
 
 def _csr_to_lean_array_literal(mat: SparseMatrixCSR) -> str:
     rows: list[str] = []
@@ -599,6 +634,10 @@ def compile_algebraic_spec_obligations(payload: dict[str, Any]) -> LeanObligatio
                 f"ALGEBRAIC_SPEC field {field_name!r} requires strict int 'p' and 'q', "
                 f"got ({type(p_raw).__name__}, {type(q_raw).__name__})."
             )
+        if abs(p_raw).bit_length() > MAX_INT_BITS or abs(q_raw).bit_length() > MAX_INT_BITS:
+            raise ValueError(
+                f"ALGEBRAIC_SPEC field {field_name!r} integer literal exceeds {MAX_INT_BITS}-bit cap."
+            )
         blocks.extend([
             f"theorem {thm} : ({p_raw} : Int) = 0 ∧ ({q_raw} : Int) > 0 := by decide",
             f"#print axioms {thm}",
@@ -614,6 +653,10 @@ def compile_algebraic_spec_obligations(payload: dict[str, Any]) -> LeanObligatio
     if type(witten_raw) is not int:
         raise ValueError(
             f"ALGEBRAIC_SPEC field 'witten_su2_parity' must be strict int, got {type(witten_raw).__name__}."
+        )
+    if abs(witten_raw).bit_length() > MAX_INT_BITS:
+        raise ValueError(
+            f"ALGEBRAIC_SPEC field 'witten_su2_parity' exceeds {MAX_INT_BITS}-bit cap."
         )
     thm_w = "algebraic_witten_su2_parity_zero"
     blocks.extend([
@@ -735,14 +778,22 @@ def compile_lie_structure_constant_blocks(
         raise ValueError(f"Cannot formalize invalid structure constants: {antisym_w}")
 
     dim = len(names)
+    if dim <= 0 or dim > MAX_LIE_DIM:
+        raise ValueError(
+            f"Lie algebra dimension {dim} outside allowed Lean 4 range [1, {MAX_LIE_DIM}]."
+        )
     lcm_den = 1
     for frac in tensor.values():
         lcm_den = math.lcm(lcm_den, frac.denominator)
+        if lcm_den.bit_length() > MAX_INT_BITS:
+            raise ValueError(f"Structure-constant common denominator exceeds {MAX_INT_BITS}-bit cap.")
 
     buckets: list[list[str]] = [[] for _ in range(dim * dim)]
     for (a1, b1, c1), frac in sorted(tensor.items()):
         ival = int(frac * lcm_den)
         if ival != 0:
+            if abs(ival).bit_length() > MAX_INT_BITS:
+                raise ValueError(f"Cleared structure constant exceeds {MAX_INT_BITS}-bit cap.")
             v_str = f"({ival})" if ival < 0 else str(ival)
             buckets[(a1 - 1) * dim + (b1 - 1)].append(f"({c1 - 1}, {v_str})")
 
@@ -959,6 +1010,13 @@ class Lean4VerifierPlugin:
                     stderr="",
                     proof_log_hash=log_hash,
                 )
+            except BaseException:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+                raise
 
         found_ax, forbidden, missing, diags = parse_lean_axioms_and_diagnostics(
             stdout, stderr, bundle.theorem_names
@@ -1021,14 +1079,21 @@ class Lean4VerifierPlugin:
             raw_syms = payload.get("symbol_dictionary", {})
             if not isinstance(raw_syms, dict):
                 raise ValueError("BridgeMorphism symbol_dictionary must be a dict.")
+            bridge_syms: set[str] = set()
             for s_lbl, s_raw in raw_syms.items():
-                ExprAST.model_validate(s_raw)
-                _ = s_lbl
+                if isinstance(s_lbl, str) and s_lbl:
+                    bridge_syms.add(s_lbl)
+                s_ast = ExprAST.model_validate(s_raw)
+                _collect_ast_symbols(s_ast, bridge_syms)
 
             raw_constraints = payload.get("validity_constraints", [])
             if not isinstance(raw_constraints, list) or not raw_constraints:
                 raise ValueError(
                     "BridgeMorphism has no validity_constraints; refusing tautological FORMALLY_PROVEN."
+                )
+            if not bridge_syms:
+                raise ValueError(
+                    "BridgeMorphism symbol_dictionary is empty; refusing unlinked validity_constraints."
                 )
             id_list: list[tuple[str, ExprAST, ExprAST]] = []
             for idx, raw_c in enumerate(raw_constraints):
@@ -1044,6 +1109,13 @@ class Lean4VerifierPlugin:
                     )
                 if c_ast.args[0] == c_ast.args[1]:
                     continue  # Skip trivial syntactic reflexivity
+                c_syms: set[str] = set()
+                _collect_ast_symbols(c_ast, c_syms)
+                if not (c_syms & bridge_syms):
+                    raise ValueError(
+                        f"BridgeMorphism validity_constraints[{idx}] shares no symbols with "
+                        "symbol_dictionary; refusing decoupled FORMALLY_PROVEN."
+                    )
                 id_list.append((f"constraint_{idx}", c_ast.args[0], c_ast.args[1]))
             if not id_list:
                 raise ValueError(
@@ -1068,12 +1140,7 @@ class Lean4VerifierPlugin:
         """
         t0 = time.perf_counter()
 
-        allowed_states = (
-            ("NUMERICAL_PASS", "SYMBOLIC_PASS")
-            if artifact_kind == "BRIDGE_MORPHISM"
-            else ("SYMBOLIC_PASS",)
-        )
-        if require_symbolic_pass and current_epistemic_state not in allowed_states:
+        if require_symbolic_pass and current_epistemic_state != "SYMBOLIC_PASS":
             return GateEvaluationResult(
                 target_hash=canonical_hash,
                 verifier_engine="LEAN4",
@@ -1226,11 +1293,7 @@ class Lean4EnabledGateDispatcher(VerificationGateDispatcher):
         # Optional inline upgrade to FORMALLY_PROVEN when Lean 4 is available
         use_inline = self.auto_promote_to_lean4 if inline_lean4 is None else inline_lean4
         inline_eligible = (
-            sym_res.verdict == "PASS"
-            and (
-                sym_res.granted_state == "SYMBOLIC_PASS"
-                or (artifact_kind == "BRIDGE_MORPHISM" and sym_res.granted_state == "NUMERICAL_PASS")
-            )
+            sym_res.verdict == "PASS" and sym_res.granted_state == "SYMBOLIC_PASS"
         )
         if (
             use_inline
@@ -1245,7 +1308,11 @@ class Lean4EnabledGateDispatcher(VerificationGateDispatcher):
                 require_symbolic_pass=True,
             )
             if lean_res.verdict == "PASS":
-                return replace(lean_res, derived_exprs=sym_res.derived_exprs)
+                return replace(
+                    lean_res,
+                    derived_exprs=sym_res.derived_exprs,
+                    elapsed_ms=sym_res.elapsed_ms + lean_res.elapsed_ms,
+                )
             if lean_res.verdict == "FAIL":
                 return lean_res
             logger.warning(
@@ -1282,7 +1349,7 @@ async def enqueue_lean4_promotions(dsn: str, *, limit: int = 25) -> int:
                                AND a.artifact_kind IN ('ALGEBRAIC_SPEC', 'DISCRETE_COMPLEX', 'DYNAMICAL_INVARIANT')
                            )
                            OR (
-                               a.epistemic_state IN ('NUMERICAL_PASS', 'SYMBOLIC_PASS')
+                               a.epistemic_state = 'SYMBOLIC_PASS'
                                AND a.artifact_kind = 'BRIDGE_MORPHISM'
                                AND jsonb_typeof(a.payload->'validity_constraints') = 'array'
                                AND jsonb_array_length(a.payload->'validity_constraints') > 0
@@ -1293,6 +1360,7 @@ async def enqueue_lean4_promotions(dsn: str, *, limit: int = 25) -> int:
                              FROM verification_certificates c
                             WHERE c.target_hash = a.canonical_hash
                               AND c.verifier_engine = 'LEAN4'
+                              AND c.verdict IN ('PASS', 'FAIL')
                        )
                      ORDER BY a.updated_at ASC
                      LIMIT %s

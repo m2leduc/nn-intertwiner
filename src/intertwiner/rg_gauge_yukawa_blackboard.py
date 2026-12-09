@@ -4,7 +4,7 @@ import dataclasses
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import sympy as sp
@@ -28,6 +28,7 @@ from intertwiner.rg_gauge_yukawa import (
     INV_16PI2,
     CoupledRGResult,
     CoupledRGState,
+    _safe_mr_solve,
     compute_coupled_betas,
     extract_low_energy_observables,
     run_coupled_gut_to_ir_rg,
@@ -39,8 +40,10 @@ from intertwiner.spin10_unification_proton import (
     build_unification_proton_bridge_checks,
     run_two_stage_coupled_gut_to_ir_rg,
 )
-from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 from intertwiner.spin10_yukawa_observables import NUFIT60_PRESETS, GUTTargetBenchmarks, NeutrinoOrdering
+
+if TYPE_CHECKING:
+    from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 
 ObservableSubset = Literal["loop_traces", "full_flavor_invariants"]
 
@@ -296,9 +299,9 @@ def compute_state_invariants_and_derivatives(
 
         # 3. Exact effective neutrino mass-squared sum (1e9 * v_EW^2)^2 * Tr(W_eff^dag W_eff)
         if state.n_active_rhn > 0:
-            X = np.linalg.solve(state.M_R, state.Y_nu.T)
+            X = _safe_mr_solve(state.M_R, state.Y_nu.T)
             W_eff = state.W_nu + state.Y_nu @ X
-            dX = np.linalg.solve(state.M_R, dYnu.T - dMR @ X)
+            dX = _safe_mr_solve(state.M_R, dYnu.T - dMR @ X)
             dW_eff = dWnu + dYnu @ X + state.Y_nu @ dX
         else:
             W_eff = state.W_nu
@@ -640,12 +643,17 @@ def verify_gut_boundary_at_mz(
     rg_res = dataclasses.replace(rg_res, final_observables=obs_ir)
 
     chi2_mz, brk = score_mz_observables(obs_ir, tgt)
+    sm_max_mu = unif_res.m_i_gev if unif_res is not None else None
+    sm_lam_states = (
+        [s for s in rg_res.states if s.mu_gev <= sm_max_mu * (1.0 + 1e-12)]
+        if sm_max_mu is not None
+        else list(rg_res.states)
+    ) or list(rg_res.states)
     min_lam_st = min(
-        rg_res.states,
+        sm_lam_states,
         key=lambda s: s.lam if math.isfinite(s.lam) else float("-inf"),
     )
     max_cont = max((ev.matching_continuity_err for ev in rg_res.thresholds), default=0.0)
-    sm_max_mu = unif_res.m_i_gev if unif_res is not None else None
     seg_pairs = coupled_rg_to_segmented_jet_trajectories(
         rg_res, subset=jet_subset, v_ew_gev=boundary.v_ew_gev, max_mu_gev=sm_max_mu
     )
@@ -780,6 +788,8 @@ def refine_gut_targets_from_ir(
     ordering: NeutrinoOrdering = round_trip.rg_result.final_observables.get(
         "ordering", current_gut_targets.ordering
     )
+    if round_trip.rg_result.hit_landau_pole:
+        return current_gut_targets.with_ordering(ordering)
     tgt_mz = (
         mz_target.with_ordering(ordering)
         if mz_target is not None
@@ -794,52 +804,78 @@ def refine_gut_targets_from_ir(
         M_L_gev=None,
     )
 
-    def _damped_scale(uv_val: float, ir_pred: float, ir_tgt: float) -> float:
-        raw_ratio = ir_tgt / max(ir_pred, 1e-30)
-        clamped = min(max_step_ratio, max(1.0 / max_step_ratio, raw_ratio))
-        return uv_val * (clamped ** damping)
+    def _damped_scale(cur_tgt: float, uv_val: float, ir_pred: float, ir_tgt: float) -> float:
+        """
+        Infer the UV target implied by the RG running factor R = ir_pred / uv_val:
+            uv_implied = ir_tgt * (uv_val / ir_pred)
+        and apply a damped, ratio-clamped update from `cur_tgt` toward `uv_implied`
+        (preventing unconverged UV local minima from dragging future targets away).
+        """
+        if (
+            not math.isfinite(cur_tgt)
+            or cur_tgt <= 0.0
+            or not math.isfinite(uv_val)
+            or uv_val <= 1e-30
+            or not math.isfinite(ir_pred)
+            or ir_pred <= 1e-30
+            or not math.isfinite(ir_tgt)
+            or ir_tgt <= 0.0
+        ):
+            return cur_tgt
+        uv_implied = uv_val * (ir_tgt / ir_pred)
+        step_ratio = uv_implied / cur_tgt
+        clamped = min(max_step_ratio, max(1.0 / max_step_ratio, step_ratio))
+        return cur_tgt * (clamped ** damping)
 
+    base_t = current_gut_targets.with_ordering(ordering)
     yu_uv = np.linalg.svd(boundary.Y_u, compute_uv=False)[::-1]
     yd_uv = np.linalg.svd(boundary.Y_d, compute_uv=False)[::-1]
     ye_uv = np.linalg.svd(boundary.Y_e, compute_uv=False)[::-1]
 
-    new_yu = tuple(_damped_scale(float(yu_uv[i]), float(obs_ir["m_u_gev"][i]), tgt_mz.m_u_mz_gev[i]) for i in range(3))
-    new_yd = tuple(_damped_scale(float(yd_uv[i]), float(obs_ir["m_d_gev"][i]), tgt_mz.m_d_mz_gev[i]) for i in range(3))
-    new_ye = tuple(_damped_scale(float(ye_uv[i]), float(obs_ir["m_e_gev"][i]), tgt_mz.m_e_mz_gev[i]) for i in range(3))
+    new_yu = tuple(
+        _damped_scale(base_t.y_u[i], float(yu_uv[i]), float(obs_ir["m_u_gev"][i]), tgt_mz.m_u_mz_gev[i])
+        for i in range(3)
+    )
+    new_yd = tuple(
+        _damped_scale(base_t.y_d[i], float(yd_uv[i]), float(obs_ir["m_d_gev"][i]), tgt_mz.m_d_mz_gev[i])
+        for i in range(3)
+    )
+    new_ye = tuple(
+        _damped_scale(base_t.y_e[i], float(ye_uv[i]), float(obs_ir["m_e_gev"][i]), tgt_mz.m_e_mz_gev[i])
+        for i in range(3)
+    )
 
     dm3l_mag_new = _damped_scale(
+        abs(base_t.dm3l_sq_ev2),
         abs(float(obs_uv["dm3l_sq_ev2"])),
         abs(float(obs_ir["dm3l_sq_ev2"])),
         abs(tgt_mz.dm3l_sq_ev2),
     )
     dm3l_signed_new = dm3l_mag_new if ordering == "NO" else -dm3l_mag_new
 
-    # Preserve sign of ckm_J relative to target (never silently discard CP sign,
-    # and fall back to current target if UV J vanished to avoid locking at 0).
     j_sign = 1.0 if tgt_mz.ckm_J >= 0.0 else -1.0
     uv_j_mag = abs(float(obs_uv["ckm_J"]))
-    if uv_j_mag < 1e-12:
-        uv_j_mag = max(abs(current_gut_targets.ckm_J), 1e-12)
     ckm_j_new = j_sign * _damped_scale(
+        max(abs(base_t.ckm_J), 1e-12),
         uv_j_mag,
-        max(abs(float(obs_ir["ckm_J"])), 1e-12),
+        abs(float(obs_ir["ckm_J"])),
         abs(tgt_mz.ckm_J),
     )
 
     return dataclasses.replace(
-        current_gut_targets.with_ordering(ordering),
+        base_t,
         y_u=new_yu,  # type: ignore[arg-type]
         y_d=new_yd,  # type: ignore[arg-type]
         y_e=new_ye,  # type: ignore[arg-type]
-        ckm_s12=min(0.99, _damped_scale(obs_uv["ckm_s12"], obs_ir["ckm_s12"], tgt_mz.ckm_s12)),
-        ckm_s23=min(0.99, _damped_scale(obs_uv["ckm_s23"], obs_ir["ckm_s23"], tgt_mz.ckm_s23)),
-        ckm_s13=min(0.99, _damped_scale(obs_uv["ckm_s13"], obs_ir["ckm_s13"], tgt_mz.ckm_s13)),
+        ckm_s12=min(0.99, _damped_scale(base_t.ckm_s12, obs_uv["ckm_s12"], obs_ir["ckm_s12"], tgt_mz.ckm_s12)),
+        ckm_s23=min(0.99, _damped_scale(base_t.ckm_s23, obs_uv["ckm_s23"], obs_ir["ckm_s23"], tgt_mz.ckm_s23)),
+        ckm_s13=min(0.99, _damped_scale(base_t.ckm_s13, obs_uv["ckm_s13"], obs_ir["ckm_s13"], tgt_mz.ckm_s13)),
         ckm_J=ckm_j_new,
-        dm21_sq_ev2=_damped_scale(obs_uv["dm21_sq_ev2"], obs_ir["dm21_sq_ev2"], tgt_mz.dm21_sq_ev2),
+        dm21_sq_ev2=_damped_scale(base_t.dm21_sq_ev2, obs_uv["dm21_sq_ev2"], obs_ir["dm21_sq_ev2"], tgt_mz.dm21_sq_ev2),
         dm3l_sq_ev2=dm3l_signed_new,
-        pmns_sin2_12=min(0.95, _damped_scale(obs_uv["pmns_sin2_12"], obs_ir["pmns_sin2_12"], tgt_mz.pmns_sin2_12)),
-        pmns_sin2_23=min(0.95, _damped_scale(obs_uv["pmns_sin2_23"], obs_ir["pmns_sin2_23"], tgt_mz.pmns_sin2_23)),
-        pmns_sin2_13=min(0.50, _damped_scale(obs_uv["pmns_sin2_13"], obs_ir["pmns_sin2_13"], tgt_mz.pmns_sin2_13)),
+        pmns_sin2_12=min(0.95, _damped_scale(base_t.pmns_sin2_12, obs_uv["pmns_sin2_12"], obs_ir["pmns_sin2_12"], tgt_mz.pmns_sin2_12)),
+        pmns_sin2_23=min(0.95, _damped_scale(base_t.pmns_sin2_23, obs_uv["pmns_sin2_23"], obs_ir["pmns_sin2_23"], tgt_mz.pmns_sin2_23)),
+        pmns_sin2_13=min(0.50, _damped_scale(base_t.pmns_sin2_13, obs_uv["pmns_sin2_13"], obs_ir["pmns_sin2_13"], tgt_mz.pmns_sin2_13)),
     )
 
 # =============================================================================
@@ -848,6 +884,7 @@ def refine_gut_targets_from_ir(
 
 if __name__ == "__main__":
     from intertwiner.jet_sindy_poincare import analyze_jet_trajectories
+    from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 
     # --- Test 1: Exact Numerical Equivalence of Coupled ExprASTs vs compute_coupled_betas ---
     bundle = build_coupled_sm_beta_asts(include_neutrino_yukawa=True)

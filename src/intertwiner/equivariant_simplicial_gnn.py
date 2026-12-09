@@ -57,10 +57,13 @@ class SparseMatrixCSR(BaseModel):
         for c in self.col_idx:
             if c < 0 or c >= n_cols:
                 raise ValueError(f"Column index {c} out of bounds for n_cols={n_cols}.")
+        for v in self.vals:
+            if v == 0:
+                raise ValueError("SparseMatrixCSR vals must not contain explicit zeros.")
         if self.field == "GF2":
             for v in self.vals:
-                if v not in (0, 1):
-                    raise ValueError(f"GF2 CSR values must be in {{0, 1}}, got {v}.")
+                if v != 1:
+                    raise ValueError(f"GF2 CSR values must be 1 (no explicit zeros), got {v}.")
         return self
 
     def topology_digest(self) -> str:
@@ -444,6 +447,7 @@ class TorusCellComplex2D:
         assert np.all((self.logical_z_ops @ hx_dense.T) % 2 == 0)
 
         self.canonical_graph_hash = compute_wl_complex_hash(self.d1_z, self.d2_z)
+        self.canonical_graph_hash_gf2 = compute_wl_complex_hash(self.hx_gf2, self.d2_gf2)
 
         # Device tensors for vectorized PyTorch ops
         self.edge_src_t = torch.tensor(edge_src, dtype=torch.long, device=self.device)
@@ -664,7 +668,10 @@ class GaugeEquivariantSimplicialLayer(nn.Module):
         return self.step_with_mean_weight(complex_2d, U, dt=dt)[0]
 
 def coarse_grain_su2_2x2(
-    fine: TorusCellComplex2D, U_fine: torch.Tensor
+    fine: TorusCellComplex2D,
+    U_fine: torch.Tensor,
+    *,
+    coarse_complex: TorusCellComplex2D | None = None,
 ) -> tuple[TorusCellComplex2D, torch.Tensor]:
     """
     Exact gauge-equivariant 2x2 block-spin decimation (L -> L/2):
@@ -675,7 +682,12 @@ def coarse_grain_su2_2x2(
         raise ValueError(f"2x2 coarse-graining requires even L >= 4, got {fine.L}.")
     L = fine.L
     Lc = L // 2
-    coarse = TorusCellComplex2D(Lc, device=fine.device)
+    if coarse_complex is not None:
+        if coarse_complex.L != Lc:
+            raise ValueError(f"coarse_complex.L={coarse_complex.L} != expected L/2={Lc}.")
+        coarse = coarse_complex
+    else:
+        coarse = TorusCellComplex2D(Lc, device=fine.device)
 
     h1_idx, h2_idx, v1_idx, v2_idx = [], [], [], []
     for X in range(Lc):
@@ -1088,6 +1100,7 @@ def run_qec_tanner_rg_experiment(
                 cand_t: list[float] = []
                 cand_k: list[float] = []
                 cand_syn: list[float] = []
+                cand_obs: list[GaugeObservable] = []
                 n_unsat = 0
                 hit_clamp = False
 
@@ -1122,7 +1135,7 @@ def run_qec_tanner_rg_experiment(
                     cand_k.append(K_eff)
                     cand_syn.append(1.0 - unsat_rate)
 
-                    observables.append(
+                    cand_obs.append(
                         GaugeObservable(
                             kind="LOGICAL_OP",
                             support_simplex_ids=[int(i) for i in np.flatnonzero(cplx_s.logical_z_ops[0])],
@@ -1131,7 +1144,7 @@ def run_qec_tanner_rg_experiment(
                             stderr=math.sqrt(max(p_log * (1.0 - p_log), 0.0) / n_shots),
                         )
                     )
-                    observables.append(
+                    cand_obs.append(
                         GaugeObservable(
                             kind="STABILIZER_COSET",
                             support_simplex_ids=list(range(min(8, cplx_s.n2))),
@@ -1148,6 +1161,7 @@ def run_qec_tanner_rg_experiment(
                     best_t_vals = cand_t
                     best_series = {"K_z2_eff": cand_k, "syn_clear_eff": cand_syn}
                     best_clamped = hit_clamp
+                    observables = cand_obs
     finally:
         if was_training:
             bp.train()
@@ -1166,7 +1180,7 @@ def run_qec_tanner_rg_experiment(
 
     spec = DiscreteComplexSpec(
         complex_type="TANNER_QEC",
-        canonical_graph_hash=cplx_primary.canonical_graph_hash,
+        canonical_graph_hash=cplx_primary.canonical_graph_hash_gf2,
         algebraic_parent_hash=algebraic_spec.canonical_hash,
         max_dim=2,
         boundary_ops={1: cplx_primary.hx_gf2, 2: cplx_primary.d2_gf2},

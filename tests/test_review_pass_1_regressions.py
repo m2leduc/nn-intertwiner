@@ -161,7 +161,7 @@ def test_clifford_spin10_higgs_and_sl2r_casimir_regressions() -> None:
         "H,F->F": ExactRational(p=-2, q=1),
         "E,F->H": ExactRational(p=1, q=1),
     }
-    alg = CliffordBivectorAlgebra(2, 1, 0)
+    alg = CliffordBivectorAlgebra(2, 1)
     # Exact rational sl(2,R) embedding in Cl(2, 1): H = 2*B1, E = B0 + B2, F = -B0 + B2
     W_rat = [
         [Fraction(0), Fraction(2), Fraction(0)],
@@ -184,9 +184,9 @@ def test_clifford_spin10_higgs_and_sl2r_casimir_regressions() -> None:
     spec = DynamicalInvariantSpec(
         source_complex_hash="sl2r_test",
         phase_symbols=[
-            SymbolDecl(name="h", role="phase_coord"),
-            SymbolDecl(name="e", role="phase_coord"),
-            SymbolDecl(name="f", role="phase_coord"),
+            SymbolDecl(name="h"),
+            SymbolDecl(name="e"),
+            SymbolDecl(name="f"),
         ],
         jet_order=1,
         ambient_dim=3,
@@ -611,8 +611,8 @@ def test_epistemic_soundness_dsn_redaction_and_lean4_hardening() -> None:
         payload={
             "source_hash": "1" * 64,
             "target_hash": "2" * 64,
-            "morphism_kind": "LIE_ALGEBRA_EMBEDDING",
-            "symbol_dictionary": {"x": "x"},
+            "morphism_kind": "DUALITY_INTERTWINER",
+            "symbol_dictionary": {"x": {"op": "sym", "value": "x", "args": []}},
             "commuting_checks": [
                 {
                     "source_op": "T1",
@@ -625,6 +625,8 @@ def test_epistemic_soundness_dsn_redaction_and_lean4_hardening() -> None:
     )
     assert bridge_res.verdict == "FAIL"
     assert bridge_res.granted_state != "SYMBOLIC_PASS"
+    assert bridge_res.counterexample_witness is not None
+    assert bridge_res.counterexample_witness["violation"] == "COMMUTING_DIAGRAM_DISCREPANCY"
 
     # _redact_dsn redacts both URI credentials and libpq key-value password=...
     uri_redacted = _redact_dsn("postgresql://user:supersecret@127.0.0.1:5432/db")

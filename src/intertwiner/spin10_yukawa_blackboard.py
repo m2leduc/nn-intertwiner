@@ -98,20 +98,36 @@ class GUTYukawaBoundaryExport:
     M_nu_light_ev: np.ndarray
 
     def content_hash(self) -> str:
-        header = struct.pack("<d", float(self.v_ew_gev))
-        buf = b"".join(
-            arr.astype(np.complex128).tobytes()
-            for arr in (
-                self.Y_u,
-                self.Y_d,
-                self.Y_e,
-                self.Y_nu,
-                self.M_R_gev,
-                self.M_L_gev,
-                self.M_nu_light_ev,
-            )
-        )
-        return hashlib.sha256(b"gut_yukawa_boundary:v2:" + header + buf).hexdigest()
+        v_ew = float(self.v_ew_gev)
+        if not math.isfinite(v_ew):
+            raise ValueError(f"Non-finite v_ew_gev cannot be content-hashed: {v_ew!r}")
+        header = struct.pack("<d", 0.0 if v_ew == 0.0 else v_ew)
+        h = hashlib.sha256(b"gut_yukawa_boundary:v2:" + header)
+        for arr in (
+            self.Y_u,
+            self.Y_d,
+            self.Y_e,
+            self.Y_nu,
+            self.M_R_gev,
+            self.M_L_gev,
+            self.M_nu_light_ev,
+        ):
+            c = np.ascontiguousarray(arr, dtype="<c16")
+            if not np.all(np.isfinite(c)):
+                raise ValueError("Non-finite complex matrix entry cannot be content-hashed.")
+            re_p = c.real
+            im_p = c.imag
+            if np.any(re_p == 0.0) or np.any(im_p == 0.0):
+                re_c = re_p.copy()
+                im_c = im_p.copy()
+                re_c[re_c == 0.0] = 0.0
+                im_c[im_c == 0.0] = 0.0
+                c = np.ascontiguousarray(re_c + 1j * im_c, dtype="<c16")
+            h.update(struct.pack("<I", c.ndim))
+            for dim_s in c.shape:
+                h.update(struct.pack("<Q", dim_s))
+            h.update(c.tobytes())
+        return h.hexdigest()
 
 @dataclass(frozen=True)
 class YukawaBridgePackage:
@@ -151,34 +167,43 @@ def _decompose_scale_separated_vev_matrices(
     fit: YukawaFitResult,
 ) -> list[torch.Tensor]:
     """Separate GUT-scale Delta_R from EW VEVs at unit Frobenius norm for O(1) SVD."""
-    basis = extractor.basis
-    dev = basis.device
+    dev = extractor.device
     mats: list[torch.Tensor] = []
 
     v10_t = torch.tensor(fit.v10, dtype=torch.complex128, device=dev)
-    if (m10 := _normalize_vev_matrix(basis.contract_vev(v10=v10_t))) is not None:
+    if (m10 := _normalize_vev_matrix(extractor._contract_vev_local(v10=v10_t))) is not None:
         mats.append(m10)
 
-    v126_t = torch.tensor(fit.v126, dtype=torch.complex128, device=dev)
-    dr_unit = extractor.v126_DR / torch.linalg.norm(extractor.v126_DR)
-    dr_proj = torch.vdot(dr_unit, v126_t) * dr_unit
-    dl_unit = extractor.v126_DL / torch.linalg.norm(extractor.v126_DL)
-    dl_proj = torch.vdot(dl_unit, v126_t) * dl_unit
-    v126_ew = v126_t - dr_proj - dl_proj
+    # Prefer pre-separated v126_ew / v126_dr / v126_dl to avoid FP64 cancellation when
+    # subtracting O(10^14 GeV) Delta_R from O(10 GeV) EW Sigma_{u,d}.
+    if fit.v126_ew is not None or fit.v126_dr is not None or fit.v126_dl is not None:
+        for raw_part in (fit.v126_dr, fit.v126_ew, fit.v126_dl):
+            if raw_part is None:
+                continue
+            p_t = torch.tensor(raw_part, dtype=torch.complex128, device=dev)
+            if (m_p := _normalize_vev_matrix(extractor._contract_vev_local(v126=p_t))) is not None:
+                mats.append(m_p)
+    else:
+        v126_t = torch.tensor(fit.v126, dtype=torch.complex128, device=dev)
+        dr_unit = extractor.v126_DR / torch.linalg.norm(extractor.v126_DR)
+        dr_proj = torch.vdot(dr_unit, v126_t) * dr_unit
+        dl_unit = extractor.v126_DL / torch.linalg.norm(extractor.v126_DL)
+        dl_proj = torch.vdot(dl_unit, v126_t) * dl_unit
+        v126_ew = v126_t - dr_proj - dl_proj
 
-    if (m_dr := _normalize_vev_matrix(basis.contract_vev(v126=dr_proj))) is not None:
-        mats.append(m_dr)
-    if (m_ew := _normalize_vev_matrix(basis.contract_vev(v126=v126_ew))) is not None:
-        mats.append(m_ew)
-    if fit.config.include_type_ii and float(np.linalg.norm(fit.M_L)) > 1e-18:
-        if (m_dl := _normalize_vev_matrix(basis.contract_vev(v126=dl_unit))) is not None:
-            mats.append(m_dl)
-    elif (m_dl_proj := _normalize_vev_matrix(basis.contract_vev(v126=dl_proj))) is not None:
-        mats.append(m_dl_proj)
+        if (m_dr := _normalize_vev_matrix(extractor._contract_vev_local(v126=dr_proj))) is not None:
+            mats.append(m_dr)
+        if (m_ew := _normalize_vev_matrix(extractor._contract_vev_local(v126=v126_ew))) is not None:
+            mats.append(m_ew)
+        if fit.config.include_type_ii and float(np.linalg.norm(fit.M_L)) > 1e-18:
+            if (m_dl := _normalize_vev_matrix(extractor._contract_vev_local(v126=dl_unit))) is not None:
+                mats.append(m_dl)
+        elif (m_dl_proj := _normalize_vev_matrix(extractor._contract_vev_local(v126=dl_proj))) is not None:
+            mats.append(m_dl_proj)
 
     if fit.v120 is not None:
         v120_t = torch.tensor(fit.v120, dtype=torch.complex128, device=dev)
-        if (m120 := _normalize_vev_matrix(basis.contract_vev(v120=v120_t))) is not None:
+        if (m120 := _normalize_vev_matrix(extractor._contract_vev_local(v120=v120_t))) is not None:
             mats.append(m120)
 
     return mats
@@ -242,11 +267,12 @@ def package_yukawa_fit_as_bridge(
     )
 
     pert_ok = (not g.require_perturbativity) or viab.is_perturbative
+    max_y_eff = max(viab.max_yukawa_abs, viab.max_yukawa_spec)
     extra_checks.append(
         CommutingCheck(
             source_op="yukawa_perturbativity_gate",
-            target_op=f"max|Y_ij| <= {tgt.max_yukawa_entry:.4f}",
-            discrepancy_norm=0.0 if pert_ok else max(0.0, viab.max_yukawa_abs - tgt.max_yukawa_entry),
+            target_op=f"max|Y_ij|, ||Y||_2 <= {tgt.max_yukawa_entry:.4f}",
+            discrepancy_norm=0.0 if pert_ok else max(0.0, max_y_eff - tgt.max_yukawa_entry),
             exact_symbolic_match=pert_ok,
         )
     )
@@ -459,6 +485,7 @@ class YukawaAdaptiveHyperparams:
     # Flavored leptogenesis & neutrino cosmology / 0nu2beta gate settings
     enforce_leptogenesis: bool = True
     sum_mnu_policy: Literal["desi_dr2_lcdm", "desi_dr2_lensing", "planck_2018", "desi_dr2_w0wa"] = "desi_dr2_lcdm"
+    sum_mnu_policy_io: Literal["desi_dr2_lcdm", "desi_dr2_lensing", "planck_2018", "desi_dr2_w0wa"] = "planck_2018"
     enforce_kamland_zen_strict: bool = False
     eta_b_min_ratio: float = 0.25
     eta_b_max_ratio: float = 4.0
@@ -558,10 +585,19 @@ class YukawaProposalAddon:
             fallback_mode, fallback_ord, fallback_t2, fallback_wcp = self._grid[
                 self._cursor % len(self._grid)
             ]
-            mode: TextureMode = prev_cfg.mode if prev_cfg is not None else fallback_mode
-            ordering: NeutrinoOrdering = prev_cfg.ordering if prev_cfg is not None else fallback_ord
-            use_t2 = prev_cfg.include_type_ii if prev_cfg is not None else fallback_t2
-            w_cp = prev_cfg.weight_pmns_J if prev_cfg is not None else fallback_wcp
+            hint = repair.patch_hint
+            if prev_cfg is not None:
+                mode: TextureMode = prev_cfg.mode
+                ordering: NeutrinoOrdering = prev_cfg.ordering
+                use_t2 = prev_cfg.include_type_ii
+                w_cp = prev_cfg.weight_pmns_J
+            else:
+                raw_m = hint.get("mode")
+                mode = raw_m if raw_m in ("M1_10_126", "M3_10_126_120_scpv", "full_10_126_120") else fallback_mode
+                raw_o = hint.get("ordering")
+                ordering = raw_o if raw_o in ("NO", "IO") else fallback_ord
+                use_t2 = bool(hint["include_type_ii"]) if "include_type_ii" in hint else fallback_t2
+                w_cp = float(hint["weight_pmns_J"]) if "weight_pmns_J" in hint else fallback_wcp
             key: ConfigGridKey = (mode, ordering, use_t2, w_cp)
             cfg_hp = self.get_config_hp(key)
             code = repair.violation_code
@@ -755,7 +791,11 @@ class YukawaProposalAddon:
                 enforce_leptogenesis_magnitude=cfg_hp.enforce_leptogenesis,
                 eta_b_min_ratio=cfg_hp.eta_b_min_ratio,
                 eta_b_max_ratio=cfg_hp.eta_b_max_ratio,
-                sum_mnu_policy=cfg_hp.sum_mnu_policy,
+                sum_mnu_policy=(
+                    cfg_hp.sum_mnu_policy_io
+                    if iter_cfg.ordering == "IO"
+                    else cfg_hp.sum_mnu_policy
+                ),
                 enforce_kamland_zen_strict=cfg_hp.enforce_kamland_zen_strict,
             )
             if not rt.rg_result.hit_landau_pole:
@@ -887,12 +927,29 @@ class YukawaOuterSearchController(OuterSearchController):
                     break
 
         if code in yukawa_rg_codes:
+            patch_hint: dict[str, Any] = {"witness": fb.witness}
+            if failed_row is not None:
+                tag_u = f"{failed_row.ood_regime_tag}".upper()
+                if "M3_10_126_120_SCPV" in tag_u:
+                    patch_hint["mode"] = "M3_10_126_120_scpv"
+                elif "FULL_10_126_120" in tag_u:
+                    patch_hint["mode"] = "full_10_126_120"
+                elif "M1_10_126" in tag_u:
+                    patch_hint["mode"] = "M1_10_126"
+                if "_IO_" in tag_u or "|IO|" in tag_u or tag_u.endswith("_IO"):
+                    patch_hint["ordering"] = "IO"
+                elif "_NO_" in tag_u or "|NO|" in tag_u or tag_u.endswith("_NO"):
+                    patch_hint["ordering"] = "NO"
+                if "TYPEI+II" in tag_u:
+                    patch_hint["include_type_ii"] = True
+                elif "TYPEI_" in tag_u or "|TYPEI|" in tag_u:
+                    patch_hint["include_type_ii"] = False
             return RepairTicket(
                 source_feedback_id=fb.feedback_id,
                 failed_hash=fb.target_hash,
                 violation_code=code,
                 target_arm="yukawa_fit",  # type: ignore[arg-type]
-                patch_hint={"witness": fb.witness},
+                patch_hint=patch_hint,
             )
 
         return super()._compile_repair_ticket(fb, failed_row)
@@ -1007,19 +1064,33 @@ class YukawaOuterSearchController(OuterSearchController):
         if weight_map is not None:
             weight_map[h_uv] = 0.5
             weight_map[h_rg] = 0.5
+        anchored_boundary = dataclasses.replace(pkg.boundary_export, bridge_hash=h_uv)
         self.yukawa_addon.config_by_hash[h_uv] = fit.config
         self.yukawa_addon.config_by_hash[h_rg] = fit.config
-        self.yukawa_addon.last_boundary_exports[h_uv] = pkg.boundary_export
+        self.yukawa_addon.last_boundary_exports[h_uv] = anchored_boundary
+        # Bound long-running daemon caches to 2048 entries (FIFO eviction)
+        cache_maps: tuple[dict[str, Any], ...] = (
+            self.yukawa_addon.config_by_hash,
+            self.yukawa_addon.last_boundary_exports,
+            self.blob_links,
+        )
+        for cache_map in cache_maps:
+            while len(cache_map) > 2048:
+                cache_map.pop(next(iter(cache_map)))
 
         # 3. Persist off-blackboard numerical blobs via LocalArtifactStore (+ PG registration)
         if self.blob_store is not None:
-            rec_b = await asyncio.to_thread(self.blob_store.put_gut_boundary, pkg.boundary_export)
+            rec_b = await asyncio.to_thread(self.blob_store.put_gut_boundary, anchored_boundary)
             rec_rg = await asyncio.to_thread(self.blob_store.put_coupled_rg_result, rt.rg_result)
-            rec_j = await asyncio.to_thread(self.blob_store.put_jet_trajectories, list(rt.jet_samples))
-
             await self._persist_and_link_blob(rec_b, h_uv, "gut_boundary")
             await self._persist_and_link_blob(rec_rg, h_rg, "rg_states")
-            await self._persist_and_link_blob(rec_j, h_rg, "sindy_jets")
+
+            jet_segs = [list(seg) for seg in rt.jet_segments if seg]
+            if not jet_segs and rt.jet_samples:
+                jet_segs = [list(rt.jet_samples)]
+            if jet_segs:
+                rec_j = await asyncio.to_thread(self.blob_store.put_jet_trajectories, jet_segs)
+                await self._persist_and_link_blob(rec_j, h_rg, "sindy_jets")
 
         return ControllerRoundSummary(
             round_index=round_index,

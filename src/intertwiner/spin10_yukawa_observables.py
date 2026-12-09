@@ -176,6 +176,9 @@ class DifferentiableSpin10MassExtractor(nn.Module):
     v126_DR: torch.Tensor
     v126_DL: torch.Tensor
     v120_neutral_basis: torch.Tensor
+    _E10_t: torch.Tensor
+    _E120_t: torch.Tensor
+    _E126_t: torch.Tensor
 
     def __init__(self, basis: Spin10YukawaBasis) -> None:
         super().__init__()
@@ -198,6 +201,9 @@ class DifferentiableSpin10MassExtractor(nn.Module):
         self.register_buffer("phase_nuD", torch.tensor(sm._phase_nuD, dtype=torch.complex128, device=dev))
         self.register_buffer("phase_nuR", torch.tensor(sm._phase_nuR, dtype=torch.complex128, device=dev))
         self.register_buffer("phase_nuL", torch.tensor(sm._phase_nuL, dtype=torch.complex128, device=dev))
+        self.register_buffer("_E10_t", basis.E10_t, persistent=False)
+        self.register_buffer("_E120_t", basis.E120_t, persistent=False)
+        self.register_buffer("_E126_t", basis.E126_t, persistent=False)
 
         # Cache canonical unit-norm (||M||_F == 1) SM-neutral VEV basis vectors in
         # (10_S, 120_A, 126bar_S). The 120_A basis is explicitly projected into
@@ -221,6 +227,32 @@ class DifferentiableSpin10MassExtractor(nn.Module):
         )
         self.register_buffer("v120_neutral_basis", v120_canon)
 
+    @property
+    def device(self) -> torch.device:
+        return self.phase_u.device
+
+    def _contract_vev_local(
+        self,
+        *,
+        v10: torch.Tensor | None = None,
+        v120: torch.Tensor | None = None,
+        v126: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        dev = self.device
+        parts: list[torch.Tensor] = []
+        if v10 is not None:
+            parts.append(torch.einsum("...a,aij->...ij", v10.to(device=dev, dtype=torch.complex128), self._E10_t))
+        if v120 is not None:
+            parts.append(torch.einsum("...a,aij->...ij", v120.to(device=dev, dtype=torch.complex128), self._E120_t))
+        if v126 is not None:
+            parts.append(torch.einsum("...a,aij->...ij", v126.to(device=dev, dtype=torch.complex128), self._E126_t))
+        if not parts:
+            return torch.zeros((16, 16), dtype=torch.complex128, device=dev)
+        out = parts[0]
+        for p in parts[1:]:
+            out = out + p
+        return out
+
     def contract_multi_gen(
         self,
         *,
@@ -241,28 +273,33 @@ class DifferentiableSpin10MassExtractor(nn.Module):
                       cancellation between O(10^14 GeV) Delta_R and O(10^-10 GeV) Delta_L.
           out: (..., 3, 3, 16, 16) complex128
         """
+        dev = self.device
         terms: list[torch.Tensor] = []
         if Y10 is not None and v10 is not None:
-            Y_sym = 0.5 * (Y10 + Y10.transpose(-1, -2))
-            M_v = self.basis.contract_vev(v10=v10)  # (..., 16, 16)
+            Y10_c = Y10.to(device=dev, dtype=torch.complex128)
+            Y_sym = 0.5 * (Y10_c + Y10_c.transpose(-1, -2))
+            M_v = self._contract_vev_local(v10=v10)  # (..., 16, 16)
             terms.append(torch.einsum("...fg,...ij->...fgij", Y_sym, M_v))
 
         if Y126 is not None:
             active_parts = [p for p in (v126_parts or ()) if p is not None]
             if active_parts:
-                Y_sym = 0.5 * (Y126 + Y126.transpose(-1, -2))
-                M_v = self.basis.contract_vev(v126=active_parts[0])
+                Y126_c = Y126.to(device=dev, dtype=torch.complex128)
+                Y_sym = 0.5 * (Y126_c + Y126_c.transpose(-1, -2))
+                M_v = self._contract_vev_local(v126=active_parts[0])
                 for part in active_parts[1:]:
-                    M_v = M_v + self.basis.contract_vev(v126=part)
+                    M_v = M_v + self._contract_vev_local(v126=part)
                 terms.append(torch.einsum("...fg,...ij->...fgij", Y_sym, M_v))
             elif v126 is not None:
-                Y_sym = 0.5 * (Y126 + Y126.transpose(-1, -2))
-                M_v = self.basis.contract_vev(v126=v126)  # (..., 16, 16)
+                Y126_c = Y126.to(device=dev, dtype=torch.complex128)
+                Y_sym = 0.5 * (Y126_c + Y126_c.transpose(-1, -2))
+                M_v = self._contract_vev_local(v126=v126)  # (..., 16, 16)
                 terms.append(torch.einsum("...fg,...ij->...fgij", Y_sym, M_v))
 
         if Y120 is not None and v120 is not None:
-            Y_sym = 0.5 * (Y120 - Y120.transpose(-1, -2))
-            M_v = self.basis.contract_vev(v120=v120)  # (..., 16, 16)
+            Y120_c = Y120.to(device=dev, dtype=torch.complex128)
+            Y_sym = 0.5 * (Y120_c - Y120_c.transpose(-1, -2))
+            M_v = self._contract_vev_local(v120=v120)  # (..., 16, 16)
             terms.append(torch.einsum("...fg,...ij->...fgij", Y_sym, M_v))
         if not terms:
             raise ValueError("Provide at least one (Y_R, v_R) pair.")
@@ -354,6 +391,8 @@ class BatchedSpin10YukawaTexture(nn.Module):
     """
 
     extractor: DifferentiableSpin10MassExtractor
+    y126_diag_signs: torch.Tensor
+    vL_sign: torch.Tensor
 
     def __init__(
         self,
@@ -373,16 +412,34 @@ class BatchedSpin10YukawaTexture(nn.Module):
         self.mode = mode
         self.include_type_ii = include_type_ii
         self.v_ew_gev = v_ew_gev
-        dev = extractor.basis.device
+        dev = extractor.device
 
-        g = torch.Generator(device=dev).manual_seed(seed)
+        # Draw initial parameters on CPU first so identical seeds match across CPU & CUDA
+        g = torch.Generator(device="cpu").manual_seed(seed)
+
+        def _randn(*shape: int) -> torch.Tensor:
+            return torch.randn(shape, dtype=torch.float64, generator=g).to(dev)
+
+        # In M3_10_126_120_scpv, real O(3) flavor rotations preserve the Sylvester inertia
+        # (signs) of real symmetric Y126 and real v_L; cover all sign sectors across batch slots.
+        if mode == "M3_10_126_120_scpv":
+            sign_rows = [
+                [1.0 if ((b >> k) & 1) == 0 else -1.0 for k in range(3)]
+                for b in range(batch_size)
+            ]
+            vl_signs = [1.0 if ((b // 8) % 2 == 0) else -1.0 for b in range(batch_size)]
+        else:
+            sign_rows = [[1.0, 1.0, 1.0] for _ in range(batch_size)]
+            vl_signs = [1.0 for _ in range(batch_size)]
+        self.register_buffer("y126_diag_signs", torch.tensor(sign_rows, dtype=torch.float64, device=dev))
+        self.register_buffer("vL_sign", torch.tensor(vl_signs, dtype=torch.float64, device=dev))
 
         # Y126 diagonal log-magnitudes (always positive in canonical M1/M3 basis)
         self.log_y126_diag = nn.Parameter(
             torch.tensor([-5.5, -3.5, -1.5], dtype=torch.float64, device=dev)
             .unsqueeze(0)
             .repeat(batch_size, 1)
-            + 0.4 * torch.randn(batch_size, 3, dtype=torch.float64, device=dev, generator=g)
+            + 0.4 * _randn(batch_size, 3)
         )
         # Optional off-diagonal Y126 (active only in full_10_126_120)
         self.y126_off_re = nn.Parameter(torch.zeros(batch_size, 3, dtype=torch.float64, device=dev))
@@ -392,41 +449,35 @@ class BatchedSpin10YukawaTexture(nn.Module):
         y10_init = torch.tensor([1e-4, 5e-3, 0.35, 1e-3, 2e-3, 2e-2], dtype=torch.float64, device=dev)
         self.y10_re = nn.Parameter(
             y10_init.unsqueeze(0).repeat(batch_size, 1)
-            * torch.exp(0.3 * torch.randn(batch_size, 6, dtype=torch.float64, device=dev, generator=g))
+            * torch.exp(0.3 * _randn(batch_size, 6))
         )
         self.y10_im = nn.Parameter(
             0.05 * y10_init.unsqueeze(0).repeat(batch_size, 1)
-            * torch.randn(batch_size, 6, dtype=torch.float64, device=dev, generator=g)
+            * _randn(batch_size, 6)
         )
 
         # Y120 antisymmetric 3 independent entries: (01, 02, 12)
-        self.y120_re = nn.Parameter(
-            1e-2 * torch.randn(batch_size, 3, dtype=torch.float64, device=dev, generator=g)
-        )
-        self.y120_im = nn.Parameter(
-            1e-2 * torch.randn(batch_size, 3, dtype=torch.float64, device=dev, generator=g)
-        )
+        self.y120_re = nn.Parameter(1e-2 * _randn(batch_size, 3))
+        self.y120_im = nn.Parameter(1e-2 * _randn(batch_size, 3))
 
         # Neutral Higgs VEV coordinates (in units of v_EW = 174.1 GeV, except log10_vR)
         self.v10_u_scale = nn.Parameter(torch.ones(batch_size, dtype=torch.float64, device=dev))
         self.v10_d_scale = nn.Parameter(torch.full((batch_size,), 0.05, dtype=torch.float64, device=dev))
         self.v126_u_scale = nn.Parameter(torch.full((batch_size,), 0.25, dtype=torch.float64, device=dev))
         self.v126_d_scale = nn.Parameter(torch.full((batch_size,), 0.03, dtype=torch.float64, device=dev))
-        self.v126_d_phase = nn.Parameter(
-            torch.randn(batch_size, dtype=torch.float64, device=dev, generator=g) * 0.8
-        )
+        self.v126_d_phase = nn.Parameter(_randn(batch_size) * 0.8)
         # Right-handed seesaw scale log10(v_R / GeV) ~ 13.5
         self.log10_vR = nn.Parameter(
             torch.full((batch_size,), 13.5, dtype=torch.float64, device=dev)
-            + 0.4 * torch.randn(batch_size, dtype=torch.float64, device=dev, generator=g)
+            + 0.4 * _randn(batch_size)
         )
         # Optional Type-II left-handed triplet VEV log10(|v_L| / GeV) ~ -10
         self.log10_vL = nn.Parameter(torch.full((batch_size,), -10.5, dtype=torch.float64, device=dev))
         self.vL_phase = nn.Parameter(torch.zeros(batch_size, dtype=torch.float64, device=dev))
 
         # 4 neutral complex doublets inside 120_A
-        self.v120_re = nn.Parameter(0.05 * torch.randn(batch_size, 4, dtype=torch.float64, device=dev, generator=g))
-        self.v120_im = nn.Parameter(0.05 * torch.randn(batch_size, 4, dtype=torch.float64, device=dev, generator=g))
+        self.v120_re = nn.Parameter(0.05 * _randn(batch_size, 4))
+        self.v120_im = nn.Parameter(0.05 * _randn(batch_size, 4))
 
         # Freeze inactive parameters cleanly per texture mode
         if mode == "M1_10_126":
@@ -468,7 +519,9 @@ class BatchedSpin10YukawaTexture(nn.Module):
         Y10 = self._pack_sym3(y10_c[:, :3], y10_c[:, 3:])
 
         # 2. Y126 (symmetric)
-        y126_d = torch.exp(torch.clamp(self.log_y126_diag, -16.0, 2.0)).to(torch.complex128)
+        y126_d = (
+            self.y126_diag_signs * torch.exp(torch.clamp(self.log_y126_diag, -16.0, 2.0))
+        ).to(torch.complex128)
         if self.mode == "full_10_126_120":
             y126_o = torch.complex(self.y126_off_re, self.y126_off_im)
         else:
@@ -515,7 +568,7 @@ class BatchedSpin10YukawaTexture(nn.Module):
         v126 = v126_ew + v126_dr
         if self.include_type_ii:
             phase_vL = (
-                torch.ones(self.batch_size, dtype=torch.complex128, device=y126_d.device)
+                self.vL_sign.to(torch.complex128)
                 if self.mode == "M3_10_126_120_scpv"
                 else torch.exp(1j * self.vL_phase.to(torch.complex128))
             )
@@ -849,7 +902,13 @@ def compute_gut_chi2_loss(
             if Y is not None:
                 pen = pen + torch.sum(torch.relu(torch.abs(Y) - target.max_yukawa_entry) ** 2, dim=(-2, -1))
                 # Basis-invariant spectral norm perturbativity bound ||Y||_2 <= sqrt(4*pi)
-                spec_norm = torch.linalg.svdvals(Y)[..., 0]
+                # For 3x3 skew-symmetric Y120, singular values are degenerate (s, s, 0) with s = ||Y120||_F / sqrt(2)
+                if k == "Y120":
+                    spec_norm = torch.sqrt(
+                        0.5 * torch.sum(Y.real * Y.real + Y.imag * Y.imag, dim=(-2, -1)) + 1e-30
+                    )
+                else:
+                    spec_norm = torch.linalg.svdvals(Y)[..., 0]
                 pen = pen + torch.relu(spec_norm - target.max_yukawa_entry) ** 2
     pen = pen + torch.relu(math.log10(target.min_mr1_gev) - torch.log10(torch.clamp(obs.m_R_gev[..., 0], min=1.0))) ** 2
     pen = pen + torch.relu(torch.log10(torch.clamp(obs.m_R_gev[..., 2], min=1.0)) - math.log10(target.max_mr3_gev)) ** 2

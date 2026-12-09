@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 from collections.abc import Sequence
@@ -62,7 +64,18 @@ class DynamicalSpecRef(BaseModel):
 
 class VerificationCertificate(BaseModel):
     target_hash: str
-    verifier_engine: Literal["SYMPY", "GAP", "SAGEMATH", "FP64_INTEGRATOR", "STIM_OOD", "LEAN4"] = "GAP"
+    verifier_engine: Literal[
+        "SYMPY",
+        "GAP",
+        "GAP_SLA",
+        "GAP_SLA_CHAIN",
+        "CHAIN_COMPLEX",
+        "FP64_INTEGRATOR",
+        "PYTORCH_SPINOR",
+        "STIM_OOD",
+        "LEAN4",
+        "SAGEMATH",
+    ] = "GAP"
     verdict: Literal["PASS", "FAIL", "TIMEOUT", "UNDECIDED"]
     checked_axioms: list[str]
     proof_or_log_hash: str
@@ -141,11 +154,14 @@ def normalize_structure_constants(
         # with compact index span (avoid fabricating phantom central U(1)s on sparse IDs).
         if seen_tokens and all(re.fullmatch(r"0|[1-9]\d*", t) for t in seen_tokens):
             int_tokens = sorted({int(t) for t in seen_tokens})
-            # Support 0-indexed (0..d-1) or 1-indexed (1..d) contiguous generators
-            start = 0 if int_tokens[0] == 0 else 1
-            span = int_tokens[-1] - start + 1
-            if span <= max(32, 2 * len(int_tokens)):
-                names = [str(i) for i in range(start, int_tokens[-1] + 1)]
+            # Only fill contiguous indices when the numbering actually starts at 0 or 1
+            if int_tokens[0] in (0, 1):
+                start = int_tokens[0]
+                span = int_tokens[-1] - start + 1
+                if span <= max(32, 2 * len(int_tokens)):
+                    names = [str(i) for i in range(start, int_tokens[-1] + 1)]
+                else:
+                    names = [str(i) for i in int_tokens]
             else:
                 names = [str(i) for i in int_tokens]
         else:
@@ -585,19 +601,35 @@ def run_gap_lie_analysis(
         script_text = build_gap_verification_script(dim, tensor, str(out_path))
         script_path.write_text(script_text, encoding="utf-8")
 
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [resolved_bin, "-q", "-b", "--quitonbreak", str(script_path)],
-            capture_output=True,
             stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_sec,
-            check=False,
+            start_new_session=True,
         )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            raise
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise
 
         if proc.returncode != 0 or not out_path.exists():
             raise RuntimeError(
                 f"GAP exited with code {proc.returncode}.\n"
-                f"STDOUT: {proc.stdout.strip()}\nSTDERR: {proc.stderr.strip()}"
+                f"STDOUT: {stdout.strip()}\nSTDERR: {stderr.strip()}"
             )
 
         raw_json = out_path.read_text(encoding="utf-8")

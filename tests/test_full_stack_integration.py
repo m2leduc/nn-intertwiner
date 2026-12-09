@@ -237,7 +237,7 @@ def test_rg_beta_generator_and_jet_sindy_recovery() -> None:
     trajs = []
     for _ in range(8):
         init_a = {
-            "a_A2_0": float(rng.uniform(0.0020, 0.0040)),
+            "a_A2_0": float(rng.uniform(0.0014, 0.0021)),
             "a_A1_1": float(rng.uniform(0.0025, 0.0045)),
             "a_U1_Y": float(rng.uniform(0.0025, 0.0045)),
         }
@@ -443,7 +443,7 @@ def test_spin10_yukawa_no_io_observables_and_optimizer(ordering: str) -> None:
     )
     obs = compute_flavor_observables(masses, ordering=ordering)  # type: ignore[arg-type]
     loss, brk = compute_gut_chi2_loss(obs, tgt)
-    assert float(brk["chi2_dm"]) < 1e-18 and float(brk["chi2_pmns"]) < 1e-18
+    assert brk["chi2_dm"].detach().item() < 1e-18 and brk["chi2_pmns"].detach().item() < 1e-18
     loss.backward()
     assert M_nu_t.grad is not None and torch.isfinite(M_nu_t.grad).all()
 
@@ -1125,6 +1125,8 @@ def test_dashboard_surfaces_unification_proton_lepto_and_cosmo_offline(tmp_path:
     snap = collect_offline_blob_snapshot(tmp_path / "dash_blobs", top_k=5, verify_blobs=True)
     assert snap.blob_summary["corrupt_count"] == 0
     assert len(snap.no_fits) >= 2 and len(snap.io_fits) >= 2
+    assert snap.pheno_gate_rollup["NO"]["proton_evaluated"] == 1
+    assert snap.pheno_gate_rollup["NO"]["super_k_pass"] == 1
 
     # Verify UV boundary rows carry populated M_I, M_GUT, tau_p, eta_B, DESI, and KLZ/LEG fields
     uv_no = next(r for r in snap.no_fits if r.epistemic_state == "OFFLINE_UV")

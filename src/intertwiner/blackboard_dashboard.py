@@ -63,7 +63,7 @@ except ImportError:
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b-\x1f\x7f]")
 _KV_PASSWORD_RE = re.compile(
-    r"(?i)\b(password\s*=\s*)(?:'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|\S+)"
+    r"(?i)\b((?:ssl)?password\s*=\s*)(?:'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|\S+)"
 )
 _URI_CREDS_RE = re.compile(r"://[^/\s]+@")
 
@@ -76,7 +76,8 @@ def _redact_dsn(dsn: str) -> str:
     if "://" in dsn:
         try:
             parts = urlsplit(dsn)
-            host_part = parts.hostname or ""
+            raw_host = parts.hostname or ""
+            host_part = f"[{raw_host}]" if (":" in raw_host and not raw_host.startswith("[")) else raw_host
             if parts.port is not None:
                 host_part = f"{host_part}:{parts.port}"
             if parts.username:
@@ -139,6 +140,7 @@ class YukawaFitRow:
     lepto_regime: int | None = None
     desi_status: str = "-"
     mbb_status: str = "-"
+    rg_epistemic_state: str | None = None
 
 @dataclass(frozen=True)
 class DashboardSnapshot:
@@ -345,6 +347,7 @@ def _compute_pheno_rollup(
     def _tally(rows: Sequence[YukawaFitRow]) -> dict[str, int]:
         return {
             "total": len(rows),
+            "proton_evaluated": sum(1 for r in rows if r.proton_status != "-"),
             "super_k_pass": sum(1 for r in rows if r.proton_status in ("HK10", "HK20", ">HK20")),
             "hyper_k_testable": sum(1 for r in rows if r.proton_status in ("HK10", "HK20")),
             "eta_b_pos": sum(
@@ -435,41 +438,65 @@ async def collect_postgres_snapshot(
                 else "LEFT JOIN LATERAL (SELECT 0::INT AS blob_cnt) b_agg ON TRUE"
             )
 
-            fit_query_limit = max(200, int(top_k) * 20)
+            per_ordering_limit = max(100, int(top_k) * 10)
             await cur.execute(
                 f"""
-                SELECT uv.canonical_hash,
-                       uv.epistemic_state::TEXT AS epistemic_state,
-                       uv.model_version,
-                       uv.ood_regime_tag,
-                       uv.residual_l2           AS uv_residual_l2,
-                       uv.payload->'symbol_dictionary' AS uv_sym_dict,
-                       rg.canonical_hash        AS rg_hash,
-                       rg.epistemic_state::TEXT AS rg_state,
-                       rg.residual_l2           AS rg_residual_l2,
-                       rg.payload->'symbol_dictionary' AS rg_sym_dict,
-                       COALESCE(b_agg.blob_cnt, 0) AS linked_blobs
-                  FROM blackboard_artifacts uv
-                  LEFT JOIN LATERAL (
-                      SELECT r.canonical_hash, r.epistemic_state, r.residual_l2, r.payload
-                        FROM blackboard_artifacts r
-                       WHERE r.artifact_kind = 'BRIDGE_MORPHISM'
-                         AND r.payload->>'morphism_kind' = 'RG_FLOW_LIFT'
-                         AND r.payload->>'source_hash' = uv.canonical_hash
-                         {rg_state_filter}
-                       ORDER BY epistemic_state_rank(r.epistemic_state) DESC,
-                                r.residual_l2 ASC NULLS LAST,
-                                r.updated_at DESC
-                       LIMIT 1
-                  ) rg ON TRUE
-                  {blob_join_sql}
-                 WHERE uv.artifact_kind = 'BRIDGE_MORPHISM'
-                   AND uv.payload->'symbol_dictionary' ? 'Yukawa_Chi2_Total'
-                   {state_filter}
-                 ORDER BY COALESCE(rg.residual_l2, uv.residual_l2) ASC NULLS LAST
-                 LIMIT %s
+                WITH ranked_fits AS (
+                    SELECT uv.canonical_hash,
+                           uv.epistemic_state::TEXT AS epistemic_state,
+                           uv.model_version,
+                           uv.ood_regime_tag,
+                           uv.residual_l2           AS uv_residual_l2,
+                           uv.payload->'symbol_dictionary' AS uv_sym_dict,
+                           rg.canonical_hash        AS rg_hash,
+                           rg.epistemic_state::TEXT AS rg_state,
+                           rg.residual_l2           AS rg_residual_l2,
+                           rg.payload->'symbol_dictionary' AS rg_sym_dict,
+                           COALESCE(b_agg.blob_cnt, 0) AS linked_blobs,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY (
+                                   CASE
+                                       WHEN COALESCE(
+                                           (uv.payload->'symbol_dictionary'->'Yukawa_Neutrino_Ordering'->'value'->>'p')::NUMERIC,
+                                           (rg.payload->'symbol_dictionary'->'RG_Neutrino_Ordering'->'value'->>'p')::NUMERIC
+                                       ) < 0 THEN 'IO'
+                                       WHEN COALESCE(
+                                           (uv.payload->'symbol_dictionary'->'Yukawa_Neutrino_Ordering'->'value'->>'p')::NUMERIC,
+                                           (rg.payload->'symbol_dictionary'->'RG_Neutrino_Ordering'->'value'->>'p')::NUMERIC
+                                       ) > 0 THEN 'NO'
+                                       WHEN upper(uv.model_version || '_' || uv.ood_regime_tag) ~ '(^|[|_])IO($|[|_])' THEN 'IO'
+                                       ELSE 'NO'
+                                   END
+                               )
+                               ORDER BY epistemic_state_rank(uv.epistemic_state) DESC,
+                                        COALESCE(rg.residual_l2, uv.residual_l2) ASC NULLS LAST,
+                                        uv.updated_at DESC
+                           ) AS ord_rn
+                      FROM blackboard_artifacts uv
+                      LEFT JOIN LATERAL (
+                          SELECT r.canonical_hash, r.epistemic_state, r.residual_l2, r.payload
+                            FROM blackboard_artifacts r
+                           WHERE r.artifact_kind = 'BRIDGE_MORPHISM'
+                             AND r.payload->>'morphism_kind' = 'RG_FLOW_LIFT'
+                             AND r.payload->>'source_hash' = uv.canonical_hash
+                             {rg_state_filter}
+                           ORDER BY epistemic_state_rank(r.epistemic_state) DESC,
+                                    r.residual_l2 ASC NULLS LAST,
+                                    r.updated_at DESC
+                           LIMIT 1
+                      ) rg ON TRUE
+                      {blob_join_sql}
+                     WHERE uv.artifact_kind = 'BRIDGE_MORPHISM'
+                       AND uv.payload->'symbol_dictionary' ? 'Yukawa_Chi2_Total'
+                       {state_filter}
+                )
+                SELECT canonical_hash, epistemic_state, model_version, ood_regime_tag,
+                       uv_residual_l2, uv_sym_dict, rg_hash, rg_state,
+                       rg_residual_l2, rg_sym_dict, linked_blobs
+                  FROM ranked_fits
+                 WHERE ord_rn <= %s
                 """,
-                (fit_query_limit,),
+                (per_ordering_limit,),
             )
             raw_fits = await cur.fetchall()
 
@@ -543,6 +570,7 @@ async def collect_postgres_snapshot(
                     lepto_regime=int(round(reg_f)) if reg_f is not None else None,
                     desi_status=_classify_desi_tag(sum_mnu_mev, ordering=ordering),
                     mbb_status=_classify_mbb_tag(m_bb_mev),
+                    rg_epistemic_state=r["rg_state"],
                 )
                 (all_io_fits if ordering == "IO" else all_no_fits).append(fit_row)
 
@@ -789,14 +817,15 @@ def collect_offline_blob_snapshot(
         return unif_cache[ch]
 
     for h in hashes:
-        rec = store.get_record(h)
-        k_key = f"{rec.blob_kind} ({rec.storage_format})"
-        entry = by_kind.setdefault(k_key, {"count": 0, "bytes": 0})
-        entry["count"] += 1
-        entry["bytes"] += rec.byte_size
-        total_bytes += rec.byte_size
-
+        blob_kind_label = "UNKNOWN"
         try:
+            rec = store.get_record(h)
+            blob_kind_label = rec.blob_kind
+            k_key = f"{rec.blob_kind} ({rec.storage_format})"
+            entry = by_kind.setdefault(k_key, {"count": 0, "bytes": 0})
+            entry["count"] += 1
+            entry["bytes"] += rec.byte_size
+            total_bytes += rec.byte_size
             if rec.blob_kind == "GUT_YUKAWA_BOUNDARY":
                 b = store.load_gut_boundary(h, verify_hash=verify_blobs)
                 ordering = _infer_ordering_from_label(b.config_label)
@@ -852,7 +881,10 @@ def collect_offline_blob_snapshot(
                 if "dm3l_sq_ev2" not in obs and "dm31_sq_ev2" in obs:
                     obs = {**obs, "ordering": ordering_rg, "dm3l_sq_ev2": obs["dm31_sq_ev2"]}
                 chi2_mz, _ = score_mz_observables(obs, LowEnergyMZBenchmarks.nufit60(ordering_rg))
-                min_lam: float | None = min((s.lam for s in rg.states), default=None)
+                if any(not math.isfinite(s.lam) for s in rg.states):
+                    min_lam: float | None = None
+                else:
+                    min_lam = min((s.lam for s in rg.states), default=None)
 
                 m_nu_raw = obs.get("m_nu_ev")
                 sum_mnu_mev_rg: float | None = (
@@ -928,12 +960,12 @@ def collect_offline_blob_snapshot(
 
             elif rec.blob_kind == "JET_TRAJECTORY_ENSEMBLE" and verify_blobs:
                 store.load_jet_trajectories(h, verify_hash=True)
-        except BlobIntegrityError as exc:
+        except (BlobIntegrityError, json.JSONDecodeError, KeyError) as exc:
             corrupt_count += 1
             rg_cert_summaries.append({
                 "cert_id": len(rg_cert_summaries) + 1,
                 "target_hash": h,
-                "artifact_kind": rec.blob_kind,
+                "artifact_kind": blob_kind_label,
                 "ood_regime_tag": str(exc)[:40],
                 "engine": "SHA256_SCRUB",
                 "verdict": "FAIL",
@@ -946,7 +978,7 @@ def collect_offline_blob_snapshot(
             rg_cert_summaries.append({
                 "cert_id": len(rg_cert_summaries) + 1,
                 "target_hash": h,
-                "artifact_kind": rec.blob_kind,
+                "artifact_kind": blob_kind_label,
                 "ood_regime_tag": str(exc)[:40],
                 "engine": "OFFLINE_EVAL",
                 "verdict": "FAIL",
@@ -1034,9 +1066,9 @@ def render_dashboard_text(snap: DashboardSnapshot) -> str:
         f"(NO best={_fmt_num(v['best_no_chi2'])}, IO best={_fmt_num(v['best_io_chi2'])})"
     )
     out.append(
-        f"  Gates  : NO [SK={r_no.get('super_k_pass', 0)}/{r_no.get('total', 0)}, "
+        f"  Gates  : NO [SK={r_no.get('super_k_pass', 0)}/{r_no.get('proton_evaluated', r_no.get('total', 0))}, "
         f"etaB>0={r_no.get('eta_b_pos', 0)}, DESI={r_no.get('desi_dr2_pass', 0)}, KLZ={r_no.get('klz_pass', 0)}]  |  "
-        f"IO [SK={r_io.get('super_k_pass', 0)}/{r_io.get('total', 0)}, "
+        f"IO [SK={r_io.get('super_k_pass', 0)}/{r_io.get('proton_evaluated', r_io.get('total', 0))}, "
         f"etaB>0={r_io.get('eta_b_pos', 0)}, DESI={r_io.get('desi_dr2_pass', 0)}, KLZ={r_io.get('klz_pass', 0)}, "
         f"LEG1k={r_io.get('legend1k_testable', 0)}]"
     )

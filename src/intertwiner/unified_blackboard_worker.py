@@ -148,26 +148,44 @@ class UnifiedAsyncBlackboardWorker(AsyncBlackboardWorker):
         gate_res: GateEvaluationResult,
     ) -> None:
         kind = artifact["artifact_kind"]
-        if kind == "BRIDGE_MORPHISM":
-            payload = artifact.get("payload")
-            has_constraints = (
-                isinstance(payload, dict)
-                and isinstance(payload.get("validity_constraints"), list)
-                and len(payload["validity_constraints"]) > 0
+        payload = artifact.get("payload")
+        state_ok = gate_res.granted_state == "SYMBOLIC_PASS"
+        if not state_ok or not isinstance(payload, dict):
+            eligible_payload = False
+        elif kind == "BRIDGE_MORPHISM":
+            vcs = payload.get("validity_constraints")
+            eligible_payload = (
+                isinstance(vcs, list)
+                and len(vcs) > 0
+                and all(isinstance(c, dict) and c.get("op") == "eq" for c in vcs)
             )
-            state_ok = (
-                gate_res.granted_state in ("NUMERICAL_PASS", "SYMBOLIC_PASS")
-                and has_constraints
+        elif kind == "ALGEBRAIC_SPEC":
+            inv_basis = payload.get("invariant_basis")
+            eligible_payload = (
+                isinstance(inv_basis, list)
+                and len(inv_basis) > 0
+                and all(
+                    isinstance(p, dict)
+                    and isinstance(p.get("expr"), dict)
+                    and p["expr"].get("op") == "eq"
+                    for p in inv_basis
+                )
             )
+        elif kind == "DYNAMICAL_INVARIANT":
+            has_vf = isinstance(payload.get("vector_field_ast"), dict) and bool(payload["vector_field_ast"])
+            has_sc = isinstance(payload.get("structure_constants"), dict) and bool(payload["structure_constants"])
+            has_invs = bool(payload.get("conserved_invariants"))
+            has_syms = bool(payload.get("symmetry_generators"))
+            eligible_payload = has_vf or (has_sc and not has_invs and not has_syms)
         else:
-            state_ok = gate_res.granted_state == "SYMBOLIC_PASS"
+            eligible_payload = True
 
         if (
             self.auto_enqueue_lean4
             and self._lean4_available
             and job["requested_gate"] == "AUTO"
             and gate_res.verdict == "PASS"
-            and state_ok
+            and eligible_payload
             and kind in LEAN4_ELIGIBLE_KINDS
         ):
             await cur.execute(
@@ -179,6 +197,7 @@ class UnifiedAsyncBlackboardWorker(AsyncBlackboardWorker):
                        FROM verification_certificates c
                       WHERE c.target_hash = %s
                         AND c.verifier_engine = 'LEAN4'
+                        AND c.verdict IN ('PASS', 'FAIL')
                  )
                 ON CONFLICT DO NOTHING
                 """,

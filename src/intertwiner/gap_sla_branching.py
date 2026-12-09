@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
+import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 from collections import Counter
@@ -401,6 +404,34 @@ def compute_reductive_anomalies(
 # 3. Unified GAP SLA Script Generator & Subprocess Driver (Shared with Chain)
 # =============================================================================
 
+class GapSlaDefinitiveRejectionError(RuntimeError):
+    """Raised when GAP SLA's complete subalgebra database definitively refutes an embedding."""
+
+    def __init__(self, violation: str, detail: dict[str, Any] | None = None) -> None:
+        self.violation = violation
+        self.detail = dict(detail or {})
+        super().__init__(f"GAP SLA definitive rejection: {violation}")
+
+def _canonical_factor_index_pairs(
+    simple_factors: Sequence[tuple[str, int]],
+    indices: Sequence[Fraction],
+) -> list[tuple[str, Fraction]]:
+    """Return sorted (canonical_factor_str, dynkin_index) pairs for order-safe comparison."""
+    pairs: list[tuple[str, Fraction]] = []
+    for (fam, rk), idx_val in zip(simple_factors, indices, strict=True):
+        if fam in {"B", "C"} and rk == 1:
+            label = "A1"
+        elif fam == "C" and rk == 2:
+            label = "B2"
+        elif fam == "D" and rk == 3:
+            label = "A3"
+        else:
+            label = f"{fam}{rk}"
+        pairs.append((label, idx_val))
+    pairs.sort(key=lambda item: (item[0], item[1]))
+    return pairs
+
+
 @dataclass(frozen=True)
 class StepGapResult:
     """Canonical Bourbaki-ordered GAP SLA output for a single symmetry-breaking step."""
@@ -603,6 +634,12 @@ def build_gap_sla_step_script(
             "G_coroot_L := CorootMetricMat(B_L);;",
         ])
     else:
+        if (fam in {"B", "C"} and rk == 1) or (fam == "C" and rk == 2) or (fam == "D" and rk == 3):
+            canon_hint = "A1" if rk == 1 else ("B2" if fam == "C" else "A3")
+            raise ValueError(
+                f"sla_database mode requires canonical SLA parent type {canon_hint!r} "
+                f"instead of alias {parent_code!r} to preserve Bourbaki highest-weight ordering."
+            )
         lines.extend([
             f'db := LieAlgebraAndSubalgebras("{parent_code}");;',
             "L := db.liealg;;",
@@ -726,7 +763,8 @@ def build_gap_sla_step_script(
         "elif TransposedMat(P_sla) = P_coroot then",
         "  P_raw := TransposedMat(P_sla);;",
         "else",
-        "  P_raw := P_coroot;;",
+        '  AppendTo(out, "{\\"ok\\":false,\\"error\\":\\"PROJECTION_MATRIX_COROOT_MISMATCH\\"}");',
+        "  CloseStream(out);; QuitGap(0);",
         "fi;;",
         "# Compute exact per-factor Dynkin embedding indices directly in enum_K_blocks order",
         "d_idx := [];;",
@@ -943,29 +981,51 @@ def run_gap_sla_step(
         )
         script_path.write_text(script_text, encoding="utf-8")
 
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [resolved_bin, "-q", "-b", "--quitonbreak", str(script_path)],
-            capture_output=True,
             stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_sec,
-            check=False,
+            start_new_session=True,
         )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            raise
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise
         if proc.returncode != 0 or not out_path.exists():
-            combined_out = f"{proc.stdout.strip()}\n{proc.stderr.strip()}".strip()
+            combined_out = f"{stdout.strip()}\n{stderr.strip()}".strip()
             if "SLA package" in combined_out:
                 raise RuntimeError(
                     "GAP SLA package is not installed or failed to load.\n" + combined_out
                 )
             raise RuntimeError(
                 f"GAP SLA exited with code {proc.returncode}.\n"
-                f"STDOUT: {proc.stdout.strip()}\nSTDERR: {proc.stderr.strip()}"
+                f"STDOUT: {stdout.strip()}\nSTDERR: {stderr.strip()}"
             )
         raw_json = out_path.read_text(encoding="utf-8")
         data = json.loads(raw_json)
 
     if not data.get("ok", False):
-        raise RuntimeError(f"GAP SLA script reported error: {data.get('error')}")
+        err_code = str(data.get("error") or "GAP_SLA_SCRIPT_ERROR")
+        if err_code in {
+            "SUBALGEBRA_NOT_FOUND_IN_SLA_DB",
+            "SUBALGEBRA_DYNKIN_INDEX_NOT_FOUND_IN_SLA_DB",
+        }:
+            raise GapSlaDefinitiveRejectionError(err_code, detail=data)
+        raise RuntimeError(f"GAP SLA script reported error: {err_code}")
 
     parent_b_mat = [[_pair_to_frac(c) for c in row] for row in data["parent_bilinear_mat"]]
     child_factors = tuple((str(f[0]), int(f[1])) for f in data["simple_factors"])
@@ -1069,6 +1129,53 @@ def _apply_d_spinor_swap(
             if (swap_mask >> d_bit) & 1:
                 out[off + rk - 2], out[off + rk - 1] = out[off + rk - 1], out[off + rk - 2]
             d_bit += 1
+        off += rk
+    return tuple(out)
+
+_D4_TRIALITY_PERMS: tuple[tuple[int, int, int], ...] = (
+    (0, 2, 3),
+    (0, 3, 2),
+    (2, 0, 3),
+    (2, 3, 0),
+    (3, 0, 2),
+    (3, 2, 0),
+)
+
+def _d_outer_automorphism_choices(
+    simple_factors: Sequence[tuple[str, int]],
+) -> list[tuple[tuple[int, ...], ...]]:
+    """Return outer-automorphism node permutations for D_4 (S_3 triality) and D_{n>=5} (Z_2)."""
+    per_factor: list[tuple[tuple[int, ...], ...]] = []
+    for fam, rk in simple_factors:
+        if fam == "D" and rk == 4:
+            per_factor.append(_D4_TRIALITY_PERMS)
+        elif fam == "D" and rk >= 5:
+            per_factor.append(((rk - 2, rk - 1), (rk - 1, rk - 2)))
+    if not per_factor:
+        return [()]
+    return list(itertools.product(*per_factor))
+
+def _apply_d_outer_automorphism(
+    flat_dynkin: tuple[int, ...],
+    simple_factors: Sequence[tuple[str, int]],
+    perm_tuple: tuple[tuple[int, ...], ...],
+) -> tuple[int, ...]:
+    if not perm_tuple or not simple_factors:
+        return flat_dynkin
+    out = list(flat_dynkin)
+    off = 0
+    d_idx = 0
+    for fam, rk in simple_factors:
+        if fam == "D" and rk == 4:
+            p = perm_tuple[d_idx]
+            orig = (flat_dynkin[off], flat_dynkin[off + 2], flat_dynkin[off + 3])
+            out[off], out[off + 2], out[off + 3] = orig[0 if p[0] == 0 else (1 if p[0] == 2 else 2)], orig[0 if p[1] == 0 else (1 if p[1] == 2 else 2)], orig[0 if p[2] == 0 else (1 if p[2] == 2 else 2)]
+            d_idx += 1
+        elif fam == "D" and rk >= 5:
+            p = perm_tuple[d_idx]
+            out[off + rk - 2] = flat_dynkin[off + p[0]]
+            out[off + rk - 1] = flat_dynkin[off + p[1]]
+            d_idx += 1
         off += rk
     return tuple(out)
 
@@ -1257,15 +1364,14 @@ def compare_branching_rules_global(
             c[(tuple(child.dynkin_labels), q_tup)] += mult
         exp_counters.append((rule, c))
 
-    n_d_spinor_factors = (
-        sum(1 for fam, rk in simple_factors if fam == "D" and rk >= 4)
+    aut_choices = (
+        _d_outer_automorphism_choices(simple_factors)
         if allow_d_spinor_automorphism
-        else 0
+        else [()]
     )
-    swap_masks = range(1 << n_d_spinor_factors) if n_d_spinor_factors > 0 else range(1)
 
     best_failures: list[dict[str, Any]] | None = None
-    for mask in swap_masks:
+    for perm_choice in aut_choices:
         rule_pairs: list[
             tuple[
                 ReductiveBranchingRule,
@@ -1277,7 +1383,7 @@ def compare_branching_rules_global(
             act_terms = actual_by_parent_hw[tuple(rule.parent_irrep)]
             act_items = [
                 (
-                    _apply_d_spinor_swap(t.flat_dynkin, simple_factors, mask),
+                    _apply_d_outer_automorphism(t.flat_dynkin, simple_factors, perm_choice),
                     () if u1_matching == "ignore_u1" else t.u1_charges,
                     t.multiplicity,
                 )
@@ -1377,10 +1483,9 @@ def verify_coset_branching_and_anomalies(
          declared-anomaly consistency on the branched chiral_spectrum (only
          claimed in checked_axioms when chiral_spectrum is non-empty).
     """
-    checked_axioms = [
-        "SLA_SUBALGEBRA_CARTAN_MATCH",
-        "SLA_PROJECTION_AND_BRANCHING",
-    ]
+    checked_axioms = ["SLA_SUBALGEBRA_CARTAN_MATCH"]
+    if spec.branching_rules or spec.chiral_spectrum:
+        checked_axioms.append("SLA_PROJECTION_AND_BRANCHING")
     if spec.chiral_spectrum and require_anomaly_free:
         checked_axioms.extend([
             "GAUGE_CUBIC_ANOMALY_FREE",
@@ -1407,12 +1512,45 @@ def verify_coset_branching_and_anomalies(
         return (
             VerificationCertificate(
                 target_hash=spec.canonical_hash,
+                verifier_engine="GAP_SLA",
                 verdict="TIMEOUT",
                 checked_axioms=[],
                 proof_or_log_hash=hashlib.sha256(
                     f"sla_timeout:{spec.canonical_hash}:{timeout_sec}".encode()
                 ).hexdigest(),
                 counterexample_witness={"violation": "GAP_SLA_TIMEOUT", "timeout_sec": timeout_sec},
+            ),
+            None,
+            None,
+        )
+    except GapSlaDefinitiveRejectionError as exc:
+        witness_def = {"violation": exc.violation, "failures": [{"violation": exc.violation, **exc.detail}]}
+        return (
+            VerificationCertificate(
+                target_hash=spec.canonical_hash,
+                verifier_engine="GAP_SLA",
+                verdict="FAIL",
+                checked_axioms=["SLA_SUBALGEBRA_CARTAN_MATCH"],
+                proof_or_log_hash=hashlib.sha256(
+                    f"sla_reject:{spec.canonical_hash}:{exc.violation}".encode()
+                ).hexdigest(),
+                counterexample_witness=witness_def,
+            ),
+            None,
+            None,
+        )
+    except ValueError as exc:
+        witness_val = {"violation": "INVALID_COSET_SPEC", "error": str(exc)}
+        return (
+            VerificationCertificate(
+                target_hash=spec.canonical_hash,
+                verifier_engine="GAP_SLA",
+                verdict="FAIL",
+                checked_axioms=["SLA_SUBALGEBRA_CARTAN_MATCH"],
+                proof_or_log_hash=hashlib.sha256(
+                    f"sla_invalid:{spec.canonical_hash}:{exc}".encode()
+                ).hexdigest(),
+                counterexample_witness=witness_val,
             ),
             None,
             None,
@@ -1427,6 +1565,7 @@ def verify_coset_branching_and_anomalies(
         return (
             VerificationCertificate(
                 target_hash=spec.canonical_hash,
+                verifier_engine="GAP_SLA",
                 verdict="UNDECIDED",
                 checked_axioms=[],
                 proof_or_log_hash=hashlib.sha256(
@@ -1470,8 +1609,15 @@ def verify_coset_branching_and_anomalies(
 
     # 2. Verify optional Dynkin embedding indices
     if spec.embedding.expected_embedding_indices is not None:
+        exp_factors_parsed = sorted(
+            (parse_simple_cartan(t) for t in exp_simple),
+            key=lambda t: (-t[1], t[0]),
+        )
         exp_idx = tuple(x.to_fraction() for x in spec.embedding.expected_embedding_indices)
-        if analysis.dynkin_embedding_indices != exp_idx:
+        if len(exp_idx) != len(analysis.simple_factors) or (
+            _canonical_factor_index_pairs(analysis.simple_factors, analysis.dynkin_embedding_indices)
+            != _canonical_factor_index_pairs(exp_factors_parsed, exp_idx)
+        ):
             failures.append({
                 "violation": "DYNKIN_INDEX_MISMATCH",
                 "expected_indices": [str(x) for x in exp_idx],
@@ -1570,6 +1716,7 @@ def verify_coset_branching_and_anomalies(
         return (
             VerificationCertificate(
                 target_hash=spec.canonical_hash,
+                verifier_engine="GAP_SLA",
                 verdict="FAIL",
                 checked_axioms=checked_axioms,
                 proof_or_log_hash=log_hash,
@@ -1582,6 +1729,7 @@ def verify_coset_branching_and_anomalies(
     return (
         VerificationCertificate(
             target_hash=spec.canonical_hash,
+            verifier_engine="GAP_SLA",
             verdict="PASS",
             checked_axioms=checked_axioms,
             proof_or_log_hash=log_hash,

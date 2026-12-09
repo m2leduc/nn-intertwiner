@@ -129,6 +129,8 @@ def pack_jet_trajectories(
         t_arr = np.array([s.scale_log_mu for s in traj], dtype=np.float64)
         x_arr = np.array([[s.jets[n][0] for n in names] for s in traj], dtype=np.float64)
         xdot_arr = np.array([[s.jets[n][1] for n in names] for s in traj], dtype=np.float64)
+        if not (np.all(np.isfinite(t_arr)) and np.all(np.isfinite(x_arr)) and np.all(np.isfinite(xdot_arr))):
+            raise ValueError("JetSpaceSample trajectory contains non-finite values (NaN/Inf).")
         t_list.append(t_arr)
         x_list.append(x_arr)
         xdot_list.append(xdot_arr)
@@ -825,7 +827,7 @@ def discover_unnamed_invariants(
                 continue
 
         # Rescale active entries by min(|row[nz]|) so every active term has |c| >= 1.0
-        # before rational snapping (preventing multi-scale terms like 1e-8 from being dropped),
+        # before rational snapping with make_monic=False (preventing multi-scale terms like 1e-8 from being dropped),
         # then let canonicalize_ast(..., make_monic=True) divide by the exact grlex-leading term.
         min_active = min(abs(float(row[i])) for i in nz_idx)
         if min_active <= 0.0:
@@ -833,9 +835,11 @@ def discover_unnamed_invariants(
         row_prescaled = np.zeros_like(row)
         row_prescaled[nz_idx] = row[nz_idx] / min_active
 
-        expr_ast, n_nodes = linear_combo_to_ast(
-            row_prescaled, terms_eff, dataset.symbol_names, make_monic=True, coeff_tol=1e-7
+        raw_expr_ast, _ = linear_combo_to_ast(
+            row_prescaled, terms_eff, dataset.symbol_names, make_monic=False, coeff_tol=1e-7
         )
+        expr_ast = canonicalize_ast(raw_expr_ast, make_monic=True)
+        n_nodes = _count_ast_nodes(expr_ast)
         if expr_ast.op == "rat":
             continue
 
@@ -935,6 +939,8 @@ def discover_symmetries_and_structure_constants(
     gen_V: list[np.ndarray] = []
     gen_J: list[np.ndarray] = []
     generators: list[SymmetryGenerator] = []
+    f_scale = max(1.0, float(np.max(np.abs(F_vals)))) if F_vals.size else 1.0
+    max_snapped_comm_tol = max(closure_tol, 1e-3) * f_scale
 
     for g_idx in range(n_gens):
         coeff_mat = sparse_gens[g_idx].reshape(N, P)  # (N, P)
@@ -955,22 +961,30 @@ def discover_symmetries_and_structure_constants(
             )
             vf_ast[sym_name] = ast_k
 
+        if float(np.max(np.abs(coeff_snapped))) <= 1e-12:
+            continue
+
         V_a = Phi_m @ coeff_snapped.T                           # (M, N)
+        if float(np.max(np.abs(V_a))) <= 1e-12:
+            continue
         J_a = np.einsum("kp,mpj->mkj", coeff_snapped, dPhi_m)   # (M, N, N)
         comm_a = np.einsum("mj,mkj->mk", V_a, J_F) - np.einsum("mj,mkj->mk", F_vals, J_a)
         res_inf = float(np.max(np.abs(comm_a)))
+        if not math.isfinite(res_inf) or res_inf > max_snapped_comm_tol:
+            continue
 
         gen_V.append(V_a)
         gen_J.append(J_a)
 
         generators.append(
             SymmetryGenerator(
-                name=f"L{g_idx + 1}",
+                name=f"L{len(generators) + 1}",
                 vector_field_ast=vf_ast,
                 commutator_residual_inf=res_inf,
             )
         )
 
+    n_gens = len(generators)
     # Compute exact structure constants [L_a, L_b] = sum_c f^c_{ab} L_c.
     # Note: returns {} (empty dict, not None) for a closed abelian Lie algebra,
     # and None only when the generators fail to close under the Lie bracket.
@@ -978,6 +992,9 @@ def discover_symmetries_and_structure_constants(
         return generators, None
 
     basis_flat = np.column_stack([V.reshape(M * N) for V in gen_V])  # (MN, n_gens)
+    s_basis = np.linalg.svd(basis_flat, compute_uv=False)
+    if s_basis.size < n_gens or float(s_basis[-1]) <= 1e-8 * max(float(s_basis[0]), 1e-15):
+        return generators, None
     sc_dict: dict[str, ExactRational] = {}
     is_closed = True
 

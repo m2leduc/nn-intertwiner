@@ -511,9 +511,21 @@ def solve_two_stage_unification(
     g_sm_mi = tuple(
         math.sqrt(4.0 * math.pi / max(float(a), 1e-12)) for a in a_sm_mi
     )
+    couplings_pos = bool(
+        np.all(np.isfinite(a_int_mi))
+        and np.all(a_int_mi > 0.0)
+        and np.all(np.isfinite(a_sm_mi))
+        and np.all(a_sm_mi > 0.0)
+        and np.all(np.isfinite(a_sm_mz))
+        and np.all(a_sm_mz > 0.0)
+    )
     is_phys = (
-        M_Z_GEV < m_i < m_gut < M_PLANCK_RED_GEV
+        math.isfinite(m_i)
+        and math.isfinite(m_gut)
+        and M_Z_GEV < m_i < m_gut < M_PLANCK_RED_GEV
         and alpha_gut_inv > 1.0
+        and couplings_pos
+        and math.isfinite(res_norm)
         and res_norm < 1e-6
     )
 
@@ -623,6 +635,11 @@ def compute_proton_decay_e_pi0(
          updated Yoo et al. 2022 lattice value is W_0 = 0.151(26) GeV^2).
       4. Evaluates Super-K (2.4e34 yr) & Hyper-K (7.8e34 / 1.3e35 yr) gates.
     """
+    if (not math.isfinite(m_x_ratio)) or m_x_ratio <= 0.0:
+        raise ValueError(f"m_x_ratio must be finite and > 0, got {m_x_ratio!r}.")
+    if (not math.isfinite(m_xprime_ratio)) or m_xprime_ratio <= 0.0:
+        raise ValueError(f"m_xprime_ratio must be finite and > 0, got {m_xprime_ratio!r}.")
+
     sm_sys = build_sm_gauge_beta_system()
     b_sm = sm_sys.b_np
     int_sys = unif.intermediate_beta_system
@@ -811,13 +828,13 @@ def _intermediate_yukawa_step_rk4(
             g_q = -(45.0 / 4.0) * g4_2 - 2.25 * g2L_2 - 2.25 * g2R_2
             g_l = g_q
             g_mr = -(45.0 / 4.0) * g4_2 - 4.5 * g2R_2
-            g_w = -(45.0 / 4.0) * g4_2 - 3.0 * g2L_2
+            g_w = -(45.0 / 4.0) * g4_2 - 4.5 * g2L_2
         else:
             g3_2, g2L_2, g2R_2, gBL_2 = float(g_sq[0]), float(g_sq[1]), float(g_sq[2]), float(g_sq[3])
             g_q = -8.0 * g3_2 - 2.25 * g2L_2 - 2.25 * g2R_2 - 0.25 * gBL_2
             g_l = -2.25 * g2L_2 - 2.25 * g2R_2 - 2.25 * gBL_2
             g_mr = -4.5 * g2R_2 - 2.25 * gBL_2
-            g_w = -3.0 * g2L_2 - 2.25 * gBL_2
+            g_w = -4.5 * g2L_2 - 2.25 * gBL_2
 
         # 2HDM bidoublet 1-loop Yukawa self-interactions (+0.5 cross-term, separate T_u/T_d)
         dYu = INV_16PI2 * ((1.5 * Hu + 0.5 * Hd + (T_u + g_q) * I3) @ Yu)
@@ -947,6 +964,25 @@ def run_two_stage_coupled_gut_to_ir_rg(
         W_nu=W_nu_gut,
     )
 
+    if (not unif.is_hierarchy_physical) or (t_mi >= t_gut) or (t_mz >= t_mi):
+        final_obs = extract_low_energy_observables(
+            init_state, v_ew_gev=boundary.v_ew_gev, M_L_gev=None, ordering=ordering
+        )
+        coupled_rg = CoupledRGResult(
+            loop_order=loop_order,
+            t_grid=np.array([t_gut], dtype=np.float64),
+            states=(init_state,),
+            thresholds=(),
+            final_state=init_state,
+            final_observables=final_obs,
+            hit_landau_pole=True,
+        )
+        return TwoStageCoupledRGResult(
+            unification=unif,
+            proton_decay=pdecay,
+            coupled_rg=coupled_rg,
+        )
+
     # Stage 1: M_GUT -> M_I under intermediate gauge group
     int_sys = unif.intermediate_beta_system
     a_int_gut = _match_gut_to_intermediate(
@@ -1051,11 +1087,14 @@ def build_unification_proton_bridge_checks(
     Emit canonical CommutingChecks & ExactRational ExprASTs to attach onto any
     RG_FLOW_LIFT BridgeMorphism in spin10_yukawa_blackboard.py.
     """
+    res_fin = math.isfinite(unif.residual_norm)
+    tau_fin = math.isfinite(pdecay.tau_e_pi0_yr)
+    log10_tau = math.log10(max(pdecay.tau_e_pi0_yr, 1.0)) if tau_fin else float("nan")
     checks = [
         CommutingCheck(
             source_op="unification_two_stage_convergence",
             target_op=f"2-loop {unif.chain} gauge unification residual < 1e-6",
-            discrepancy_norm=0.0 if unif.converged else unif.residual_norm,
+            discrepancy_norm=0.0 if unif.converged else (unif.residual_norm if res_fin else 1e12),
             exact_symbolic_match=unif.converged,
         ),
         CommutingCheck(
@@ -1069,32 +1108,34 @@ def build_unification_proton_bridge_checks(
             target_op=f"tau(p -> e+ pi0) >= {pdecay.super_k_bound_yr:.2e} yr",
             discrepancy_norm=0.0
             if pdecay.passes_super_k
-            else max(0.0, math.log10(pdecay.super_k_bound_yr) - math.log10(max(pdecay.tau_e_pi0_yr, 1.0))),
+            else (max(0.0, math.log10(pdecay.super_k_bound_yr) - log10_tau) if tau_fin else 1e12),
             exact_symbolic_match=pdecay.passes_super_k,
         ),
     ]
     if enforce_hyper_k_10yr:
-        hk_ok = pdecay.tau_e_pi0_yr >= pdecay.hyper_k_10yr_yr
+        hk_ok = (
+            unif.is_hierarchy_physical
+            and tau_fin
+            and (pdecay.tau_e_pi0_yr >= pdecay.hyper_k_10yr_yr)
+        )
         checks.append(
             CommutingCheck(
                 source_op="proton_decay_hyper_k_gate",
                 target_op=f"tau(p -> e+ pi0) >= {pdecay.hyper_k_10yr_yr:.2e} yr",
                 discrepancy_norm=0.0
                 if hk_ok
-                else max(0.0, math.log10(pdecay.hyper_k_10yr_yr) - math.log10(max(pdecay.tau_e_pi0_yr, 1.0))),
+                else (max(0.0, math.log10(pdecay.hyper_k_10yr_yr) - log10_tau) if tau_fin else 1e12),
                 exact_symbolic_match=hk_ok,
             )
         )
 
     sym_dict: dict[str, ExprAST] = {
-        "GUT_Log10_M_I_GeV": rat_ast_bounded(unif.log10_m_i_gev, max_denom=1000),
-        "GUT_Log10_M_GUT_GeV": rat_ast_bounded(unif.log10_m_gut_gev, max_denom=1000),
-        "GUT_Alpha_Inv": rat_ast_bounded(unif.alpha_gut_inv, max_denom=1000),
-        "Proton_Log10_Tau_e_pi0_Yr": rat_ast_bounded(
-            math.log10(max(pdecay.tau_e_pi0_yr, 1.0)), max_denom=1000
-        ),
-        "Proton_A_SL": rat_ast_bounded(pdecay.A_SL, max_denom=1000),
-        "Proton_A_SR": rat_ast_bounded(pdecay.A_SR, max_denom=1000),
+        "GUT_Log10_M_I_GeV": rat_ast_bounded(unif.log10_m_i_gev, max_denom=1000, allow_nonfinite=True),
+        "GUT_Log10_M_GUT_GeV": rat_ast_bounded(unif.log10_m_gut_gev, max_denom=1000, allow_nonfinite=True),
+        "GUT_Alpha_Inv": rat_ast_bounded(unif.alpha_gut_inv, max_denom=1000, allow_nonfinite=True),
+        "Proton_Log10_Tau_e_pi0_Yr": rat_ast_bounded(log10_tau, max_denom=1000, allow_nonfinite=True),
+        "Proton_A_SL": rat_ast_bounded(pdecay.A_SL, max_denom=1000, allow_nonfinite=True),
+        "Proton_A_SR": rat_ast_bounded(pdecay.A_SR, max_denom=1000, allow_nonfinite=True),
     }
     return checks, sym_dict
 

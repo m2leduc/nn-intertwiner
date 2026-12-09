@@ -280,19 +280,31 @@ class CliffordRealFormGenerator(BaseTrainingGenerator[CliffordSubalgebraSample])
         }:
             return None
         w = row.witness
-        raw_sig = w.get("clifford_signature")
-        raw_ksig = w.get("killing_signature")
-        if (
-            not isinstance(raw_sig, (list, tuple))
-            or len(raw_sig) < 2
-            or not isinstance(raw_ksig, (list, tuple))
-            or len(raw_ksig) != 3
-        ):
+        failures = w.get("failures") if isinstance(w.get("failures"), list) else []
+        first_fail = failures[0] if (failures and isinstance(failures[0], dict)) else {}
+        raw_ksig = (
+            w.get("killing_signature")
+            or w.get("discovered_killing_signature")
+            or first_fail.get("discovered_signature")
+        )
+        if not isinstance(raw_ksig, (list, tuple)) or len(raw_ksig) != 3:
             return None
-        sig = (int(raw_sig[0]), int(raw_sig[1]))
         k_sig = (int(raw_ksig[0]), int(raw_ksig[1]), int(raw_ksig[2]))
         sub_dim = int(sum(k_sig))
-        if sub_dim <= 0 or sig[0] < 0 or sig[1] < 0 or (sig[0] + sig[1]) < 2:
+        if sub_dim <= 0 or any(v < 0 for v in k_sig):
+            return None
+
+        raw_sig = w.get("clifford_signature") or first_fail.get("clifford_signature")
+        if isinstance(raw_sig, (list, tuple)) and len(raw_sig) >= 2:
+            sig = (int(raw_sig[0]), int(raw_sig[1]))
+        elif row.violation_code == "NON_COMPACT_REAL_FORM" or first_fail.get("policy") == "compact":
+            p_min = 3
+            while (p_min * (p_min - 1)) // 2 < sub_dim:
+                p_min += 1
+            sig = (p_min, 0)
+        else:
+            return None
+        if sig[0] < 0 or sig[1] < 0 or (sig[0] + sig[1]) < 2:
             return None
         feat = _real_form_feature_vector(
             int(sig[0]), int(sig[1]), sub_dim, int(k_sig[0]), int(k_sig[1]), int(k_sig[2])
@@ -420,6 +432,23 @@ def train_clifford_bivector_and_feasibility(
         rhs_eq = biv_layer(W_probe) @ Ad_R.T
         rotor_eq_err = float(torch.max(torch.abs(lhs_eq - rhs_eq)).item())
 
+        # Held-out OOD signature feasibility audit on unseen signatures
+        ood_sigs: tuple[tuple[int, int], ...] = ((5, 0), (4, 1), (3, 2))
+        alg_names_ood: tuple[Literal["su2", "sl2r", "so4", "so31"], ...] = ("su2", "sl2r", "so4", "so31")
+        ood_feats: list[np.ndarray] = []
+        ood_labels: list[float] = []
+        for sig_o in ood_sigs:
+            alg_o = generator.get_algebra(sig_o)
+            for a_name in alg_names_ood:
+                sd_o, kp_o, kn_o, kz_o = _ALGEBRA_KILLING_SIGS[a_name]
+                ood_feats.append(_real_form_feature_vector(sig_o[0], sig_o[1], sd_o, kp_o, kn_o, kz_o))
+                ood_labels.append(1.0 if _canonical_subalgebra_frame(alg_o, a_name) is not None else 0.0)
+        x_ood = torch.tensor(np.stack(ood_feats, axis=0), dtype=torch.float64, device=dev)
+        y_ood = torch.tensor(ood_labels, dtype=torch.float64, device=dev)
+        ood_feas_acc = float(
+            ((torch.sigmoid(feas_net(x_ood)) > 0.5).to(torch.float64) == y_ood).float().mean().item()
+        )
+
     manifests: dict[str, CheckpointManifest] = {}
     if checkpoint_store is not None:
         manifests["feasibility"] = checkpoint_store.save(
@@ -427,7 +456,7 @@ def train_clifford_bivector_and_feasibility(
             model_family="clifford_feasibility",
             producer_module="clifford_gatr",
             step=steps,
-            metrics={"accuracy": last_feas_acc},
+            metrics={"accuracy": last_feas_acc, "ood_accuracy": ood_feas_acc},
             curriculum=generator.curriculum,
             arch_config={
                 "in_dim": feas_net.in_dim,
@@ -454,6 +483,7 @@ def train_clifford_bivector_and_feasibility(
         "feasibility_net": feas_net,
         "bivector_layer": biv_layer,
         "feasibility_acc": last_feas_acc,
+        "ood_feasibility_acc": ood_feas_acc,
         "bivector_loss": last_biv_loss,
         "rotor_equivariance_err": rotor_eq_err,
         f"spin{denoiser_sig[0]}{denoiser_sig[1]}_rotor_equivariance_err": rotor_eq_err,
@@ -698,39 +728,51 @@ def invert_m1_boundary_to_theta(
         if res_Sd > max_rel_err:
             return None
 
-    # Choose scale gauge so max|Y10| ~ 0.4 and max|Y126| ~ 0.2, then match exact products
-    y10_scale = max(float(np.max(np.abs(H_u))) / (0.85 * v_ew), 1e-8)
-    v10_u = float(np.max(np.abs(H_u))) / y10_scale
-    s10_u = v10_u / v_ew
-    s10_d = s10_u * ratio_10d_over_10u
-    Y10_rec = H_u / v10_u
-
     # Choose v_R inside the feasible range so both m_diag[0]/v_R >= exp(-16) and
-    # m_diag[-1]/v_R <= exp(2) hold simultaneously for hierarchical M_R spectra.
+    # m_diag[-1]/v_R <= exp(2) hold AND (s126_u^2 + s126_d_mag^2) <= 0.95 on the unit EW sphere,
+    # keeping ew_norm == 1.0 identically without post-clamp drift on v_R or y126_diag.
     y126_min = math.exp(-16.0)
     y126_max = math.exp(2.0)
     v_R_lo = max(1e9, float(m_diag[-1]) / (0.85 * y126_max))
     v_R_hi = min(10.0 ** 16.5, float(m_diag[0]) / (1.15 * y126_min))
-    if v_R_lo <= v_R_hi:
-        v_R = min(v_R_hi, max(v_R_lo, float(m_diag[-1]) / 0.2))
-    else:
-        v_R = max(1e9, min(10.0 ** 16.5, math.sqrt(float(m_diag[0]) * float(m_diag[-1])) / math.exp(-7.0)))
-    y126_diag = np.clip(m_diag / v_R, y126_min, y126_max)
-    s126_u = (ratio_su_over_R * v_R) / v_ew
-    s126_d_c = (ratio_sd_over_R_c * v_R) / v_ew
-    s126_d_mag = abs(s126_d_c)
-    s126_d_ph = float(np.angle(s126_d_c)) if s126_d_mag > 1e-14 else 0.0
+    r126_sq = (ratio_su_over_R ** 2 + abs(ratio_sd_over_R_c) ** 2) / (v_ew ** 2)
+    v_R_hi_sphere = min(v_R_hi, math.sqrt(0.95 / r126_sq)) if r126_sq > 0.0 else v_R_hi
 
-    # Gauge-fix onto the exact unit EW VEV sphere so BatchedSpin10YukawaTexture preserves masses
-    ew_norm = math.sqrt(s10_u ** 2 + s10_d ** 2 + s126_u ** 2 + s126_d_mag ** 2)
-    if ew_norm > 1e-15:
-        s10_u /= ew_norm
-        s10_d /= ew_norm
-        s126_u /= ew_norm
-        s126_d_mag /= ew_norm
-        Y10_rec = Y10_rec * ew_norm
-        y126_diag = y126_diag * ew_norm
-        v_R = v_R / ew_norm
+    if v_R_lo <= v_R_hi_sphere:
+        v_R = min(v_R_hi_sphere, max(v_R_lo, float(m_diag[-1]) / 0.2))
+        y126_diag = np.clip(m_diag / v_R, y126_min, y126_max)
+        s126_u = (ratio_su_over_R * v_R) / v_ew
+        s126_d_c = (ratio_sd_over_R_c * v_R) / v_ew
+        s126_d_mag = abs(s126_d_c)
+        s126_d_ph = float(np.angle(s126_d_c)) if s126_d_mag > 1e-14 else 0.0
+        rem_10_sq = max(1e-6, 1.0 - (s126_u ** 2 + s126_d_mag ** 2))
+        s10_u = math.sqrt(rem_10_sq / (1.0 + ratio_10d_over_10u ** 2))
+        s10_d = s10_u * ratio_10d_over_10u
+        Y10_rec = H_u / (v_ew * s10_u)
+    else:
+        y10_scale = max(float(np.max(np.abs(H_u))) / (0.85 * v_ew), 1e-8)
+        v10_u = float(np.max(np.abs(H_u))) / y10_scale
+        s10_u = v10_u / v_ew
+        s10_d = s10_u * ratio_10d_over_10u
+        Y10_rec = H_u / v10_u
+        if v_R_lo <= v_R_hi:
+            v_R = min(v_R_hi, max(v_R_lo, float(m_diag[-1]) / 0.2))
+        else:
+            v_R = max(1e9, min(10.0 ** 16.5, math.sqrt(float(m_diag[0]) * float(m_diag[-1])) / math.exp(-7.0)))
+        y126_diag = np.clip(m_diag / v_R, y126_min, y126_max)
+        s126_u = (ratio_su_over_R * v_R) / v_ew
+        s126_d_c = (ratio_sd_over_R_c * v_R) / v_ew
+        s126_d_mag = abs(s126_d_c)
+        s126_d_ph = float(np.angle(s126_d_c)) if s126_d_mag > 1e-14 else 0.0
+        ew_norm = math.sqrt(s10_u ** 2 + s10_d ** 2 + s126_u ** 2 + s126_d_mag ** 2)
+        if ew_norm > 1e-15:
+            s10_u /= ew_norm
+            s10_d /= ew_norm
+            s126_u /= ew_norm
+            s126_d_mag /= ew_norm
+            Y10_rec = Y10_rec * ew_norm
+            y126_diag = np.clip(y126_diag * ew_norm, y126_min, y126_max)
+            v_R = v_R / ew_norm
 
     dev = extractor.basis.device
     single = BatchedSpin10YukawaTexture(
@@ -820,12 +862,20 @@ _HANDLED_VIOLATION_CODES: frozenset[str] = frozenset(
     {
         "NON_PERTURBATIVE_YUKAWA",
         "LEPTOGENESIS_SCALE_TOO_LOW",
+        "SUB_GUT_MR_EXCEEDED",
         "LEPTOGENESIS_WRONG_BARYON_SIGN",
         "LEPTOGENESIS_INSUFFICIENT_ETA_B",
         "COSMO_DESI_SUM_MNU_EXCEEDED",
+        "COSMO_PLANCK_SUM_MNU_EXCEEDED",
         "COSMO_KAMLAND_ZEN_MBB_EXCLUDED",
+        "COSMO_LEGEND_200_MBB_EXCLUDED",
         "HIGH_CHI2_FIT",
+        "RG_MZ_CHI2_TOO_HIGH",
         "RG_LANDAU_POLE_HIT",
+        "RG_HIGGS_INSTABILITY",
+        "RG_ORDERING_SIGN_FLIP",
+        "PROTON_DECAY_SUPER_K_EXCLUDED",
+        "PROTON_DECAY_HYPER_K_EXCLUDED",
     }
 )
 
@@ -1007,6 +1057,13 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
                         9.5 + 0.6 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g)
                     )
                     model.log_y126_diag[:, 0] = -7.5
+                elif violation_bias == "SUB_GUT_MR_EXCEEDED":
+                    model.log10_vR.copy_(
+                        15.6 + 0.8 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g)
+                    )
+                    model.log_y126_diag[:, 2] = (
+                        0.5 + 0.8 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g)
+                    )
                 elif violation_bias == "LEPTOGENESIS_WRONG_BARYON_SIGN":
                     # Explicitly enforce eta_B < 0 via exact CP-phase conjugation whenever
                     # a sampled texture lands on the positive baryon-asymmetry branch.
@@ -1030,6 +1087,12 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
                         rep_chk = evaluate_flavored_leptogenesis(
                             b_chk, solver_mode="analytic_bdp", include_n2_contribution=False
                         )
+                        if abs(rep_chk.eta_B_n1) < 1e-30:
+                            # Break accidental CP conservation before checking/flipping baryon sign
+                            for p_cp in (model.y10_im, model.y120_im):
+                                if p_cp.requires_grad:
+                                    p_cp.data[b_i].add_(0.05)
+                            rep_chk = evaluate_flavored_leptogenesis(b_chk, solver_mode="analytic_bdp", include_n2_contribution=False)
                         if rep_chk.eta_B_n1 >= 0.0:
                             for p_cp in (
                                 model.y10_im,
@@ -1041,12 +1104,12 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
                             ):
                                 if p_cp.requires_grad:
                                     p_cp.data[b_i].neg_()
-                elif violation_bias == "COSMO_DESI_SUM_MNU_EXCEEDED":
+                elif violation_bias in {"COSMO_DESI_SUM_MNU_EXCEEDED", "COSMO_PLANCK_SUM_MNU_EXCEEDED"}:
                     # Lower v_R pushes light neutrino masses above 0.064 eV
                     model.log10_vR.copy_(
                         10.8 + 0.4 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g)
                     )
-                elif violation_bias == "COSMO_KAMLAND_ZEN_MBB_EXCLUDED":
+                elif violation_bias in {"COSMO_KAMLAND_ZEN_MBB_EXCLUDED", "COSMO_LEGEND_200_MBB_EXCLUDED"}:
                     # Quasi-degenerate heavy light-neutrino spectrum pushing m_bb above KamLAND-Zen bound
                     model.log10_vR.copy_(
                         10.2 + 0.5 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g)
@@ -1060,7 +1123,7 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
                         model.log10_vL.copy_(
                             -9.2 + 0.3 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g)
                         )
-                elif violation_bias == "HIGH_CHI2_FIT":
+                elif violation_bias in {"HIGH_CHI2_FIT", "RG_MZ_CHI2_TOO_HIGH", "PROTON_DECAY_SUPER_K_EXCLUDED", "PROTON_DECAY_HYPER_K_EXCLUDED"}:
                     # Flattened / inverted fermion mass hierarchy guaranteeing poor flavor chi2
                     flat_y10 = 0.12 + 0.18 * torch.rand(
                         (batch_size, 6), dtype=torch.float64, device=dev, generator=g
@@ -1071,13 +1134,24 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
                     )
                     model.v10_u_scale.copy_(torch.full((batch_size,), 0.65, dtype=torch.float64, device=dev))
                     model.v10_d_scale.copy_(torch.full((batch_size,), 0.65, dtype=torch.float64, device=dev))
-                elif violation_bias == "RG_LANDAU_POLE_HIT":
+                elif violation_bias in {"RG_LANDAU_POLE_HIT", "RG_HIGGS_INSTABILITY"}:
                     # Large O(3) Yukawas triggering a 1-loop/2-loop RG Landau pole below M_GUT
                     model.y10_re[:, 2] = (
                         2.8 + 0.9 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g)
                     )
                     model.log_y126_diag[:, 2] = (
                         1.0 + 0.45 * torch.rand(batch_size, dtype=torch.float64, device=dev, generator=g)
+                    )
+                elif violation_bias == "RG_ORDERING_SIGN_FLIP":
+                    # Deliberately inverted seesaw hierarchy relative to requested ordering
+                    wrong_l126 = (
+                        torch.tensor([-4.3, -4.1, -1.7], dtype=torch.float64, device=dev)
+                        if ordering == "NO"
+                        else torch.tensor([-5.8, -3.6, -1.6], dtype=torch.float64, device=dev)
+                    )
+                    model.log_y126_diag.copy_(
+                        wrong_l126.unsqueeze(0)
+                        + 0.2 * torch.randn((batch_size, 3), dtype=torch.float64, device=dev, generator=g)
                     )
                 else:
                     raise ValueError(f"Unsupported violation_bias: {violation_bias!r}")
@@ -1216,7 +1290,9 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
                     tgt = GUTTargetBenchmarks.nufit60(ordering)
                     chi2_v, _ = compute_gut_chi2_loss(obs, tgt, yukawas=d, reg_weight=0.0)
                     chi2_scalar = float(chi2_v[0].item())
-                    if not math.isfinite(chi2_scalar) or chi2_scalar > chi2_cap:
+                    sum_mnu_ev = float(torch.sum(obs.m_nu_ev[0]).item())
+                    floor_ev = 0.097 if ordering == "IO" else 0.057
+                    if (not math.isfinite(chi2_scalar)) or chi2_scalar > chi2_cap or sum_mnu_ev < floor_ev:
                         skipped_chi2 += 1
                         continue
 
@@ -1277,8 +1353,13 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
             1, difficulty=0.5, ordering=ordering, violation_bias=row.violation_code
         )
         with torch.no_grad():
-            obs = compute_flavor_observables(bad_model(), ordering=ordering)
-            cond = encode_observables_condition(obs, include_type_ii=self.include_type_ii)[0]
+            # Condition hard-negative texture on the physical target condition (where warm-start
+            # queries p(theta | c_target)) so contrastive margin directly suppresses bad draws.
+            cond = encode_gut_target_condition(
+                GUTTargetBenchmarks.nufit60(ordering),
+                include_type_ii=self.include_type_ii,
+                device=self.device,
+            )
             theta = self.codec.pack(bad_model)[0]
         if not (torch.isfinite(cond).all() and torch.isfinite(theta).all()):
             return None
@@ -1469,7 +1550,7 @@ def train_yukawa_flow_prior(
     Train ConditionalYukawaFlowPrior via:
       L = -E_{(theta,c) ~ pos}[log p(theta | c)]
           + neg_margin_weight * E_{(theta_bad, c_bad) ~ counterexamples}[
-                ReLU((log p(theta_bad | c_bad) - margin) / theta_dim)
+                ReLU(log p(theta_bad | c_bad) - margin)
             ]
     where `margin` defaults to `-1.0 * theta_dim` (dimension-normalized per-DOF margin).
     Applies Gaussian dequantization jitter (`replay_jitter_std`) to replayed positive blobs
@@ -1612,8 +1693,8 @@ def train_yukawa_flow_prior(
                     v_ew_gev=tgt.v_ew_gev,
                     seed=generator.seed + (71 if ord_name == "NO" else 89),
                 ).to(dev)
-                d_r = m_rand.build_yukawas_and_vevs()
-                obs_r = compute_flavor_observables(m_rand(), ordering=ord_name)
+                masses_r, d_r = m_rand.forward_with_yukawas()
+                obs_r = compute_flavor_observables(masses_r, ordering=ord_name)
                 chi2_r, _ = compute_gut_chi2_loss(obs_r, tgt, yukawas=d_r, reg_weight=0.0)
                 finite_r = chi2_r[torch.isfinite(chi2_r)]
 
@@ -1736,8 +1817,11 @@ def warm_start_batched_texture(
         with torch.no_grad():
             theta_base = codec.pack(model)
             theta_flow = flow.sample(cond, n_samples=n_flow, temperature=temperature, generator=gen)
-            # Keep flow draws finite before unpacking
-            finite_mask = torch.isfinite(theta_flow).all(dim=-1)
+            # Keep flow draws finite and bounded before unpacking (guard extreme OOD draws)
+            finite_mask = (
+                torch.isfinite(theta_flow).all(dim=-1)
+                & (torch.amax(torch.abs(theta_flow), dim=-1) <= 25.0)
+            )
             merged = theta_base.clone()
             merged[:n_flow] = torch.where(finite_mask.unsqueeze(-1), theta_flow, theta_base[:n_flow])
             codec.unpack_into(model, merged)
