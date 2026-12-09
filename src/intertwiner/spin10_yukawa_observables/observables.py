@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from intertwiner.rg_gauge_yukawa import takagi_factorization
+
 from .benchmarks import ExtractedMassMatrices, GUTTargetBenchmarks, NeutrinoOrdering
 
 # =============================================================================
@@ -60,8 +62,6 @@ def _takagi_ascending(M: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """
     M_sym = 0.5 * (M + M.transpose(-1, -2))
     if not torch.is_grad_enabled() or not M_sym.requires_grad:
-        from intertwiner.rg_gauge_yukawa import takagi_factorization
-
         orig_shape = M_sym.shape[:-2]
         flat = M_sym.detach().reshape(-1, M_sym.shape[-2], M_sym.shape[-1]).cpu().numpy()
         u_list = []

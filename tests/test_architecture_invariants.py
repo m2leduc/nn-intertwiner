@@ -85,3 +85,23 @@ def test_no_type_ignore_in_src() -> None:
             if "type: ignore" in line:
                 hits.append(f"{path.relative_to(src_root)}:{lineno}")
     assert hits == [], f"Found # type: ignore comments in src/intertwiner: {hits}"
+
+
+def test_no_library_prints_in_src() -> None:
+    """Enforce logging instead of print() outside CLI and dashboard renderer modules."""
+    src_root = Path(__file__).resolve().parents[1] / "src" / "intertwiner"
+    allowed = {
+        "cli/commands.py",
+        "cli/train.py",
+        "blackboard_dashboard/render.py",
+    }
+    hits: list[str] = []
+    for path in sorted(src_root.rglob("*.py")):
+        rel = path.relative_to(src_root).as_posix()
+        if rel in allowed:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "print":
+                hits.append(f"{rel}:{node.lineno}")
+    assert hits == [], f"Found print() calls in library modules: {hits}"

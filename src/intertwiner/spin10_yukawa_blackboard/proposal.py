@@ -19,8 +19,21 @@ from intertwiner.blackboard_controller import (
 from intertwiner.clifford_bridge_proposer import (
     hash_bridge_morphism,
 )
+from intertwiner.clifford_yukawa_generator import (
+    CONDITION_DIM,
+    ConditionalYukawaFlowPrior,
+    TextureParameterCodec,
+)
 from intertwiner.clifford_yukawa_higgs import (
     Spin10YukawaBasis,
+)
+from intertwiner.rg_gauge_yukawa_blackboard import (
+    refine_gut_targets_from_ir,
+    verify_gut_boundary_at_mz,
+)
+from intertwiner.spin10_leptogenesis_cosmo import (
+    LeptogenesisCosmoGateConfig,
+    evaluate_leptogenesis_and_cosmo,
 )
 from intertwiner.spin10_yukawa_observables import (
     DifferentiableSpin10MassExtractor,
@@ -32,6 +45,10 @@ from intertwiner.spin10_yukawa_optimizer import (
     OptimizerConfig,
     YukawaFitResult,
     optimize_spin10_yukawa_texture,
+)
+from intertwiner.training_generators_base import (
+    CheckpointIntegrityError,
+    ContentAddressedCheckpointStore,
 )
 
 if TYPE_CHECKING:
@@ -271,16 +288,6 @@ class YukawaProposalAddon:
             4. Score true M_Z PDG + NuFIT 6.0 (NO or IO) chi2 and refine GUT targets.
         Returns the lowest-chi2_MZ viable iteration across the shooting pass.
         """
-        # Lazy imports keep module graph acyclic with rg_gauge_yukawa_blackboard.py
-        from intertwiner.rg_gauge_yukawa_blackboard import (
-            refine_gut_targets_from_ir,
-            verify_gut_boundary_at_mz,
-        )
-        from intertwiner.spin10_leptogenesis_cosmo import (
-            LeptogenesisCosmoGateConfig,
-            evaluate_leptogenesis_and_cosmo,
-        )
-
         extractor = self._ensure_engine()
         cfg, key, gates = self.build_config_for_round(repair=repair)
         cfg_hp = self.get_config_hp(key)
@@ -305,18 +312,7 @@ class YukawaProposalAddon:
         flow_prior = None
         self._last_flow_version_tag = None
         if self.ckpt_root_dir is not None and self.ckpt_root_dir.exists():
-            from intertwiner.training_generators_base import (
-                CheckpointIntegrityError,
-                ContentAddressedCheckpointStore,
-            )
-
             try:
-                from intertwiner.clifford_yukawa_generator import (
-                    CONDITION_DIM,
-                    ConditionalYukawaFlowPrior,
-                    TextureParameterCodec,
-                )
-
                 t_tag = "t2" if cfg.include_type_ii else "t1"
                 fam_name = f"yukawa_flow_{cfg.mode}_{t_tag}"
                 cstore = ContentAddressedCheckpointStore(self.ckpt_root_dir)

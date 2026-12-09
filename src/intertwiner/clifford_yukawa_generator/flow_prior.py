@@ -16,6 +16,7 @@ from intertwiner.spin10_yukawa_observables import (
     NeutrinoOrdering,
     TextureMode,
     compute_flavor_observables,
+    compute_gut_chi2_loss,
 )
 from intertwiner.training_generators_base import (
     CheckpointManifest,
@@ -297,8 +298,6 @@ def train_yukawa_flow_prior(
     flow.eval()
     warm_val: dict[str, dict[str, float]] = {}
     if validate_warm_starts and n_val_samples >= 4:
-        from intertwiner.spin10_yukawa_observables import compute_gut_chi2_loss
-
         pert_limit = math.sqrt(4.0 * math.pi)
         val_orderings: tuple[NeutrinoOrdering, ...] = generator.orderings or ("NO", "IO")
         with torch.no_grad():

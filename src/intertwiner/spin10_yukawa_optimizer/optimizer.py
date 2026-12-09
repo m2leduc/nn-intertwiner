@@ -9,6 +9,7 @@ from typing import Any
 
 import torch
 
+from intertwiner.clifford_yukawa_generator import TextureParameterCodec, warm_start_batched_texture
 from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis
 from intertwiner.spin10_yukawa_observables import (
     BatchedSpin10YukawaTexture,
@@ -59,8 +60,6 @@ def optimize_spin10_yukawa_texture(
 
     # --- Stage 1: Batched Multi-Start AdamW (Hybrid Top-B when flow_prior provided) ---
     if flow_prior is not None:
-        from intertwiner.clifford_yukawa_generator import TextureParameterCodec, warm_start_batched_texture
-
         m_flow = warm_start_batched_texture(
             flow_prior,
             extractor,

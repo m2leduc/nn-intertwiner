@@ -10,6 +10,7 @@ import torch
 
 from intertwiner._contracts import CounterexampleRow, GUTYukawaBoundaryExport
 from intertwiner.off_blackboard_store import LocalArtifactStore
+from intertwiner.spin10_leptogenesis_cosmo import evaluate_flavored_leptogenesis
 from intertwiner.spin10_yukawa_observables import (
     BatchedSpin10YukawaTexture,
     DifferentiableSpin10MassExtractor,
@@ -17,6 +18,7 @@ from intertwiner.spin10_yukawa_observables import (
     NeutrinoOrdering,
     TextureMode,
     compute_flavor_observables,
+    compute_gut_chi2_loss,
 )
 from intertwiner.training_generators_base import (
     BaseTrainingGenerator,
@@ -250,8 +252,6 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
                 elif violation_bias == "LEPTOGENESIS_WRONG_BARYON_SIGN":
                     # Explicitly enforce eta_B < 0 via exact CP-phase conjugation whenever
                     # a sampled texture lands on the positive baryon-asymmetry branch.
-                    from intertwiner.spin10_leptogenesis_cosmo import evaluate_flavored_leptogenesis
-
                     masses_chk = model()
                     v_ew_chk = model.v_ew_gev
                     for b_i in range(batch_size):
@@ -426,8 +426,6 @@ class Spin10YukawaForwardGenerator(BaseTrainingGenerator[YukawaForwardPair]):
         max_replay_chi2: float | None = None,
     ) -> int:
         """Recover canonical (theta, condition) pairs from stored GUT_YUKAWA_BOUNDARY blobs."""
-        from intertwiner.spin10_yukawa_observables import compute_gut_chi2_loss
-
         chi2_cap = self.max_replay_chi2 if max_replay_chi2 is None else max_replay_chi2
         ingested = 0
         skipped_mode = 0

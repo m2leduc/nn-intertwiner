@@ -21,6 +21,8 @@ from intertwiner.clifford_yukawa_higgs import (
     analyze_higgs_breaking_pattern,
 )
 from intertwiner.equivariant_simplicial_gnn import (
+    EquivariantTannerNeuralBP,
+    GaugeEquivariantSimplicialLayer,
     run_qec_tanner_rg_experiment,
     run_su2_simplicial_rg_experiment,
 )
@@ -32,6 +34,10 @@ from intertwiner.gap_sla_branching import (
 )
 from intertwiner.gap_sla_chain import ChainStepSpec, SymmetryBreakingChainSpec
 from intertwiner.jet_sindy_poincare import analyze_jet_trajectories
+from intertwiner.training_generators_base import (
+    CheckpointIntegrityError,
+    ContentAddressedCheckpointStore,
+)
 
 from .models import BlackboardArtifactRow, ProducerName, RepairTicket, SearchMemory
 
@@ -183,11 +189,6 @@ class ProposalEngine:
     def _load_trained_su2_layer(self) -> tuple[Any | None, str]:
         if self.ckpt_root_dir is None or not self.ckpt_root_dir.exists():
             return None, "simplicial_gnn_v1"
-        from intertwiner.equivariant_simplicial_gnn import GaugeEquivariantSimplicialLayer
-        from intertwiner.training_generators_base import (
-            CheckpointIntegrityError,
-            ContentAddressedCheckpointStore,
-        )
 
         try:
             cstore = ContentAddressedCheckpointStore(self.ckpt_root_dir)
@@ -208,11 +209,6 @@ class ProposalEngine:
     def _load_trained_qec_decoder(self) -> tuple[Any | None, str]:
         if self.ckpt_root_dir is None or not self.ckpt_root_dir.exists():
             return None, "tanner_bp_v1"
-        from intertwiner.equivariant_simplicial_gnn import EquivariantTannerNeuralBP
-        from intertwiner.training_generators_base import (
-            CheckpointIntegrityError,
-            ContentAddressedCheckpointStore,
-        )
 
         try:
             cstore = ContentAddressedCheckpointStore(self.ckpt_root_dir)

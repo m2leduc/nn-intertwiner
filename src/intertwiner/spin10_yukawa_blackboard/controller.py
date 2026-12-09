@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 import math
 import tempfile
 from pathlib import Path
@@ -26,15 +27,21 @@ from intertwiner.clifford_bridge_proposer import (
     CommutingCheck,
     hash_bridge_morphism,
 )
+from intertwiner.off_blackboard_store import (
+    LocalArtifactStore,
+    register_blob_in_postgres,
+)
 from intertwiner.spin10_yukawa_optimizer import (
     OptimizerConfig,
 )
 
 if TYPE_CHECKING:
-    from intertwiner.off_blackboard_store import BlobRecord, LocalArtifactStore
+    from intertwiner.off_blackboard_store import BlobRecord
 from .dispatcher import _YUKAWA_OP_TO_VIOLATION, YukawaAwareGateDispatcher
 from .models import _rat_ast
 from .proposal import YukawaAdaptiveHyperparams, YukawaProposalAddon
+
+logger = logging.getLogger(__name__)
 
 # =============================================================================
 # 4. 4-Arm YukawaOuterSearchController (16 NO/IO + Blob Store + 2-Loop Shooting)
@@ -80,8 +87,6 @@ class YukawaOuterSearchController(OuterSearchController):
         if blob_store is not None:
             self.blob_store: LocalArtifactStore | None = blob_store
         elif blob_root_dir is not None:
-            from intertwiner.off_blackboard_store import LocalArtifactStore
-
             self.blob_store = LocalArtifactStore(blob_root_dir)
         else:
             self.blob_store = None
@@ -141,8 +146,6 @@ class YukawaOuterSearchController(OuterSearchController):
     ) -> None:
         self.blob_links.setdefault(artifact_hash, []).append((link_role, rec.blob_hash))
         if self.pg_dsn is not None:
-            from intertwiner.off_blackboard_store import register_blob_in_postgres
-
             await register_blob_in_postgres(
                 self.pg_dsn, rec, artifact_hash=artifact_hash, link_role=link_role
             )
@@ -286,8 +289,6 @@ class YukawaOuterSearchController(OuterSearchController):
 # =============================================================================
 
 async def _run_full_shooting_and_blob_test(rounds: int = 6) -> None:
-    from intertwiner.off_blackboard_store import LocalArtifactStore
-
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dispatcher = YukawaAwareGateDispatcher()
     store = InMemoryBlackboardStore(dispatcher=dispatcher)
@@ -317,7 +318,7 @@ async def _run_full_shooting_and_blob_test(rounds: int = 6) -> None:
         # 1. Confirm complete 16-configuration NO/IO sweep grid
         assert len(ctrl.yukawa_addon._grid) == 16
         assert {k[1] for k in ctrl.yukawa_addon._grid} == {"NO", "IO"}
-        print(f"[PASS] 16-configuration NO/IO grid verified (device={dev}).")
+        logger.info("[PASS] 16-configuration NO/IO grid verified (device=%s).", dev)
 
         # 2. Inject a deliberate RG_HIGGS_INSTABILITY counterexample -> verify automatic repair
         bad_rg_bridge = BridgeMorphism(
@@ -367,17 +368,25 @@ async def _run_full_shooting_and_blob_test(rounds: int = 6) -> None:
         loaded_b = blob_store.load_gut_boundary(b_hash_0, verify_hash=True)
         assert np.array_equal(loaded_b.Y_u, ctrl.yukawa_addon.last_boundary_exports[h_uv_0].Y_u)
 
-        print("\n--- Updated YukawaOuterSearchController Summary ---")
-        print(
-            f"[PASS] Repaired RG_HIGGS_INSTABILITY (lam_gut: 0.04 -> {ctrl.yukawa_addon.hp.lam_gut:.2f}); "
-            f"shooting refined {len(ctrl.yukawa_addon.targets_by_config)} config target(s)."
+        logger.info("--- Updated YukawaOuterSearchController Summary ---")
+        logger.info(
+            "[PASS] Repaired RG_HIGGS_INSTABILITY (lam_gut: 0.04 -> %.2f); "
+            "shooting refined %d config target(s).",
+            ctrl.yukawa_addon.hp.lam_gut,
+            len(ctrl.yukawa_addon.targets_by_config),
         )
-        print(
-            f"[PASS] LocalArtifactStore verified {scrub['verified_count']} blobs "
-            f"(corrupt={scrub['corrupt_count']}); linked artifacts={len(ctrl.blob_links)}"
+        logger.info(
+            "[PASS] LocalArtifactStore verified %d blobs (corrupt=%d); linked artifacts=%d",
+            scrub["verified_count"],
+            scrub["corrupt_count"],
+            len(ctrl.blob_links),
         )
         for arm_name, st in ctrl.memory.arms.items():
-            print(
-                f"  Arm {arm_name:11s}: pulls={st.pulls}, passes={st.passes}, "
-                f"fails={st.fails}, reward={st.reward_sum:.2f}"
+            logger.info(
+                "  Arm %11s: pulls=%d, passes=%d, fails=%d, reward=%.2f",
+                arm_name,
+                st.pulls,
+                st.passes,
+                st.fails,
+                st.reward_sum,
             )
