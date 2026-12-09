@@ -317,7 +317,10 @@ def test_dispatcher_rejects_forged_spec_and_nan_bridge() -> None:
         artifact_kind="ALGEBRAIC_SPEC",
         payload={"algebra_name": "forged_spec", "symbolic_pass": True, "is_verified": True},
     )
-    assert alg_res.granted_state != "SYMBOLIC_PASS"
+    assert alg_res.verdict == "FAIL"
+    assert alg_res.granted_state is None
+    assert alg_res.counterexample_witness is not None
+    assert alg_res.counterexample_witness["violation"] == "MISSING_ANOMALY_CUBIC_GAUGE"
 
     bridge_res = disp.evaluate(
         canonical_hash="b" * 64,
@@ -371,7 +374,9 @@ def test_dispatcher_rejects_trivial_zero_vf_and_fake_symmetry() -> None:
             SymmetryGenerator(name="L_fake", vector_field_ast={"x": Sym("x"), "y": Rat(0)}, commutator_residual_inf=0.0)
         ],
     ).model_dump(mode="json")
-    assert disp.evaluate(canonical_hash="b" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=bad_sym).verdict == "FAIL"
+    r_sym = disp.evaluate(canonical_hash="b" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=bad_sym)
+    assert r_sym.verdict == "FAIL" and r_sym.counterexample_witness is not None
+    assert r_sym.counterexample_witness["violation"] == "INVARIANT_DRIFT_EXCEEDED"
 
 
 def test_dispatcher_undecided_without_gap_and_fails_missing_anomaly_fields() -> None:

@@ -170,7 +170,7 @@ def test_coupled_rg_takagi_sindy_shooting_and_blob_store(tmp_path: Path) -> None
         mod = {k: z[k].copy() for k in z.files}
     mod["Y_u"][2, 2] += 1e-5
     _atomic_write_npz(tamper_p, mod, compressed=True)
-    with pytest.raises(BlobIntegrityError):
+    with pytest.raises(BlobIntegrityError, match="mismatch|corrupt|hash"):
         store.load_gut_boundary(rec_b.blob_hash, verify_hash=True)
 
     # 4. Exact 7D SM 1-loop SINDy recovery from coupled RG trajectories

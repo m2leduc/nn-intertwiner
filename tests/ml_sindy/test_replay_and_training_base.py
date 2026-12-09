@@ -189,7 +189,7 @@ def test_checkpoint_store_roundtrip_and_tamper_detection(tmp_path: Path) -> None
     bundle = torch.load(pt_path, map_location="cpu", weights_only=True)
     bundle["state_dict"]["0.weight"][0, 0] += 1e-4
     torch.save(bundle, pt_path)
-    with pytest.raises(CheckpointIntegrityError):
+    with pytest.raises(CheckpointIntegrityError, match="hash mismatch"):
         cstore.load_into(m2, man1.checkpoint_hash, verify_hash=True)
 
 
@@ -204,13 +204,13 @@ def test_checkpoint_metadata_tamper_and_state_dict_hashing(tmp_path: Path) -> No
     man = cs.save(nn.Linear(2, 2), model_family="valid_net", producer_module="bridge_opt", step=1)
     mp = cs._meta_path(man.checkpoint_hash)
     mp.write_text(mp.read_text().replace(man.model_version_tag, "forged@00000000"), encoding="utf-8")
-    with pytest.raises(CheckpointIntegrityError):
+    with pytest.raises(CheckpointIntegrityError, match="metadata|version|hash|tamper|corrupt"):
         cs.load_into(nn.Linear(2, 2), man.checkpoint_hash)
 
     assert hash_state_dict({"w": torch.tensor([0.0, 1.0], dtype=torch.float64)}, model_family="t") == (
         hash_state_dict({"w": torch.tensor([-0.0, 1.0], dtype=torch.float64)}, model_family="t")
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Non-finite values in checkpoint tensor"):
         hash_state_dict({"w": torch.tensor([float("nan")], dtype=torch.float64)}, model_family="t")
 
 
@@ -228,7 +228,7 @@ def test_base_training_generator_and_witness_formatting() -> None:
         def decode_positive_replay(self, sample: Any) -> int:
             return 0
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Invalid"):
         _DummyGen(model_family="../escape", producer_modules=("bridge_opt",))
     dg = _DummyGen(model_family="ok_gen", producer_modules=("bridge_opt",))
     dg.replay.add_negative("x", "HIGH_CHI2_FIT", {})

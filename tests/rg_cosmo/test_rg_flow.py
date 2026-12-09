@@ -82,7 +82,7 @@ def test_fixed_point_candidate_json_and_validation_guards() -> None:
         stability="UNPHYSICAL",
     )
     assert json.dumps(fp.model_dump(mode="json"), allow_nan=False)
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="factor_weights"):
         MatterMultiplet(field_kind="weyl_fermion", factor_weights=((-1, 0),), factor_dims=(3,))
 
     fake_rg_km: Any = SimpleNamespace(
@@ -163,7 +163,7 @@ def test_coupled_betas_flavor_covariance_and_noncommuting_2loop() -> None:
     beta_W = compute_coupled_betas(st, loop_order=1)[9]
     beta_W_rot = compute_coupled_betas(st_rot, loop_order=1)[9]
     expected_rot = U_L @ beta_W @ U_L.T
-    assert float(np.linalg.norm(beta_W_rot - expected_rot) / np.linalg.norm(expected_rot)) < 1e-14
+    np.testing.assert_allclose(beta_W_rot, expected_rot, rtol=1e-13, atol=1e-14 * float(np.linalg.norm(expected_rot)))
 
     st_q = CoupledRGState(
         scale_log_mu=st.scale_log_mu, g1=st.g1, g2=st.g2, g3=st.g3, lam=st.lam,
@@ -171,7 +171,7 @@ def test_coupled_betas_flavor_covariance_and_noncommuting_2loop() -> None:
     )
     b_yu = compute_coupled_betas(st, loop_order=2)[4]
     b_yu_q = compute_coupled_betas(st_q, loop_order=2)[4]
-    assert float(np.linalg.norm(b_yu_q - U_Q @ b_yu) / np.linalg.norm(b_yu)) < 1e-13
+    np.testing.assert_allclose(b_yu_q, U_Q @ b_yu, rtol=1e-12, atol=1e-13 * float(np.linalg.norm(b_yu)))
     Hu, Hd = Y_u @ Y_u.conj().T, Y_d @ Y_d.conj().T
     assert float(np.linalg.norm(Hu @ Hd - Hd @ Hu)) > 1e-4
 

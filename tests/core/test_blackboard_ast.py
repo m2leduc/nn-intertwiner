@@ -174,5 +174,5 @@ def test_ast_canonicalization_idempotence_and_bounded_rationals() -> None:
         approx = node.value.p / node.value.q
         assert approx == pytest.approx(val, rel=1e-3), (val, approx)
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="value"):
         ExprAST(op="add", value="bogus", args=[Sym("x")])

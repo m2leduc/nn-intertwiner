@@ -73,7 +73,7 @@ def test_cli_init_db_migrations_and_sqlstate_handling(monkeypatch: pytest.Monkey
         cli_cmds._cmd_init_db("postgresql://fake")
 
     _install_fake_psycopg(_FakeCur(fail_state="42000"))
-    with pytest.raises(_FakePgError):
+    with pytest.raises(_FakePgError, match="42000"):
         cli_cmds._cmd_init_db("postgresql://fake")
 
 

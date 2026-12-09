@@ -30,7 +30,7 @@ from intertwiner.training_generators_base import ContentAddressedCheckpointStore
 
 
 def test_su2_simplicial_rg_generator_and_checkpoint(tmp_path: Path) -> None:
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device("cpu")
     ckpt_store = ContentAddressedCheckpointStore(tmp_path / "gnn_ckpts")
 
     su2_gen = SU2LatticeRGGenerator(
@@ -52,7 +52,7 @@ def test_su2_simplicial_rg_generator_and_checkpoint(tmp_path: Path) -> None:
 
 
 def test_qec_tanner_bp_multicode_training_and_hgp58_equivariance(tmp_path: Path) -> None:
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device("cpu")
     ckpt_store = ContentAddressedCheckpointStore(tmp_path / "qec_ckpts")
     qec_gen = QECTannerTrainingGenerator(shots_per_batch=24, seed=7, device=dev)
     assert {"toric_d4", "surface_d3", "surface_d5", "hgp_34_4_3"} == set(qec_gen.code_names)
@@ -82,8 +82,9 @@ def test_qec_tanner_bp_multicode_training_and_hgp58_equivariance(tmp_path: Path)
         ],
         field="GF2",
     )
-    syn = torch.randint(0, 2, (3, qldpc58.hz_csr.shape[0]), dtype=torch.float64, device=dev)
-    llr = torch.randn((3, qldpc58.n), dtype=torch.float64, device=dev) * 0.3 + 2.5
+    t_gen = torch.Generator(device=dev).manual_seed(13)
+    syn = torch.randint(0, 2, (3, qldpc58.hz_csr.shape[0]), dtype=torch.float64, device=dev, generator=t_gen)
+    llr = torch.randn((3, qldpc58.n), dtype=torch.float64, device=dev, generator=t_gen) * 0.3 + 2.5
     with torch.no_grad():
         o1 = bp_reload(qldpc58.hz_csr, syn, llr)
         o2 = bp_reload(hz_perm, syn[:, torch.tensor(inv_c, device=dev)], llr[:, torch.tensor(inv_v, device=dev)])
@@ -111,7 +112,7 @@ def test_gnn_zero_smearing_qec_scale_and_gate_contracts() -> None:
     qec_art = run_qec_tanner_rg_experiment(
         AlgebraicSpecRef(canonical_hash="z2", cartan_type="U1"), L=4, n_shots=32
     )
-    assert len(qec_art.spec.rg_trajectory) >= 6
+    assert len(qec_art.spec.rg_trajectory) == 6
     assert qec_art.spec.rg_trajectory[0].scale_log_mu > qec_art.spec.rg_trajectory[-1].scale_log_mu
     assert "K_z2_bare" not in qec_art.spec.rg_trajectory[0].couplings
 
@@ -135,5 +136,5 @@ def test_gnn_zero_smearing_qec_scale_and_gate_contracts() -> None:
     )
     assert res_qec.verdict == "PASS" and res_qec.granted_state == "SYMBOLIC_PASS"
     assert len(qec.spec.observables) == 2 * len(qec.spec.rg_trajectory)
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="field"):
         SparseMatrixCSR(shape=(1, 2), field="Z", row_ptr=[0, 1], col_idx=[0], vals=[0])

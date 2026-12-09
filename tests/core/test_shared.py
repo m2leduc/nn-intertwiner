@@ -40,7 +40,7 @@ def test_sanitize_json_and_hash_helpers() -> None:
     assert for_hash["inf"] == "nonfinite:inf"
     assert for_hash["nested"][1][0] == "nonfinite:-inf"
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Out of range float values"):
         _shared.canonical_json_bytes({"bad": math.nan})
 
     b1 = _shared.canonical_json_bytes({"b": 2, "a": 1})
@@ -102,7 +102,7 @@ def test_run_gap_json_script_error_and_success_paths(
             returncode=-1, stdout="out", stderr="err", timed_out=True
         ),
     )
-    with pytest.raises(subprocess.TimeoutExpired):
+    with pytest.raises(subprocess.TimeoutExpired, match="timed out"):
         _shared.run_gap_json_script(lambda out: f"PrintTo({out!r}, 1);", timeout_sec=1.5)
 
     # Non-zero exit with custom formatter
@@ -144,13 +144,13 @@ def test_ivp_attrs_and_cli_validators() -> None:
 
     assert _shared.positive_int("3") == 3
     for bad_int in ["0", "-2"]:
-        with pytest.raises(argparse.ArgumentTypeError):
+        with pytest.raises(argparse.ArgumentTypeError, match="positive integer"):
             _shared.positive_int(bad_int)
 
     assert _shared.non_negative_float("0.0") == 0.0
     assert _shared.non_negative_float("2.5") == 2.5
     for bad_float in ["-0.1", "nan", "inf"]:
-        with pytest.raises(argparse.ArgumentTypeError):
+        with pytest.raises(argparse.ArgumentTypeError, match="non-negative float"):
             _shared.non_negative_float(bad_float)
 
 

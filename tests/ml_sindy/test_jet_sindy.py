@@ -90,15 +90,21 @@ def test_jet_sindy_single_monomial_koopman_and_f2_betti1() -> None:
         trajs.append(samples)
     ds = pack_jet_trajectories(trajs, symbol_order=["x0", "x1"])
     invs = discover_unnamed_invariants(ds, max_poly_degree=1, include_inverse_couplings=False)
-    assert len(invs) >= 1
-    assert any(inv.max_drift_dh_dt < 1e-8 for inv in invs)
+    assert len(invs) == 1
+    assert invs[0].max_drift_dh_dt < 1e-8
 
     t_fwd = np.linspace(0.0, 2.0, 40)
     x_fwd = np.column_stack([np.exp(-0.5 * t_fwd), np.exp(-1.5 * t_fwd)])
     modes_fwd = estimate_koopman_eigenvalues_edmd(t_fwd, x_fwd, obs_degree=1)
     modes_rev = estimate_koopman_eigenvalues_edmd(t_fwd[::-1], x_fwd[::-1], obs_degree=1)
-    assert any(abs(re - (-0.5)) < 1e-3 and abs(im) < 1e-3 for re, im in modes_fwd)
-    assert any(abs(re - (-0.5)) < 1e-3 and abs(im) < 1e-3 for re, im in modes_rev)
+    assert any(
+        math.isclose(re, -0.5, rel_tol=0.0, abs_tol=1e-3) and math.isclose(im, 0.0, rel_tol=0.0, abs_tol=1e-3)
+        for re, im in modes_fwd
+    )
+    assert any(
+        math.isclose(re, -0.5, rel_tol=0.0, abs_tol=1e-3) and math.isclose(im, 0.0, rel_tol=0.0, abs_tol=1e-3)
+        for re, im in modes_rev
+    )
 
     angles = np.linspace(0.0, 2.0 * math.pi, 40, endpoint=False)
     s1_pts = np.column_stack([np.cos(angles), np.sin(angles)])
@@ -149,7 +155,7 @@ def test_sindy_multiscale_and_nonuniform_edmd() -> None:
     eigs = estimate_koopman_eigenvalues_edmd(
         t_nu, np.column_stack([np.cos(t_nu), np.sin(t_nu)]), obs_degree=1
     )
-    assert any(abs(abs(im) - 1.0) < 0.05 for _, im in eigs)
+    assert any(math.isclose(abs(im), 1.0, rel_tol=0.0, abs_tol=0.05) for _, im in eigs)
 
 
 def test_sindy_generator_families_and_poincare_denoiser_guards(tmp_path: Path) -> None:
@@ -187,7 +193,7 @@ def test_sindy_generator_families_and_poincare_denoiser_guards(tmp_path: Path) -
     _, _, stats0 = train_sindy_and_amortized_poincare(gen, steps=0, batch_size=2)
     assert math.isfinite(stats0["final_dim_mae"]) and math.isfinite(stats0["final_denoise_loss"])
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="non-finite values"):
         pack_jet_trajectories([[JetSpaceSample(scale_log_mu=0.0, jet_order=1, jets={"x": [float("nan"), 0.0]})]])
 
     s_gen = SINDyTrajectoryGenerator(n_points=40, device=torch.device("cpu"))

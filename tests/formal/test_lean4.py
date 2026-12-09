@@ -168,7 +168,7 @@ def test_lean4_identifier_and_generator_sanitization() -> None:
     assert _sanitize_lean_ident("theorem") == "id_theorem"
     assert _sanitize_lean_ident("def") == "id_def"
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="empty expression-identities bundle"):
         compile_expr_identities_bundle([])
 
     x, y = sp.symbols("x y")
@@ -189,38 +189,46 @@ def test_lean4_identifier_and_generator_sanitization() -> None:
 
 
 @pytest.mark.parametrize(
-    "patch",
+    ("patch", "expected_verdict", "expected_violation"),
     [
-        {"anomaly_cubic_gauge": {"p": 0.9, "q": 1}},
-        {"anomaly_cubic_gauge": {"p": False, "q": 1}},
-        {"witten_su2_parity": -2},
-        {
-            "invariant_basis": [
-                {
-                    "label": "id",
-                    "grade": 0,
-                    "degree": 1,
-                    "expr": Op("eq", Op("add", Sym("x"), Rat(0)), Sym("x")).model_dump(mode="json"),
-                },
-                {
-                    "label": "bad",
-                    "grade": 0,
-                    "degree": 0,
-                    "expr": Op("lt", Rat(1), Rat(0)).model_dump(mode="json"),
-                },
-            ]
-        },
-        {"invariant_basis": [123]},
+        ({"anomaly_cubic_gauge": {"p": 0.9, "q": 1}}, "UNDECIDED", "LEAN4_UNFORMALIZABLE"),
+        ({"anomaly_cubic_gauge": {"p": False, "q": 1}}, "UNDECIDED", "LEAN4_UNFORMALIZABLE"),
+        ({"witten_su2_parity": -2}, "FAIL", "UNTRUSTED_AXIOM_DETECTED"),
+        (
+            {
+                "invariant_basis": [
+                    {
+                        "label": "id",
+                        "grade": 0,
+                        "degree": 1,
+                        "expr": Op("eq", Op("add", Sym("x"), Rat(0)), Sym("x")).model_dump(mode="json"),
+                    },
+                    {
+                        "label": "bad",
+                        "grade": 0,
+                        "degree": 0,
+                        "expr": Op("lt", Rat(1), Rat(0)).model_dump(mode="json"),
+                    },
+                ]
+            },
+            "UNDECIDED",
+            "LEAN4_UNFORMALIZABLE",
+        ),
+        ({"invariant_basis": [123]}, "UNDECIDED", "LEAN4_UNFORMALIZABLE"),
     ],
 )
-def test_lean4_rejects_malformed_or_false_algebraic_patches(patch: dict[str, Any]) -> None:
+def test_lean4_rejects_malformed_or_false_algebraic_patches(
+    patch: dict[str, Any], expected_verdict: str, expected_violation: str
+) -> None:
     plugin = Lean4VerifierPlugin()
     res = plugin.verify_artifact(
         canonical_hash="a" * 64,
         artifact_kind="ALGEBRAIC_SPEC",
         payload={**_base_algebraic_payload(), **patch},
     )
-    assert res.verdict != "PASS", (patch, res)
+    assert res.verdict == expected_verdict, (patch, res)
+    assert res.counterexample_witness is not None
+    assert res.counterexample_witness["violation"] == expected_violation
 
 
 def test_lean4_rejects_bad_jacobi_and_nested_pow_dos() -> None:
@@ -264,9 +272,9 @@ def test_lean4_sindy_conservation_guards_and_bridge_promotion_gate() -> None:
     assert "sindy_vf_nonzero" in b_zero.theorem_names
 
     t0 = time.perf_counter()
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="outside allowed Laurent PExpr range"):
         compile_sindy_conservation_bundle({"x": Sym("x")}, [Op("pow", Rat(1, 2), Rat(10**9))])
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="outside allowed Laurent PExpr range"):
         compile_sindy_conservation_bundle({"x": Sym("x")}, [Op("pow", Rat(1, 2), Rat(-(10**9)))])
     assert (time.perf_counter() - t0) < 0.2
 

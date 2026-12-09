@@ -135,10 +135,10 @@ def test_clifford_bivector_spinor_and_yukawa_higgs() -> None:
 
     biv_layer = SpinEquivariantBivectorLayer(alg31, c_in=3, c_out=2)
     sp_layer = SpinEquivariantSpinorBilinearLayer(rep31, c_spin_in=2, c_biv_in=2, c_spin_out=2, sector="Dirac")
-    torch.manual_seed(0)
-    x_b = torch.randn(2, 3, alg31.m, dtype=torch.float64, device=alg31.device)
-    psi = torch.randn(2, 2, rep31.dirac_dim, dtype=torch.complex128, device=alg31.device)
-    th = torch.randn(alg31.m, dtype=torch.float64, device=alg31.device) * 0.2
+    gen = torch.Generator(device=alg31.device).manual_seed(0)
+    x_b = torch.randn(2, 3, alg31.m, dtype=torch.float64, device=alg31.device, generator=gen)
+    psi = torch.randn(2, 2, rep31.dirac_dim, dtype=torch.complex128, device=alg31.device, generator=gen)
+    th = torch.randn(alg31.m, dtype=torch.float64, device=alg31.device, generator=gen) * 0.2
     Ad_R = alg31.spin_adjoint_matrix(th)
     R_sp = rep31.spin_rotor(th, sector="Dirac")
     with torch.no_grad():

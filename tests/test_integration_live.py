@@ -233,7 +233,7 @@ def test_live_postgres_nan_rejection_and_init_db_idempotence() -> None:
 
     with psycopg.connect(dsn) as conn:
         with conn.cursor() as cur:
-            with pytest.raises(psycopg.errors.CheckViolation):
+            with pytest.raises(psycopg.errors.CheckViolation, match="blackboard_artifacts"):
                 cur.execute(
                     """
                     INSERT INTO blackboard_artifacts (

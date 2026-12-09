@@ -32,7 +32,7 @@ def test_gap_chain_rational_linalg_and_u1_orthogonalization() -> None:
         matmul_q([[Fraction(1)]], [[Fraction(1)], [Fraction(2)]])
     with pytest.raises(ValueError, match="matvec_q row"):
         matvec_q([[Fraction(1), Fraction(2)]], [Fraction(1)])
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Degenerate or linearly dependent U\\(1\\) generator"):
         orthogonalize_and_scale_new_u1_rows(
             [[Fraction(1), Fraction(0)], [Fraction(2), Fraction(0)]],
             [[Fraction(2), Fraction(0)], [Fraction(0), Fraction(2)]],

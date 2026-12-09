@@ -38,7 +38,7 @@ from intertwiner.gap_sla_branching import (
 def test_gap_lie_runner_escaping_and_script_guards() -> None:
     assert validate_and_escape_gap_path(r"C:\tmp\out.json") == r"C:\\tmp\\out.json"
     for bad in ["", "bad\npath", 'bad"path', "bad'path"]:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="cannot be empty|forbidden"):
             validate_and_escape_gap_path(bad)
 
     with pytest.raises(ValueError, match="non-negative"):
@@ -207,7 +207,7 @@ def test_gap_sla_runner_mocked_responses(monkeypatch: pytest.MonkeyPatch) -> Non
         "run_gap_json_script",
         lambda *_a, **_kw: ("s", "{}", {"ok": False, "error": "SUBALGEBRA_NOT_FOUND_IN_SLA_DB"}),
     )
-    with pytest.raises(GapSlaDefinitiveRejectionError):
+    with pytest.raises(GapSlaDefinitiveRejectionError, match="SUBALGEBRA_NOT_FOUND_IN_SLA_DB"):
         run_gap_sla_step("A", 4, "A2 + A1 + U1", emb, [[1, 0, 0, 0]])
 
     monkeypatch.setattr(
@@ -345,7 +345,7 @@ def test_gap_lie_global_u1_scaling_and_injection_guards() -> None:
         validate_simple_cartan,
     )
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Invalid Cartan specification"):
         canonicalize_cartan_spec("fail")
     assert canonicalize_cartan_spec("U(2)") == (("A1",), 1)
 
@@ -367,15 +367,16 @@ def test_gap_lie_global_u1_scaling_and_injection_guards() -> None:
         u1_matching="up_to_nonzero_scale",
         simple_factors=[("A", 1)],
     )
-    assert len(mismatches) >= 1
+    assert len(mismatches) == 1
+    assert mismatches[0]["violation"] == "BRANCHING_GLOBAL_U1_SCALE_MISMATCH"
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="forbidden quote character"):
         validate_and_escape_gap_path('/tmp/x"; Exec("id"); #')
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="forbidden control character"):
         validate_and_escape_gap_path("/tmp/bad\npath")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="expected rank >= 1"):
         validate_simple_cartan("A", 0)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Invalid simple Cartan family"):
         validate_simple_cartan("Z", 3)
 
 
@@ -395,11 +396,11 @@ def test_gap_lie_numeric_keys_and_cartan_guards() -> None:
     )
     assert w_off is None and names_off == ["10", "11", "12"]
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Cartan factor exponent"):
         canonicalize_cartan_spec("A1^5000")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must be non-negative"):
         so_killing_signature(-1, 2)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="out of bounds"):
         build_gap_verification_script(3, {(1, 2, 4): Fraction(1)}, "/tmp/x.json")
 
 
@@ -417,9 +418,9 @@ def test_gap_sla_step_canonicalization_d4_triality_and_d2_fail() -> None:
         verify_coset_branching_and_anomalies,
     )
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="dynkin_labels"):
         ReductiveIrrep(dynkin_labels=[-1, 0])
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="parent_irrep"):
         ChiralMultiplet(parent_irrep=[1, -2, 0])
 
     _, d_idx, proj, _, _ = _canonicalize_step_factor_order(

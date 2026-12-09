@@ -121,7 +121,7 @@ def test_texture_parameter_codec_full_mode_roundtrip() -> None:
 
 
 def test_clifford_real_form_generator_feedback_and_bivector_equivariance(tmp_path: Path) -> None:
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device("cpu")
     ckpt_store = ContentAddressedCheckpointStore(tmp_path / "ckpts")
     cl_gen = CliffordRealFormGenerator(seed=42, device=dev)
     ing_cl = cl_gen.ingest_feedback([
@@ -153,7 +153,7 @@ def test_clifford_real_form_generator_feedback_and_bivector_equivariance(tmp_pat
 
 
 def test_spin10_yukawa_m1_inversion_roundtrip_and_feedback(tmp_path: Path) -> None:
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device("cpu")
     blob_store = LocalArtifactStore(tmp_path / "blobs")
     extractor = DifferentiableSpin10MassExtractor(Spin10YukawaBasis(device=dev)).to(dev)
     yk_gen = Spin10YukawaForwardGenerator(extractor, mode="M1_10_126", include_type_ii=False, seed=7)
@@ -202,7 +202,7 @@ def test_spin10_yukawa_m1_inversion_roundtrip_and_feedback(tmp_path: Path) -> No
 
 
 def test_conditional_yukawa_flow_prior_training_and_warm_start(tmp_path: Path) -> None:
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device("cpu")
     ckpt_store = ContentAddressedCheckpointStore(tmp_path / "ckpts")
     extractor = DifferentiableSpin10MassExtractor(Spin10YukawaBasis(device=dev)).to(dev)
     yk_gen = Spin10YukawaForwardGenerator(extractor, mode="M1_10_126", include_type_ii=False, seed=7)

@@ -28,7 +28,7 @@ def test_local_store_empty_and_path_traversal_guards(tmp_path: Path) -> None:
     assert store.list_blob_hashes() == []
     assert store.exists("a" * 64) is False
 
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(FileNotFoundError, match="not found in"):
         store.get_record("a" * 64)
 
     for bad_rel in ["", "/etc/passwd", r"a\b", "../escape"]:
@@ -186,13 +186,13 @@ def test_register_blob_in_postgres_conn_and_dsn_paths(monkeypatch: pytest.Monkey
 
 def test_local_store_security_and_nan_guards(tmp_path: Path) -> None:
     store = LocalArtifactStore(tmp_path / "blobs")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Unsafe or invalid rel_path"):
         store._resolve_rel_path("../etc/passwd")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Invalid blob_hash"):
         store.get_record("not_a_valid_sha256_hash")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Out of range float values"):
         _canonical_json_bytes({"bad": float("nan")})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Non-finite array values"):
         _le_bytes(np.array([float("nan")]), "<f8")
 
 

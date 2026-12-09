@@ -51,7 +51,7 @@ def test_blackboard_ast_dedup_and_cas_roundtrips() -> None:
     assert hash_expr_ast(sage_to_ast(ast_to_sage(canon_eq)))[1] == h_eq
 
     # Strict float rejection
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="failed exact rational snapping"):
         ExactRational.from_float(math.pi, tol=1e-12, max_denominator=100)
 
 # =============================================================================

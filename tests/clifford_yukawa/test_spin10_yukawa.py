@@ -89,9 +89,9 @@ def test_spin10_yukawa_takagi_m3_signs_and_bridge_packaging() -> None:
     M_small = 0.5 * (M_small_raw + M_small_raw.T)
     U_tak, s_tak = takagi_factorization(M_small)
     recon = U_tak @ np.diag(s_tak) @ U_tak.T
-    tak_rel_err = float(np.linalg.norm(M_small - recon) / np.linalg.norm(M_small))
-    assert tak_rel_err < 1e-13
-    assert np.all(s_tak >= 0.0)
+    np.testing.assert_allclose(recon, M_small, rtol=1e-12, atol=1e-13 * float(np.linalg.norm(M_small)))
+    np.testing.assert_allclose(U_tak.conj().T @ U_tak, np.eye(3, dtype=np.complex128), rtol=0.0, atol=1e-13)
+    assert np.all(s_tak >= 0.0) and np.all(s_tak[:-1] <= s_tak[1:])
 
     b_bad = GUTYukawaBoundaryExport(
         bridge_hash="x",

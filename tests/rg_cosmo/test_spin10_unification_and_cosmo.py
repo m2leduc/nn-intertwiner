@@ -4,6 +4,7 @@ import dataclasses
 import math
 
 import numpy as np
+import pytest
 
 from intertwiner.spin10_leptogenesis_cosmo import (
     _bdp_efficiency_analytic,
@@ -22,7 +23,7 @@ from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 def test_proton_decay_anomalous_dims_and_nonfinite_unification_checks() -> None:
     unif = solve_two_stage_unification("PS_422")
     pd_rep = compute_proton_decay_e_pi0(unif)
-    assert abs(pd_rep.tau_e_pi0_yr - 7.02e34) / 6.85e34 < 0.02
+    assert pd_rep.tau_e_pi0_yr == pytest.approx(7.02e34, rel=0.02, abs=0.0)
     assert pd_rep.hyper_k_status == "TESTABLE_BY_HYPER_K_10YR"
     assert pd_rep.A_SR > pd_rep.A_SL
 
@@ -65,7 +66,7 @@ def test_leptogenesis_weak_washout_large_k_and_cosmo_0nubb() -> None:
     k1, k2 = 1e-3, 2e-3
     kap1 = _bdp_efficiency_analytic(k1, initial_abundance="zero")
     kap2 = _bdp_efficiency_analytic(k2, initial_abundance="zero")
-    assert 3.5 < (kap2 / kap1) < 4.5
+    assert (kap2 / kap1) == pytest.approx(4.0, rel=0.125, abs=0.0)
 
     b_sub = GUTYukawaBoundaryExport(
         bridge_hash="x", config_label="M1|NO|TypeI", v_ew_gev=174.104,
