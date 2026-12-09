@@ -150,8 +150,48 @@ class AsyncBlackboardWorker:
                     ),
                 )
 
-    async def process_one_job(self, conn: Any) -> bool:
-        """Claim and execute a single verification job. Returns True if a job was processed."""
+    async def _load_job_parents(
+        self, cur: Any, target_hash: str, artifact: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Load provenance parents (plus bridge endpoints if BRIDGE_MORPHISM)."""
+        await cur.execute(
+            """
+            SELECT a.canonical_hash, a.artifact_kind, a.epistemic_state, a.payload
+              FROM artifact_provenance p
+              JOIN blackboard_artifacts a ON a.canonical_hash = p.parent_hash
+             WHERE p.child_hash = %s
+            """,
+            (target_hash,),
+        )
+        parents: list[dict[str, Any]] = list(await cur.fetchall())
+        if artifact["artifact_kind"] == "BRIDGE_MORPHISM" and isinstance(artifact["payload"], dict):
+            ep_hashes = [
+                str(h).strip()
+                for h in (
+                    artifact["payload"].get("source_hash"),
+                    artifact["payload"].get("target_hash"),
+                )
+                if isinstance(h, str) and len(h.strip()) == 64
+            ]
+            if ep_hashes:
+                seen_p = {str(p["canonical_hash"]).strip() for p in parents}
+                await cur.execute(
+                    """
+                    SELECT canonical_hash, artifact_kind, epistemic_state, payload
+                      FROM blackboard_artifacts
+                     WHERE canonical_hash = ANY(%s)
+                    """,
+                    (ep_hashes,),
+                )
+                for row in await cur.fetchall():
+                    if str(row["canonical_hash"]).strip() not in seen_p:
+                        parents.append(row)
+        return parents
+
+    async def _claim_job_and_parents(
+        self, conn: Any
+    ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]] | bool:
+        """Claim one pending job, resolve its artifact/parents, or return True/False if no gate work needed."""
         async with conn.transaction():
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
@@ -220,79 +260,19 @@ class AsyncBlackboardWorker:
                     )
                     return True
 
-                await cur.execute(
-                    """
-                    SELECT a.canonical_hash, a.artifact_kind, a.epistemic_state, a.payload
-                      FROM artifact_provenance p
-                      JOIN blackboard_artifacts a ON a.canonical_hash = p.parent_hash
-                     WHERE p.child_hash = %s
-                    """,
-                    (job["target_hash"],),
-                )
-                parents = list(await cur.fetchall())
-                if artifact["artifact_kind"] == "BRIDGE_MORPHISM" and isinstance(artifact["payload"], dict):
-                    ep_hashes = [
-                        str(h).strip()
-                        for h in (
-                            artifact["payload"].get("source_hash"),
-                            artifact["payload"].get("target_hash"),
-                        )
-                        if isinstance(h, str) and len(h.strip()) == 64
-                    ]
-                    if ep_hashes:
-                        seen_p = {str(p["canonical_hash"]).strip() for p in parents}
-                        await cur.execute(
-                            """
-                            SELECT canonical_hash, artifact_kind, epistemic_state, payload
-                              FROM blackboard_artifacts
-                             WHERE canonical_hash = ANY(%s)
-                            """,
-                            (ep_hashes,),
-                        )
-                        for row in await cur.fetchall():
-                            if str(row["canonical_hash"]).strip() not in seen_p:
-                                parents.append(row)
+                parents = await self._load_job_parents(cur, str(job["target_hash"]), artifact)
+                return job, artifact, parents
 
-        # Execute verification gate off the async event loop
-        try:
-            gate_res = await self._evaluate_artifact(
-                artifact=artifact,
-                parents=parents,
-                requested_gate=str(job["requested_gate"]),
-            )
-        except (
-            ValueError,
-            TypeError,
-            KeyError,
-            OSError,
-            RuntimeError,
-            ArithmeticError,
-            TimeoutError,
-            subprocess.SubprocessError,
-            PGError,
-        ) as exc:
-            logger.exception("[%s] Verification failed for job %s: %s", self.worker_id, job["job_id"], exc)
-            await self._mark_job_failed_or_retry(conn, job, str(exc))
-            return True
-
-        # Retry TIMEOUT and transient UNDECIDED verdicts with backoff before exhausting attempts
-        violation_code = (
-            str(gate_res.counterexample_witness.get("violation", ""))
-            if isinstance(gate_res.counterexample_witness, dict)
-            else ""
-        )
-        transient_undecided = violation_code == "NOT_AT_SYMBOLIC_PASS"
-        if (
-            (gate_res.verdict == "TIMEOUT" or (gate_res.verdict == "UNDECIDED" and transient_undecided))
-            and int(job["attempts"]) < int(job["max_attempts"])
-        ):
-            await self._mark_job_failed_or_retry(
-                conn, job, f"{gate_res.verdict}: {violation_code or 'transient verification retry'}"
-            )
-            return True
-
-        # Persist immutable certificate inside a guarded transaction so DB errors never
-        # leave the job permanently stuck in RUNNING.
+    async def _persist_certificate_tx(
+        self,
+        conn: Any,
+        *,
+        job: dict[str, Any],
+        artifact: dict[str, Any],
+        gate_res: GateEvaluationResult,
+        violation_code: str,
+    ) -> None:
+        """Persist immutable certificate and expr_ast_index entries inside a guarded DB transaction."""
         final_job_status = "FAILED" if gate_res.verdict == "TIMEOUT" else "DONE"
         final_err_text = (violation_code or "VERIFICATION_TIMEOUT") if final_job_status == "FAILED" else None
         try:
@@ -314,7 +294,7 @@ class AsyncBlackboardWorker:
                             self.worker_id,
                             job["job_id"],
                         )
-                        return True
+                        return
                     await cur.execute(
                         """
                         INSERT INTO verification_certificates (
@@ -382,7 +362,7 @@ class AsyncBlackboardWorker:
                             )
                 except (PGError, OSError) as close_exc:
                     logger.warning("[%s] Could not close terminal job %s: %s", self.worker_id, job["job_id"], close_exc)
-                return True
+                return
             logger.exception(
                 "[%s] Certificate persistence failed for job %s: %s", self.worker_id, job["job_id"], exc
             )
@@ -395,6 +375,59 @@ class AsyncBlackboardWorker:
                     job["job_id"],
                     rec_exc,
                 )
+
+    async def process_one_job(self, conn: Any) -> bool:
+        """Claim and execute a single verification job. Returns True if a job was processed."""
+        claimed = await self._claim_job_and_parents(conn)
+        if isinstance(claimed, bool):
+            return claimed
+        job, artifact, parents = claimed
+
+        # Execute verification gate off the async event loop
+        try:
+            gate_res = await self._evaluate_artifact(
+                artifact=artifact,
+                parents=parents,
+                requested_gate=str(job["requested_gate"]),
+            )
+        except (
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+            RuntimeError,
+            ArithmeticError,
+            TimeoutError,
+            subprocess.SubprocessError,
+            PGError,
+        ) as exc:
+            logger.exception("[%s] Verification failed for job %s: %s", self.worker_id, job["job_id"], exc)
+            await self._mark_job_failed_or_retry(conn, job, str(exc))
+            return True
+
+        # Retry TIMEOUT and transient UNDECIDED verdicts with backoff before exhausting attempts
+        violation_code = (
+            str(gate_res.counterexample_witness.get("violation", ""))
+            if isinstance(gate_res.counterexample_witness, dict)
+            else ""
+        )
+        transient_undecided = violation_code == "NOT_AT_SYMBOLIC_PASS"
+        if (
+            (gate_res.verdict == "TIMEOUT" or (gate_res.verdict == "UNDECIDED" and transient_undecided))
+            and int(job["attempts"]) < int(job["max_attempts"])
+        ):
+            await self._mark_job_failed_or_retry(
+                conn, job, f"{gate_res.verdict}: {violation_code or 'transient verification retry'}"
+            )
+            return True
+
+        await self._persist_certificate_tx(
+            conn,
+            job=job,
+            artifact=artifact,
+            gate_res=gate_res,
+            violation_code=violation_code,
+        )
         return True
 
     async def run_forever(self) -> None:
