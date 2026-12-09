@@ -1,0 +1,52 @@
+"""Architecture and dependency layering invariant tests."""
+
+from __future__ import annotations
+
+import ast
+from collections import defaultdict
+from pathlib import Path
+
+
+def _package_name(src_root: Path, path: Path) -> str:
+    rel = path.relative_to(src_root)
+    return rel.parts[0] if len(rel.parts) > 1 else rel.stem
+
+
+def test_no_package_dependency_cycles() -> None:
+    """Enforce an acyclic package dependency graph across src/intertwiner."""
+    src_root = Path(__file__).resolve().parents[1] / "src" / "intertwiner"
+    assert src_root.is_dir()
+
+    pkg_deps: dict[str, set[str]] = defaultdict(set)
+    for path in sorted(src_root.rglob("*.py")):
+        me = _package_name(src_root, path)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("intertwiner."):
+                target = node.module.split(".")[1]
+                if target != me:
+                    pkg_deps[me].add(target)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("intertwiner."):
+                        parts = alias.name.split(".")
+                        if len(parts) > 1 and parts[1] != me:
+                            pkg_deps[me].add(parts[1])
+
+    cycles: list[list[str]] = []
+    state: dict[str, int] = {}
+
+    def _dfs(node: str, stack: list[str]) -> None:
+        state[node] = 1
+        for nxt in sorted(pkg_deps.get(node, ())):
+            if state.get(nxt) == 1:
+                cycles.append(stack[stack.index(nxt) :] + [nxt])
+            elif state.get(nxt, 0) == 0:
+                _dfs(nxt, [*stack, nxt])
+        state[node] = 2
+
+    for pkg in sorted(pkg_deps):
+        if state.get(pkg, 0) == 0:
+            _dfs(pkg, [pkg])
+
+    assert cycles == [], f"Package dependency cycles detected: {cycles}"

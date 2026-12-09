@@ -2,17 +2,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 import numpy as np
 
+from intertwiner._contracts import GUTYukawaBoundaryExport
 from intertwiner.blackboard_ast import ExprAST, Rat, rat_ast_bounded
 from intertwiner.clifford_bridge_proposer import CommutingCheck
 from intertwiner.rg_gauge_yukawa import CoupledRGResult
 from intertwiner.spin10_yukawa_observables import NeutrinoOrdering
-
-if TYPE_CHECKING:
-    from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 
 try:
     from scipy.special import kn as _scipy_kn

@@ -3,14 +3,11 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 import numpy as np
 
+from intertwiner._contracts import GUTYukawaBoundaryExport
 from intertwiner.rg_gauge_yukawa import CoupledRGResult, takagi_factorization
-
-if TYPE_CHECKING:
-    from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 
 try:
     from scipy.special import kn as _scipy_kn

@@ -1,14 +1,14 @@
 from __future__ import annotations
 
+from intertwiner._contracts import CounterexampleRow, ProducerName
+
 from .controller import OuterSearchController
 from .models import (
     ArmName,
     ArmStats,
     BlackboardArtifactRow,
     ControllerRoundSummary,
-    CounterexampleRow,
     CrossModelMatchRow,
-    ProducerName,
     RepairTicket,
     SearchMemory,
 )

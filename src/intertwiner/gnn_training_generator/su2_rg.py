@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 from scipy.special import ive
 
-from intertwiner.blackboard_controller import CounterexampleRow
+from intertwiner._contracts import CounterexampleRow
 from intertwiner.equivariant_simplicial_gnn import (
     GaugeEquivariantSimplicialLayer,
     TorusCellComplex2D,

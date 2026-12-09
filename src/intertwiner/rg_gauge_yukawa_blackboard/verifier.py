@@ -3,10 +3,11 @@ from __future__ import annotations
 import dataclasses
 import math
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 import numpy as np
 
+from intertwiner._contracts import GUTYukawaBoundaryExport
 from intertwiner.blackboard_ast import (
     ExprAST,
     Rat,
@@ -31,8 +32,6 @@ from intertwiner.spin10_unification_proton import (
 )
 from intertwiner.spin10_yukawa_observables import GUTTargetBenchmarks, NeutrinoOrdering
 
-if TYPE_CHECKING:
-    from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 from .jet_ast import coupled_rg_to_segmented_jet_trajectories
 from .models import LowEnergyMZBenchmarks, ObservableSubset, UVToIRRoundTripReport
 

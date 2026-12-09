@@ -17,7 +17,7 @@ from typing import Any, Generic
 import torch
 import torch.nn as nn
 
-from intertwiner.blackboard_controller import CounterexampleRow, ProducerName
+from intertwiner._contracts import CounterexampleRow, ProducerName
 from intertwiner.off_blackboard_store import LocalArtifactStore
 
 try:

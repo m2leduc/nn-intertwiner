@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Sequence
 from typing import Any, Literal, Protocol
 
+from intertwiner._contracts import CounterexampleRow, ProducerName
 from intertwiner.blackboard_worker import (
     ArtifactKind,
     BlackboardGateway,
@@ -14,7 +15,7 @@ from intertwiner.blackboard_worker import (
     extract_indexed_exprs,
 )
 
-from .models import BlackboardArtifactRow, CounterexampleRow, CrossModelMatchRow, ProducerName
+from .models import BlackboardArtifactRow, CrossModelMatchRow
 
 psycopg: Any = None
 dict_row: Any = None

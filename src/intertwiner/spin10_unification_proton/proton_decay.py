@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 import numpy as np
 
-if TYPE_CHECKING:
-    from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
+from intertwiner._contracts import GUTYukawaBoundaryExport
+
 from .models import (
     HBAR_GEV_YR,
     HYPER_K_10YR_TAU_E_PI0_YR,

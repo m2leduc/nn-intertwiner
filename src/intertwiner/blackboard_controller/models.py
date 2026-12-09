@@ -5,15 +5,13 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from intertwiner._contracts import ProducerName
 from intertwiner.blackboard_worker import (
     ArtifactKind,
     EpistemicState,
 )
 
 ArmName = Literal["coset_chain", "higgs_vev", "rg_sindy"]
-ProducerName = Literal[
-    "clifford_gatr", "equivariant_gnn", "jet_sindy", "rg_generator", "bridge_opt", "verifier"
-]
 
 # =============================================================================
 # 1. Controller Records, UCB1 Arm Stats & Counterexample Repair Memory
@@ -27,14 +25,6 @@ class BlackboardArtifactRow:
     epistemic_state: EpistemicState
     ood_regime_tag: str
     payload: dict[str, Any]
-
-@dataclass(frozen=True)
-class CounterexampleRow:
-    feedback_id: int
-    target_hash: str
-    target_producer: ProducerName
-    violation_code: str
-    witness: dict[str, Any]
 
 @dataclass(frozen=True)
 class CrossModelMatchRow:

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 import numpy as np
 
-if TYPE_CHECKING:
-    from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
+from intertwiner._contracts import GUTYukawaBoundaryExport
+
 from .models import CoupledRGResult, CoupledRGState, ThresholdDecouplingEvent
 from .rge import _decouple_heaviest_rhn, _integrate_segment_fp64
 from .takagi import takagi_factorization
@@ -158,23 +158,10 @@ def run_coupled_gut_to_ir_rg(
     evolves under the Weinberg RGE down to mu_ir_gev.
     """
     if intermediate_chain is not None:
-        from intertwiner.spin10_unification_proton import run_two_stage_coupled_gut_to_ir_rg
-
-        if abs(mu_ir_gev - 91.1876) > 1e-3:
-            raise ValueError(
-                f"intermediate_chain={intermediate_chain!r} matches gauge unification at M_Z=91.1876 GeV; "
-                f"custom mu_ir_gev={mu_ir_gev} is not supported in two-stage mode."
-            )
-        two_st = run_two_stage_coupled_gut_to_ir_rg(
-            boundary,
-            chain=intermediate_chain,
-            lam_mi=lam_gut,
-            loop_order=loop_order,
-            points_per_segment=points_per_segment,
-            decouple_rhns=decouple_rhns,
-            ordering=ordering,
+        raise ValueError(
+            "intermediate_chain must be run via "
+            "intertwiner.spin10_unification_proton.run_two_stage_coupled_gut_to_ir_rg()."
         )
-        return two_st.coupled_rg
 
     if boundary.v_ew_gev <= 0.0:
         raise ValueError(f"boundary.v_ew_gev must be positive, got {boundary.v_ew_gev}.")

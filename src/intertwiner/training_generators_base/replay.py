@@ -5,7 +5,7 @@ import random
 from collections.abc import Sequence
 from typing import Any
 
-from intertwiner.blackboard_controller import CounterexampleRow, ProducerName
+from intertwiner._contracts import CounterexampleRow, ProducerName
 
 from .models import DEFAULT_VIOLATION_PRIORITIES, ReplaySample
 

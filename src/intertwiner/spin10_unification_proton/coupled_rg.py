@@ -3,10 +3,11 @@ from __future__ import annotations
 import dataclasses
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 import numpy as np
 
+from intertwiner._contracts import GUTYukawaBoundaryExport
 from intertwiner.blackboard_ast import ExprAST, rat_ast_bounded
 from intertwiner.clifford_bridge_proposer import CommutingCheck
 from intertwiner.rg_gauge_yukawa import (
@@ -19,8 +20,6 @@ from intertwiner.rg_gauge_yukawa import (
     extract_low_energy_observables,
 )
 
-if TYPE_CHECKING:
-    from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 from .models import M_Z_GEV, SUPER_K_TAU_E_PI0_YR, IntermediateChain
 from .proton_decay import ProtonDecayReport, compute_proton_decay_e_pi0
 from .unification import (

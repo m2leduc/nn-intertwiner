@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from intertwiner.blackboard_controller import CounterexampleRow
+from intertwiner._contracts import CounterexampleRow
 from intertwiner.off_blackboard_store import LocalArtifactStore
 from intertwiner.training_generators_base import (
     BaseTrainingGenerator,

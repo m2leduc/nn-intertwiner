@@ -10,7 +10,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F_nn
 
-from intertwiner.blackboard_controller import CounterexampleRow
+from intertwiner._contracts import CounterexampleRow
 from intertwiner.equivariant_simplicial_gnn import (
     EquivariantTannerNeuralBP,
 )

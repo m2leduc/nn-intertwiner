@@ -8,9 +8,8 @@ from typing import Any
 import numpy as np
 import torch
 
-from intertwiner.blackboard_controller import CounterexampleRow
+from intertwiner._contracts import CounterexampleRow, GUTYukawaBoundaryExport
 from intertwiner.off_blackboard_store import LocalArtifactStore
-from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 from intertwiner.spin10_yukawa_observables import (
     BatchedSpin10YukawaTexture,
     DifferentiableSpin10MassExtractor,

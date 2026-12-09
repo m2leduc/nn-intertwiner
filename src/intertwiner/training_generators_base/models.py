@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Generic, Literal, TypeVar
 
-from intertwiner.blackboard_controller import ProducerName
+from intertwiner._contracts import ProducerName
 
 SampleT = TypeVar("SampleT")
 

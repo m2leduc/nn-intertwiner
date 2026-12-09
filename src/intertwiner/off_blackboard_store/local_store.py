@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
+from intertwiner._contracts import GUTYukawaBoundaryExport
+
 from .models import (
     _ALL_STORAGE_FORMATS,
     BlobIntegrityError,
@@ -25,7 +27,6 @@ from .models import (
 if TYPE_CHECKING:
     from intertwiner.rg_beta_generator import JetSpaceSample
     from intertwiner.rg_gauge_yukawa import CoupledRGResult
-    from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 
 # Optional columnar Parquet backend (clean NPZ fallback if absent)
 pa: Any = None
@@ -199,8 +200,6 @@ class LocalArtifactStore:
         )
 
     def load_gut_boundary(self, blob_hash: str, *, verify_hash: bool = True) -> GUTYukawaBoundaryExport:
-        from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
-
         rec = self.get_record(blob_hash)
         if rec.blob_kind != "GUT_YUKAWA_BOUNDARY":
             raise TypeError(f"Expected GUT_YUKAWA_BOUNDARY, got {rec.blob_kind}")

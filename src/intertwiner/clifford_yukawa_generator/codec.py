@@ -6,8 +6,8 @@ import re
 import numpy as np
 import torch
 
+from intertwiner._contracts import GUTYukawaBoundaryExport
 from intertwiner.rg_gauge_yukawa import takagi_factorization
-from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 from intertwiner.spin10_yukawa_observables import (
     BatchedSpin10YukawaTexture,
     DifferentiableSpin10MassExtractor,

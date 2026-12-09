@@ -10,13 +10,14 @@ from pathlib import Path
 
 import torch
 
+from intertwiner._contracts import CounterexampleRow
+
 from .models import (
     _EPISTEMIC_REWARD,
     _PASS_STATES,
     ArmName,
     BlackboardArtifactRow,
     ControllerRoundSummary,
-    CounterexampleRow,
     RepairTicket,
     SearchMemory,
 )

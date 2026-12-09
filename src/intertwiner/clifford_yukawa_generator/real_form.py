@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F_nn
 
-from intertwiner.blackboard_controller import CounterexampleRow
+from intertwiner._contracts import CounterexampleRow
 from intertwiner.clifford_bridge_proposer import (
     CliffordBivectorAlgebra,
     SpinEquivariantBivectorLayer,
