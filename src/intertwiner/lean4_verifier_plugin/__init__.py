@@ -8,6 +8,7 @@ from .compilers import (
     compile_expr_identities_bundle,
     compile_lie_structure_constant_blocks,
 )
+from .dispatcher import Lean4EnabledGateDispatcher, enqueue_lean4_promotions
 from .pexpr import (
     _build_unique_lean_var_index,
     _collect_ast_symbols,
@@ -22,10 +23,8 @@ from .pexpr import (
     emit_lean_expr_identity_obligation,
 )
 from .plugin import (
-    Lean4EnabledGateDispatcher,
     Lean4VerifierPlugin,
     LeanRunReport,
-    enqueue_lean4_promotions,
     parse_lean_axioms_and_diagnostics,
 )
 from .prelude import (

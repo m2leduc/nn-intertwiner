@@ -1,14 +1,9 @@
 from __future__ import annotations
 
-import json
-import shutil
-import subprocess
-import tempfile
 from collections.abc import Sequence
 from fractions import Fraction
-from pathlib import Path
 
-from intertwiner._shared import run_sandboxed_subprocess
+from intertwiner._shared import SubprocessExecutionResult, run_gap_json_script
 from intertwiner.gap_lie_verifier import (
     canonicalize_cartan_spec,
 )
@@ -27,6 +22,16 @@ from .scripts import _canonicalize_step_factor_order, build_gap_sla_step_script
 def _pair_to_frac(pair: Sequence[int]) -> Fraction:
     return Fraction(int(pair[0]), int(pair[1]))
 
+def _format_gap_sla_error(res: SubprocessExecutionResult) -> str:
+    combined_out = f"{res.stdout.strip()}\n{res.stderr.strip()}".strip()
+    if "SLA package" in combined_out:
+        return "GAP SLA package is not installed or failed to load.\n" + combined_out
+    return (
+        f"GAP SLA exited with code {res.returncode}.\n"
+        f"STDOUT: {res.stdout.strip()}\nSTDERR: {res.stderr.strip()}"
+    )
+
+
 def run_gap_sla_step(
     parent_family: str,
     parent_rank: int,
@@ -39,44 +44,25 @@ def run_gap_sla_step(
 ) -> StepGapResult:
     """Run GAP SLA in batch mode for one breaking step and return canonical Bourbaki data."""
     fam, rk = validate_simple_cartan(parent_family, parent_rank)
-    resolved_bin = shutil.which(gap_binary)
-    if resolved_bin is None:
-        raise FileNotFoundError(
-            f"GAP executable {gap_binary!r} not found on PATH. "
-            "Install GAP with the SLA package."
-        )
-
     target_simple, _ = canonicalize_cartan_spec(subgroup_cartan_type)
 
-    with tempfile.TemporaryDirectory(prefix="gap_sla_step_") as tmpdir:
-        out_path = Path(tmpdir) / "step_result.json"
-        script_path = Path(tmpdir) / "step.g"
-        script_text = build_gap_sla_step_script(
+    script_text, raw_json, data = run_gap_json_script(
+        lambda out_path: build_gap_sla_step_script(
             fam,
             rk,
             embedding,
             target_simple,
             parent_hws_bourbaki,
-            str(out_path),
-        )
-        script_path.write_text(script_text, encoding="utf-8")
-
-        cmd = [resolved_bin, "-q", "-b", "--quitonbreak", str(script_path)]
-        res = run_sandboxed_subprocess(cmd, timeout_sec=timeout_sec)
-        if res.timed_out:
-            raise subprocess.TimeoutExpired(cmd, timeout_sec, output=res.stdout, stderr=res.stderr)
-        if res.returncode != 0 or not out_path.exists():
-            combined_out = f"{res.stdout.strip()}\n{res.stderr.strip()}".strip()
-            if "SLA package" in combined_out:
-                raise RuntimeError(
-                    "GAP SLA package is not installed or failed to load.\n" + combined_out
-                )
-            raise RuntimeError(
-                f"GAP SLA exited with code {res.returncode}.\n"
-                f"STDOUT: {res.stdout.strip()}\nSTDERR: {res.stderr.strip()}"
-            )
-        raw_json = out_path.read_text(encoding="utf-8")
-        data = json.loads(raw_json)
+            out_path,
+        ),
+        gap_binary=gap_binary,
+        timeout_sec=timeout_sec,
+        temp_prefix="gap_sla_step_",
+        script_name="step.g",
+        out_name="step_result.json",
+        not_found_hint="Install GAP with the SLA package.",
+        error_formatter=_format_gap_sla_error,
+    )
 
     if not data.get("ok", False):
         err_code = str(data.get("error") or "GAP_SLA_SCRIPT_ERROR")

@@ -9,8 +9,10 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
+import tempfile
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -29,6 +31,7 @@ __all__ = [
     "load_json_file",
     "non_negative_float",
     "positive_int",
+    "run_gap_json_script",
     "run_sandboxed_subprocess",
     "sanitize_for_hash",
     "sanitize_json",
@@ -189,6 +192,47 @@ def run_sandboxed_subprocess(
             pass
         proc.wait()
         raise
+
+
+def run_gap_json_script(
+    build_script: Callable[[str], str],
+    *,
+    gap_binary: str = "gap",
+    timeout_sec: float = 30.0,
+    temp_prefix: str = "gap_run_",
+    script_name: str = "script.g",
+    out_name: str = "result.json",
+    not_found_hint: str = "",
+    error_formatter: Callable[[SubprocessExecutionResult], str] | None = None,
+) -> tuple[str, str, Any]:
+    """Execute a generated GAP batch script in a temp directory and parse its JSON output."""
+    resolved_bin = shutil.which(gap_binary)
+    if resolved_bin is None:
+        hint = f" {not_found_hint}" if not_found_hint else ""
+        raise FileNotFoundError(f"GAP executable {gap_binary!r} not found on PATH.{hint}")
+
+    with tempfile.TemporaryDirectory(prefix=temp_prefix) as tmpdir:
+        out_path = Path(tmpdir) / out_name
+        script_path = Path(tmpdir) / script_name
+        script_text = build_script(str(out_path))
+        script_path.write_text(script_text, encoding="utf-8")
+
+        cmd = [resolved_bin, "-q", "-b", "--quitonbreak", str(script_path)]
+        res = run_sandboxed_subprocess(cmd, timeout_sec=timeout_sec)
+        if res.timed_out:
+            raise subprocess.TimeoutExpired(cmd, timeout_sec, output=res.stdout, stderr=res.stderr)
+        if res.returncode != 0 or not out_path.exists():
+            msg = (
+                error_formatter(res)
+                if error_formatter is not None
+                else (
+                    f"GAP exited with code {res.returncode}.\n"
+                    f"STDOUT: {res.stdout.strip()}\nSTDERR: {res.stderr.strip()}"
+                )
+            )
+            raise RuntimeError(msg)
+        raw_json = out_path.read_text(encoding="utf-8")
+        return script_text, raw_json, json.loads(raw_json)
 
 
 def attach_ivp_event_attrs(

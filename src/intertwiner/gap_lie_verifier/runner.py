@@ -1,13 +1,8 @@
 from __future__ import annotations
 
-import json
-import shutil
-import subprocess
-import tempfile
 from fractions import Fraction
-from pathlib import Path
 
-from intertwiner._shared import run_sandboxed_subprocess
+from intertwiner._shared import run_gap_json_script
 
 from .algebra import canonicalize_cartan_spec, exact_symmetric_inertia
 from .models import GapLieAnalysis
@@ -135,32 +130,15 @@ def run_gap_lie_analysis(
     Requires rational structure constants over ``Q`` (GAP's
     ``LieAlgebraByStructureConstants(Rationals, T)``).
     """
-    resolved_bin = shutil.which(gap_binary)
-    if resolved_bin is None:
-        raise FileNotFoundError(
-            f"GAP executable {gap_binary!r} not found on PATH. "
-            "Install GAP (e.g., `sudo apt install gap` or `conda install -c conda-forge gap`)."
-        )
-
-    with tempfile.TemporaryDirectory(prefix="gap_lie_verify_") as tmpdir:
-        out_path = Path(tmpdir) / "result.json"
-        script_path = Path(tmpdir) / "verify.g"
-        script_text = build_gap_verification_script(dim, tensor, str(out_path))
-        script_path.write_text(script_text, encoding="utf-8")
-
-        cmd = [resolved_bin, "-q", "-b", "--quitonbreak", str(script_path)]
-        res = run_sandboxed_subprocess(cmd, timeout_sec=timeout_sec)
-        if res.timed_out:
-            raise subprocess.TimeoutExpired(cmd, timeout_sec, output=res.stdout, stderr=res.stderr)
-
-        if res.returncode != 0 or not out_path.exists():
-            raise RuntimeError(
-                f"GAP exited with code {res.returncode}.\n"
-                f"STDOUT: {res.stdout.strip()}\nSTDERR: {res.stderr.strip()}"
-            )
-
-        raw_json = out_path.read_text(encoding="utf-8")
-        data = json.loads(raw_json)
+    script_text, raw_json, data = run_gap_json_script(
+        lambda out_path: build_gap_verification_script(dim, tensor, out_path),
+        gap_binary=gap_binary,
+        timeout_sec=timeout_sec,
+        temp_prefix="gap_lie_verify_",
+        script_name="verify.g",
+        out_name="result.json",
+        not_found_hint="Install GAP (e.g., `sudo apt install gap` or `conda install -c conda-forge gap`).",
+    )
 
     if not data["jacobi_ok"]:
         t = data["jacobi_triple"]
