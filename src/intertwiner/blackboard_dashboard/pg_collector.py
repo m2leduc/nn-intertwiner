@@ -5,6 +5,7 @@ import math
 import time
 from typing import Any
 
+from intertwiner._shared import sanitize_json
 from intertwiner.blackboard_ast import ExprAST, ast_to_gap
 from intertwiner.spin10_yukawa_observables import NeutrinoOrdering
 
@@ -296,7 +297,7 @@ async def collect_postgres_snapshot(
                 try:
                     expr_str = ast_to_gap(ExprAST.model_validate(r["canonical_ast"]))
                 except Exception:
-                    expr_str = json.dumps(r["canonical_ast"])[:60]
+                    expr_str = json.dumps(sanitize_json(r["canonical_ast"]), allow_nan=False)[:60]
                 cross_matches.append({
                     "expr_hash": r["expr_hash"].strip(),
                     "artifact_count": int(r["artifact_count"]),

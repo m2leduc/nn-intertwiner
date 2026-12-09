@@ -9,15 +9,8 @@ from collections.abc import Sequence
 from typing import Any
 
 # --- Local 9-module mathematical-physics stack ---
-from intertwiner.blackboard_ast import ExactRational
-from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis, analyze_higgs_breaking_pattern
-from intertwiner.equivariant_simplicial_gnn import (
-    DiscreteComplexSpec,
-)
-from intertwiner.jet_sindy_poincare import DynamicalInvariantSpec
-
 from .dispatcher import VerificationGateDispatcher
-from .models import GateEvaluationResult, canonical_payload_hash, extract_indexed_exprs
+from .models import GateEvaluationResult
 
 logger = logging.getLogger(__name__)
 
@@ -458,74 +451,3 @@ class AsyncBlackboardWorker:
                         await listen_conn.close()
                     except Exception:
                         pass
-
-# =============================================================================
-# 4. Offline Dry-Run Verification Suite (Exercises All 5 Gates Without Postgres)
-# =============================================================================
-
-def _run_offline_dispatcher_smoke_test() -> None:
-    from intertwiner.equivariant_simplicial_gnn import TorusCellComplex2D
-    from intertwiner.jet_sindy_poincare import SymbolDecl
-
-    dispatcher = VerificationGateDispatcher()
-
-    # 1. DISCRETE_COMPLEX gate (valid d1 @ d2 == 0 & WL hash)
-    cplx = TorusCellComplex2D(4)
-    disc_payload = DiscreteComplexSpec(
-        complex_type="CELL_GAUGE_COMPLEX",
-        canonical_graph_hash=cplx.canonical_graph_hash,
-        max_dim=2,
-        boundary_ops={1: cplx.d1_z, 2: cplx.d2_z},
-    ).model_dump(mode="json")
-    h_disc = canonical_payload_hash("DISCRETE_COMPLEX", disc_payload)
-    r_disc = dispatcher.evaluate(
-        canonical_hash=h_disc, artifact_kind="DISCRETE_COMPLEX", payload=disc_payload
-    )
-    assert r_disc.verdict == "PASS" and r_disc.granted_state == "SYMBOLIC_PASS", r_disc
-    print(f"[PASS] Gate DISCRETE_COMPLEX -> {r_disc.verdict} ({r_disc.granted_state}) in {r_disc.elapsed_ms}ms")
-
-    # 2. DYNAMICAL_INVARIANT gate (deliberate Jacobi failure -> routes witness)
-    bad_dyn = DynamicalInvariantSpec(
-        source_complex_hash=h_disc,
-        phase_symbols=[SymbolDecl(name="x")],
-        jet_order=1,
-        ambient_dim=1,
-        intrinsic_dim_est=1.0,
-        invariant_count_gap=0,
-        noise_scale_plateau=(0.01, 0.1),
-        structure_constants={
-            "T1,T2->T3": ExactRational(p=1, q=1),
-            "T2,T3->T1": ExactRational(p=1, q=1),
-            "T3,T1->T1": ExactRational(p=1, q=1),  # Broken Jacobi identity
-        },
-    ).model_dump(mode="json")
-    h_dyn = canonical_payload_hash("DYNAMICAL_INVARIANT", bad_dyn)
-    r_dyn = dispatcher.evaluate(
-        canonical_hash=h_dyn, artifact_kind="DYNAMICAL_INVARIANT", payload=bad_dyn
-    )
-    assert r_dyn.verdict == "FAIL" and r_dyn.counterexample_witness is not None
-    assert r_dyn.counterexample_witness["violation"] == "JACOBI_IDENTITY_FAILED"
-    print(f"[PASS] Gate DYNAMICAL_INVARIANT caught Jacobi defect -> witness={r_dyn.counterexample_witness}")
-
-    # 3. BRIDGE_MORPHISM gate (Spin(10) -> SU(5) Higgs breaking bridge from clifford_yukawa_higgs.py)
-    basis = Spin10YukawaBasis()
-    from intertwiner.clifford_yukawa_higgs import Spin10SMMassAnalyzer
-    sm_ana = Spin10SMMassAnalyzer(basis)
-    higgs_rep = analyze_higgs_breaking_pattern(
-        basis, stage_name="SO10_to_SU5", yukawa_vev_matrices=[sm_ana.M_Delta_R_126]
-    )
-    bridge_payload = higgs_rep.bridge.model_dump(mode="json")
-    h_bridge = canonical_payload_hash("BRIDGE_MORPHISM", bridge_payload)
-    r_bridge = dispatcher.evaluate(
-        canonical_hash=h_bridge, artifact_kind="BRIDGE_MORPHISM", payload=bridge_payload
-    )
-    assert r_bridge.verdict == "PASS" and r_bridge.verifier_engine == "PYTORCH_SPINOR", r_bridge
-    print(
-        f"[PASS] Gate BRIDGE_MORPHISM (Spin(10) -> SU(5)) -> {r_bridge.verdict} "
-        f"via {r_bridge.verifier_engine} in {r_bridge.elapsed_ms}ms"
-    )
-
-    # 4. ExprAST extraction check
-    exprs = extract_indexed_exprs("BRIDGE_MORPHISM", bridge_payload)
-    assert len(exprs) >= 5
-    print(f"[PASS] Indexed {len(exprs)} canonical ExprAST entries for cross-module collision joins.")

@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
-import signal
 import subprocess
 import tempfile
 from fractions import Fraction
 from pathlib import Path
+
+from intertwiner._shared import run_sandboxed_subprocess
 
 from .algebra import canonicalize_cartan_spec, exact_symmetric_inertia
 from .models import GapLieAnalysis
@@ -148,35 +148,15 @@ def run_gap_lie_analysis(
         script_text = build_gap_verification_script(dim, tensor, str(out_path))
         script_path.write_text(script_text, encoding="utf-8")
 
-        proc = subprocess.Popen(
-            [resolved_bin, "-q", "-b", "--quitonbreak", str(script_path)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout_sec)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.communicate()
-            raise
-        except BaseException:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
-            raise
+        cmd = [resolved_bin, "-q", "-b", "--quitonbreak", str(script_path)]
+        res = run_sandboxed_subprocess(cmd, timeout_sec=timeout_sec)
+        if res.timed_out:
+            raise subprocess.TimeoutExpired(cmd, timeout_sec, output=res.stdout, stderr=res.stderr)
 
-        if proc.returncode != 0 or not out_path.exists():
+        if res.returncode != 0 or not out_path.exists():
             raise RuntimeError(
-                f"GAP exited with code {proc.returncode}.\n"
-                f"STDOUT: {stdout.strip()}\nSTDERR: {stderr.strip()}"
+                f"GAP exited with code {res.returncode}.\n"
+                f"STDOUT: {res.stdout.strip()}\nSTDERR: {res.stderr.strip()}"
             )
 
         raw_json = out_path.read_text(encoding="utf-8")

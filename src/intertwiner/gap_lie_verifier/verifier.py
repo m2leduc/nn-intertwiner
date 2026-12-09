@@ -5,6 +5,8 @@ import json
 import subprocess
 from typing import Any, Literal
 
+from intertwiner._shared import canonical_sha256
+
 from .algebra import (
     canonicalize_cartan_spec,
     compute_jacobiator,
@@ -83,9 +85,7 @@ def verify_structure_constants_against_algebraic_spec(
     dim = len(names)
 
     if antisym_witness is not None:
-        log_hash = hashlib.sha256(
-            json.dumps(antisym_witness, sort_keys=True).encode("utf-8")
-        ).hexdigest()
+        log_hash = canonical_sha256(antisym_witness)
         return VerificationCertificate(
             target_hash=dynamical_spec.canonical_hash,
             verdict="FAIL",

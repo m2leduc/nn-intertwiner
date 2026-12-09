@@ -1,22 +1,42 @@
-"""Shared internal utilities for strict JSON serialization, atomic I/O, and CLI validation."""
+"""Shared internal utilities for strict JSON serialization, hashing, atomic I/O, subprocesses, and CLI validation."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import re
+import signal
+import subprocess
 import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "SubprocessExecutionResult",
     "atomic_write_bytes",
     "canonical_json_bytes",
+    "canonical_sha256",
     "non_negative_float",
     "positive_int",
+    "run_sandboxed_subprocess",
+    "sanitize_for_hash",
     "sanitize_json",
+    "validate_sha256_hex",
 ]
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def validate_sha256_hex(value: str, label: str = "sha256") -> str:
+    """Validate that `value` is a 64-character lowercase hexadecimal SHA-256 digest."""
+    if not isinstance(value, str) or not _SHA256_HEX_RE.match(value):
+        raise ValueError(f"Invalid {label}: expected 64 lowercase hex chars, got {value!r}.")
+    return value
 
 
 def sanitize_json(obj: Any) -> Any:
@@ -27,6 +47,17 @@ def sanitize_json(obj: Any) -> Any:
         return {k: sanitize_json(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [sanitize_json(v) for v in obj]
+    return obj
+
+
+def sanitize_for_hash(obj: Any) -> Any:
+    """Recursively replace non-finite floats with tagged strings for collision-free hashing."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else f"nonfinite:{obj}"
+    if isinstance(obj, dict):
+        return {k: sanitize_for_hash(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [sanitize_for_hash(v) for v in obj]
     return obj
 
 
@@ -41,6 +72,19 @@ def canonical_json_bytes(obj: Any) -> bytes:
     ).encode("utf-8")
 
 
+def canonical_sha256(obj: Any, *, prefix: bytes = b"") -> str:
+    """Hash `obj` deterministically as SHA-256 over canonical ASCII JSON."""
+    raw = json.dumps(
+        sanitize_for_hash(obj),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        default=str,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(prefix + raw).hexdigest()
+
+
 def atomic_write_bytes(dest: Path, data: bytes) -> None:
     """Atomically write `data` to `dest` via a sibling temp file and fsync + os.replace."""
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -53,6 +97,61 @@ def atomic_write_bytes(dest: Path, data: bytes) -> None:
         os.replace(tmp, dest)
     except Exception:
         tmp.unlink(missing_ok=True)
+        raise
+
+
+@dataclass(frozen=True)
+class SubprocessExecutionResult:
+    """Captured result from a process-group-isolated subprocess invocation."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+    timed_out: bool
+
+
+def run_sandboxed_subprocess(
+    cmd: Sequence[str],
+    *,
+    cwd: str | Path | None = None,
+    timeout_sec: float = 30.0,
+) -> SubprocessExecutionResult:
+    """Run `cmd` in an isolated session and kill its entire process group on timeout/abort."""
+    proc = subprocess.Popen(
+        list(cmd),
+        cwd=str(cwd) if cwd is not None else None,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_sec)
+        return SubprocessExecutionResult(
+            returncode=int(proc.returncode),
+            stdout=stdout,
+            stderr=stderr,
+            timed_out=False,
+        )
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout_t, stderr_t = proc.communicate()
+        return SubprocessExecutionResult(
+            returncode=-1,
+            stdout=stdout_t or "",
+            stderr=stderr_t or "",
+            timed_out=True,
+        )
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
         raise
 
 

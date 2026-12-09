@@ -3,7 +3,6 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
-import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -14,6 +13,9 @@ import numpy as np
 
 from intertwiner._shared import (
     canonical_json_bytes as _canonical_json_bytes,
+)
+from intertwiner._shared import (
+    validate_sha256_hex as _validate_sha256_hex,
 )
 
 pq: Any = None
@@ -47,12 +49,8 @@ class BlobRecord:
 # 1. Deterministic Little-Endian Hashing & Atomic Disk Helpers
 # =============================================================================
 
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-
 def _validate_blob_hash(blob_hash: str) -> str:
-    if not isinstance(blob_hash, str) or not _SHA256_HEX_RE.match(blob_hash):
-        raise ValueError(f"Invalid blob_hash (expected 64 lowercase hex chars): {blob_hash!r}")
-    return blob_hash
+    return _validate_sha256_hex(blob_hash, label="blob_hash")
 
 def _le_bytes(arr: np.ndarray, dtype: Literal["<f8", "<c16", "<i4", "<i8"] = "<f8") -> bytes:
     c = np.ascontiguousarray(arr, dtype=dtype)

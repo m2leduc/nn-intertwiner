@@ -1,15 +1,14 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
-import signal
 import subprocess
 import tempfile
 from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
 
+from intertwiner._shared import run_sandboxed_subprocess
 from intertwiner.gap_lie_verifier import (
     canonicalize_cartan_spec,
 )
@@ -62,39 +61,19 @@ def run_gap_sla_step(
         )
         script_path.write_text(script_text, encoding="utf-8")
 
-        proc = subprocess.Popen(
-            [resolved_bin, "-q", "-b", "--quitonbreak", str(script_path)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout_sec)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.communicate()
-            raise
-        except BaseException:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
-            raise
-        if proc.returncode != 0 or not out_path.exists():
-            combined_out = f"{stdout.strip()}\n{stderr.strip()}".strip()
+        cmd = [resolved_bin, "-q", "-b", "--quitonbreak", str(script_path)]
+        res = run_sandboxed_subprocess(cmd, timeout_sec=timeout_sec)
+        if res.timed_out:
+            raise subprocess.TimeoutExpired(cmd, timeout_sec, output=res.stdout, stderr=res.stderr)
+        if res.returncode != 0 or not out_path.exists():
+            combined_out = f"{res.stdout.strip()}\n{res.stderr.strip()}".strip()
             if "SLA package" in combined_out:
                 raise RuntimeError(
                     "GAP SLA package is not installed or failed to load.\n" + combined_out
                 )
             raise RuntimeError(
-                f"GAP SLA exited with code {proc.returncode}.\n"
-                f"STDOUT: {stdout.strip()}\nSTDERR: {stderr.strip()}"
+                f"GAP SLA exited with code {res.returncode}.\n"
+                f"STDOUT: {res.stdout.strip()}\nSTDERR: {res.stderr.strip()}"
             )
         raw_json = out_path.read_text(encoding="utf-8")
         data = json.loads(raw_json)

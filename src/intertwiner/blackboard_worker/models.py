@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import sympy as sp
+
+from intertwiner._shared import canonical_json_bytes, canonical_sha256
 
 # --- Local 9-module mathematical-physics stack ---
 from intertwiner.blackboard_ast import ExprAST, hash_expr_ast
@@ -59,23 +59,12 @@ class GateEvaluationResult:
     derived_exprs: tuple[IndexedExpr, ...] = ()
 
 def canonical_payload_hash(artifact_kind: ArtifactKind, payload: dict[str, Any]) -> str:
-    raw = json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
-    ).encode("utf-8")
+    raw = canonical_json_bytes(payload)
     return hashlib.sha256(f"bb:v1:{artifact_kind}:".encode("ascii") + raw).hexdigest()
 
-def _sanitize_for_hash(obj: Any) -> Any:
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else f"nonfinite:{obj}"
-    if isinstance(obj, dict):
-        return {k: _sanitize_for_hash(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_for_hash(v) for v in obj]
-    return obj
 
 def _safe_json_sha256(obj: Any) -> str:
-    raw = json.dumps(_sanitize_for_hash(obj), sort_keys=True, default=str, allow_nan=False).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
+    return canonical_sha256(obj)
 
 _MAX_STAGE1_AST_NODES = 4096
 

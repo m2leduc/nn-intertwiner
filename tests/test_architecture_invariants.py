@@ -50,3 +50,27 @@ def test_no_package_dependency_cycles() -> None:
             _dfs(pkg, [pkg])
 
     assert cycles == [], f"Package dependency cycles detected: {cycles}"
+
+
+def test_all_json_dumps_disallow_nan() -> None:
+    """Enforce allow_nan=False on every json.dumps() call in src/intertwiner."""
+    src_root = Path(__file__).resolve().parents[1] / "src" / "intertwiner"
+    violations: list[str] = []
+    for path in sorted(src_root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "dumps"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "json"
+            ):
+                allow_nan_kw = next((kw for kw in node.keywords if kw.arg == "allow_nan"), None)
+                if (
+                    allow_nan_kw is None
+                    or not isinstance(allow_nan_kw.value, ast.Constant)
+                    or allow_nan_kw.value.value is not False
+                ):
+                    violations.append(f"{path.relative_to(src_root)}:{node.lineno}")
+    assert violations == [], f"json.dumps calls missing allow_nan=False: {violations}"

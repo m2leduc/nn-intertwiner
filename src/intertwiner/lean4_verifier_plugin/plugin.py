@@ -3,11 +3,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
-import os
 import re
 import shutil
-import signal
-import subprocess
 import tempfile
 import time
 from collections.abc import Sequence
@@ -17,6 +14,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from intertwiner._shared import run_sandboxed_subprocess
 from intertwiner.blackboard_ast import (
     ExprAST,
 )
@@ -161,22 +159,8 @@ class Lean4VerifierPlugin:
                 cmd = [shutil.which(self.lean_binary) or self.lean_binary, str(lean_file)]
                 cwd = tmpdir
 
-            proc = subprocess.Popen(
-                cmd,
-                cwd=cwd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
-            try:
-                stdout, stderr = proc.communicate(timeout=self.timeout_sec)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                proc.communicate()
+            res = run_sandboxed_subprocess(cmd, cwd=cwd, timeout_sec=self.timeout_sec)
+            if res.timed_out:
                 log_hash = hashlib.sha256(
                     (bundle.lean_source + "\nTIMEOUT").encode("utf-8")
                 ).hexdigest()
@@ -192,20 +176,14 @@ class Lean4VerifierPlugin:
                     stderr="",
                     proof_log_hash=log_hash,
                 )
-            except BaseException:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                proc.wait()
-                raise
 
+        stdout, stderr = res.stdout, res.stderr
         found_ax, forbidden, missing, diags = parse_lean_axioms_and_diagnostics(
             stdout, stderr, bundle.theorem_names
         )
         has_error_diag = any(d.get("severity") == "error" for d in diags)
         ok = (
-            (proc.returncode == 0)
+            (res.returncode == 0)
             and (not forbidden)
             and (not missing)
             and (not has_error_diag)
@@ -218,7 +196,7 @@ class Lean4VerifierPlugin:
         return LeanRunReport(
             ok=ok,
             timed_out=False,
-            returncode=proc.returncode,
+            returncode=res.returncode,
             theorem_axioms=found_ax,
             forbidden_axioms_found=forbidden,
             missing_theorems=missing,

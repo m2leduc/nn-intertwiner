@@ -6,17 +6,15 @@ from dataclasses import dataclass
 from typing import Any, Generic, Literal, TypeVar
 
 from intertwiner._contracts import ProducerName
+from intertwiner._shared import validate_sha256_hex
 
 SampleT = TypeVar("SampleT")
 
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _MODEL_FAMILY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 def _validate_sha256_hex(h: str, label: str = "checkpoint_hash") -> str:
-    if not isinstance(h, str) or not _SHA256_RE.match(h):
-        raise ValueError(f"Invalid {label}: expected 64 lowercase hex chars, got {h!r}.")
-    return h
+    return validate_sha256_hex(h, label=label)
 
 
 def _validate_model_family(name: str) -> str:

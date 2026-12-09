@@ -22,7 +22,7 @@ from .models import (
     SearchMemory,
 )
 from .proposal import ProposalEngine
-from .stores import BlackboardStore, InMemoryBlackboardStore
+from .stores import BlackboardStore
 
 logger = logging.getLogger(__name__)
 
@@ -422,68 +422,6 @@ class OuterSearchController:
 # 5. Offline Closed-Loop Dry-Run (Including Counterexample Injection & Repair)
 # =============================================================================
 
-async def _run_offline_closed_loop_demo(rounds: int = 8) -> None:
-    store = InMemoryBlackboardStore()
-
-    # 1. Seed a verified SU(2) AlgebraicSpec + one DELIBERATELY ANOMALOUS spec
-    #    so the controller demonstrates counterexample consumption & automatic repair.
-    await store.submit(
-        artifact_kind="ALGEBRAIC_SPEC",
-        payload={
-            "clifford_signature": [3, 0, 0],
-            "cartan_type": "A1",
-            "subgroup_cartan": None,
-            "symbols": [{"name": "a_su2_plaq", "domain": "real"}],
-            "invariant_basis": [],
-            "anomaly_cubic_gauge": {"p": 0, "q": 1},
-            "anomaly_mixed_grav": {"p": 0, "q": 1},
-            "witten_su2_parity": 0,
-        },
-        producer_module="clifford_gatr",
-        model_version="seed_v1",
-        precision_mode="exact",
-        ood_regime_tag="seed_su2_valid",
-        invariance_class="STRICT_INVARIANT",
-    )
-
-    bad_hash = await store.submit(
-        artifact_kind="ALGEBRAIC_SPEC",
-        payload={
-            "clifford_signature": [10, 0, 0],
-            "cartan_type": "D5",
-            "subgroup_cartan": None,
-            "symbols": [],
-            "invariant_basis": [],
-            "anomaly_cubic_gauge": {"p": 1, "q": 1},  # Deliberate anomaly defect -> REFUTED
-            "anomaly_mixed_grav": {"p": 0, "q": 1},
-            "witten_su2_parity": 0,
-        },
-        producer_module="clifford_gatr",
-        model_version="seed_v1",
-        precision_mode="exact",
-        ood_regime_tag="seed_deliberate_anomaly",
-        invariance_class="STRICT_INVARIANT",
-    )
-    assert store.artifacts[bad_hash].epistemic_state == "REFUTED"
-
-    # 2. Run OuterSearchController for `rounds` closed-loop iterations
-    ctrl = OuterSearchController(store, seed=42)
-    summaries = await ctrl.run(max_rounds=rounds)
-
-    # Confirm Round 1 automatically consumed the counterexample and triggered a repair
-    assert summaries[0].counterexamples_ingested >= 1
-    assert summaries[0].was_repair and summaries[0].selected_arm == "coset_chain"
-
-    verified = await store.fetch_artifacts(
-        states=("NUMERICAL_PASS", "SYMBOLIC_PASS", "FORMALLY_PROVEN"), limit=100
-    )
-    refuted = await store.fetch_artifacts(states=("REFUTED",), limit=100)
-
-    print("\n--- Closed-Loop Controller Summary ---")
-    print(f"Verified artifacts : {len(verified)} | Refuted : {len(refuted)}")
-    print(f"Discovered niches  : {sorted(ctrl.memory.discovered_niches)}")
-    for arm_name, st in ctrl.memory.arms.items():
-        print(
-            f"  Arm {arm_name:11s}: pulls={st.pulls}, passes={st.passes}, "
-            f"fails={st.fails}, reward={st.reward_sum:.2f}"
-        )
+# =============================================================================
+# 4b. Offline Closed-Loop Demo Helper Removed (see tests/)
+# =============================================================================
