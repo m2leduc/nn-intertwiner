@@ -35,12 +35,14 @@ from .cosmo import (
     evaluate_cosmology_and_0nubb,
     evaluate_leptogenesis_and_cosmo,
 )
-from .leptogenesis import (
+from .cp_asymmetry import (
     FlavoredCPAsymmetryReport,
+    compute_flavored_cp_asymmetries,
+)
+from .leptogenesis import (
     LeptogenesisReport,
     _bdp_efficiency_analytic,
     _solve_flavored_boltzmann_ode,
-    compute_flavored_cp_asymmetries,
     evaluate_flavored_leptogenesis,
     select_flavor_regime,
 )

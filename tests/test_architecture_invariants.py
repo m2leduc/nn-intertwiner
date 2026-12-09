@@ -125,3 +125,15 @@ def test_no_bare_or_broad_excepts_in_src() -> None:
                 elif isinstance(node.type, ast.Name) and node.type.id == "Exception" and rel not in allowed_broad:
                     hits.append(f"{rel}:{node.lineno} (except Exception)")
     assert hits == [], f"Found unapproved broad except handlers in src/intertwiner: {hits}"
+
+
+def test_module_loc_ceiling() -> None:
+    """Enforce cohesive module size (<= 500 LOC) across src/intertwiner."""
+    src_root = Path(__file__).resolve().parents[1] / "src" / "intertwiner"
+    max_loc = 500
+    oversized: list[str] = []
+    for path in sorted(src_root.rglob("*.py")):
+        loc = len(path.read_text(encoding="utf-8").splitlines())
+        if loc > max_loc:
+            oversized.append(f"{path.relative_to(src_root)} ({loc} LOC)")
+    assert oversized == [], f"Found modules exceeding {max_loc} LOC: {oversized}"

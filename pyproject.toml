@@ -59,13 +59,17 @@ line-length = 110
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "W", "UP", "B"]
+select = ["E", "F", "I", "W", "UP", "B", "PIE", "RUF100"]
 ignore = ["E501"]
 
 [tool.mypy]
 python_version = "3.11"
 disallow_untyped_defs = true
 warn_return_any = true
+warn_redundant_casts = true
 warn_unused_ignores = true
+strict_equality = true
+extra_checks = true
+no_implicit_reexport = true
 ignore_missing_imports = true
 

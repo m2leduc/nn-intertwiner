@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 
 from intertwiner._contracts import GUTYukawaBoundaryExport
+from intertwiner._shared import canonical_json_bytes as _canonical_json_bytes
 
 from .models import (
     BlobIntegrityError,
@@ -14,7 +15,6 @@ from .models import (
     BlobRecord,
     StorageFormat,
     _atomic_write_npz,
-    _canonical_json_bytes,
     _hash_canonical_parts,
     _le_bytes,
 )

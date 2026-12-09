@@ -3,7 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from intertwiner._shared import load_json_file
+from intertwiner._shared import (
+    canonical_json_bytes as _canonical_json_bytes,
+)
+from intertwiner._shared import (
+    load_json_file,
+)
 
 from .models import (
     _ALL_STORAGE_FORMATS,
@@ -12,7 +17,6 @@ from .models import (
     BlobRecord,
     StorageFormat,
     _atomic_create_bytes,
-    _canonical_json_bytes,
     _validate_blob_hash,
 )
 from .serializers import _DomainArtifactStoreMixin

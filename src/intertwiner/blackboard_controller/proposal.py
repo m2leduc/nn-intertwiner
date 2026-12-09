@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from intertwiner._contracts import ProducerName
 from intertwiner.blackboard_worker import (
     ArtifactKind,
 )
@@ -35,7 +36,7 @@ from intertwiner.training_generators_base import (
     ContentAddressedCheckpointStore,
 )
 
-from .models import BlackboardArtifactRow, ProducerName, RepairTicket, SearchMemory
+from .models import BlackboardArtifactRow, RepairTicket, SearchMemory
 from .proposal_rg import _RgAndSindyProposalMixin
 
 logger = logging.getLogger(__name__)

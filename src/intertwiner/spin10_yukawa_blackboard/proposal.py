@@ -8,10 +8,11 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 import torch
 
+from intertwiner._contracts import GUTYukawaBoundaryExport
 from intertwiner.blackboard_controller import (
     BlackboardArtifactRow,
     RepairTicket,
@@ -51,11 +52,8 @@ from intertwiner.training_generators_base import (
     ContentAddressedCheckpointStore,
 )
 
-if TYPE_CHECKING:
-    pass
 from .models import (
     ConfigGridKey,
-    GUTYukawaBoundaryExport,
     ShotYukawaRoundResult,
     YukawaAcceptanceGates,
     YukawaBridgePackage,

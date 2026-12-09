@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+from intertwiner._contracts import GUTYukawaBoundaryExport
+
 from .controller import YukawaOuterSearchController, _run_full_shooting_and_blob_test
 from .dispatcher import YukawaAwareGateDispatcher
 from .models import (
     ConfigGridKey,
     ExtendedArmName,
-    GUTYukawaBoundaryExport,
     ShotYukawaRoundResult,
     YukawaAcceptanceGates,
     YukawaBridgePackage,

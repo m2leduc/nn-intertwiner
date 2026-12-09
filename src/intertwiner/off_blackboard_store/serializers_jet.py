@@ -6,13 +6,14 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
+from intertwiner._shared import canonical_json_bytes as _canonical_json_bytes
+
 from .models import (
     BlobIntegrityError,
     BlobRecord,
     StorageFormat,
     _atomic_write_npz,
     _atomic_write_parquet,
-    _canonical_json_bytes,
     _hash_canonical_parts,
     _le_bytes,
 )
