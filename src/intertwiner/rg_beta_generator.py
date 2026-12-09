@@ -25,10 +25,10 @@ from intertwiner.gap_sla_branching import (
     ChiralMultiplet,
     exact_dynkin_index,
     fundamental_weight_gram_matrix,
+    invert_rational_matrix,
 )
 from intertwiner.gap_sla_chain import (
     ChainStageReport,
-    invert_rational_matrix,
     matvec_q,
 )
 
@@ -931,9 +931,9 @@ def simulate_rg_trajectories(
 # =============================================================================
 
 if __name__ == "__main__":
+    from intertwiner.gap_sla_branching import CosetEmbeddingSpec
     from intertwiner.gap_sla_chain import (
         ChainStepSpec,
-        CosetEmbeddingSpec,
         SymmetryBreakingChainSpec,
         _make_offline_e6_chain_steps,
         verify_symmetry_breaking_chain,

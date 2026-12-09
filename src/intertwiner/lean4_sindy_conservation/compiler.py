@@ -3,30 +3,20 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from fractions import Fraction
-from typing import Any
 
 from intertwiner.blackboard_ast import (
     ExactRational,
     ExprAST,
     Rat,
 )
-from intertwiner.blackboard_worker import (
-    ArtifactKind,
-    GateEvaluationResult,
-    canonical_payload_hash,
-)
 from intertwiner.gap_lie_verifier import normalize_structure_constants
 from intertwiner.jet_sindy_poincare import (
     CandidateInvariant,
-    DynamicalInvariantSpec,
-    JetDiscoveryArtifacts,
     SymmetryGenerator,
 )
 from intertwiner.lean4_verifier_plugin import (
     LEAN4_CORE_PRELUDE,
     MAX_PEXPR_EXPONENT,
-    Lean4EnabledGateDispatcher,
-    Lean4VerifierPlugin,
     LeanObligationBundle,
     _build_unique_lean_var_index,
     _collect_ast_symbols,
@@ -38,119 +28,17 @@ from intertwiner.lean4_verifier_plugin import (
     _p_mul,
     _p_var,
     _sanitize_lean_ident,
-    compile_lie_structure_constant_blocks,
 )
 
-# =============================================================================
-# 1. Lean 4 Core Extension: In-Kernel Algebraic Z Formal Derivatives & Lie Deriv
-#    Scope: proves algebraic polynomial/Laurent Lie-derivative cancellation over
-#    Int (NOT analytic ODE conservation over Real / HasDerivAt along trajectories).
-# =============================================================================
+from .prelude import (
+    LEAN4_CONSERVATION_PRELUDE,
+    MAX_INT_BITS,
+    MAX_LEAN_BUNDLE_CHARS,
+    MAX_LEAN_THEOREMS,
+    MAX_PEXPR_NODES,
+    MAX_PEXPR_SRC_LEN,
+)
 
-LEAN4_CONSERVATION_PRELUDE = r"""
-namespace PhysicsBlackboard
-
--- Formal algebraic partial derivative over Int inside the Lean 4 kernel
--- (Scope: algebraic polynomial/Laurent Lie-derivative cancellation over Z,
---  not analytic ODE conservation over R)
-def PExpr.deriv (k : Nat) : PExpr → PExpr
-  | .c _ => .c 0
-  | .v i => if i == k then .c 1 else .c 0
-  | .add a b => .add (a.deriv k) (b.deriv k)
-  | .mul a b => .add (.mul (a.deriv k) b) (.mul a (b.deriv k))
-
--- Non-vacuity predicates inside the Lean 4 kernel:
--- 1. Denominator polynomial is algebraically non-zero (norm != [])
-def PExpr.isNonZero (e : PExpr) : Bool :=
-  !e.norm.isEmpty
-
--- 2. Polynomial invariant is algebraically non-constant (some partial derivative != 0)
-def PExpr.isNonConstant (nVars : Nat) (e : PExpr) : Bool :=
-  (List.range nVars).any (fun k => !(e.deriv k).norm.isEmpty)
-
--- 3. Laurent invariant num / den is algebraically non-constant:
---    some partial derivative satisfies den * d(num)/dx_k != num * d(den)/dx_k
-def PExpr.quotIsNonConstant (nVars : Nat) (num den : PExpr) : Bool :=
-  (List.range nVars).any (fun k =>
-    (PExpr.mul den (num.deriv k)).norm != (PExpr.mul num (den.deriv k)).norm)
-
--- Symbolic Lie derivative L_F(h) = sum_i (dh/dx_i) * F_i
-def PExpr.lieDeriv : List (Nat × PExpr) → PExpr → PExpr
-  | [], _ => .c 0
-  | (i, fi) :: rest, h => .add (.mul (h.deriv i) fi) (PExpr.lieDeriv rest h)
-
--- Direct evaluation of sum_i (dh/dx_i)(x) * F_i(x) over Int
-def evalLieDeriv (env : Nat → Int) : List (Nat × PExpr) → PExpr → Int
-  | [], _ => 0
-  | (i, fi) :: rest, h => (h.deriv i).eval env * fi.eval env + evalLieDeriv env rest h
-
-theorem PExpr.lieDeriv_eval (env : Nat → Int) (h : PExpr) :
-    ∀ vf, (PExpr.lieDeriv vf h).eval env = evalLieDeriv env vf h
-  | [] => rfl
-  | (_, _) :: rest => by
-    simp only [PExpr.lieDeriv, PExpr.eval, evalLieDeriv]
-    rw [PExpr.lieDeriv_eval env h rest]
-
--- Reflective algebraic Lie-derivative cancellation over Z for polynomial invariants:
---   sum_i (dh/dx_i) * F_i = 0 over Int
-theorem conservation_of_norm (vf : List (Nat × PExpr)) (h : PExpr)
-    (hnorm : (PExpr.lieDeriv vf h).norm = []) :
-    ∀ env, evalLieDeriv env vf h = 0 := fun env => by
-  have h0 : (PExpr.c 0).norm = [] := rfl
-  rw [← PExpr.lieDeriv_eval env h vf]
-  exact peq_of_norm (PExpr.lieDeriv vf h) (.c 0) (hnorm.trans h0.symm) env
-
--- Quotient-rule algebraic Lie-derivative cancellation over Z for Laurent invariants h = num / den:
---   den * L_F(num) = num * L_F(den) over Int (paired with non-zero den & non-constant obligations)
-def PExpr.quotLieDerivLhs (vf : List (Nat × PExpr)) (num den : PExpr) : PExpr :=
-  .mul den (PExpr.lieDeriv vf num)
-
-def PExpr.quotLieDerivRhs (vf : List (Nat × PExpr)) (num den : PExpr) : PExpr :=
-  .mul num (PExpr.lieDeriv vf den)
-
-theorem quot_conservation_of_norm (vf : List (Nat × PExpr)) (num den : PExpr)
-    (hnorm : (PExpr.quotLieDerivLhs vf num den).norm = (PExpr.quotLieDerivRhs vf num den).norm) :
-    ∀ env, den.eval env * evalLieDeriv env vf num
-           = num.eval env * evalLieDeriv env vf den := fun env => by
-  have heq := peq_of_norm (PExpr.quotLieDerivLhs vf num den) (PExpr.quotLieDerivRhs vf num den) hnorm env
-  simpa only [PExpr.quotLieDerivLhs, PExpr.quotLieDerivRhs, PExpr.eval, PExpr.lieDeriv_eval] using heq
-
--- Symmetry commutator algebraic cancellation over Z: [L, F]^j = 0  <=>  L(F_j) = F(L_j)
-theorem symmetry_commutator_of_norm (vfL vfF : List (Nat × PExpr)) (compL compF : PExpr)
-    (hnorm : (PExpr.lieDeriv vfL compF).norm = (PExpr.lieDeriv vfF compL).norm) :
-    ∀ env, evalLieDeriv env vfL compF = evalLieDeriv env vfF compL := fun env => by
-  have heq := peq_of_norm (PExpr.lieDeriv vfL compF) (PExpr.lieDeriv vfF compL) hnorm env
-  simpa only [PExpr.lieDeriv_eval] using heq
-
--- Non-zero symmetry vector field check: at least one component has non-empty normal form
-def PExpr.vfIsNonZero (vf : List (Nat × PExpr)) : Bool :=
-  vf.any (fun p => !p.2.norm.isEmpty)
-
--- Exact Lie-bracket closure over Z: scale * [L_a, L_b]^j = rhs^j  (cleared common denominators)
-theorem lie_bracket_closure_of_norm (scale : Int) (vfA vfB : List (Nat × PExpr))
-    (compA compB rhs : PExpr)
-    (hnorm : (PExpr.mul (.c scale) (PExpr.lieDeriv vfA compB)).norm
-           = (PExpr.add (PExpr.mul (.c scale) (PExpr.lieDeriv vfB compA)) rhs).norm) :
-    ∀ env, scale * evalLieDeriv env vfA compB
-           = scale * evalLieDeriv env vfB compA + rhs.eval env := fun env => by
-  have heq := peq_of_norm
-    (PExpr.mul (.c scale) (PExpr.lieDeriv vfA compB))
-    (PExpr.add (PExpr.mul (.c scale) (PExpr.lieDeriv vfB compA)) rhs)
-    hnorm env
-  simpa only [PExpr.eval, PExpr.lieDeriv_eval] using heq
-
-end PhysicsBlackboard
-"""
-
-# =============================================================================
-# 2. Structural Laurent & Vector-Field Compilers (Zero SymPy Expansion)
-# =============================================================================
-
-MAX_PEXPR_NODES = 4096
-MAX_PEXPR_SRC_LEN = 65536
-MAX_INT_BITS = 2048
-MAX_LEAN_BUNDLE_CHARS = 512 * 1024
-MAX_LEAN_THEOREMS = 256
 
 def _is_laurent_expr_ast(node: ExprAST) -> bool:
     """True for polynomial or rational/Laurent ExprASTs (allowing negative integer powers)."""
@@ -691,212 +579,3 @@ def compile_sindy_conservation_bundle(
             f"Lean 4 conservation bundle size ({len(src)} chars) exceeds cap {MAX_LEAN_BUNDLE_CHARS}."
         )
     return LeanObligationBundle(src, tuple(theorems), tuple(axioms))
-
-# =============================================================================
-# 4. Payload Helper & Extended Lean4VerifierPlugin / VerificationGateDispatcher
-# =============================================================================
-
-def attach_sindy_vector_field(
-    discovery: JetDiscoveryArtifacts,
-) -> dict[str, Any]:
-    """
-    Serialize a JetDiscoveryArtifacts DynamicalInvariantSpec payload using the
-    official `vector_field_ast` schema field so Lean4ConservationPlugin proves
-    algebraic Lie-derivative cancellation over Z without hash/schema divergence.
-    """
-    spec = discovery.spec
-    if spec.vector_field_ast is None:
-        spec = spec.model_copy(
-            update={"vector_field_ast": dict(discovery.sindy_field.vector_field_asts)}
-        )
-    return spec.model_dump(mode="json")
-
-class Lean4ConservationPlugin(Lean4VerifierPlugin):
-    """
-    Extends Lean4VerifierPlugin so DYNAMICAL_INVARIANT artifacts carrying
-    `vector_field_ast` emit universal Lean 4 algebraic Lie-derivative cancellation
-    proofs over Z (dh/dt = 0) and symmetry-commutator proofs ([L_a, F] = 0)
-    alongside Lie/Jacobi proofs.
-    """
-
-    def __init__(
-        self,
-        *,
-        verify_symmetries: bool = True,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(**kwargs)
-        self.verify_symmetries = verify_symmetries
-
-    def compile_artifact_bundle(
-        self, artifact_kind: ArtifactKind, payload: dict[str, Any]
-    ) -> LeanObligationBundle:
-        if artifact_kind == "DYNAMICAL_INVARIANT":
-            spec = DynamicalInvariantSpec.model_validate(payload)
-            if spec.vector_field_ast:
-                phase_order = [s.name for s in spec.phase_symbols]
-
-                # Also include Lie antisymmetry & Jacobi obligations directly (no string splitting)
-                extra_blocks, extra_thms, extra_ax = compile_lie_structure_constant_blocks(spec)
-
-                return compile_sindy_conservation_bundle(
-                    spec.vector_field_ast,
-                    spec.conserved_invariants,
-                    phase_symbol_order=phase_order,
-                    symmetry_generators=spec.symmetry_generators,
-                    verify_symmetries=self.verify_symmetries,
-                    structure_constants=spec.structure_constants or None,
-                    extra_tail_blocks=extra_blocks,
-                    extra_theorems=extra_thms,
-                    extra_axioms=extra_ax,
-                )
-
-        return super().compile_artifact_bundle(artifact_kind, payload)
-
-    def verify_sindy_discovery(
-        self,
-        discovery: JetDiscoveryArtifacts,
-        *,
-        current_epistemic_state: str = "SYMBOLIC_PASS",
-        require_symbolic_pass: bool = True,
-    ) -> GateEvaluationResult:
-        """Direct convenience hook for verifying JetDiscoveryArtifacts from jet_sindy_poincare.py."""
-        payload = attach_sindy_vector_field(discovery)
-        c_hash = canonical_payload_hash("DYNAMICAL_INVARIANT", payload)
-        return self.verify_artifact(
-            canonical_hash=c_hash,
-            artifact_kind="DYNAMICAL_INVARIANT",
-            payload=payload,
-            current_epistemic_state=current_epistemic_state,
-            require_symbolic_pass=require_symbolic_pass,
-        )
-
-class Lean4ConservationDispatcher(Lean4EnabledGateDispatcher):
-    """Drop-in VerificationGateDispatcher wired with Lean4ConservationPlugin."""
-
-    def __init__(
-        self,
-        *,
-        lean_plugin: Lean4ConservationPlugin | None = None,
-        auto_promote_to_lean4: bool = False,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(
-            lean_plugin=lean_plugin or Lean4ConservationPlugin(),
-            auto_promote_to_lean4=auto_promote_to_lean4,
-            **kwargs,
-        )
-
-# =============================================================================
-# 5. Self-Test: 6D Oscillator (Poly + Symmetry), SM 1-Loop RG (Laurent) & False Claim
-# =============================================================================
-
-if __name__ == "__main__":
-    import sympy as sp
-
-    from intertwiner.blackboard_ast import Op, Sym, sympy_to_ast
-    from intertwiner.jet_sindy_poincare import SymbolDecl
-
-    plugin = Lean4ConservationPlugin()
-    dispatcher = Lean4ConservationDispatcher(lean_plugin=plugin)
-
-    # --- Case A: 6D Isotropic Anharmonic Oscillator (Polynomial F, J1, Quartic H, SO(3) L1) ---
-    q1, q2, q3, p1, p2, p3 = sp.symbols("q1 q2 q3 p1 p2 p3")
-    r2 = q1**2 + q2**2 + q3**2
-    osc_vf = {
-        "q1": sympy_to_ast(p1),
-        "q2": sympy_to_ast(p2),
-        "q3": sympy_to_ast(p3),
-        "p1": sympy_to_ast(-(1 + r2) * q1),
-        "p2": sympy_to_ast(-(1 + r2) * q2),
-        "p3": sympy_to_ast(-(1 + r2) * q3),
-    }
-    J1_ast = sympy_to_ast(q2 * p3 - q3 * p2)
-    H_ast = sympy_to_ast(
-        sp.Rational(1, 2) * (p1**2 + p2**2 + p3**2)
-        + sp.Rational(1, 2) * r2
-        + sp.Rational(1, 4) * (r2**2)
-    )
-    L1_gen = SymmetryGenerator(
-        name="L1",
-        vector_field_ast={
-            "q1": Rat(0), "q2": Sym("q3"), "q3": Op("mul", Rat(-1), Sym("q2")),
-            "p1": Rat(0), "p2": Sym("p3"), "p3": Op("mul", Rat(-1), Sym("p2")),
-        },
-        commutator_residual_inf=0.0,
-    )
-    osc_payload = DynamicalInvariantSpec(
-        source_complex_hash="unnamed_6d_oscillator",
-        phase_symbols=[SymbolDecl(name=n) for n in ["q1", "q2", "q3", "p1", "p2", "p3"]],
-        jet_order=1,
-        ambient_dim=6,
-        intrinsic_dim_est=2.0,
-        invariant_count_gap=4,
-        noise_scale_plateau=(0.02, 0.25),
-        vector_field_ast=osc_vf,
-        symmetry_generators=[L1_gen],
-        conserved_invariants=[
-            CandidateInvariant(expr=J1_ast, complexity_nodes=7, max_drift_dh_dt=0.0, is_hilbert_weyl_basis=True),
-            CandidateInvariant(expr=H_ast, complexity_nodes=30, max_drift_dh_dt=0.0, is_hilbert_weyl_basis=True),
-        ],
-    ).model_dump(mode="json")
-    osc_bundle = plugin.compile_artifact_bundle("DYNAMICAL_INVARIANT", osc_payload)
-
-    # --- Case B: Standard Model 1-Loop RG (Laurent / Inverse-Coupling Invariant) ---
-    a1, a2, a3 = sp.symbols("a_A2_0 a_A1_1 a_U1_Y")
-    sm_rg_vf = {
-        "a_A2_0": sympy_to_ast(-14 * a1**2),
-        "a_A1_1": sympy_to_ast(sp.Rational(-19, 3) * a2**2),
-        "a_U1_Y": sympy_to_ast(sp.Rational(41, 5) * a3**2),
-    }
-    rg_inv_1 = sympy_to_ast(a1**(-1) - sp.Rational(42, 19) * a2**(-1))
-    rg_inv_2 = sympy_to_ast(a1**(-1) + sp.Rational(70, 41) * a3**(-1))
-    rg_payload = DynamicalInvariantSpec(
-        source_complex_hash="sm_rg_1loop",
-        phase_symbols=[SymbolDecl(name=n) for n in ["a_A2_0", "a_A1_1", "a_U1_Y"]],
-        jet_order=2,
-        ambient_dim=3,
-        intrinsic_dim_est=1.0,
-        invariant_count_gap=2,
-        noise_scale_plateau=(0.01, 0.2),
-        vector_field_ast=sm_rg_vf,
-        conserved_invariants=[
-            CandidateInvariant(expr=rg_inv_1, complexity_nodes=8, max_drift_dh_dt=0.0),
-            CandidateInvariant(expr=rg_inv_2, complexity_nodes=8, max_drift_dh_dt=0.0),
-        ],
-    ).model_dump(mode="json")
-    rg_bundle = plugin.compile_artifact_bundle("DYNAMICAL_INVARIANT", rg_payload)
-
-    # --- Case C: Deliberate Non-Conserved Candidate (Must Be Rejected by Lean 4) ---
-    fake_bundle = compile_sindy_conservation_bundle(
-        osc_vf,
-        [sympy_to_ast(q1**2 + p2**2)],
-        phase_symbol_order=["q1", "q2", "q3", "p1", "p2", "p3"],
-    )
-
-    if not plugin.is_available():
-        print("[INFO] `lean` binary not found on PATH; all 3 conservation bundles compiled cleanly.")
-        print(f"       6D Oscillator theorems ({len(osc_bundle.theorem_names)}): {osc_bundle.theorem_names}")
-        print(f"       SM 1-Loop RG theorems  ({len(rg_bundle.theorem_names)}): {rg_bundle.theorem_names}")
-        print("\n--- Preview of Generated 6D Oscillator Conservation Theorem Tail ---")
-        print("\n".join(osc_bundle.lean_source.splitlines()[-18:]))
-    else:
-        for label, payload in [("6D_Oscillator_Poly_and_Sym", osc_payload), ("SM_1Loop_RG_Laurent", rg_payload)]:
-            h = canonical_payload_hash("DYNAMICAL_INVARIANT", payload)
-            res = dispatcher.evaluate(
-                canonical_hash=h,
-                artifact_kind="DYNAMICAL_INVARIANT",
-                payload=payload,
-                requested_gate="LEAN4",
-                current_epistemic_state="SYMBOLIC_PASS",
-            )
-            assert res.verdict == "PASS" and res.granted_state == "FORMALLY_PROVEN", res
-            print(
-                f"[PASS] {label:27s} -> {res.granted_state} in {res.elapsed_ms}ms "
-                f"(checked {len(res.checked_axioms)} obligations)"
-            )
-
-        bad_rep = plugin.run_lean_bundle(fake_bundle)
-        assert not bad_rep.ok and len(bad_rep.diagnostics) > 0
-        print(f"[PASS] Lean 4 rejected non-conserved quantity (q1^2 + p2^2): {bad_rep.diagnostics[0]['message']}")
-

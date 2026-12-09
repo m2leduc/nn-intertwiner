@@ -1,0 +1,250 @@
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from intertwiner.blackboard_ast import (
+    ExactRational,
+    ExprAST,
+)
+
+from .prelude import MAX_INT_BITS, MAX_PEXPR_EXPONENT, MAX_PEXPR_NODES, MAX_PEXPR_SRC_LEN
+
+# =============================================================================
+# 2. Structural ExprAST -> Lean 4 PExpr Compiler (SymPy Outside the TCB)
+# =============================================================================
+
+_IDENT_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_]")
+_LEAN4_RESERVED_KEYWORDS = frozenset({
+    "abbrev", "admit", "Array", "attribute", "axiom", "Bool", "by", "calc",
+    "class", "def", "deriving", "do", "else", "end", "example", "false",
+    "fun", "have", "if", "import", "in", "inductive", "instance", "Int",
+    "lemma", "let", "List", "macro", "match", "mutual", "namespace", "Nat",
+    "noncomputable", "notation", "opaque", "open", "partial", "PExpr",
+    "PhysicsBlackboard", "private", "Prop", "protected", "return", "section",
+    "set_option", "show", "sorry", "Sort", "structure", "suffices", "syntax",
+    "then", "theorem", "true", "Type", "universe", "unsafe", "variable",
+    "where", "with",
+})
+
+def _sanitize_lean_ident(name: str, *, prefix: str = "id_") -> str:
+    """Strictly sanitize an arbitrary string into a safe Lean 4 [A-Za-z0-9_] identifier."""
+    cleaned = _IDENT_SANITIZE_RE.sub("_", name).strip("_")
+    if not cleaned or not (cleaned[0].isalpha() or cleaned[0] == "_"):
+        return prefix + (cleaned if cleaned else "0")
+    if cleaned in _LEAN4_RESERVED_KEYWORDS:
+        return prefix + cleaned
+    return cleaned
+
+def _safe_lean_var(name: str) -> str:
+    return "v_" + _IDENT_SANITIZE_RE.sub("_", name)
+
+def _build_unique_lean_var_index(ordered_syms: Sequence[str]) -> dict[str, tuple[int, str]]:
+    """
+    Map each distinct symbol name to (index, unique_lean_identifier),
+    preventing binder shadowing when distinct names sanitize to the same string
+    (e.g. 'x-1' vs 'x_1').
+    """
+    used: set[str] = set()
+    var_index: dict[str, tuple[int, str]] = {}
+    for idx, sym in enumerate(ordered_syms):
+        base = _safe_lean_var(sym)
+        cand = base
+        suffix = 1
+        while cand in used:
+            cand = f"{base}_{suffix}"
+            suffix += 1
+        used.add(cand)
+        var_index[sym] = (idx, cand)
+    return var_index
+
+def _collect_ast_symbols(node: ExprAST, out: set[str]) -> None:
+    if node.op == "sym" and isinstance(node.value, str):
+        out.add(node.value)
+    for a in node.args:
+        _collect_ast_symbols(a, out)
+
+def _is_poly_expr_ast(node: ExprAST) -> bool:
+    if node.op in {"sym", "rat"}:
+        return True
+    if node.op in {"add", "mul"}:
+        return all(_is_poly_expr_ast(a) for a in node.args)
+    if node.op == "pow":
+        base, exp = node.args
+        return (
+            exp.op == "rat"
+            and isinstance(exp.value, ExactRational)
+            and exp.value.q == 1
+            and exp.value.p >= 0
+            and _is_poly_expr_ast(base)
+        )
+    return False
+
+@dataclass(frozen=True)
+class _LeanPExprTree:
+    """Dual representation: reflective PExpr constructor string + human-readable Int expression."""
+    pexpr_src: str
+    int_src: str
+
+def _p_const(n: int) -> _LeanPExprTree:
+    s = f"({n})" if n < 0 else str(n)
+    return _LeanPExprTree(pexpr_src=f"(PExpr.c {s})", int_src=f"({n} : Int)")
+
+def _p_var(idx: int, lean_var: str) -> _LeanPExprTree:
+    return _LeanPExprTree(pexpr_src=f"(PExpr.v {idx})", int_src=lean_var)
+
+def _p_add(a: _LeanPExprTree, b: _LeanPExprTree) -> _LeanPExprTree:
+    return _LeanPExprTree(
+        pexpr_src=f"(PExpr.add {a.pexpr_src} {b.pexpr_src})",
+        int_src=f"({a.int_src} + {b.int_src})",
+    )
+
+def _p_mul(a: _LeanPExprTree, b: _LeanPExprTree) -> _LeanPExprTree:
+    return _LeanPExprTree(
+        pexpr_src=f"(PExpr.mul {a.pexpr_src} {b.pexpr_src})",
+        int_src=f"({a.int_src} * {b.int_src})",
+    )
+
+def _check_pexpr_budget(tree: _LeanPExprTree, budget: list[int], denom: int = 1) -> _LeanPExprTree:
+    budget[0] += 1
+    if budget[0] > MAX_PEXPR_NODES or len(tree.pexpr_src) > MAX_PEXPR_SRC_LEN:
+        raise ValueError(
+            f"PExpr size budget exceeded (nodes={budget[0]}/{MAX_PEXPR_NODES}, "
+            f"chars={len(tree.pexpr_src)}/{MAX_PEXPR_SRC_LEN}); refusing exponential expansion."
+        )
+    if abs(denom).bit_length() > MAX_INT_BITS:
+        raise ValueError(f"Cleared integer denominator exceeds {MAX_INT_BITS}-bit cap.")
+    return tree
+
+def _compile_ast_structural(
+    node: ExprAST,
+    var_index: dict[str, tuple[int, str]],
+    _budget: list[int] | None = None,
+) -> tuple[_LeanPExprTree, int]:
+    """
+    Structurally lift a polynomial ExprAST over Q into (PExpr over Z, positive denom D)
+    with ZERO algebraic expansion so Lean 4 performs all simplification inside its kernel.
+    """
+    budget = _budget if _budget is not None else [0]
+    if node.op == "sym":
+        assert isinstance(node.value, str)
+        if node.value == "I":
+            raise ValueError(
+                "Imaginary unit symbol 'I' cannot be compiled into integer Lean 4 PExpr obligations."
+            )
+        idx, lvar = var_index[node.value]
+        return _check_pexpr_budget(_p_var(idx, lvar), budget), 1
+
+    if node.op == "rat":
+        assert isinstance(node.value, ExactRational)
+        if abs(node.value.p).bit_length() > MAX_INT_BITS or abs(node.value.q).bit_length() > MAX_INT_BITS:
+            raise ValueError(f"Rational literal exceeds {MAX_INT_BITS}-bit cap.")
+        return _check_pexpr_budget(_p_const(node.value.p), budget, node.value.q), node.value.q
+
+    if node.op == "add":
+        if not node.args:
+            return _p_const(0), 1
+        compiled = [_compile_ast_structural(a, var_index, budget) for a in node.args]
+        D = 1
+        for _, d_i in compiled:
+            D = math.lcm(D, d_i)
+            if D.bit_length() > MAX_INT_BITS:
+                raise ValueError(f"Cleared integer denominator exceeds {MAX_INT_BITS}-bit cap.")
+        terms: list[_LeanPExprTree] = []
+        for tree_i, d_i in compiled:
+            scale = D // d_i
+            terms.append(tree_i if scale == 1 else _check_pexpr_budget(_p_mul(_p_const(scale), tree_i), budget, D))
+        acc = terms[0]
+        for t in terms[1:]:
+            acc = _check_pexpr_budget(_p_add(acc, t), budget, D)
+        return acc, D
+
+    if node.op == "mul":
+        if not node.args:
+            return _p_const(1), 1
+        compiled = [_compile_ast_structural(a, var_index, budget) for a in node.args]
+        acc, D = compiled[0]
+        for tree_i, d_i in compiled[1:]:
+            D *= d_i
+            acc = _check_pexpr_budget(_p_mul(acc, tree_i), budget, D)
+        return acc, D
+
+    if node.op == "pow":
+        base, exp = node.args
+        assert exp.op == "rat" and isinstance(exp.value, ExactRational) and exp.value.q == 1
+        k = exp.value.p
+        if k < 0 or k > MAX_PEXPR_EXPONENT:
+            raise ValueError(
+                f"Exponent {k} outside allowed PExpr range [0, {MAX_PEXPR_EXPONENT}]."
+            )
+        if k == 0:
+            return _p_const(1), 1
+        b_tree, b_den = _compile_ast_structural(base, var_index, budget)
+        if b_den > 1 and k * b_den.bit_length() > MAX_INT_BITS:
+            raise ValueError(f"Power denominator exceeds {MAX_INT_BITS}-bit cap.")
+        pow_den = b_den ** k
+        acc = b_tree
+        for _ in range(k - 1):
+            acc = _check_pexpr_budget(_p_mul(acc, b_tree), budget, pow_den)
+        return acc, pow_den
+
+    raise ValueError(f"Non-polynomial ExprAST op cannot enter PExpr compiler: {node.op!r}")
+
+def emit_lean_expr_identity_obligation(
+    theorem_name: str,
+    lhs_ast: ExprAST,
+    rhs_ast: ExprAST,
+) -> str:
+    """
+    Emit a universally quantified Lean 4 theorem proving lhs_ast == rhs_ast
+    over Int (after clearing positive common denominator D) via kernel reflection.
+    """
+    safe_thm = _sanitize_lean_ident(theorem_name, prefix="thm_")
+    if not (_is_poly_expr_ast(lhs_ast) and _is_poly_expr_ast(rhs_ast)):
+        raise ValueError(f"Theorem {safe_thm} requires polynomial ExprAST operands.")
+
+    syms: set[str] = set()
+    _collect_ast_symbols(lhs_ast, syms)
+    _collect_ast_symbols(rhs_ast, syms)
+    ordered_syms = sorted(syms)
+    var_index = _build_unique_lean_var_index(ordered_syms)
+
+    lhs_tree, d_l = _compile_ast_structural(lhs_ast, var_index)
+    rhs_tree, d_r = _compile_ast_structural(rhs_ast, var_index)
+    D = math.lcm(d_l, d_r)
+    if D.bit_length() > MAX_INT_BITS:
+        raise ValueError(f"Cleared common denominator exceeds {MAX_INT_BITS}-bit cap.")
+    if D // d_l != 1:
+        lhs_tree = _p_mul(_p_const(D // d_l), lhs_tree)
+    if D // d_r != 1:
+        rhs_tree = _p_mul(_p_const(D // d_r), rhs_tree)
+    if len(lhs_tree.pexpr_src) > MAX_PEXPR_SRC_LEN or len(rhs_tree.pexpr_src) > MAX_PEXPR_SRC_LEN:
+        raise ValueError(
+            f"PExpr source exceeds {MAX_PEXPR_SRC_LEN}-char budget after denominator clearing."
+        )
+
+    lines = [
+        f"def {safe_thm}_lhs : PExpr := {lhs_tree.pexpr_src}",
+        f"def {safe_thm}_rhs : PExpr := {rhs_tree.pexpr_src}",
+    ]
+
+    if ordered_syms:
+        binders = " ".join(f"({var_index[s][1]} : Int)" for s in ordered_syms)
+        intros = " ".join(var_index[s][1] for s in ordered_syms)
+        arms = " ".join(f"| {var_index[s][0]} => {var_index[s][1]}" for s in ordered_syms)
+        env_fn = f"(fun idx => match idx with {arms} | _ => 0)"
+        lines.extend([
+            f"theorem {safe_thm} : ∀ {binders}, {lhs_tree.int_src} = {rhs_tree.int_src} := by",
+            f"  intro {intros}",
+            f"  exact peq_of_norm {safe_thm}_lhs {safe_thm}_rhs (by decide) {env_fn}",
+        ])
+    else:
+        lines.extend([
+            f"theorem {safe_thm} : {lhs_tree.int_src} = {rhs_tree.int_src} := by",
+            f"  exact peq_of_norm {safe_thm}_lhs {safe_thm}_rhs (by decide) (fun _ => 0)",
+        ])
+
+    lines.append(f"#print axioms {safe_thm}")
+    return "\n".join(lines)
