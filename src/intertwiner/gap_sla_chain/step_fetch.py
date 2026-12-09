@@ -90,13 +90,6 @@ def _fetch_chain_step(
             **exc.detail,
         })
         return None, None, True
-    except ValueError as exc:
-        failures.append({
-            "step": step.step_name,
-            "violation": "INVALID_CHAIN_STEP_SPEC",
-            "error": str(exc),
-        })
-        return None, None, True
     except (FileNotFoundError, RuntimeError, json.JSONDecodeError) as exc:
         err_msg = str(exc)
         violation = (
@@ -120,6 +113,13 @@ def _fetch_chain_step(
             },
         )
         return None, cert, True
+    except ValueError as exc:
+        failures.append({
+            "step": step.step_name,
+            "violation": "INVALID_CHAIN_STEP_SPEC",
+            "error": str(exc),
+        })
+        return None, None, True
 
 
 def _verify_step_cartan_and_dynkin(
