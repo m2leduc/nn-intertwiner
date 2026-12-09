@@ -11,6 +11,7 @@ from pathlib import Path
 import torch
 
 from intertwiner._contracts import CounterexampleRow
+from intertwiner._shared import load_json_file
 
 from .models import (
     _EPISTEMIC_REWARD,
@@ -63,7 +64,7 @@ class OuterSearchController:
             self._cursor_loaded_from = cpath
             if cpath.is_file():
                 try:
-                    raw = json.loads(cpath.read_text(encoding="utf-8"))
+                    raw = load_json_file(cpath)
                     saved_id = raw.get("last_seen_feedback_id") if isinstance(raw, dict) else None
                     if isinstance(saved_id, int) and not isinstance(saved_id, bool) and saved_id > 0:
                         self.memory.last_seen_feedback_id = max(

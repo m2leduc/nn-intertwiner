@@ -300,7 +300,7 @@ class VerificationGateDispatcher(_DynamicalInvariantMixin):
                             canonical_ast=rg_sys.beta_asts_2loop[name].model_dump(mode="json"),
                         )
                     )
-            except Exception as exc:
+            except (ValueError, TypeError, KeyError, ArithmeticError, RuntimeError) as exc:
                 logger.warning(
                     "Secondary RG beta derivation failed for verified SYMMETRY_CHAIN %s: %s",
                     target_hash[:12],

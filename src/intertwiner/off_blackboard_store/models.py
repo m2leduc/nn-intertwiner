@@ -12,6 +12,9 @@ from typing import Any, Literal
 import numpy as np
 
 from intertwiner._shared import (
+    atomic_write_binary as _atomic_write_binary,
+)
+from intertwiner._shared import (
     canonical_json_bytes as _canonical_json_bytes,
 )
 from intertwiner._shared import (
@@ -110,32 +113,13 @@ def _atomic_create_bytes(dest: Path, data: bytes) -> bool:
 
 def _atomic_write_npz(dest: Path, arrays: dict[str, np.ndarray], *, compressed: bool = True) -> None:
     """Write NPZ atomically via an open binary handle (avoids NumPy's auto-.npz suffix)."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / f".tmp_{uuid.uuid4().hex}"
     saver: Any = np.savez_compressed if compressed else np.savez
-    try:
-        with open(tmp, "wb") as fh:
-            saver(fh, **arrays)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, dest)
-    except Exception:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-        raise
+    with _atomic_write_binary(dest) as fh:
+        saver(fh, **arrays)
+
 
 def _atomic_write_parquet(dest: Path, table: Any, *, compression: str = "zstd") -> None:
     if pq is None:
         raise ImportError("pyarrow is required for Parquet storage.")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / f".tmp_{uuid.uuid4().hex}"
-    try:
-        with open(tmp, "wb") as fh:
-            pq.write_table(table, fh, compression=compression)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, dest)
-    except Exception:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-        raise
+    with _atomic_write_binary(dest) as fh:
+        pq.write_table(table, fh, compression=compression)

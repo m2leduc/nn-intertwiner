@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -11,17 +12,21 @@ import re
 import signal
 import subprocess
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 __all__ = [
+    "PGError",
     "SubprocessExecutionResult",
+    "atomic_write_binary",
     "atomic_write_bytes",
+    "atomic_write_text",
     "attach_ivp_event_attrs",
     "canonical_json_bytes",
     "canonical_sha256",
+    "load_json_file",
     "non_negative_float",
     "positive_int",
     "run_sandboxed_subprocess",
@@ -38,6 +43,19 @@ def validate_sha256_hex(value: str, label: str = "sha256") -> str:
     if not isinstance(value, str) or not _SHA256_HEX_RE.match(value):
         raise ValueError(f"Invalid {label}: expected 64 lowercase hex chars, got {value!r}.")
     return value
+
+
+class _UninstalledPostgresError(Exception):
+    """Sentinel exception type used when optional psycopg is not installed."""
+
+
+PGError: type[Exception]
+try:
+    import psycopg as _psycopg_mod
+
+    PGError = _psycopg_mod.Error
+except ImportError:
+    PGError = _UninstalledPostgresError
 
 
 def sanitize_json(obj: Any) -> Any:
@@ -86,19 +104,36 @@ def canonical_sha256(obj: Any, *, prefix: bytes = b"") -> str:
     return hashlib.sha256(prefix + raw).hexdigest()
 
 
-def atomic_write_bytes(dest: Path, data: bytes) -> None:
-    """Atomically write `data` to `dest` via a sibling temp file and fsync + os.replace."""
+def load_json_file(path: Path | str) -> Any:
+    """Read and parse a UTF-8 JSON file."""
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+@contextlib.contextmanager
+def atomic_write_binary(dest: Path, *, suffix: str = "") -> Iterator[BinaryIO]:
+    """Yield a sibling temp binary handle and atomically replace `dest` on clean exit."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / f".tmp_{uuid.uuid4().hex}"
+    tmp = dest.parent / f".tmp_{uuid.uuid4().hex}{suffix}"
     try:
         with open(tmp, "wb") as fh:
-            fh.write(data)
+            yield fh
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, dest)
-    except Exception:
+    except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def atomic_write_bytes(dest: Path, data: bytes) -> None:
+    """Atomically write `data` to `dest` via a sibling temp file and fsync + os.replace."""
+    with atomic_write_binary(dest) as fh:
+        fh.write(data)
+
+
+def atomic_write_text(dest: Path, text: str, *, encoding: str = "utf-8") -> None:
+    """Atomically write `text` to `dest` via a sibling temp file and fsync + os.replace."""
+    atomic_write_bytes(dest, text.encode(encoding))
 
 
 @dataclass(frozen=True)

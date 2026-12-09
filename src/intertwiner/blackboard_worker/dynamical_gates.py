@@ -548,7 +548,7 @@ class _DynamicalInvariantMixin:
                 counterexample_witness=drift_witness,
                 elapsed_ms=0,
             )
-        except Exception as exc:
+        except (ValueError, TypeError, KeyError, ArithmeticError, RuntimeError) as exc:
             witness = {"violation": "LIE_DERIVATIVE_VERIFICATION_ERROR", "error": str(exc)}
             return GateEvaluationResult(
                 target_hash=target_hash,

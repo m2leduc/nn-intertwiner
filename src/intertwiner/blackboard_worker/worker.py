@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import signal
+import subprocess
 import time
 from collections.abc import Sequence
 from typing import Any
+
+from intertwiner._shared import PGError
 
 # --- Local 9-module mathematical-physics stack ---
 from .dispatcher import VerificationGateDispatcher
@@ -256,7 +260,17 @@ class AsyncBlackboardWorker:
                 parents=parents,
                 requested_gate=str(job["requested_gate"]),
             )
-        except Exception as exc:
+        except (
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+            RuntimeError,
+            ArithmeticError,
+            TimeoutError,
+            subprocess.SubprocessError,
+            PGError,
+        ) as exc:
             logger.exception("[%s] Verification failed for job %s: %s", self.worker_id, job["job_id"], exc)
             await self._mark_job_failed_or_retry(conn, job, str(exc))
             return True
@@ -344,7 +358,7 @@ class AsyncBlackboardWorker:
                     await self._on_certificate_persisted(
                         cur, job=job, artifact=artifact, gate_res=gate_res
                     )
-        except Exception as exc:
+        except (PGError, OSError) as exc:
             err_msg = str(exc)
             if any(
                 tok in err_msg
@@ -366,7 +380,7 @@ class AsyncBlackboardWorker:
                                 """,
                                 (job["job_id"], self.worker_id),
                             )
-                except Exception as close_exc:
+                except (PGError, OSError) as close_exc:
                     logger.warning("[%s] Could not close terminal job %s: %s", self.worker_id, job["job_id"], close_exc)
                 return True
             logger.exception(
@@ -374,7 +388,7 @@ class AsyncBlackboardWorker:
             )
             try:
                 await self._mark_job_failed_or_retry(conn, job, f"DB persistence error: {exc}")
-            except Exception as rec_exc:
+            except (PGError, OSError) as rec_exc:
                 logger.error(
                     "[%s] Could not release RUNNING lock for job %s: %s",
                     self.worker_id,
@@ -426,7 +440,7 @@ class AsyncBlackboardWorker:
                         break
             except asyncio.CancelledError:
                 break
-            except Exception as exc:
+            except (PGError, OSError, TimeoutError) as exc:
                 if stop_event.is_set():
                     break
                 logger.warning(
@@ -442,12 +456,8 @@ class AsyncBlackboardWorker:
                 backoff = min(30.0, backoff * 2.0)
             finally:
                 if work_conn is not None:
-                    try:
+                    with contextlib.suppress(PGError, OSError):
                         await work_conn.close()
-                    except Exception:
-                        pass
                 if listen_conn is not None:
-                    try:
+                    with contextlib.suppress(PGError, OSError):
                         await listen_conn.close()
-                    except Exception:
-                        pass

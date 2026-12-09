@@ -105,3 +105,23 @@ def test_no_library_prints_in_src() -> None:
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "print":
                 hits.append(f"{rel}:{node.lineno}")
     assert hits == [], f"Found print() calls in library modules: {hits}"
+
+
+def test_no_bare_or_broad_excepts_in_src() -> None:
+    """Enforce narrow exception handling outside top-level CLI/dashboard retry loops."""
+    src_root = Path(__file__).resolve().parents[1] / "src" / "intertwiner"
+    allowed_broad = {
+        "cli/train.py",
+        "blackboard_dashboard/render.py",
+    }
+    hits: list[str] = []
+    for path in sorted(src_root.rglob("*.py")):
+        rel = path.relative_to(src_root).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler):
+                if node.type is None:
+                    hits.append(f"{rel}:{node.lineno} (bare except)")
+                elif isinstance(node.type, ast.Name) and node.type.id == "Exception" and rel not in allowed_broad:
+                    hits.append(f"{rel}:{node.lineno} (except Exception)")
+    assert hits == [], f"Found unapproved broad except handlers in src/intertwiner: {hits}"

@@ -3,11 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
-import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
+
+from intertwiner._shared import PGError, atomic_write_text, load_json_file
 
 if TYPE_CHECKING:
     import torch
@@ -40,7 +40,7 @@ def _load_feedback_cursors(ckpt_dir: str | Path) -> dict[str, int]:
     if not path.exists():
         return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = load_json_file(path)
     except (OSError, json.JSONDecodeError) as exc:
         logger.warning("Failed to load persisted feedback cursors from %s: %s", path, exc)
         return {}
@@ -65,16 +65,7 @@ def _save_feedback_cursors(ckpt_dir: str | Path, cursors: dict[str, int]) -> Non
             merged = _load_feedback_cursors(root)
             for k, v in cursors.items():
                 merged[k] = max(merged.get(k, 0), int(v))
-            tmp_path = root / f".{_FEEDBACK_CURSORS_FILENAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-            try:
-                with open(tmp_path, "w", encoding="utf-8") as fh:
-                    fh.write(json.dumps(merged, indent=2, sort_keys=True, allow_nan=False) + "\n")
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp_path, path)
-            except Exception:
-                tmp_path.unlink(missing_ok=True)
-                raise
+            atomic_write_text(path, json.dumps(merged, indent=2, sort_keys=True, allow_nan=False) + "\n")
             cursors.update(merged)
         finally:
             if _fcntl is not None:
@@ -194,6 +185,6 @@ async def _ack_feedback_watermarks(
     if watermarks:
         try:
             await ack_feedback_watermark_in_postgres(dsn, watermarks)
-        except Exception as exc:
+        except (PGError, ImportError, OSError, RuntimeError, ValueError) as exc:
             logger.warning("Failed to acknowledge counterexample feedback watermarks: %s", exc)
 

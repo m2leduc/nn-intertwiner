@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
+
+from intertwiner._shared import load_json_file
 
 from .models import (
     _ALL_STORAGE_FORMATS,
@@ -67,7 +68,7 @@ class LocalArtifactStore(_DomainArtifactStoreMixin):
         mp = self._meta_path(h)
         if not mp.is_file():
             raise FileNotFoundError(f"Blob {h} not found in {self.root}")
-        raw = json.loads(mp.read_text(encoding="utf-8"))
+        raw = load_json_file(mp)
         rec_hash = raw.get("blob_hash")
         if rec_hash != h:
             raise BlobIntegrityError(

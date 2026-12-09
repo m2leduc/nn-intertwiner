@@ -321,7 +321,7 @@ def collect_offline_blob_snapshot(
                 "axiom_count": 0,
                 "elapsed_ms": None,
             })
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, RuntimeError, ArithmeticError) as exc:
             eval_error_count += 1
             rg_cert_summaries.append({
                 "cert_id": len(rg_cert_summaries) + 1,

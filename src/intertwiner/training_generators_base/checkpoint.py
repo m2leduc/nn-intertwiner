@@ -2,12 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import math
-import os
 import sys
 import time
-import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import asdict
@@ -18,6 +15,12 @@ import torch
 import torch.nn as nn
 
 from intertwiner._contracts import CounterexampleRow, ProducerName
+from intertwiner._shared import (
+    atomic_write_binary as _atomic_write_binary,
+)
+from intertwiner._shared import (
+    load_json_file as _load_json_file,
+)
 from intertwiner.off_blackboard_store import LocalArtifactStore
 
 try:
@@ -142,7 +145,7 @@ class ContentAddressedCheckpointStore:
         meta_path = self._meta_path(checkpoint_hash)
         if not meta_path.is_file():
             raise FileNotFoundError(f"Checkpoint metadata {checkpoint_hash} not found in {self.ckpt_dir}")
-        data: dict[str, Any] = json.loads(meta_path.read_text(encoding="utf-8"))
+        data: dict[str, Any] = _load_json_file(meta_path)
         return data
 
     def save(
@@ -166,24 +169,15 @@ class ContentAddressedCheckpointStore:
         already = pt_path.is_file() and meta_path.is_file()
 
         if not pt_path.is_file():
-            pt_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = pt_path.parent / f".tmp_{uuid.uuid4().hex}.pt"
-            try:
-                with open(tmp, "wb") as fh:
-                    torch.save(
-                        {
-                            "state_dict": sd_cpu,
-                            "model_family": model_family,
-                            "arch_config": arch_config or {},
-                        },
-                        fh,
-                    )
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp, pt_path)
-            except Exception:
-                tmp.unlink(missing_ok=True)
-                raise
+            with _atomic_write_binary(pt_path, suffix=".pt") as fh:
+                torch.save(
+                    {
+                        "state_dict": sd_cpu,
+                        "model_family": model_family,
+                        "arch_config": arch_config or {},
+                    },
+                    fh,
+                )
 
         rel_path = pt_path.relative_to(self.root).as_posix()
         byte_size = pt_path.stat().st_size
@@ -237,7 +231,7 @@ class ContentAddressedCheckpointStore:
         if not meta_path.is_file() or not pt_path.is_file():
             raise FileNotFoundError(f"Checkpoint {checkpoint_hash} not found in {self.ckpt_dir}")
 
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta = _load_json_file(meta_path)
         bundle = torch.load(pt_path, map_location="cpu", weights_only=True)
         if not isinstance(bundle, dict) or not isinstance(bundle.get("state_dict"), dict):
             raise CheckpointIntegrityError(
@@ -295,7 +289,7 @@ class ContentAddressedCheckpointStore:
         lp = self._latest_path(model_family)
         if not lp.is_file():
             return None
-        return _validate_sha256_hex(str(json.loads(lp.read_text(encoding="utf-8"))["checkpoint_hash"]))
+        return _validate_sha256_hex(str(_load_json_file(lp)["checkpoint_hash"]))
 
 # =============================================================================
 # 4. Shared BaseTrainingGenerator ABC
