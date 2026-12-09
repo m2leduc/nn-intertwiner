@@ -152,3 +152,14 @@ def test_ivp_attrs_and_cli_validators() -> None:
     for bad_float in ["-0.1", "nan", "inf"]:
         with pytest.raises(argparse.ArgumentTypeError):
             _shared.non_negative_float(bad_float)
+
+
+def test_cold_interpreter_import_isolation() -> None:
+    for mod in (
+        "blackboard_ast",
+        "off_blackboard_store",
+        "rg_gauge_yukawa",
+        "rg_gauge_yukawa_blackboard",
+        "spin10_yukawa_blackboard",
+    ):
+        subprocess.run([sys.executable, "-c", f"import intertwiner.{mod}"], check=True)

@@ -9,18 +9,12 @@ from typing import Any
 
 import numpy as np
 import pytest
-import sympy as sp
 import torch
 import torch.nn as nn
 from pydantic import ValidationError
 
 from intertwiner.blackboard_ast import (
     ExactRational,
-    Op,
-    Rat,
-    ast_to_sympy,
-    rat_ast_bounded,
-    sympy_to_ast,
 )
 
 
@@ -370,10 +364,7 @@ def test_pass2_controller_cli_dashboard_and_ast_rg(tmp_path: Path) -> None:
     mb0 = dg.mix_batch(0)
     assert mb0.synthetic == [] and mb0.counterexamples == []
 
-    # AST & RG final hardening
-    r_eta = rat_ast_bounded(6.1e-10)
-    assert isinstance(r_eta.value, ExactRational) and r_eta.value.p != 0
-    assert ast_to_sympy(Op("pow", sympy_to_ast(sp.I), Rat(2))) == -1
+    # RG final hardening
     _, stab = _classify_fixed_point_stability(
         ["a"], [Fraction(1, 10**7)], [[Fraction(1, 1)]], True
     )

@@ -1,122 +1,30 @@
 from __future__ import annotations
 
-import subprocess
-import sys
-import time
 from fractions import Fraction
-from pathlib import Path
 
 import numpy as np
-import pytest
 import sympy as sp
 import torch
-from pydantic import ValidationError
-
-ROOT_DIR = Path(__file__).resolve().parent.parent
-
 
 # =============================================================================
-# 1. Cold-Interpreter Import Isolation, AST Hardening & SQL DDL Checks (P1)
+# 1. Formal & Epistemic Verification Gate Soundness (P2)
 # =============================================================================
 
 
-def test_pass3_cold_imports_ast_idempotence_and_sql_guards() -> None:
-    from intertwiner.blackboard_ast import (
-        ExactRational,
-        ExprAST,
-        Op,
-        Rat,
-        Sym,
-        canonicalize_ast,
-        gap_to_ast,
-        hash_expr_ast,
-        rat_ast_bounded,
-    )
-
-    # 1. Cold-interpreter import isolation (blocks circular ImportError regressions)
-    for mod in (
-        "blackboard_ast",
-        "off_blackboard_store",
-        "rg_gauge_yukawa",
-        "rg_gauge_yukawa_blackboard",
-        "spin10_yukawa_blackboard",
-    ):
-        subprocess.run([sys.executable, "-c", f"import intertwiner.{mod}"], check=True)
-
-    # 2. Sym("I") hashing, x/2 dedup, le/lt & monic mul idempotence, repeated non-poly folding
-    assert hash_expr_ast(Sym("I"))[0] == Sym("I")
-    assert len(hash_expr_ast(Op("mul", Sym("I"), Sym("x")))[1]) == 64
-    assert (
-        hash_expr_ast(gap_to_ast("x/2 + y^2/2"))[1]
-        == hash_expr_ast(gap_to_ast("(1/2)*x + (1/2)*y^2"))[1]
-    )
-
-    e_le = Op("le", Op("mul", Rat(2), Op("trace", Sym("A"))), Op("mul", Rat(-2), Op("trace", Sym("B"))))
-    c_le = canonicalize_ast(e_le, make_monic=True)
-    assert canonicalize_ast(c_le, make_monic=True) == c_le
-
-    e_mul = Op("mul", Rat(2), Op("add", Op("mul", Rat(3), Op("trace", Sym("A"))), Op("mul", Rat(3), Sym("x"))))
-    c_mul = canonicalize_ast(e_mul, make_monic=True)
-    assert canonicalize_ast(c_mul, make_monic=True) == c_mul
-
-    assert (
-        hash_expr_ast(Op("mul", Op("trace", Sym("F")), Op("trace", Sym("F"))))[1]
-        == hash_expr_ast(Op("pow", Op("trace", Sym("F")), Rat(2)))[1]
-    )
-
-    # 3. rat_ast_bounded smooth precision across [1e-12, 1e-4] including [5e-7, 1e-6)
-    for val in (1.2e-11, 6.12e-10, 4.9e-7, 5.1e-7, 9.9e-7, 2.5e-5):
-        node = rat_ast_bounded(val)
-        assert isinstance(node.value, ExactRational)
-        approx = node.value.p / node.value.q
-        assert abs(approx - val) / val < 1e-3, (val, approx)
-
-    # 4. Non-leaf ExprAST rejects literal value
-    with pytest.raises(ValidationError):
-        ExprAST(op="add", value="bogus", args=[Sym("x")])
-
-    # 5. SQL DDL hardening checks
-    schema_sql = (ROOT_DIR / "src" / "intertwiner" / "sql" / "01_blackboard_schema.sql").read_text(encoding="utf-8")
-    blob_sql = (ROOT_DIR / "src" / "intertwiner" / "sql" / "02_artifact_blobs_migration.sql").read_text(encoding="utf-8")
-    for token in (
-        "residual_l2 <> 'NaN'::DOUBLE PRECISION",
-        "pg_advisory_xact_lock",
-        "t_forbid_provenance_mutation",
-        "t_forbid_expr_ast_mutation",
-        "chk_formally_proven_requires_lean4",
-        "chk_symbolic_pass_requires_symbolic_engine",
-        "a.invariance_class <> 'GAUGE_FIXED_REP'",
-    ):
-        assert token in schema_sql, f"Missing {token!r} in 01_blackboard_schema.sql"
-    for token in ("chk_blob_kind_storage_format", "t_forbid_blob_link_update"):
-        assert token in blob_sql, f"Missing {token!r} in 02_artifact_blobs_migration.sql"
-
-
-# =============================================================================
-# 2. Formal & Epistemic Verification Gate Soundness (P2)
-# =============================================================================
-
-
-def test_pass3_epistemic_and_lean4_vacuity_dos_guards() -> None:
+def test_pass3_epistemic_dispatcher_guards() -> None:
     from intertwiner.blackboard_ast import ExactRational, Op, Rat, Sym, sympy_to_ast
     from intertwiner.blackboard_worker import VerificationGateDispatcher
-    from intertwiner.clifford_bridge_proposer import BridgeMorphism, CommutingCheck
     from intertwiner.jet_sindy_poincare import (
         CandidateInvariant,
         DynamicalInvariantSpec,
         SymbolDecl,
         SymmetryGenerator,
     )
-    from intertwiner.lean4_sindy_conservation import (
-        Lean4ConservationPlugin,
-        compile_sindy_conservation_bundle,
-    )
 
     disp = VerificationGateDispatcher()
-    plugin = Lean4ConservationPlugin()
     x, y = sp.symbols("x y")
 
-    # 1. Zero vector field F == 0 fails Stage 1 and emits in-kernel non-zero obligation in Lean 4
+    # 1. Zero vector field F == 0 fails Stage 1
     zero_vf = DynamicalInvariantSpec(
         phase_symbols=[SymbolDecl(name="x"), SymbolDecl(name="y")],
         jet_order=1,
@@ -132,8 +40,6 @@ def test_pass3_epistemic_and_lean4_vacuity_dos_guards() -> None:
     r_zero = disp.evaluate(canonical_hash="a" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=zero_vf)
     assert r_zero.verdict == "FAIL" and r_zero.counterexample_witness is not None
     assert r_zero.counterexample_witness["violation"] == "TRIVIAL_ZERO_VECTOR_FIELD"
-    b_zero = compile_sindy_conservation_bundle({"x": Rat(0), "y": Rat(0)}, [sympy_to_ast(x**2 + y**2)])
-    assert "sindy_vf_nonzero" in b_zero.theorem_names
 
     # 2. Bogus symmetry generator on valid invariant is caught in Stage 1
     bad_sym = DynamicalInvariantSpec(
@@ -176,35 +82,7 @@ def test_pass3_epistemic_and_lean4_vacuity_dos_guards() -> None:
     )
     assert r_ng.verdict == "UNDECIDED"
 
-    # 4. Pre-budget bq ** k exponentiation DoS rejected in < 100 ms
-    t0 = time.perf_counter()
-    with pytest.raises(ValueError):
-        compile_sindy_conservation_bundle({"x": Sym("x")}, [Op("pow", Rat(1, 2), Rat(10**9))])
-    with pytest.raises(ValueError):
-        compile_sindy_conservation_bundle({"x": Sym("x")}, [Op("pow", Rat(1, 2), Rat(-(10**9)))])
-    assert (time.perf_counter() - t0) < 0.2
-
-    # 5. BRIDGE_MORPHISM cannot jump from NUMERICAL_PASS or decoupled validity_constraints to FORMALLY_PROVEN
-    fake_bridge = BridgeMorphism(
-        source_hash="e" * 64,
-        target_hash="f" * 64,
-        morphism_kind="DUALITY_INTERTWINER",
-        symbol_dictionary={"k": Rat(1)},
-        commuting_checks=[
-            CommutingCheck(source_op="a", target_op="b", discrepancy_norm=0.0, exact_symbolic_match=True)
-        ],
-        validity_constraints=[Op("eq", sympy_to_ast((x + y) ** 2), sympy_to_ast(x**2 + 2 * x * y + y**2))],
-    ).model_dump(mode="json")
-    assert plugin.verify_artifact(
-        canonical_hash="1" * 64, artifact_kind="BRIDGE_MORPHISM", payload=fake_bridge, current_epistemic_state="NUMERICAL_PASS"
-    ).verdict == "UNDECIDED"
-    assert plugin.verify_artifact(
-        canonical_hash="1" * 64, artifact_kind="BRIDGE_MORPHISM", payload=fake_bridge, current_epistemic_state="SYMBOLIC_PASS"
-    ).verdict == "UNDECIDED"
-
-    # 6. Sym("I") refused by integer Lean 4 compiler & raw CosetAlgebraicSpec missing anomalies fails Stage 1
-    with pytest.raises(ValueError, match="Imaginary unit"):
-        compile_sindy_conservation_bundle({"x": Sym("x")}, [Op("mul", Sym("I"), Sym("x"))])
+    # 4. Raw CosetAlgebraicSpec missing anomalies fails Stage 1
     r_coset = disp.evaluate(
         canonical_hash="2" * 64,
         artifact_kind="ALGEBRAIC_SPEC",
@@ -215,11 +93,11 @@ def test_pass3_epistemic_and_lean4_vacuity_dos_guards() -> None:
 
 
 # =============================================================================
-# 3. Lie / GAP / SLA & Clifford Algebra Parity (P3a + P3b)
+# 2. Clifford Algebra Parity (P3b)
 # =============================================================================
 
 
-def test_pass3_gap_sla_and_clifford_parity() -> None:
+def test_pass3_clifford_parity() -> None:
     from intertwiner.blackboard_ast import ExactRational
     from intertwiner.clifford_bridge_proposer import (
         CliffordBivectorAlgebra,
@@ -232,64 +110,9 @@ def test_pass3_gap_sla_and_clifford_parity() -> None:
         propose_chiral_clifford_bridge,
     )
     from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis, Spin10YukawaLayer
-    from intertwiner.gap_lie_verifier import normalize_structure_constants
-    from intertwiner.gap_sla_branching import (
-        BranchingTerm,
-        CosetAlgebraicSpec,
-        CosetEmbeddingSpec,
-        ReductiveBranchingRule,
-        ReductiveIrrep,
-        _canonical_factor_index_pairs,
-        build_gap_sla_step_script,
-        compare_branching_rules_global,
-        verify_coset_branching_and_anomalies,
-    )
-    from intertwiner.gap_sla_chain import (
-        ChainStepSpec,
-        SymmetryBreakingChainSpec,
-        verify_symmetry_breaking_chain,
-    )
     from intertwiner.jet_sindy_poincare import DynamicalInvariantSpec, SymbolDecl
 
-    # 1. Offset integer keys do not fabricate phantom central U(1)s
-    names, _, w = normalize_structure_constants(
-        {"10,11->12": ExactRational(p=1), "11,12->10": ExactRational(p=1), "12,10->11": ExactRational(p=1)}
-    )
-    assert w is None and names == ["10", "11", "12"]
-
-    # 2. Order-independent Dynkin index comparison & full D4 S3 triality (8_v <-> 8_s)
-    assert _canonical_factor_index_pairs((("A", 1), ("A", 1)), (Fraction(3), Fraction(1))) == (
-        _canonical_factor_index_pairs((("A", 1), ("A", 1)), (Fraction(1), Fraction(3)))
-    )
-    rule_d4 = ReductiveBranchingRule(
-        parent_irrep=[1, 0, 0, 0, 0],
-        children=[(ReductiveIrrep(dynkin_labels=[1, 0, 0, 0]), 1)],
-    )
-    actual_d4 = {(1, 0, 0, 0, 0): [BranchingTerm(((0, 0, 1, 0),), (8,), (), 1)]}
-    assert compare_branching_rules_global([rule_d4], actual_d4, simple_factors=(("D", 4),)) == []
-
-    # 3. Non-canonical SLA alias guard & invalid specs return structured FAIL certificates
-    with pytest.raises(ValueError, match="canonical SLA parent type"):
-        build_gap_sla_step_script("D", 3, CosetEmbeddingSpec(mode="sla_database"), ("A2",), [[0, 1, 0]], "/tmp/d3.json")
-    c_coset, _, _ = verify_coset_branching_and_anomalies(
-        CosetAlgebraicSpec(
-            canonical_hash="a" * 64,
-            cartan_type="D2",
-            subgroup_cartan="A1",
-            embedding=CosetEmbeddingSpec(mode="regular_levi", omit_bourbaki_roots=[1]),
-        )
-    )
-    assert c_coset.verdict == "FAIL" and c_coset.verifier_engine == "GAP_SLA"
-    c_chain, _ = verify_symmetry_breaking_chain(
-        SymmetryBreakingChainSpec(
-            canonical_hash="b" * 64,
-            uv_cartan_type="D2",
-            steps=[ChainStepSpec(step_name="s1", target_subgroup_cartan="A1", embedding=CosetEmbeddingSpec(omit_bourbaki_roots=[1]))],
-        )
-    )
-    assert c_chain.verdict == "FAIL" and c_chain.verifier_engine == "GAP_SLA_CHAIN"
-
-    # 4. d=1 U(1) emits non-empty commuting_checks & small scale f=1/20 embeds cleanly
+    # 1. d=1 U(1) emits non-empty commuting_checks & small scale f=1/20 embeds cleanly
     u1_spec = DynamicalInvariantSpec(
         phase_symbols=[SymbolDecl(name="x")],
         jet_order=1,

@@ -1,90 +1,10 @@
 from __future__ import annotations
 
 import math
-from fractions import Fraction
 
 import numpy as np
 import pytest
 import sympy as sp
-
-# =============================================================================
-
-
-def test_gap_lie_anomalies_global_u1_and_injection_rejection() -> None:
-    from intertwiner.gap_lie_verifier import canonicalize_cartan_spec, validate_and_escape_gap_path
-    from intertwiner.gap_sla_branching import (
-        BranchingTerm,
-        ReductiveBranchingRule,
-        ReductiveIrrep,
-        compare_branching_rules_global,
-        compute_reductive_anomalies,
-        fundamental_weight_gram_matrix,
-        validate_simple_cartan,
-    )
-
-    # canonicalize_cartan_spec rejects garbage and handles U(2) = A1 + U(1)
-    with pytest.raises(ValueError):
-        canonicalize_cartan_spec("fail")
-    assert canonicalize_cartan_spec("U(2)") == (("A1",), 1)
-
-    # Witten Z_2 anomaly on B_2 (= Sp(4) ~ SO(5)): single spinor (0, 1) has odd Witten parity
-    F = Fraction
-    b2_gram = fundamental_weight_gram_matrix([[F(2), F(-1)], [F(-1), F(1)]])
-    b2_anom = compute_reductive_anomalies(
-        simple_factors=[("B", 2)],
-        factor_weight_grams=[b2_gram],
-        n_u1=0,
-        spectrum_terms=[BranchingTerm(((0, 1),), (4,), (), 1)],
-    )
-    assert not b2_anom.all_global_vanish
-    assert any(parity != 0 for parity in b2_anom.witten_z2_by_factor.values())
-
-    # Cubic non-Abelian anomaly on D_3 (= SU(4)): single 4 = (0, 1, 0) is cubic-anomalous
-    d3_gram = fundamental_weight_gram_matrix(
-        [[F(2), F(-1), F(-1)], [F(-1), F(2), F(0)], [F(-1), F(0), F(2)]]
-    )
-    d3_anom = compute_reductive_anomalies(
-        simple_factors=[("D", 3)],
-        factor_weight_grams=[d3_gram],
-        n_u1=0,
-        spectrum_terms=[BranchingTerm(((0, 1, 0),), (4,), (), 1)],
-    )
-    assert not d3_anom.all_local_vanish
-    assert any(v != 0 for v in d3_anom.cubic_nonabelian.values())
-
-    # Global U(1) scale rejection on contradictory rules (rule 1 needs scale 2, rule 2 needs scale 3)
-    from intertwiner.blackboard_ast import ExactRational
-
-    rule1 = ReductiveBranchingRule(
-        parent_irrep=[1, 0],
-        children=[(ReductiveIrrep(dynkin_labels=[1], u1_charges=[ExactRational(p=1, q=1)]), 1)],
-    )
-    rule2 = ReductiveBranchingRule(
-        parent_irrep=[0, 1],
-        children=[(ReductiveIrrep(dynkin_labels=[1], u1_charges=[ExactRational(p=1, q=1)]), 1)],
-    )
-    actual_contradictory = {
-        (1, 0): [BranchingTerm(((1,),), (2,), (Fraction(2),), 1)],
-        (0, 1): [BranchingTerm(((1,),), (2,), (Fraction(3),), 1)],
-    }
-    mismatches = compare_branching_rules_global(
-        [rule1, rule2],
-        actual_contradictory,
-        u1_matching="up_to_nonzero_scale",
-        simple_factors=[("A", 1)],
-    )
-    assert len(mismatches) >= 1
-
-    # GAP injection rejection in file paths and Cartan specs
-    with pytest.raises(ValueError):
-        validate_and_escape_gap_path('/tmp/x"; Exec("id"); #')
-    with pytest.raises(ValueError):
-        validate_and_escape_gap_path("/tmp/bad\npath")
-    with pytest.raises(ValueError):
-        validate_simple_cartan("A", 0)
-    with pytest.raises(ValueError):
-        validate_simple_cartan("Z", 3)
-
 
 # =============================================================================
 # 6. Jet-SINDy Single-Monomial, Koopman EDMD & Exact F_2 Betti_1 Regressions
@@ -145,12 +65,9 @@ def test_jet_sindy_single_monomial_koopman_and_f2_betti1() -> None:
 # =============================================================================
 
 
-def test_epistemic_soundness_dsn_redaction_and_lean4_hardening() -> None:
+def test_epistemic_soundness_and_dsn_redaction() -> None:
     from intertwiner.blackboard_dashboard import _redact_dsn
     from intertwiner.blackboard_worker import VerificationGateDispatcher
-    from intertwiner.jet_sindy_poincare import SymmetryGenerator
-    from intertwiner.lean4_sindy_conservation import compile_sindy_conservation_bundle
-    from intertwiner.lean4_verifier_plugin import compile_expr_identities_bundle
 
     dispatcher = VerificationGateDispatcher()
 
@@ -197,29 +114,6 @@ def test_epistemic_soundness_dsn_redaction_and_lean4_hardening() -> None:
     assert "my_kv_secret" not in kv_redacted
     kv_quoted = _redact_dsn("host=localhost password='quoted secret' dbname=bb")
     assert "quoted secret" not in kv_quoted
-
-    # compile_expr_identities_bundle([]) must raise ValueError (no vacuous empty bundle)
-    with pytest.raises(ValueError):
-        compile_expr_identities_bundle([])
-
-    # Lean 4 gen.name code injection must be neutralized
-    x, p = sp.symbols("x p")
-    from intertwiner.blackboard_ast import sympy_to_ast
-
-    malicious_gen = SymmetryGenerator(
-        name="evil : True := trivial\naxiom backdoor : False\ndef _x",
-        vector_field_ast={"x": sympy_to_ast(p), "p": sympy_to_ast(-x)},
-        commutator_residual_inf=0.0,
-    )
-    bundle = compile_sindy_conservation_bundle(
-        vector_field_asts={"x": sympy_to_ast(p), "p": sympy_to_ast(-x)},
-        conserved_invariants=[sympy_to_ast(x**2 + p**2)],
-        phase_symbol_order=["x", "p"],
-        symmetry_generators=[malicious_gen],
-        verify_symmetries=True,
-    )
-    assert "axiom backdoor" not in bundle.lean_source
-    assert ": False" not in bundle.lean_source
 
 
 @pytest.mark.lean4

@@ -370,3 +370,158 @@ def test_gap_sla_runner_and_verifier_mocked(monkeypatch: pytest.MonkeyPatch) -> 
     assert cert_anom_fail.verdict == "FAIL"
     assert anom_rep is not None
     assert not anom_rep.all_local_vanish
+
+
+def test_gap_lie_anomalies_global_u1_and_injection_rejection() -> None:
+    from intertwiner.gap_lie_verifier import canonicalize_cartan_spec
+    from intertwiner.gap_sla_branching import (
+        ReductiveBranchingRule,
+        ReductiveIrrep,
+        compare_branching_rules_global,
+        compute_reductive_anomalies,
+        fundamental_weight_gram_matrix,
+        validate_simple_cartan,
+    )
+
+    with pytest.raises(ValueError):
+        canonicalize_cartan_spec("fail")
+    assert canonicalize_cartan_spec("U(2)") == (("A1",), 1)
+
+    F = Fraction
+    b2_gram = fundamental_weight_gram_matrix([[F(2), F(-1)], [F(-1), F(1)]])
+    b2_anom = compute_reductive_anomalies(
+        simple_factors=[("B", 2)],
+        factor_weight_grams=[b2_gram],
+        n_u1=0,
+        spectrum_terms=[BranchingTerm(((0, 1),), (4,), (), 1)],
+    )
+    assert not b2_anom.all_global_vanish
+    assert any(parity != 0 for parity in b2_anom.witten_z2_by_factor.values())
+
+    d3_gram = fundamental_weight_gram_matrix(
+        [[F(2), F(-1), F(-1)], [F(-1), F(2), F(0)], [F(-1), F(0), F(2)]]
+    )
+    d3_anom = compute_reductive_anomalies(
+        simple_factors=[("D", 3)],
+        factor_weight_grams=[d3_gram],
+        n_u1=0,
+        spectrum_terms=[BranchingTerm(((0, 1, 0),), (4,), (), 1)],
+    )
+    assert not d3_anom.all_local_vanish
+    assert any(v != 0 for v in d3_anom.cubic_nonabelian.values())
+
+    rule1 = ReductiveBranchingRule(
+        parent_irrep=[1, 0],
+        children=[(ReductiveIrrep(dynkin_labels=[1], u1_charges=[ExactRational(p=1, q=1)]), 1)],
+    )
+    rule2 = ReductiveBranchingRule(
+        parent_irrep=[0, 1],
+        children=[(ReductiveIrrep(dynkin_labels=[1], u1_charges=[ExactRational(p=1, q=1)]), 1)],
+    )
+    actual_contradictory = {
+        (1, 0): [BranchingTerm(((1,),), (2,), (Fraction(2),), 1)],
+        (0, 1): [BranchingTerm(((1,),), (2,), (Fraction(3),), 1)],
+    }
+    mismatches = compare_branching_rules_global(
+        [rule1, rule2],
+        actual_contradictory,
+        u1_matching="up_to_nonzero_scale",
+        simple_factors=[("A", 1)],
+    )
+    assert len(mismatches) >= 1
+
+    with pytest.raises(ValueError):
+        validate_and_escape_gap_path('/tmp/x"; Exec("id"); #')
+    with pytest.raises(ValueError):
+        validate_and_escape_gap_path("/tmp/bad\npath")
+    with pytest.raises(ValueError):
+        validate_simple_cartan("A", 0)
+    with pytest.raises(ValueError):
+        validate_simple_cartan("Z", 3)
+
+
+def test_gap_lie_numeric_keys_and_sla_step_hardening() -> None:
+    from pydantic import ValidationError
+
+    from intertwiner.gap_lie_verifier import (
+        canonicalize_cartan_spec,
+        normalize_structure_constants,
+        so_killing_signature,
+    )
+    from intertwiner.gap_sla_branching import (
+        ChiralMultiplet,
+        ReductiveBranchingRule,
+        ReductiveIrrep,
+        _canonical_factor_index_pairs,
+        _canonicalize_step_factor_order,
+        build_gap_sla_step_script,
+        compare_branching_rules_global,
+        verify_coset_branching_and_anomalies,
+    )
+
+    with pytest.raises(ValidationError):
+        ReductiveIrrep(dynkin_labels=[-1, 0])
+    with pytest.raises(ValidationError):
+        ChiralMultiplet(parent_irrep=[1, -2, 0])
+
+    _, d_idx, proj, _, _ = _canonicalize_step_factor_order(
+        (("A", 1), ("A", 1)),
+        (Fraction(2), Fraction(1)),
+        [[Fraction(0), Fraction(1)], [Fraction(1), Fraction(0)]],
+        ([[Fraction(2)]], [[Fraction(2)]]),
+        {},
+    )
+    assert proj == [[Fraction(1), Fraction(0)], [Fraction(0), Fraction(1)]]
+    assert d_idx == (Fraction(1), Fraction(2))
+
+    scr = build_gap_sla_step_script(
+        "D",
+        5,
+        CosetEmbeddingSpec(
+            mode="sla_database",
+            expected_embedding_indices=[ExactRational(p=1, q=1)] * 3,
+        ),
+        ("D3", "B1", "C1"),
+        [[0, 0, 0, 1, 0]],
+        "/tmp/d5.json",
+    )
+    assert "CorootMetricMat" in scr and "AMBIGUOUS_SUBALGEBRA_IN_SLA_DB" in scr
+    assert "CARTAN_SUBALGEBRA_NOT_ALIGNED" in scr and "tri_nodes" in scr
+
+    names_lz, _, w_lz = normalize_structure_constants({"01,02->03": ExactRational(p=1, q=1)})
+    assert w_lz is None and names_lz == ["01", "02", "03"]
+    names_sp, _, _ = normalize_structure_constants({"1,1000->2": ExactRational(p=1, q=1)})
+    assert len(names_sp) == 3
+    names_off, _, w_off = normalize_structure_constants(
+        {"10,11->12": ExactRational(p=1), "11,12->10": ExactRational(p=1), "12,10->11": ExactRational(p=1)}
+    )
+    assert w_off is None and names_off == ["10", "11", "12"]
+
+    with pytest.raises(ValueError):
+        canonicalize_cartan_spec("A1^5000")
+    with pytest.raises(ValueError):
+        so_killing_signature(-1, 2)
+    with pytest.raises(ValueError):
+        build_gap_verification_script(3, {(1, 2, 4): Fraction(1)}, "/tmp/x.json")
+
+    assert _canonical_factor_index_pairs((("A", 1), ("A", 1)), (Fraction(3), Fraction(1))) == (
+        _canonical_factor_index_pairs((("A", 1), ("A", 1)), (Fraction(1), Fraction(3)))
+    )
+    rule_d4 = ReductiveBranchingRule(
+        parent_irrep=[1, 0, 0, 0, 0],
+        children=[(ReductiveIrrep(dynkin_labels=[1, 0, 0, 0]), 1)],
+    )
+    actual_d4 = {(1, 0, 0, 0, 0): [BranchingTerm(((0, 0, 1, 0),), (8,), (), 1)]}
+    assert compare_branching_rules_global([rule_d4], actual_d4, simple_factors=(("D", 4),)) == []
+
+    with pytest.raises(ValueError, match="canonical SLA parent type"):
+        build_gap_sla_step_script("D", 3, CosetEmbeddingSpec(mode="sla_database"), ("A2",), [[0, 1, 0]], "/tmp/d3.json")
+    c_coset, _, _ = verify_coset_branching_and_anomalies(
+        CosetAlgebraicSpec(
+            canonical_hash="a" * 64,
+            cartan_type="D2",
+            subgroup_cartan="A1",
+            embedding=CosetEmbeddingSpec(mode="regular_levi", omit_bourbaki_roots=[1]),
+        )
+    )
+    assert c_coset.verdict == "FAIL" and c_coset.verifier_engine == "GAP_SLA"

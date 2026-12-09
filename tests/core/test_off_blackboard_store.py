@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 import intertwiner.off_blackboard_store.postgres as pg_mod
@@ -12,8 +14,13 @@ from intertwiner.off_blackboard_store import (
     BlobIntegrityError,
     BlobRecord,
     LocalArtifactStore,
+    _canonical_json_bytes,
+    _le_bytes,
     register_blob_in_postgres,
 )
+from intertwiner.rg_beta_generator import JetSpaceSample
+
+ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 
 
 def test_local_store_sidecar_integrity_and_gc(tmp_path: Path) -> None:
@@ -207,3 +214,48 @@ def test_register_blob_in_postgres_mocked(monkeypatch: pytest.MonkeyPatch) -> No
             ),
         ),
     ]
+
+
+def test_local_store_security_and_nan_guards(tmp_path: Path) -> None:
+    store = LocalArtifactStore(tmp_path / "blobs")
+    with pytest.raises(ValueError):
+        store._resolve_rel_path("../etc/passwd")
+    with pytest.raises(ValueError):
+        store.get_record("not_a_valid_sha256_hash")
+    with pytest.raises(ValueError):
+        _canonical_json_bytes({"bad": float("nan")})
+    with pytest.raises(ValueError):
+        _le_bytes(np.array([float("nan")]), "<f8")
+
+
+def test_local_store_concurrent_cross_format_jet_trajectories(tmp_path: Path) -> None:
+    st = LocalArtifactStore(tmp_path / "race_blobs")
+    traj = [JetSpaceSample(scale_log_mu=float(i), jet_order=1, jets={"a": [float(i + 1), 0.5]}) for i in range(5)]
+    out: list[BlobRecord] = []
+    threads = [
+        threading.Thread(target=lambda f=fmt: out.append(st.put_jet_trajectories([traj], prefer_format=f)))
+        for fmt in ("parquet", "npz", "parquet", "npz")
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len({r.blob_hash for r in out}) == 1
+    assert len(st.load_jet_trajectories(out[0].blob_hash, verify_hash=True)[0]) == 5
+
+
+def test_sql_ddl_hardening_invariants() -> None:
+    schema_sql = (ROOT_DIR / "src" / "intertwiner" / "sql" / "01_blackboard_schema.sql").read_text(encoding="utf-8")
+    blob_sql = (ROOT_DIR / "src" / "intertwiner" / "sql" / "02_artifact_blobs_migration.sql").read_text(encoding="utf-8")
+    for token in (
+        "residual_l2 <> 'NaN'::DOUBLE PRECISION",
+        "pg_advisory_xact_lock",
+        "t_forbid_provenance_mutation",
+        "t_forbid_expr_ast_mutation",
+        "chk_formally_proven_requires_lean4",
+        "chk_symbolic_pass_requires_symbolic_engine",
+        "a.invariance_class <> 'GAUGE_FIXED_REP'",
+    ):
+        assert token in schema_sql, f"Missing {token!r} in 01_blackboard_schema.sql"
+    for token in ("chk_blob_kind_storage_format", "t_forbid_blob_link_update"):
+        assert token in blob_sql, f"Missing {token!r} in 02_artifact_blobs_migration.sql"

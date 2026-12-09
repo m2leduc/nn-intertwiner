@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import math
 from fractions import Fraction
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -10,56 +9,7 @@ import sympy as sp
 import torch
 
 # =============================================================================
-# 1. AST & Off-Blackboard Store Regressions
-# =============================================================================
-
-
-def test_ast_scale_ncmul_wedge_monic_and_store_security(tmp_path: Path) -> None:
-    from intertwiner.blackboard_ast import (
-        Op,
-        Rat,
-        Sym,
-        _scale_ast,
-        canonicalize_ast,
-        hash_expr_ast,
-    )
-    from intertwiner.off_blackboard_store import (
-        LocalArtifactStore,
-        _canonical_json_bytes,
-    )
-
-    # _scale_ast on mul(a, b) must not hit RecursionError
-    scaled = _scale_ast(Fraction(3, 2), Op("mul", Sym("a"), Sym("b")))
-    assert canonicalize_ast(scaled, make_monic=False) == Op("mul", Rat(3, 2), Sym("a"), Sym("b"))
-
-    # Non-commutative products preserve argument order
-    ab = canonicalize_ast(Op("ncmul", Sym("A"), Sym("B")))
-    ba = canonicalize_ast(Op("ncmul", Sym("B"), Sym("A")))
-    assert ab != ba
-    assert ab == Op("ncmul", Sym("A"), Sym("B"))
-    assert ba == Op("ncmul", Sym("B"), Sym("A"))
-
-    # Even/unknown-grade forms do not collapse under wedge
-    assert canonicalize_ast(Op("wedge", Sym("F"), Sym("F"))) == Op("wedge", Sym("F"), Sym("F"))
-
-    # make_monic=True must not snap nonzero scalar constants to Rat(1)
-    canon_const, h_41_10 = hash_expr_ast(Rat(41, 10), make_monic=True)
-    _, h_1 = hash_expr_ast(Rat(1, 1), make_monic=True)
-    assert canon_const == Rat(41, 10)
-    assert h_41_10 != h_1
-
-    # LocalArtifactStore rejects path traversal, malformed hashes, and NaN JSON
-    store = LocalArtifactStore(tmp_path / "blobs")
-    with pytest.raises(ValueError):
-        store._resolve_rel_path("../etc/passwd")
-    with pytest.raises(ValueError):
-        store.get_record("not_a_valid_sha256_hash")
-    with pytest.raises(ValueError):
-        _canonical_json_bytes({"bad": float("nan")})
-
-
-# =============================================================================
-# 2. Clifford Algebra, Spin(10) Higgs & sl(2,R) Casimir Regressions
+# 1. Clifford Algebra, Spin(10) Higgs & sl(2,R) Casimir Regressions
 # =============================================================================
 
 

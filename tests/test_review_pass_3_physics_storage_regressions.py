@@ -4,7 +4,6 @@ import asyncio
 import dataclasses
 import math
 import os
-import threading
 import uuid
 from fractions import Fraction
 from pathlib import Path
@@ -261,27 +260,9 @@ def test_pass3_storage_concurrency_controller_dashboard_and_cli(tmp_path: Path) 
     )
     from intertwiner.blackboard_dashboard import _redact_dsn, collect_offline_blob_snapshot
     from intertwiner.cli import _load_feedback_cursors, _save_feedback_cursors, build_parser
-    from intertwiner.off_blackboard_store import LocalArtifactStore, _le_bytes
-    from intertwiner.rg_beta_generator import JetSpaceSample
+    from intertwiner.off_blackboard_store import LocalArtifactStore
 
-    # 1. _le_bytes NaN guard & concurrent cross-format parquet/npz put_jet_trajectories race
-    with pytest.raises(ValueError):
-        _le_bytes(np.array([float("nan")]), "<f8")
-    st = LocalArtifactStore(tmp_path / "race_blobs")
-    traj = [JetSpaceSample(scale_log_mu=float(i), jet_order=1, jets={"a": [float(i + 1), 0.5]}) for i in range(5)]
-    out = []
-    threads = [
-        threading.Thread(target=lambda f=fmt: out.append(st.put_jet_trajectories([traj], prefer_format=f)))
-        for fmt in ("parquet", "npz", "parquet", "npz")
-    ]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert len({r.blob_hash for r in out}) == 1
-    assert len(st.load_jet_trajectories(out[0].blob_hash, verify_hash=True)[0]) == 5
-
-    # 2. Offline dashboard survives corrupt sidecar JSON
+    # 1. Offline dashboard survives corrupt sidecar JSON
     bs_bad = LocalArtifactStore(tmp_path / "corrupt_blobs")
     bad_meta = bs_bad.blobs_dir / "aa" / "aa" / ("a" * 64 + ".meta.json")
     bad_meta.parent.mkdir(parents=True, exist_ok=True)

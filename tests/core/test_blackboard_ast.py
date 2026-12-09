@@ -1,21 +1,30 @@
 from __future__ import annotations
 
+from fractions import Fraction
+
 import pytest
 import sympy as sp
+from pydantic import ValidationError
 
 from intertwiner.blackboard_ast import (
     AntiCommutatorFn,
     CommutatorFn,
+    ExactRational,
+    ExprAST,
     InnerFn,
     Op,
     Rat,
     Sym,
     TraceFn,
     WedgeFn,
+    _scale_ast,
     ast_to_gap,
     ast_to_sage,
     ast_to_sympy,
+    canonicalize_ast,
     gap_to_ast,
+    hash_expr_ast,
+    rat_ast_bounded,
     sage_to_ast,
     sympy_to_ast,
 )
@@ -116,3 +125,54 @@ def test_cas_bridge_gap_and_sage_roundtrips_and_errors() -> None:
     ]:
         with pytest.raises(ValueError, match=msg):
             gap_to_ast(bad)
+
+
+def test_ast_scale_ncmul_wedge_and_monic_constants() -> None:
+    scaled = _scale_ast(Fraction(3, 2), Op("mul", Sym("a"), Sym("b")))
+    assert canonicalize_ast(scaled, make_monic=False) == Op("mul", Rat(3, 2), Sym("a"), Sym("b"))
+
+    ab = canonicalize_ast(Op("ncmul", Sym("A"), Sym("B")))
+    ba = canonicalize_ast(Op("ncmul", Sym("B"), Sym("A")))
+    assert ab != ba
+    assert ab == Op("ncmul", Sym("A"), Sym("B"))
+    assert ba == Op("ncmul", Sym("B"), Sym("A"))
+
+    assert canonicalize_ast(Op("wedge", Sym("F"), Sym("F"))) == Op("wedge", Sym("F"), Sym("F"))
+
+    canon_const, h_41_10 = hash_expr_ast(Rat(41, 10), make_monic=True)
+    _, h_1 = hash_expr_ast(Rat(1, 1), make_monic=True)
+    assert canon_const == Rat(41, 10)
+    assert h_41_10 != h_1
+
+
+def test_ast_canonicalization_idempotence_and_bounded_rationals() -> None:
+    assert hash_expr_ast(Sym("I"))[0] == Sym("I")
+    assert len(hash_expr_ast(Op("mul", Sym("I"), Sym("x")))[1]) == 64
+    assert ast_to_sympy(Op("pow", sympy_to_ast(sp.I), Rat(2))) == -1
+    assert (
+        hash_expr_ast(gap_to_ast("x/2 + y^2/2"))[1]
+        == hash_expr_ast(gap_to_ast("(1/2)*x + (1/2)*y^2"))[1]
+    )
+
+    e_le = Op("le", Op("mul", Rat(2), Op("trace", Sym("A"))), Op("mul", Rat(-2), Op("trace", Sym("B"))))
+    c_le = canonicalize_ast(e_le, make_monic=True)
+    assert canonicalize_ast(c_le, make_monic=True) == c_le
+
+    e_mul = Op("mul", Rat(2), Op("add", Op("mul", Rat(3), Op("trace", Sym("A"))), Op("mul", Rat(3), Sym("x"))))
+    c_mul = canonicalize_ast(e_mul, make_monic=True)
+    assert canonicalize_ast(c_mul, make_monic=True) == c_mul
+
+    assert (
+        hash_expr_ast(Op("mul", Op("trace", Sym("F")), Op("trace", Sym("F"))))[1]
+        == hash_expr_ast(Op("pow", Op("trace", Sym("F")), Rat(2)))[1]
+    )
+
+    for val in (1.2e-11, 6.12e-10, 4.9e-7, 5.1e-7, 9.9e-7, 2.5e-5):
+        node = rat_ast_bounded(val)
+        assert isinstance(node.value, ExactRational)
+        assert node.value.p != 0
+        approx = node.value.p / node.value.q
+        assert approx == pytest.approx(val, rel=1e-3), (val, approx)
+
+    with pytest.raises(ValidationError):
+        ExprAST(op="add", value="bogus", args=[Sym("x")])
