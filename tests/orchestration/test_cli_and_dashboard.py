@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -256,3 +257,165 @@ def test_dashboard_render_postgres_mode_and_self_demo(capsys: pytest.CaptureFixt
     dash_render._run_self_demo()
     captured = capsys.readouterr().out
     assert "OFF-BLACKBOARD ARTIFACT BLOBS" in captured
+
+
+def test_cli_train_all_and_resume_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import json
+
+    from intertwiner.cli import main as cli_main
+    from intertwiner.training_generators_base import ContentAddressedCheckpointStore
+
+    ckpt_dir = tmp_path / "cli_ckpts"
+    cli_main([
+        "train",
+        "all",
+        "--ckpt-dir", str(ckpt_dir),
+        "--steps", "4",
+        "--batch-size", "4",
+        "--device", "cpu",
+        "--json",
+    ])
+    report = json.loads(capsys.readouterr().out)
+    assert report["target"] == "all"
+    assert set(report["results"].keys()) == {"clifford", "yukawa", "su2_gnn", "qec_bp", "sindy"}
+
+    cstore = ContentAddressedCheckpointStore(ckpt_dir)
+    for fam in ("clifford_feasibility", "su2_simplicial_rg", "qec_tanner_neural_bp", "amortized_ai_poincare", "sindy_cegar_pruner"):
+        assert cstore.get_latest_hash(fam) is not None, f"Missing latest pointer for {fam}"
+
+    cli_main([
+        "train",
+        "sindy",
+        "--ckpt-dir", str(ckpt_dir),
+        "--steps", "3",
+        "--batch-size", "4",
+        "--device", "cpu",
+        "--resume",
+        "--json",
+    ])
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["target"] == "sindy"
+    assert "amortized_poincare" in resumed["results"]["sindy"]["manifests"]
+
+
+def test_cli_resume_skips_legacy_clifford_feasibility_checkpoint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    import torch
+    import torch.nn as nn
+
+    from intertwiner.cli import main as cli_main
+    from intertwiner.training_generators_base import ContentAddressedCheckpointStore
+
+    class _LegacyFeasNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.net = nn.Sequential(
+                nn.Linear(10, 32, dtype=torch.float64),
+                nn.SiLU(),
+                nn.Linear(32, 32, dtype=torch.float64),
+                nn.SiLU(),
+                nn.Linear(32, 1, dtype=torch.float64),
+            )
+
+    ckpt_dir = tmp_path / "ckpts_legacy"
+    cstore = ContentAddressedCheckpointStore(ckpt_dir)
+    legacy_man = cstore.save(
+        _LegacyFeasNet(),
+        model_family="clifford_feasibility",
+        producer_module="clifford_gatr",
+        step=5,
+        metrics={"accuracy": 0.5},
+        arch_config={"in_dim": 10, "hidden_dim": 32},
+    )
+
+    cli_main([
+        "train",
+        "clifford",
+        "--ckpt-dir", str(ckpt_dir),
+        "--steps", "3",
+        "--batch-size", "4",
+        "--device", "cpu",
+        "--resume",
+        "--json",
+    ])
+    out = json.loads(capsys.readouterr().out)
+    assert "feasibility" in out["results"]["clifford"]["manifests"]
+
+    new_hash = cstore.get_latest_hash("clifford_feasibility")
+    assert new_hash is not None and new_hash != legacy_man.checkpoint_hash
+    new_meta = cstore.load_metadata(new_hash)
+    assert new_meta["arch_config"].get("use_layernorm") is True
+
+
+def test_cli_cursors_flags_and_dashboard_redaction(tmp_path: Path) -> None:
+    from intertwiner.blackboard_dashboard import (
+        YukawaFitRow,
+        _compute_pheno_rollup,
+        _redact_dsn,
+        collect_offline_blob_snapshot,
+    )
+    from intertwiner.cli import _load_feedback_cursors, _save_feedback_cursors, build_parser
+    from intertwiner.off_blackboard_store import LocalArtifactStore
+
+    uri_redacted = _redact_dsn("postgresql://user:supersecret@127.0.0.1:5432/db")
+    assert "supersecret" not in uri_redacted
+    kv_redacted = _redact_dsn("host=127.0.0.1 port=5432 user=admin password=my_kv_secret dbname=bb")
+    assert "my_kv_secret" not in kv_redacted
+    kv_quoted = _redact_dsn("host=localhost password='quoted secret' dbname=bb")
+    assert "quoted secret" not in kv_quoted
+    red = _redact_dsn("postgresql://alice:s3cr3t@host:badport/db?password=leak")
+    assert "s3cr3t" not in red and "leak" not in red
+    assert "s3cr3t" not in _redact_dsn("host=localhost sslpassword=s3cr3t dbname=bb")
+    assert "[::1]:5432" in _redact_dsn("postgresql://u:pw@[::1]:5432/bb")
+
+    inf_row = YukawaFitRow(
+        artifact_hash="a" * 64,
+        ordering="NO",
+        epistemic_state="NUMERICAL_PASS",
+        model_version="v1",
+        ood_regime_tag="t",
+        chi2_gut=1.0,
+        chi2_mz=1.0,
+        max_abs_y=1.0,
+        type_ii_frac=0.0,
+        log10_mr1=10.0,
+        sum_mnu_mev=60.0,
+        m_bb_mev=2.0,
+        delta_cp_deg=0.0,
+        min_lambda=0.0,
+        linked_blobs=0,
+        eta_b_x1e10=float("inf"),
+    )
+    assert _compute_pheno_rollup([inf_row], [])["NO"]["eta_b_pos"] == 0
+
+    bs_bad = LocalArtifactStore(tmp_path / "corrupt_blobs")
+    bad_meta = bs_bad.blobs_dir / "aa" / "aa" / ("a" * 64 + ".meta.json")
+    bad_meta.parent.mkdir(parents=True, exist_ok=True)
+    bad_meta.write_text("{corrupt json", encoding="utf-8")
+    snap = collect_offline_blob_snapshot(tmp_path / "corrupt_blobs")
+    assert snap.blob_summary["corrupt_count"] == 1
+
+    assert build_parser().parse_args(["train", "all", "--device", "cuda:0"]).device == "cuda:0"
+    _save_feedback_cursors(tmp_path, {"yukawa": 128, "sindy": 96})
+    assert _load_feedback_cursors(tmp_path) == {"yukawa": 128, "sindy": 96}
+
+    cli_dir = tmp_path / "cli_ckpt"
+    _save_feedback_cursors(cli_dir, {"yukawa_flow_M1_10_126_t1": 50, "sindy": 20})
+    _save_feedback_cursors(cli_dir, {"yukawa_flow_M3_10_126_120_scpv_t2": 40, "sindy": 10})
+    assert _load_feedback_cursors(cli_dir) == {
+        "yukawa_flow_M1_10_126_t1": 50,
+        "yukawa_flow_M3_10_126_120_scpv_t2": 40,
+        "sindy": 20,
+    }
+
+    ns_s = build_parser().parse_args(
+        ["search", "--device", "cpu", "--chain", "LR_3221", "--sum-mnu-policy-io", "desi_dr2_w0wa"]
+    )
+    assert ns_s.chain == "LR_3221" and ns_s.sum_mnu_policy_io == "desi_dr2_w0wa"
+    ns_w = build_parser().parse_args(
+        ["worker", "--dsn", "postgresql://localhost/bb", "--poll-interval", "1.5", "--stale-lock-timeout", "120"]
+    )
+    assert ns_w.poll_interval == 1.5 and ns_w.stale_lock_timeout == 120.0

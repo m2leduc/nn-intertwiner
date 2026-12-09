@@ -355,3 +355,112 @@ def test_unified_worker_lean4_eligibility_and_gate_rejections(monkeypatch: pytes
     assert res_dyn.verdict == "FAIL"
     assert res_dyn.granted_state is None
     assert res_dyn.counterexample_witness is not None
+
+
+def test_epistemic_dispatcher_soundness_guards() -> None:
+    import sympy as sp
+
+    from intertwiner.blackboard_ast import ExactRational, Op, Rat, Sym, sympy_to_ast
+    from intertwiner.blackboard_worker import VerificationGateDispatcher
+    from intertwiner.jet_sindy_poincare import (
+        CandidateInvariant,
+        DynamicalInvariantSpec,
+        SymbolDecl,
+        SymmetryGenerator,
+    )
+
+    disp = VerificationGateDispatcher()
+    x, y = sp.symbols("x y")
+
+    alg_res = disp.evaluate(
+        canonical_hash="a" * 64,
+        artifact_kind="ALGEBRAIC_SPEC",
+        payload={"algebra_name": "forged_spec", "symbolic_pass": True, "is_verified": True},
+    )
+    assert alg_res.granted_state != "SYMBOLIC_PASS"
+
+    bridge_res = disp.evaluate(
+        canonical_hash="b" * 64,
+        artifact_kind="BRIDGE_MORPHISM",
+        payload={
+            "source_hash": "1" * 64,
+            "target_hash": "2" * 64,
+            "morphism_kind": "DUALITY_INTERTWINER",
+            "symbol_dictionary": {"x": {"op": "sym", "value": "x", "args": []}},
+            "commuting_checks": [
+                {
+                    "source_op": "T1",
+                    "target_op": "B1",
+                    "discrepancy_norm": float("nan"),
+                    "exact_symbolic_match": True,
+                },
+            ],
+        },
+    )
+    assert bridge_res.verdict == "FAIL"
+    assert bridge_res.granted_state != "SYMBOLIC_PASS"
+    assert bridge_res.counterexample_witness is not None
+    assert bridge_res.counterexample_witness["violation"] == "COMMUTING_DIAGRAM_DISCREPANCY"
+
+    zero_vf = DynamicalInvariantSpec(
+        phase_symbols=[SymbolDecl(name="x"), SymbolDecl(name="y")],
+        jet_order=1,
+        ambient_dim=2,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=1,
+        noise_scale_plateau=(0.01, 0.1),
+        vector_field_ast={"x": Rat(0), "y": Rat(0)},
+        conserved_invariants=[
+            CandidateInvariant(expr=sympy_to_ast(x**2 + y**2), complexity_nodes=5, max_drift_dh_dt=0.0)
+        ],
+    ).model_dump(mode="json")
+    r_zero = disp.evaluate(canonical_hash="a" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=zero_vf)
+    assert r_zero.verdict == "FAIL" and r_zero.counterexample_witness is not None
+    assert r_zero.counterexample_witness["violation"] == "TRIVIAL_ZERO_VECTOR_FIELD"
+
+    bad_sym = DynamicalInvariantSpec(
+        phase_symbols=[SymbolDecl(name="x"), SymbolDecl(name="y")],
+        jet_order=1,
+        ambient_dim=2,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=1,
+        noise_scale_plateau=(0.01, 0.1),
+        vector_field_ast={"x": Sym("y"), "y": Op("mul", Rat(-1), Sym("x"))},
+        conserved_invariants=[
+            CandidateInvariant(expr=sympy_to_ast(x**2 + y**2), complexity_nodes=5, max_drift_dh_dt=0.0)
+        ],
+        symmetry_generators=[
+            SymmetryGenerator(name="L_fake", vector_field_ast={"x": Sym("x"), "y": Rat(0)}, commutator_residual_inf=0.0)
+        ],
+    ).model_dump(mode="json")
+    assert disp.evaluate(canonical_hash="b" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=bad_sym).verdict == "FAIL"
+
+    disp_nogap = VerificationGateDispatcher(gap_binary="nonexistent_gap_bin_xyz")
+    su2_dyn = DynamicalInvariantSpec(
+        phase_symbols=[SymbolDecl(name="x")],
+        jet_order=1,
+        ambient_dim=1,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=0,
+        noise_scale_plateau=(0.01, 0.1),
+        structure_constants={
+            "T1,T2->T3": ExactRational(p=1),
+            "T2,T3->T1": ExactRational(p=1),
+            "T3,T1->T2": ExactRational(p=1),
+        },
+    ).model_dump(mode="json")
+    r_ng = disp_nogap.evaluate(
+        canonical_hash="c" * 64,
+        artifact_kind="DYNAMICAL_INVARIANT",
+        payload=su2_dyn,
+        parents=[{"canonical_hash": "d" * 64, "artifact_kind": "ALGEBRAIC_SPEC", "payload": {"cartan_type": "D5"}}],
+    )
+    assert r_ng.verdict == "UNDECIDED"
+
+    r_coset = disp.evaluate(
+        canonical_hash="2" * 64,
+        artifact_kind="ALGEBRAIC_SPEC",
+        payload={"cartan_type": "A4", "subgroup_cartan": "A2 + A1 + U1", "embedding": {"mode": "regular_levi", "omit_bourbaki_roots": [3]}},
+    )
+    assert r_coset.verdict == "FAIL" and r_coset.counterexample_witness is not None
+    assert r_coset.counterexample_witness["violation"] == "MISSING_DECLARED_ANOMALY_FIELDS"

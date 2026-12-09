@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from pydantic import ValidationError
+
+from intertwiner.blackboard_controller import CounterexampleRow
+from intertwiner.blackboard_worker import VerificationGateDispatcher, canonical_payload_hash
+from intertwiner.equivariant_simplicial_gnn import (
+    EquivariantTannerNeuralBP,
+    GaugeEquivariantSimplicialLayer,
+    SparseMatrixCSR,
+    run_qec_tanner_rg_experiment,
+    run_su2_simplicial_rg_experiment,
+)
+from intertwiner.gap_lie_verifier import AlgebraicSpecRef
+from intertwiner.gnn_training_generator import (
+    QECTannerTrainingGenerator,
+    SU2LatticeRGGenerator,
+    build_default_qldpc_codes,
+    su2_2d_invert_plaquette_to_beta,
+    su2_2d_wilson_plaquette,
+    train_equivariant_tanner_bp,
+    train_gauge_equivariant_simplicial_rg,
+)
+from intertwiner.training_generators_base import ContentAddressedCheckpointStore
+
+
+def test_gnn_su2_rg_and_multicode_qec_tanner_generators(tmp_path: Path) -> None:
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ckpt_store = ContentAddressedCheckpointStore(tmp_path / "gnn_ckpts")
+
+    su2_gen = SU2LatticeRGGenerator(
+        lattice_sizes=(4, 6), beta_range=(2.2, 3.8), configs_per_sample=4, mc_sweeps=20, seed=42, device=dev
+    )
+    su2_gen.ingest_feedback([
+        CounterexampleRow(
+            feedback_id=10, target_hash="d" * 64, target_producer="equivariant_gnn",
+            violation_code="INVARIANT_DRIFT_EXCEEDED", witness={"L": 4, "beta_bare": 2.5},
+        )
+    ])
+    _, rg_stats = train_gauge_equivariant_simplicial_rg(
+        su2_gen, steps=12, batch_size=2, ood_eval_L=8, checkpoint_store=ckpt_store
+    )
+    assert rg_stats["gauge_equivariance_err"] < 1e-13
+    assert rg_stats["manifest"] is not None
+    reloaded_rg = GaugeEquivariantSimplicialLayer(hidden_dim=16)
+    ckpt_store.load_into(reloaded_rg, rg_stats["manifest"].checkpoint_hash, device=dev, verify_hash=True)
+
+    qec_gen = QECTannerTrainingGenerator(shots_per_batch=24, seed=7, device=dev)
+    assert {"toric_d4", "surface_d3", "surface_d5", "hgp_34_4_3"} == set(qec_gen.code_names)
+    assert qec_gen.codes["hgp_34_4_3"].n == 34 and qec_gen.codes["hgp_34_4_3"].k == 4
+
+    _, qec_stats = train_equivariant_tanner_bp(
+        qec_gen, n_iters=6, steps=15, codes_per_step=2, mine_every=8, checkpoint_store=ckpt_store
+    )
+    assert qec_stats["mined_stalled_syndromes"] > 0
+    assert qec_stats["manifest"] is not None
+    assert "hgp_58_16_3" in qec_stats["ood_metrics"]
+
+    bp_reload = EquivariantTannerNeuralBP(n_iters=6)
+    ckpt_store.load_into(bp_reload, qec_stats["manifest"].checkpoint_hash, device=dev, verify_hash=True)
+
+    qldpc58 = build_default_qldpc_codes(dev)["hgp_58_16_3"]
+    assert qldpc58.n == 58 and qldpc58.k == 16
+    rng = np.random.default_rng(13)
+    p_c = rng.permutation(qldpc58.hz_dense.shape[0])
+    p_v = rng.permutation(qldpc58.n)
+    inv_c, inv_v = np.argsort(p_c), np.argsort(p_v)
+    hz_perm = SparseMatrixCSR.from_coo(
+        qldpc58.hz_csr.shape,
+        [
+            (int(p_c[r]), int(p_v[qldpc58.hz_csr.col_idx[i]]), 1)
+            for r in range(qldpc58.hz_csr.shape[0])
+            for i in range(qldpc58.hz_csr.row_ptr[r], qldpc58.hz_csr.row_ptr[r + 1])
+        ],
+        field="GF2",
+    )
+    syn = torch.randint(0, 2, (3, qldpc58.hz_csr.shape[0]), dtype=torch.float64, device=dev)
+    llr = torch.randn((3, qldpc58.n), dtype=torch.float64, device=dev) * 0.3 + 2.5
+    with torch.no_grad():
+        o1 = bp_reload(qldpc58.hz_csr, syn, llr)
+        o2 = bp_reload(hz_perm, syn[:, torch.tensor(inv_c, device=dev)], llr[:, torch.tensor(inv_v, device=dev)])
+        torch.testing.assert_close(o2, o1[:, torch.tensor(inv_v, device=dev)], rtol=0.0, atol=1e-13)
+
+
+def test_gnn_zero_smearing_qec_scale_and_gate_contracts() -> None:
+    alg_su2 = AlgebraicSpecRef(canonical_hash="a1", cartan_type="A1")
+    id_layer = GaugeEquivariantSimplicialLayer()
+    with torch.no_grad():
+        id_layer.log_rate.fill_(-30.0)
+    art_zero = run_su2_simplicial_rg_experiment(
+        alg_su2, L=6, beta_bare=2.4, batch_size=6, flow_steps=10, layer=id_layer
+    )
+    assert all(
+        s.beta_estimates is not None and abs(s.beta_estimates["a_su2_plaq"]) == 0.0
+        for s in art_zero.spec.rg_trajectory
+    )
+
+    for b_true in (2.1, 3.5):
+        assert su2_2d_invert_plaquette_to_beta(su2_2d_wilson_plaquette(b_true), (2.0, 4.2)) == pytest.approx(
+            b_true, rel=0.0, abs=1e-5
+        )
+
+    qec_art = run_qec_tanner_rg_experiment(
+        AlgebraicSpecRef(canonical_hash="z2", cartan_type="U1"), L=4, n_shots=32
+    )
+    assert len(qec_art.spec.rg_trajectory) >= 6
+    assert qec_art.spec.rg_trajectory[0].scale_log_mu > qec_art.spec.rg_trajectory[-1].scale_log_mu
+    assert "K_z2_bare" not in qec_art.spec.rg_trajectory[0].couplings
+
+    qec_gen = QECTannerTrainingGenerator(shots_per_batch=16, seed=3)
+    b1 = qec_gen._sample_rare_importance_errors(qec_gen.codes["surface_d3"], 0.03, n_shots=1, difficulty=0.5)
+    assert b1.true_error.shape[0] == 1
+    b32 = qec_gen._sample_rare_importance_errors(qec_gen.codes["surface_d3"], 0.03, n_shots=32, difficulty=0.5)
+    assert int((b32.true_error.sum(dim=1) == 0).sum().item()) == 0
+
+    qldpc58 = build_default_qldpc_codes(torch.device("cpu"))["hgp_58_16_3"]
+    assert int(qldpc58.logical_z_ops.sum(axis=1).max()) <= 3
+
+    qec = run_qec_tanner_rg_experiment(
+        AlgebraicSpecRef(canonical_hash="z2", cartan_type="U1"), L=4, p_grid=(0.02, 0.05), n_shots=32
+    )
+    qec_payload = qec.spec.model_dump(mode="json")
+    res_qec = VerificationGateDispatcher().evaluate(
+        canonical_hash=canonical_payload_hash("DISCRETE_COMPLEX", qec_payload),
+        artifact_kind="DISCRETE_COMPLEX",
+        payload=qec_payload,
+    )
+    assert res_qec.verdict == "PASS" and res_qec.granted_state == "SYMBOLIC_PASS"
+    assert len(qec.spec.observables) == 2 * len(qec.spec.rg_trajectory)
+    with pytest.raises(ValidationError):
+        SparseMatrixCSR(shape=(1, 2), field="Z", row_ptr=[0, 1], col_idx=[0], vals=[0])

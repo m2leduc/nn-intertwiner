@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 from intertwiner.blackboard_controller import (
     BlackboardArtifactRow,
@@ -90,3 +91,60 @@ def test_outer_search_controller_rotates_all_three_arms() -> None:
     ctrl = OuterSearchController(store, seed=17)
     chosen_arms = [asyncio.run(ctrl.run_one_round(round_index=i)).selected_arm for i in range(3)]
     assert set(chosen_arms) == {"coset_chain", "higgs_vev", "rg_sindy"}
+
+
+def test_controller_catalog_claim_and_cursor_persistence(tmp_path: Path) -> None:
+    from intertwiner.blackboard_controller import CounterexampleRow
+
+    store = InMemoryBlackboardStore()
+    ctrl = OuterSearchController(store, seed=7)
+    assert all(e["kind"] != "ALGEBRAIC_SPEC_STANDALONE" for e in ctrl.proposer._coset_catalog)
+    tkt = ctrl._compile_repair_ticket(
+        CounterexampleRow(
+            feedback_id=1,
+            target_hash="a" * 64,
+            target_producer="clifford_gatr",
+            violation_code="STAGE_ANOMALY_CANCELLATION_FAILED",
+            witness={},
+        ),
+        BlackboardArtifactRow(
+            canonical_hash="a" * 64,
+            artifact_kind="SYMMETRY_CHAIN",
+            producer_module="clifford_gatr",
+            epistemic_state="REFUTED",
+            ood_regime_tag="t",
+            payload={"uv_cartan_type": "E6"},
+        ),
+    )
+    assert tkt is not None and tkt.patch_hint["cartan_type"] == "E6"
+
+    async def _chk_store() -> None:
+        store.feedback_rows.append(
+            (
+                CounterexampleRow(
+                    feedback_id=10,
+                    target_hash="b" * 64,
+                    target_producer="jet_sindy",
+                    violation_code="X",
+                    witness={},
+                ),
+                True,
+            )
+        )
+        assert len(await store.claim_counterexamples(mark_consumed=False, after_id=0)) == 1
+        assert len(await store.claim_counterexamples(mark_consumed=True, after_id=0)) == 0
+
+    asyncio.run(_chk_store())
+
+    ctrl_dir = tmp_path / "ctrl_ckpt"
+    mem_store = InMemoryBlackboardStore()
+    mem_store.feedback_rows.append(
+        (CounterexampleRow(7, "a" * 64, "jet_sindy", "INVARIANT_DRIFT_EXCEEDED", {}), False)
+    )
+    ctrl1 = OuterSearchController(mem_store, ckpt_root_dir=ctrl_dir, seed=1)
+    asyncio.run(ctrl1.ingest_blackboard_signals())
+    assert ctrl1.memory.last_seen_feedback_id == 7
+    ctrl2 = OuterSearchController(mem_store, ckpt_root_dir=ctrl_dir, seed=1)
+    assert ctrl2.memory.last_seen_feedback_id == 7
+    _, new_fb, _ = asyncio.run(ctrl2.ingest_blackboard_signals())
+    assert new_fb == 0
