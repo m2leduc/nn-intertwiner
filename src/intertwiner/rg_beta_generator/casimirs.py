@@ -22,7 +22,7 @@ from intertwiner.gap_sla_chain import (
     ChainStageReport,
 )
 
-from .models import CouplingSymbolDecl, MatterMultiplet, RGSystemSpec
+from .models import CouplingSymbolDecl, FieldKind, MatterMultiplet, RGSystemSpec
 
 # =============================================================================
 # 2. Exact Bourbaki Bilinear Forms & Lie Group Invariants (C2(G), C2(R), T(R))
@@ -129,6 +129,56 @@ def exact_quadratic_casimir(
             continue
         total += lam[i] * sum(weight_gram[i][j] * lam_plus_2rho[j] for j in range(r))
     return total / 2
+
+def accumulate_machacek_vaughn_gauge_betas(
+    c2_adj: Sequence[Fraction],
+    matter_terms: Sequence[
+        tuple[FieldKind, int, Sequence[Fraction], Sequence[Fraction]]
+    ],
+) -> tuple[list[Fraction], list[list[Fraction]]]:
+    """
+    Canonical exact rational Machacek-Vaughn 1-loop (b_a) and pure-gauge
+    2-loop (B_ab) gauge beta-function accumulator.
+
+    Each entry in ``matter_terms`` is ``(field_kind, multiplicity, dt_list, c2_list)``
+    where ``dt_list[a] = d_perp_a * T_a(R)`` and ``c2_list[a] = C_2(R_a)``
+    (for a GUT-normalized U(1) factor, ``T_a = C_2 = Q_norm^2`` and ``d_perp_a = d_total``).
+    """
+    n_total = len(c2_adj)
+    b_vec = [Fraction(-11, 3) * c2_adj[a] for a in range(n_total)]
+    B_mat = [[Fraction(0) for _ in range(n_total)] for _ in range(n_total)]
+    for a in range(n_total):
+        B_mat[a][a] = Fraction(-34, 3) * (c2_adj[a] ** 2)
+
+    for field_kind, multiplicity, dt_list, c2_list in matter_terms:
+        if len(dt_list) != n_total or len(c2_list) != n_total:
+            raise ValueError(
+                f"Expected {n_total} gauge factors in Machacek-Vaughn term, "
+                f"got len(dt_list)={len(dt_list)}, len(c2_list)={len(c2_list)}."
+            )
+        if multiplicity == 0:
+            continue
+        mult = Fraction(multiplicity)
+        if field_kind == "weyl_fermion":
+            w1, w2_cas, w2_g = Fraction(2, 3), Fraction(2, 1), Fraction(10, 3)
+        elif field_kind == "complex_scalar":
+            w1, w2_cas, w2_g = Fraction(1, 3), Fraction(4, 1), Fraction(2, 3)
+        else:  # real_scalar == 1/2 complex_scalar
+            w1, w2_cas, w2_g = Fraction(1, 6), Fraction(2, 1), Fraction(1, 3)
+
+        for a in range(n_total):
+            contrib_dt = mult * dt_list[a]
+            if contrib_dt == 0:
+                continue
+            b_vec[a] += w1 * contrib_dt
+            B_mat[a][a] += w2_g * c2_adj[a] * contrib_dt
+            for b_idx in range(n_total):
+                c2_b = c2_list[b_idx]
+                if c2_b != 0:
+                    B_mat[a][b_idx] += w2_cas * contrib_dt * c2_b
+
+    return b_vec, B_mat
+
 
 def _build_beta_ast(
     sym_name: str,
@@ -257,22 +307,14 @@ def build_rg_system_from_stage(
         Fraction(dual_coxeter_number(fam, rk)) for fam, rk in simple_factors
     ] + [Fraction(0) for _ in range(n_u1)]
 
-    # 4. Accumulate exact 1-loop (b_a) and 2-loop (B_ab) coefficients
-    b_vec = [Fraction(0) for _ in range(n_total)]
-    B_mat = [[Fraction(0) for _ in range(n_total)] for _ in range(n_total)]
-    s_ferm = [Fraction(0) for _ in range(n_total)]
-    s_scal = [Fraction(0) for _ in range(n_total)]  # Effective complex-scalar Dynkin sum
-
-    for a in range(n_total):
-        b_vec[a] = Fraction(-11, 3) * c2_adj[a]
-        B_mat[a][a] = Fraction(-34, 3) * (c2_adj[a] ** 2)
-
+    # 4. Accumulate exact 1-loop (b_a) and 2-loop (B_ab) coefficients via canonical helper
     # Track off-diagonal 1-loop U(1) kinetic mixing traces (unnormalized by sqrt(k_a k_b))
     km_raw: dict[tuple[int, int], Fraction] = {
         (u1, u2): Fraction(0)
         for u1 in range(n_u1)
         for u2 in range(u1 + 1, n_u1)
     }
+    mv_terms: list[tuple[FieldKind, int, list[Fraction], list[Fraction]]] = []
 
     has_scalars = False
     for m_irrep in matter:
@@ -316,32 +358,19 @@ def build_rg_system_from_stage(
             dt_list.append(Fraction(tot_dim) * c2_u)
             c2_list.append(c2_u)
 
+        mv_terms.append((m_irrep.field_kind, m_irrep.multiplicity, dt_list, c2_list))
+
         if m_irrep.field_kind == "weyl_fermion":
-            w1, w2_cas, km_w = Fraction(2, 3), Fraction(2, 1), Fraction(2, 3)
+            km_w = Fraction(2, 3)
         elif m_irrep.field_kind == "complex_scalar":
-            w1, w2_cas, km_w = Fraction(1, 3), Fraction(4, 1), Fraction(1, 3)
+            km_w = Fraction(1, 3)
         else:  # real_scalar == 1/2 complex_scalar
-            w1, w2_cas, km_w = Fraction(1, 6), Fraction(2, 1), Fraction(1, 6)
-
-        for a in range(n_total):
-            contrib_dt = mult * dt_list[a]
-            b_vec[a] += w1 * contrib_dt
-            if m_irrep.field_kind == "weyl_fermion":
-                s_ferm[a] += contrib_dt
-            elif m_irrep.field_kind == "complex_scalar":
-                s_scal[a] += contrib_dt
-            else:
-                s_scal[a] += Fraction(1, 2) * contrib_dt
-
-            for b in range(n_total):
-                B_mat[a][b] += w2_cas * contrib_dt * c2_list[b]
+            km_w = Fraction(1, 6)
 
         for (u1, u2) in km_raw:
             km_raw[(u1, u2)] += km_w * mult * Fraction(tot_dim) * q_fracs[u1] * q_fracs[u2]
 
-    # Add 2-loop gauge-vertex terms on the diagonal
-    for a in range(n_total):
-        B_mat[a][a] += Fraction(10, 3) * c2_adj[a] * s_ferm[a] + Fraction(2, 3) * c2_adj[a] * s_scal[a]
+    b_vec, B_mat = accumulate_machacek_vaughn_gauge_betas(c2_adj, mv_terms)
 
     one_loop_map = {all_names[a]: b_vec[a] for a in range(n_total)}
     two_loop_map = {

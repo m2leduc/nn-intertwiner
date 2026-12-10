@@ -216,7 +216,6 @@ def _verify_step_branching_and_anomalies(
     stage_reports = st.stage_reports
     # 4. Compose branching rules inductively & verify dimension (+ Levi HW projection)
     next_branchings: dict[tuple[int, ...], list[BranchingTerm]] = {}
-    branch_step_failed = False
     for uv_hw, prev_terms in current_branchings.items():
         try:
             composed_terms = compose_branching_terms(
@@ -229,7 +228,6 @@ def _verify_step_branching_and_anomalies(
                 "uv_irrep": list(uv_hw),
                 "missing_factor_hw": str(exc),
             })
-            branch_step_failed = True
             return False
         next_branchings[uv_hw] = composed_terms
 
@@ -279,9 +277,6 @@ def _verify_step_branching_and_anomalies(
                     "uv_irrep": list(uv_hw),
                     "projected_dynkin": [str(x) for x in proj_k],
                 })
-
-    if branch_step_failed:
-        return False
 
     current_branchings = next_branchings
 

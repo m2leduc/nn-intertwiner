@@ -72,6 +72,54 @@ def test_live_gap_lie_and_sla_e6_chain() -> None:
     c_cert, c_an = verify_symmetry_breaking_chain(e6_spec)
     assert c_cert.verdict == "PASS" and c_an is not None
 
+    # Live GAP verification of Pati-Salam chain ending in pure-Cartan SU(2)_R -> U(1)_R (A1 -> U1)
+    from intertwiner.gap_sla_branching import CosetAlgebraicSpec, verify_coset_branching_and_anomalies
+
+    ps_spec = SymmetryBreakingChainSpec(
+        canonical_hash="live_ps_a1_u1_chain",
+        uv_cartan_type="D5",
+        steps=[
+            ChainStepSpec(
+                step_name="SO10_to_PS",
+                target_factor_index=0,
+                target_subgroup_cartan="A3 + A1 + A1",
+                embedding=CosetEmbeddingSpec(mode="sla_database"),
+            ),
+            ChainStepSpec(
+                step_name="SU4_to_SU3_x_U1BL",
+                target_factor_index=0,
+                target_subgroup_cartan="A2 + U1",
+                embedding=CosetEmbeddingSpec(mode="regular_levi", omit_bourbaki_roots=[3]),
+                u1_labels=["U1_BL"],
+            ),
+            ChainStepSpec(
+                step_name="SU2R_to_U1R",
+                target_factor_index=2,
+                target_subgroup_cartan="U1",
+                embedding=CosetEmbeddingSpec(mode="regular_levi", omit_bourbaki_roots=[1]),
+                u1_labels=["U1_R"],
+            ),
+        ],
+        chiral_spectrum=[ChiralMultiplet(parent_irrep=[0, 0, 0, 1, 0], multiplicity=1)],
+    )
+    ps_cert, ps_an = verify_symmetry_breaking_chain(ps_spec)
+    assert ps_cert.verdict == "PASS" and ps_an is not None
+    assert ps_an.stages[-1].active_simple_factors == (("A", 2), ("A", 1))
+    assert ps_an.stages[-1].u1_labels == ("U1_BL", "U1_R")
+
+    # Out-of-bounds sla_subalg_index produces deterministic FAIL (not UNDECIDED)
+    oob_cert, _, _ = verify_coset_branching_and_anomalies(
+        CosetAlgebraicSpec(
+            canonical_hash="live_oob_idx",
+            cartan_type="D5",
+            subgroup_cartan="A3 + A1 + A1",
+            embedding=CosetEmbeddingSpec(mode="sla_database", sla_subalg_index=9999),
+        )
+    )
+    assert oob_cert.verdict == "FAIL"
+    assert oob_cert.counterexample_witness is not None
+    assert oob_cert.counterexample_witness["violation"] == "SUBALGEBRA_NOT_FOUND_IN_SLA_DB"
+
 @pytest.mark.lean4
 def test_live_lean4_formal_proof_upgrades_and_rejection() -> None:
     from intertwiner.blackboard_ast import sympy_to_ast

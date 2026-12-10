@@ -146,3 +146,112 @@ def test_gap_chain_anomaly_toggle_dynkin_mismatch_and_d2_fail() -> None:
         )
     )
     assert c_chain.verdict == "FAIL" and c_chain.verifier_engine == "GAP_SLA_CHAIN"
+
+
+def test_gap_chain_dimension_conservation_axiom_gating_and_a1_to_u1_step() -> None:
+    from intertwiner.gap_sla_branching import BranchingTerm, StepGapResult
+
+    steps = _make_offline_e6_chain_steps()
+    spec_empty_spectrum = SymmetryBreakingChainSpec(
+        canonical_hash="empty_spec_chain",
+        uv_cartan_type="E6",
+        steps=[
+            ChainStepSpec(
+                step_name="s1",
+                target_subgroup_cartan="D5 + U1",
+                embedding=CosetEmbeddingSpec(omit_bourbaki_roots=[6]),
+                u1_labels=["U1_psi"],
+            ),
+            ChainStepSpec(
+                step_name="s2",
+                target_subgroup_cartan="A4 + U1",
+                embedding=CosetEmbeddingSpec(omit_bourbaki_roots=[5]),
+                u1_labels=["U1_chi"],
+            ),
+            ChainStepSpec(
+                step_name="s3",
+                target_subgroup_cartan="A2 + A1 + U1",
+                embedding=CosetEmbeddingSpec(omit_bourbaki_roots=[3]),
+                u1_labels=["U1_Y"],
+            ),
+        ],
+        chiral_spectrum=[],
+    )
+    cert_empty, _ = verify_symmetry_breaking_chain(spec_empty_spectrum, step_results_override=steps)
+    assert cert_empty.verdict == "PASS"
+    assert "DIMENSION_CONSERVATION" not in cert_empty.checked_axioms
+
+    # Multi-step chain ending with pure-Cartan A1 -> U1 (A2 -> A1 + U1 -> U1 + U1)
+    F = Fraction
+    step1_a2 = StepGapResult(
+        parent_type="A2",
+        parent_bilinear_mat=[[F(2), F(-1)], [F(-1), F(2)]],
+        parent_dims_by_hw={(1, 0): 3},
+        subgroup_semisimple_type_raw="A1",
+        child_simple_factors=(("A", 1),),
+        child_u1_dim=1,
+        dynkin_embedding_indices=(F(1),),
+        local_projection_matrix=[[F(1), F(0)], [F(1), F(2)]],
+        child_bilinear_mats=([[F(2)]],),
+        branching_by_parent_hw={
+            (1, 0): [
+                BranchingTerm(((1,),), (2,), (F(1),), 1),
+                BranchingTerm(((0,),), (1,), (F(-2),), 1),
+            ]
+        },
+        raw_json="{}",
+        gap_script="s1",
+    )
+    step2_a1 = StepGapResult(
+        parent_type="A1",
+        parent_bilinear_mat=[[F(2)]],
+        parent_dims_by_hw={(1,): 2, (0,): 1},
+        subgroup_semisimple_type_raw="",
+        child_simple_factors=(),
+        child_u1_dim=1,
+        dynkin_embedding_indices=(),
+        local_projection_matrix=[[F(1)]],
+        child_bilinear_mats=(),
+        branching_by_parent_hw={
+            (1,): [
+                BranchingTerm((), (), (F(1),), 1),
+                BranchingTerm((), (), (F(-1),), 1),
+            ],
+            (0,): [BranchingTerm((), (), (F(0),), 1)],
+        },
+        raw_json="{}",
+        gap_script="s2",
+    )
+    spec_a2_cartan = SymmetryBreakingChainSpec(
+        canonical_hash="a2_to_u1_u1",
+        uv_cartan_type="A2",
+        steps=[
+            ChainStepSpec(
+                step_name="A2_to_A1_U1",
+                target_factor_index=0,
+                target_subgroup_cartan="A1 + U1",
+                embedding=CosetEmbeddingSpec(mode="regular_levi", omit_bourbaki_roots=[2]),
+                u1_labels=["U1_1"],
+                require_anomaly_free=False,
+            ),
+            ChainStepSpec(
+                step_name="A1_to_U1",
+                target_factor_index=0,
+                target_subgroup_cartan="U1",
+                embedding=CosetEmbeddingSpec(mode="regular_levi", omit_bourbaki_roots=[1]),
+                u1_labels=["U1_2"],
+                require_anomaly_free=False,
+            ),
+        ],
+        chiral_spectrum=[ChiralMultiplet(parent_irrep=[1, 0], multiplicity=1)],
+    )
+    cert_c, an_c = verify_symmetry_breaking_chain(
+        spec_a2_cartan, step_results_override=[step1_a2, step2_a1]
+    )
+    assert cert_c.verdict == "PASS"
+    assert "DIMENSION_CONSERVATION" in cert_c.checked_axioms
+    assert an_c is not None
+    assert an_c.stages[-1].active_simple_factors == ()
+    assert an_c.stages[-1].u1_labels == ("U1_1", "U1_2")
+    assert an_c.stages[-1].is_u1_orthogonal is True
+    assert an_c.final_u1_gut_normalizations == {"U1_1": F(12), "U1_2": F(4)}

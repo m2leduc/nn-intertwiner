@@ -103,6 +103,42 @@ def compute_proton_decay_e_pi0(
     if (not math.isfinite(m_xprime_ratio)) or m_xprime_ratio <= 0.0:
         raise ValueError(f"m_xprime_ratio must be finite and > 0, got {m_xprime_ratio!r}.")
 
+    unif_valid = (
+        unif.converged
+        and math.isfinite(unif.alpha_gut_inv)
+        and unif.alpha_gut_inv > 0.0
+        and math.isfinite(unif.alpha_gut)
+        and unif.alpha_gut > 0.0
+        and math.isfinite(unif.m_gut_gev)
+        and unif.m_gut_gev > 0.0
+        and math.isfinite(unif.m_i_gev)
+        and unif.m_i_gev > 0.0
+    )
+    if not unif_valid:
+        nan = float("nan")
+        return ProtonDecayReport(
+            chain=unif.chain,
+            m_gut_gev=unif.m_gut_gev,
+            alpha_gut_inv=unif.alpha_gut_inv,
+            A_L=A_L,
+            A_SL=nan,
+            A_SR=nan,
+            v_ud_eff=0.9742,
+            c_RL_factor=nan,
+            c_LR_factor=nan,
+            w0_lattice_gev2=w0_lattice_gev2,
+            gamma_e_pi0_gev=nan,
+            tau_e_pi0_yr=nan,
+            tau_min_yr=nan,
+            tau_max_yr=nan,
+            super_k_bound_yr=super_k_bound_yr,
+            hyper_k_10yr_yr=HYPER_K_10YR_TAU_E_PI0_YR,
+            hyper_k_20yr_yr=HYPER_K_20YR_TAU_E_PI0_YR,
+            passes_super_k=False,
+            passes_super_k_conservative=False,
+            hyper_k_status="EXCLUDED_BY_SUPER_K",
+        )
+
     sm_sys = build_sm_gauge_beta_system()
     b_sm = sm_sys.b_np
     int_sys = unif.intermediate_beta_system
@@ -195,10 +231,10 @@ def compute_proton_decay_e_pi0(
     tau_min = HBAR_GEV_YR / max(gamma_hi, 1e-300)
     tau_max = HBAR_GEV_YR / max(gamma_lo, 1e-300)
 
-    passes_sk = unif.is_hierarchy_physical and (tau_central >= super_k_bound_yr)
-    passes_sk_cons = unif.is_hierarchy_physical and (tau_min >= super_k_bound_yr)
+    passes_sk = unif.is_hierarchy_physical and math.isfinite(tau_central) and (tau_central >= super_k_bound_yr)
+    passes_sk_cons = unif.is_hierarchy_physical and math.isfinite(tau_min) and (tau_min >= super_k_bound_yr)
 
-    if tau_central < super_k_bound_yr:
+    if (not math.isfinite(tau_central)) or tau_central < super_k_bound_yr:
         hk_status: HyperKStatus = "EXCLUDED_BY_SUPER_K"
     elif tau_central <= HYPER_K_10YR_TAU_E_PI0_YR:
         hk_status = "TESTABLE_BY_HYPER_K_10YR"

@@ -11,6 +11,7 @@ from .algebra import (
     canonicalize_cartan_spec,
     compute_jacobiator,
     normalize_structure_constants,
+    simple_cartan_dim,
     so_killing_signature,
 )
 from .models import AlgebraicSpecRef, DynamicalSpecRef, GapLieAnalysis, VerificationCertificate
@@ -21,81 +22,16 @@ from .runner import run_gap_lie_analysis
 # =============================================================================
 
 
-def _evaluate_gap_cartan_and_signature(
-    dynamical_spec: DynamicalSpecRef,
+def _evaluate_killing_signature_failures(
     algebraic_spec: AlgebraicSpecRef,
     analysis: GapLieAnalysis,
     *,
-    expected_simple: tuple[str, ...],
     expected_u1_dim: int,
     expected_killing_signature: tuple[int, int, int] | None,
     real_form_policy: Literal["compact", "lorentzian_clifford", "semisimple_any", "reductive_any"],
-    checked_axioms: list[str],
-    log_hash: str,
-) -> tuple[VerificationCertificate, GapLieAnalysis]:
-    # Step 3b: Handle GAP SemiSimpleType(S) = fail (e.g. non-split rational real form)
-    if analysis.semisimple_type_failed:
-        if not analysis.is_reductive:
-            return VerificationCertificate(
-                target_hash=dynamical_spec.canonical_hash,
-                verdict="FAIL",
-                checked_axioms=["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"],
-                proof_or_log_hash=log_hash,
-                counterexample_witness={
-                    "algebraic_spec_hash": algebraic_spec.canonical_hash,
-                    "discovered_killing_signature": list(analysis.killing_signature),
-                    "failures": [{
-                        "violation": "NON_REDUCTIVE_RADICAL",
-                        "radical_dim": analysis.radical_dim,
-                        "center_dim": analysis.center_dim,
-                        "semisimple_type": analysis.semisimple_type_raw,
-                    }],
-                },
-            ), analysis
-        undecided_witness: dict[str, Any] = {
-            "violation": "GAP_SEMISIMPLE_TYPE_UNDECIDED",
-            "semisimple_dim": analysis.semisimple_dim,
-            "gap_semisimple_type_raw": analysis.semisimple_type_raw,
-            "discovered_killing_signature": list(analysis.killing_signature),
-            "detail": (
-                "GAP SemiSimpleType(S) returned fail (non-split rational real form); "
-                "cannot certify Cartan classification."
-            ),
-        }
-        return VerificationCertificate(
-            target_hash=dynamical_spec.canonical_hash,
-            verdict="UNDECIDED",
-            checked_axioms=["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"],
-            proof_or_log_hash=log_hash,
-            counterexample_witness=undecided_witness,
-        ), analysis
-
-    # Step 4: Gate on Cartan classification & reductivity (Levi decomposition)
+) -> list[dict[str, Any]]:
+    """Evaluate exact Killing-form signature invariants against policy or explicit signature."""
     failures: list[dict[str, Any]] = []
-
-    if not analysis.is_reductive:
-        failures.append({
-            "violation": "NON_REDUCTIVE_RADICAL",
-            "radical_dim": analysis.radical_dim,
-            "center_dim": analysis.center_dim,
-            "semisimple_type": analysis.semisimple_type_raw,
-        })
-
-    if (
-        analysis.canonical_simple_factors != expected_simple
-        or analysis.center_dim != expected_u1_dim
-    ):
-        failures.append({
-            "violation": "CARTAN_TYPE_MISMATCH",
-            "expected_simple_factors": list(expected_simple),
-            "expected_u1_dim": expected_u1_dim,
-            "discovered_simple_factors": list(analysis.canonical_simple_factors),
-            "discovered_center_dim": analysis.center_dim,
-            "discovered_radical_dim": analysis.radical_dim,
-            "gap_semisimple_type_raw": analysis.semisimple_type_raw,
-        })
-
-    # Step 5: Gate on Killing form signature (real-form discrimination)
     n_pos, n_neg, n_zero = analysis.killing_signature
     target_sig = expected_killing_signature
 
@@ -132,7 +68,125 @@ def _evaluate_gap_cartan_and_signature(
                 "violation": "DEGENERATE_KILLING_FORM",
                 "discovered_signature": [n_pos, n_neg, n_zero],
             })
+    return failures
 
+
+def _evaluate_gap_cartan_and_signature(
+    dynamical_spec: DynamicalSpecRef,
+    algebraic_spec: AlgebraicSpecRef,
+    analysis: GapLieAnalysis,
+    *,
+    expected_simple: tuple[str, ...],
+    expected_u1_dim: int,
+    expected_killing_signature: tuple[int, int, int] | None,
+    real_form_policy: Literal["compact", "lorentzian_clifford", "semisimple_any", "reductive_any"],
+    checked_axioms: list[str],
+    log_hash: str,
+) -> tuple[VerificationCertificate, GapLieAnalysis]:
+    # Step 3b: Handle GAP SemiSimpleType(S) = fail (e.g. non-split rational real form).
+    # First check all exact invariants that GAP did compute (reductivity, center_dim,
+    # total semisimple_dim, and Killing signature) before returning UNDECIDED.
+    if analysis.semisimple_type_failed:
+        exact_failures: list[dict[str, Any]] = []
+        if not analysis.is_reductive:
+            exact_failures.append({
+                "violation": "NON_REDUCTIVE_RADICAL",
+                "radical_dim": analysis.radical_dim,
+                "center_dim": analysis.center_dim,
+                "semisimple_type": analysis.semisimple_type_raw,
+            })
+        if analysis.center_dim != expected_u1_dim:
+            exact_failures.append({
+                "violation": "CENTER_DIM_MISMATCH",
+                "expected_u1_dim": expected_u1_dim,
+                "discovered_center_dim": analysis.center_dim,
+            })
+        expected_ss_dim = sum(simple_cartan_dim(tok) for tok in expected_simple)
+        if analysis.semisimple_dim != expected_ss_dim:
+            exact_failures.append({
+                "violation": "SEMISIMPLE_DIM_MISMATCH",
+                "expected_semisimple_dim": expected_ss_dim,
+                "discovered_semisimple_dim": analysis.semisimple_dim,
+            })
+        exact_failures.extend(
+            _evaluate_killing_signature_failures(
+                algebraic_spec,
+                analysis,
+                expected_u1_dim=expected_u1_dim,
+                expected_killing_signature=expected_killing_signature,
+                real_form_policy=real_form_policy,
+            )
+        )
+        partial_axioms = [ax for ax in checked_axioms if ax != "CARTAN_CLASSIFICATION_MATCH"]
+        if exact_failures:
+            return VerificationCertificate(
+                target_hash=dynamical_spec.canonical_hash,
+                verdict="FAIL",
+                checked_axioms=partial_axioms,
+                proof_or_log_hash=log_hash,
+                counterexample_witness={
+                    "algebraic_spec_hash": algebraic_spec.canonical_hash,
+                    "discovered_killing_signature": list(analysis.killing_signature),
+                    "failures": exact_failures,
+                },
+            ), analysis
+
+        undecided_witness: dict[str, Any] = {
+            "violation": "GAP_SEMISIMPLE_TYPE_UNDECIDED",
+            "semisimple_dim": analysis.semisimple_dim,
+            "gap_semisimple_type_raw": analysis.semisimple_type_raw,
+            "discovered_killing_signature": list(analysis.killing_signature),
+            "detail": (
+                "GAP SemiSimpleType(S) returned fail (non-split rational real form); "
+                "all computable dimension/signature invariants matched, but Cartan classification "
+                "remains undetermined."
+            ),
+        }
+        return VerificationCertificate(
+            target_hash=dynamical_spec.canonical_hash,
+            verdict="UNDECIDED",
+            checked_axioms=partial_axioms,
+            proof_or_log_hash=log_hash,
+            counterexample_witness=undecided_witness,
+        ), analysis
+
+    # Step 4: Gate on Cartan classification & reductivity (Levi decomposition)
+    failures: list[dict[str, Any]] = []
+
+    if not analysis.is_reductive:
+        failures.append({
+            "violation": "NON_REDUCTIVE_RADICAL",
+            "radical_dim": analysis.radical_dim,
+            "center_dim": analysis.center_dim,
+            "semisimple_type": analysis.semisimple_type_raw,
+        })
+
+    if (
+        analysis.canonical_simple_factors != expected_simple
+        or analysis.center_dim != expected_u1_dim
+    ):
+        failures.append({
+            "violation": "CARTAN_TYPE_MISMATCH",
+            "expected_simple_factors": list(expected_simple),
+            "expected_u1_dim": expected_u1_dim,
+            "discovered_simple_factors": list(analysis.canonical_simple_factors),
+            "discovered_center_dim": analysis.center_dim,
+            "discovered_radical_dim": analysis.radical_dim,
+            "gap_semisimple_type_raw": analysis.semisimple_type_raw,
+        })
+
+    # Step 5: Gate on Killing form signature (real-form discrimination)
+    failures.extend(
+        _evaluate_killing_signature_failures(
+            algebraic_spec,
+            analysis,
+            expected_u1_dim=expected_u1_dim,
+            expected_killing_signature=expected_killing_signature,
+            real_form_policy=real_form_policy,
+        )
+    )
+
+    n_pos, n_neg, n_zero = analysis.killing_signature
     if failures:
         return VerificationCertificate(
             target_hash=dynamical_spec.canonical_hash,

@@ -465,3 +465,202 @@ def test_gap_sla_step_canonicalization_d4_triality_and_d2_fail() -> None:
         )
     )
     assert c_coset.verdict == "FAIL" and c_coset.verifier_engine == "GAP_SLA"
+
+
+def test_gap_sla_pass9_parent_aliases_bounds_unaligned_rank_cap_and_a1_u1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from intertwiner.gap_lie_verifier import normalize_structure_constants
+    from intertwiner.gap_sla_branching import (
+        build_gap_sla_step_script,
+        validate_simple_cartan,
+    )
+
+    # 1. Canonical parent alias guard applies to regular_levi as well as sla_database
+    for fam, rk, hint in [("B", 1, "A1"), ("C", 1, "A1"), ("C", 2, "B2"), ("D", 3, "A3")]:
+        with pytest.raises(ValueError, match=f"canonical SLA parent type '{hint}'"):
+            build_gap_sla_step_script(
+                fam,
+                rk,
+                CosetEmbeddingSpec(mode="regular_levi", omit_bourbaki_roots=[1]),
+                (),
+                [[0] * rk],
+                "/tmp/alias.json",
+            )
+
+    # 2. Unaligned Cartan tracking during expected_embedding_indices filtering
+    scr_idx = build_gap_sla_step_script(
+        "D",
+        5,
+        CosetEmbeddingSpec(mode="sla_database", expected_embedding_indices=[ExactRational(p=1, q=1)] * 3),
+        ("A3", "A1", "A1"),
+        [[0, 0, 0, 1, 0]],
+        "/tmp/d5_idx.json",
+    )
+    assert "had_unaligned := false;;" in scr_idx
+    assert "had_unaligned := true;;" in scr_idx
+    assert "if had_unaligned then" in scr_idx
+
+    # 3. Bounds check for explicit sla_subalg_index
+    scr_oob = build_gap_sla_step_script(
+        "D",
+        5,
+        CosetEmbeddingSpec(mode="sla_database", sla_subalg_index=999),
+        ("A3", "A1", "A1"),
+        [[0, 0, 0, 1, 0]],
+        "/tmp/d5_oob.json",
+    )
+    assert "if 999 > Length(db.subalgs) then" in scr_oob
+    assert "SUBALGEBRA_NOT_FOUND_IN_SLA_DB" in scr_oob
+
+    # 4. Classical rank safety cap
+    with pytest.raises(ValueError, match="exceeds safety cap"):
+        validate_simple_cartan("A", 65)
+    assert validate_simple_cartan("A", 65, max_rank=None) == ("A", 65)
+
+    # 5. Pure-Cartan A1 -> U1 breaking in regular_levi mode (higher ranks still rejected)
+    scr_a1 = build_gap_sla_step_script(
+        "A",
+        1,
+        CosetEmbeddingSpec(mode="regular_levi", omit_bourbaki_roots=[1]),
+        (),
+        [[1], [2]],
+        "/tmp/a1_u1.json",
+    )
+    assert '\\"subgroup_semisimple_type\\":\\"\\"' in scr_a1
+    assert '\\"u1_dim\\":1' in scr_a1
+    assert '\\"projection_matrix\\":[[[1,1]]]' in scr_a1
+    with pytest.raises(ValueError, match="supported for A1 -> U1 only"):
+        build_gap_sla_step_script(
+            "A",
+            2,
+            CosetEmbeddingSpec(mode="regular_levi", omit_bourbaki_roots=[1, 2]),
+            (),
+            [[1, 0]],
+            "/tmp/a2_u1.json",
+        )
+
+    # Verify A1 -> U1 coset spec passes verifier with empty subgroup_semisimple_type_raw
+    monkeypatch.setattr(
+        gap_sla_verifier,
+        "run_gap_sla_branching",
+        lambda *_a, **_kw: SlaBranchingAnalysis(
+            parent_type="A1",
+            subgroup_semisimple_type_raw="",
+            simple_factors=(),
+            u1_dim=1,
+            dynkin_embedding_indices=(),
+            projection_matrix_bourbaki=[[Fraction(1)]],
+            factor_bilinear_mats=(),
+            branching_by_parent_hw={
+                (1,): [
+                    BranchingTerm((), (), (Fraction(1),), 1),
+                    BranchingTerm((), (), (Fraction(-1),), 1),
+                ]
+            },
+            raw_json="{}",
+            gap_script=scr_a1,
+        ),
+    )
+    a1_spec = CosetAlgebraicSpec(
+        canonical_hash="a1" * 32,
+        cartan_type="A1",
+        subgroup_cartan="U1",
+        embedding=CosetEmbeddingSpec(mode="regular_levi", omit_bourbaki_roots=[1]),
+        branching_rules=[
+            ReductiveBranchingRule(
+                parent_irrep=[1],
+                children=[
+                    (ReductiveIrrep(dynkin_labels=[], u1_charges=[ExactRational(p=1, q=2)]), 1),
+                    (ReductiveIrrep(dynkin_labels=[], u1_charges=[ExactRational(p=-1, q=2)]), 1),
+                ],
+            )
+        ],
+        chiral_spectrum=[ChiralMultiplet(parent_irrep=[1], multiplicity=1)],
+    )
+    cert_a1, _, anom_a1 = verify_coset_branching_and_anomalies(a1_spec, require_anomaly_free=True)
+    assert cert_a1.verdict == "PASS"
+    assert anom_a1 is not None and anom_a1.all_local_vanish and anom_a1.all_global_vanish
+
+    # 7. Exact rational cubic anomaly check for pure non-abelian single cubic factor when require_anomaly_free=False
+    monkeypatch.setattr(
+        gap_sla_verifier,
+        "run_gap_sla_branching",
+        lambda *_a, **_kw: SlaBranchingAnalysis(
+            parent_type="A3",
+            subgroup_semisimple_type_raw="A2",
+            simple_factors=(("A", 2),),
+            u1_dim=0,
+            dynkin_embedding_indices=(Fraction(1),),
+            projection_matrix_bourbaki=[[Fraction(1), Fraction(0), Fraction(0)], [Fraction(0), Fraction(1), Fraction(0)]],
+            factor_bilinear_mats=([[Fraction(2), Fraction(-1)], [Fraction(-1), Fraction(2)]],),
+            branching_by_parent_hw={
+                (1, 0, 0): [
+                    BranchingTerm(((1, 0),), (3,), (), 1),
+                    BranchingTerm(((0, 0),), (1,), (), 1),
+                ]
+            },
+            raw_json="{}",
+            gap_script="s",
+        ),
+    )
+    spec_bad_cubic = CosetAlgebraicSpec(
+        canonical_hash="b1" * 32,
+        cartan_type="A3",
+        subgroup_cartan="A2",
+        embedding=CosetEmbeddingSpec(mode="sla_database"),
+        chiral_spectrum=[ChiralMultiplet(parent_irrep=[1, 0, 0], multiplicity=1)],
+        anomaly_cubic_gauge=ExactRational(p=999, q=1),
+    )
+    cert_bad_cubic, _, _ = verify_coset_branching_and_anomalies(spec_bad_cubic, require_anomaly_free=False)
+    assert cert_bad_cubic.verdict == "FAIL"
+    assert cert_bad_cubic.counterexample_witness is not None
+    assert cert_bad_cubic.counterexample_witness["failures"][0]["violation"] == "DECLARED_CUBIC_ANOMALY_MISMATCH"
+    assert cert_bad_cubic.counterexample_witness["failures"][0]["discovered_anomaly_cubic_gauge"] == "1"
+
+    spec_ok_cubic = spec_bad_cubic.model_copy(update={"anomaly_cubic_gauge": ExactRational(p=1, q=1)})
+    cert_ok_cubic, _, _ = verify_coset_branching_and_anomalies(spec_ok_cubic, require_anomaly_free=False)
+    assert cert_ok_cubic.verdict == "PASS"
+
+    # 8. gap_lie_verifier checks center_dim, semisimple_dim, and killing_signature before UNDECIDED
+    alg_a1 = AlgebraicSpecRef(canonical_hash="a" * 64, clifford_signature=(3, 0, 0), cartan_type="A1")
+    alg_a2 = AlgebraicSpecRef(canonical_hash="b" * 64, clifford_signature=(3, 0, 0), cartan_type="A2")
+    dyn = _so3_dynamical_spec()
+
+    monkeypatch.setattr(
+        gap_lie_verifier,
+        "run_gap_lie_analysis",
+        lambda *_a, **_kw: _gap_lie_analysis(
+            semisimple_type_raw="fail",
+            canonical_simple_factors=(),
+            semisimple_type_failed=True,
+            killing_signature=(2, 1, 0),
+        ),
+    )
+    cert_nc, _ = verify_structure_constants_against_algebraic_spec(dyn, alg_a1, real_form_policy="compact")
+    assert cert_nc.verdict == "FAIL"
+    assert cert_nc.counterexample_witness is not None
+    assert cert_nc.counterexample_witness["failures"][0]["violation"] == "NON_COMPACT_REAL_FORM"
+
+    monkeypatch.setattr(
+        gap_lie_verifier,
+        "run_gap_lie_analysis",
+        lambda *_a, **_kw: _gap_lie_analysis(
+            semisimple_type_raw="fail",
+            canonical_simple_factors=(),
+            semisimple_type_failed=True,
+        ),
+    )
+    cert_dim, _ = verify_structure_constants_against_algebraic_spec(dyn, alg_a2, real_form_policy="compact")
+    assert cert_dim.verdict == "FAIL"
+    assert cert_dim.counterexample_witness is not None
+    assert cert_dim.counterexample_witness["failures"][0]["violation"] == "SEMISIMPLE_DIM_MISMATCH"
+
+    # 9. Balanced parentheses enforcement on structure-constant tuple keys
+    for bad_key in ["(1, 2, 3", "1, 2, 3)"]:
+        with pytest.raises(ValueError, match="Unrecognized structure_constants key"):
+            normalize_structure_constants({bad_key: ExactRational(p=1, q=1)})
+    names_paren, _, w_paren = normalize_structure_constants({"(1, 2, 3)": ExactRational(p=1, q=1)})
+    assert w_paren is None and names_paren == ["1", "2", "3"]
+    names_bare, _, w_bare = normalize_structure_constants({"1, 2, 3": ExactRational(p=1, q=1)})
+    assert w_bare is None and names_bare == ["1", "2", "3"]

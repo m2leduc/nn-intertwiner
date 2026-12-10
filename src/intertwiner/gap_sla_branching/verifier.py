@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
-from collections.abc import Sequence
 from typing import Any, Literal
 
 from intertwiner.gap_lie_verifier import (
@@ -17,31 +16,11 @@ from .models import (
     BranchingTerm,
     CosetAlgebraicSpec,
     GapSlaDefinitiveRejectionError,
-    ReductiveBranchingRule,
     SlaBranchingAnalysis,
 )
 from .runner import run_gap_sla_branching
 from .scripts import _canonical_factor_index_pairs
 from .u1_solver import compare_branching_rules_global
-
-
-def _compare_branching_rule(
-    expected_rule: ReductiveBranchingRule,
-    actual_terms: Sequence[BranchingTerm],
-    *,
-    u1_matching: Literal["exact", "up_to_nonzero_scale", "ignore_u1"] = "up_to_nonzero_scale",
-    simple_factors: Sequence[tuple[str, int]] = (),
-    allow_d_spinor_automorphism: bool = True,
-) -> dict[str, Any] | None:
-    """Single-rule convenience wrapper around ``compare_branching_rules_global``."""
-    diffs = compare_branching_rules_global(
-        [expected_rule],
-        {tuple(expected_rule.parent_irrep): list(actual_terms)},
-        u1_matching=u1_matching,
-        simple_factors=simple_factors,
-        allow_d_spinor_automorphism=allow_d_spinor_automorphism,
-    )
-    return diffs[0] if diffs else None
 
 # =============================================================================
 # 5. Blackboard Verification Gate: Coset Branching + Anomaly Cancellation
@@ -61,15 +40,8 @@ def _evaluate_coset_cartan_branching_and_anomalies(
 
     # 1. Verify subgroup Cartan type and U(1) centralizer rank
     exp_simple, exp_u1 = canonicalize_cartan_spec(spec.subgroup_cartan)
-    try:
-        got_simple, _ = canonicalize_cartan_spec(analysis.subgroup_semisimple_type_raw)
-    except ValueError as exc:
-        failures.append({
-            "violation": "SEMISIMPLE_TYPE_IDENTIFICATION_FAILED",
-            "raw": analysis.subgroup_semisimple_type_raw,
-            "error": str(exc),
-        })
-    else:
+    if analysis.subgroup_semisimple_type_raw == "" and not analysis.simple_factors and analysis.u1_dim > 0:
+        got_simple: tuple[str, ...] = ()
         if got_simple != exp_simple or analysis.u1_dim != exp_u1:
             failures.append({
                 "violation": "SUBGROUP_CARTAN_MISMATCH",
@@ -78,6 +50,24 @@ def _evaluate_coset_cartan_branching_and_anomalies(
                 "discovered_simple_factors": list(got_simple),
                 "discovered_u1_dim": analysis.u1_dim,
             })
+    else:
+        try:
+            got_simple, _ = canonicalize_cartan_spec(analysis.subgroup_semisimple_type_raw)
+        except ValueError as exc:
+            failures.append({
+                "violation": "SEMISIMPLE_TYPE_IDENTIFICATION_FAILED",
+                "raw": analysis.subgroup_semisimple_type_raw,
+                "error": str(exc),
+            })
+        else:
+            if got_simple != exp_simple or analysis.u1_dim != exp_u1:
+                failures.append({
+                    "violation": "SUBGROUP_CARTAN_MISMATCH",
+                    "expected_simple_factors": list(exp_simple),
+                    "expected_u1_dim": exp_u1,
+                    "discovered_simple_factors": list(got_simple),
+                    "discovered_u1_dim": analysis.u1_dim,
+                })
 
     # 2. Verify optional Dynkin embedding indices
     if spec.embedding.expected_embedding_indices is not None:
@@ -134,21 +124,35 @@ def _evaluate_coset_cartan_branching_and_anomalies(
                 "nonzero_anomalies": anomaly_report.to_witness_dict(),
             })
 
-        # Cross-check declared scalar anomaly fields on CosetAlgebraicSpec
+        # Cross-check declared scalar anomaly fields on CosetAlgebraicSpec.
+        # For a pure non-abelian spectrum (u1_dim == 0) with a single cubic-anomalous
+        # simple factor, the Okubo cubic anomaly is scale-invariant so we check exact
+        # rational equality. For multi-channel or U(1)-dependent spectra (where raw
+        # GAP U(1) basis scale is arbitrary), only zero-vs-nonzero consistency is checked.
         declared_cubic = spec.anomaly_cubic_gauge.to_fraction()
-        local_gauge_nonzero = (
-            any(v != 0 for v in anomaly_report.cubic_nonabelian.values())
-            or any(v != 0 for v in anomaly_report.mixed_gauge_u1.values())
-            or any(v != 0 for v in anomaly_report.cubic_u1.values())
-        )
-        if (declared_cubic == 0 and local_gauge_nonzero) or (
-            declared_cubic != 0 and not local_gauge_nonzero
-        ):
-            failures.append({
-                "violation": "DECLARED_CUBIC_ANOMALY_MISMATCH",
-                "declared_anomaly_cubic_gauge": str(declared_cubic),
-                "nonzero_anomalies": anomaly_report.to_witness_dict(),
-            })
+        if analysis.u1_dim == 0 and len(anomaly_report.cubic_nonabelian) == 1:
+            exact_cubic = next(iter(anomaly_report.cubic_nonabelian.values()))
+            if declared_cubic != exact_cubic:
+                failures.append({
+                    "violation": "DECLARED_CUBIC_ANOMALY_MISMATCH",
+                    "declared_anomaly_cubic_gauge": str(declared_cubic),
+                    "discovered_anomaly_cubic_gauge": str(exact_cubic),
+                    "nonzero_anomalies": anomaly_report.to_witness_dict(),
+                })
+        else:
+            local_gauge_nonzero = (
+                any(v != 0 for v in anomaly_report.cubic_nonabelian.values())
+                or any(v != 0 for v in anomaly_report.mixed_gauge_u1.values())
+                or any(v != 0 for v in anomaly_report.cubic_u1.values())
+            )
+            if (declared_cubic == 0 and local_gauge_nonzero) or (
+                declared_cubic != 0 and not local_gauge_nonzero
+            ):
+                failures.append({
+                    "violation": "DECLARED_CUBIC_ANOMALY_MISMATCH",
+                    "declared_anomaly_cubic_gauge": str(declared_cubic),
+                    "nonzero_anomalies": anomaly_report.to_witness_dict(),
+                })
 
         declared_grav = spec.anomaly_mixed_grav.to_fraction()
         grav_nonzero = any(v != 0 for v in anomaly_report.mixed_grav_u1.values())

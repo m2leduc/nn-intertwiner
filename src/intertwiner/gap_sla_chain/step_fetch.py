@@ -137,16 +137,23 @@ def _verify_step_cartan_and_dynkin(
             "error": str(exc),
         })
         return False
-    try:
-        got_simple, _ = canonicalize_cartan_spec(step_res.subgroup_semisimple_type_raw)
-    except ValueError as exc:
-        failures.append({
-            "step": step.step_name,
-            "violation": "SEMISIMPLE_TYPE_IDENTIFICATION_FAILED",
-            "raw": step_res.subgroup_semisimple_type_raw,
-            "error": str(exc),
-        })
-        return False
+    if (
+        step_res.subgroup_semisimple_type_raw == ""
+        and not step_res.child_simple_factors
+        and step_res.child_u1_dim > 0
+    ):
+        got_simple: tuple[str, ...] = ()
+    else:
+        try:
+            got_simple, _ = canonicalize_cartan_spec(step_res.subgroup_semisimple_type_raw)
+        except ValueError as exc:
+            failures.append({
+                "step": step.step_name,
+                "violation": "SEMISIMPLE_TYPE_IDENTIFICATION_FAILED",
+                "raw": step_res.subgroup_semisimple_type_raw,
+                "error": str(exc),
+            })
+            return False
     if got_simple != exp_simple or step_res.child_u1_dim != exp_u1:
         failures.append({
             "step": step.step_name,

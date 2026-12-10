@@ -44,6 +44,7 @@ __all__ = [
 ]
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_GAP_MEMORY_RE = re.compile(r"^[1-9]\d*[kKmMgG]?$")
 
 
 def validate_sha256_hex(value: str, label: str = "sha256") -> str:
@@ -238,6 +239,7 @@ def run_gap_json_script(
     *,
     gap_binary: str = "gap",
     timeout_sec: float = 30.0,
+    max_memory: str | None = "2G",
     temp_prefix: str = "gap_run_",
     script_name: str = "script.g",
     out_name: str = "result.json",
@@ -245,6 +247,12 @@ def run_gap_json_script(
     error_formatter: Callable[[SubprocessExecutionResult], str] | None = None,
 ) -> tuple[str, str, Any]:
     """Execute a generated GAP batch script in a temp directory and parse its JSON output."""
+    if max_memory is not None:
+        if not isinstance(max_memory, str) or not _GAP_MEMORY_RE.match(max_memory):
+            raise ValueError(
+                f"Invalid GAP max_memory {max_memory!r}; expected positive size like '2G' or '512M'."
+            )
+
     resolved_bin = shutil.which(gap_binary)
     if resolved_bin is None:
         hint = f" {not_found_hint}" if not_found_hint else ""
@@ -256,7 +264,10 @@ def run_gap_json_script(
         script_text = build_script(str(out_path))
         script_path.write_text(script_text, encoding="utf-8")
 
-        cmd = [resolved_bin, "-q", "-b", "--quitonbreak", str(script_path)]
+        cmd = [resolved_bin, "-q", "-b", "--quitonbreak"]
+        if max_memory is not None:
+            cmd.extend(["-o", max_memory])
+        cmd.append(str(script_path))
         res = run_sandboxed_subprocess(cmd, timeout_sec=timeout_sec)
         if res.timed_out:
             raise subprocess.TimeoutExpired(cmd, timeout_sec, output=res.stdout, stderr=res.stderr)

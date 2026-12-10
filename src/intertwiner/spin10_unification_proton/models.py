@@ -7,6 +7,8 @@ from typing import Literal
 
 import numpy as np
 
+from intertwiner.rg_beta_generator import FieldKind, accumulate_machacek_vaughn_gauge_betas
+
 IntermediateChain = Literal["PS_422", "PS_422D", "LR_3221", "LR_3221D"]
 HyperKStatus = Literal[
     "EXCLUDED_BY_SUPER_K",
@@ -95,14 +97,12 @@ def build_gauge_beta_system(
 ) -> GaugeGroupBetaSystem:
     """
     Exact rational Machacek-Vaughn 1-loop b_a and 2-loop B_{ab} gauge beta
-    coefficients for an arbitrary semi-simple + U(1) product gauge group.
+    coefficients for an arbitrary semi-simple + U(1) product gauge group,
+    delegating accumulation to ``rg_beta_generator.accumulate_machacek_vaughn_gauge_betas``.
     """
-    F = Fraction
     n_f = len(factors)
-    b = [F(-11, 3) * fac.c2_adj for fac in factors]
-    B = [[F(0) for _ in range(n_f)] for _ in range(n_f)]
-    for a in range(n_f):
-        B[a][a] = F(-34, 3) * (factors[a].c2_adj ** 2)
+    c2_adj = [fac.c2_adj for fac in factors]
+    mv_terms: list[tuple[FieldKind, int, list[Fraction], list[Fraction]]] = []
 
     for m in multiplets:
         if len(m.reps) != n_f:
@@ -110,36 +110,11 @@ def build_gauge_beta_system(
         tot_dim = 1
         for r in m.reps:
             tot_dim *= r.dim
+        dt_list = [Fraction(tot_dim // r.dim) * r.dynkin_t for r in m.reps]
+        c2_list = [r.c2 for r in m.reps]
+        mv_terms.append((m.field_kind, m.multiplicity, dt_list, c2_list))
 
-        if m.field_kind == "weyl_fermion":
-            c1 = F(2, 3) * m.multiplicity
-            c2_self_r = F(2, 1) * m.multiplicity
-            c2_self_g = F(10, 3) * m.multiplicity
-            c2_cross = F(2, 1) * m.multiplicity
-        elif m.field_kind == "complex_scalar":
-            c1 = F(1, 3) * m.multiplicity
-            c2_self_r = F(4, 1) * m.multiplicity
-            c2_self_g = F(2, 3) * m.multiplicity
-            c2_cross = F(4, 1) * m.multiplicity
-        else:  # real_scalar (half of complex scalar)
-            c1 = F(1, 6) * m.multiplicity
-            c2_self_r = F(2, 1) * m.multiplicity
-            c2_self_g = F(1, 3) * m.multiplicity
-            c2_cross = F(2, 1) * m.multiplicity
-
-        for a in range(n_f):
-            ra = m.reps[a]
-            if ra.dynkin_t == 0:
-                continue
-            d_perp = tot_dim // ra.dim
-            b[a] += c1 * ra.dynkin_t * d_perp
-            B[a][a] += (c2_self_r * ra.c2 + c2_self_g * factors[a].c2_adj) * ra.dynkin_t * d_perp
-            for k in range(n_f):
-                if k == a:
-                    continue
-                rk = m.reps[k]
-                if rk.c2 != 0:
-                    B[a][k] += c2_cross * ra.dynkin_t * rk.c2 * d_perp
+    b, B = accumulate_machacek_vaughn_gauge_betas(c2_adj, mv_terms)
 
     return GaugeGroupBetaSystem(
         name=name,

@@ -12,8 +12,15 @@ from .models import AnomalyReport, BranchingTerm
 
 _SIMPLE_TYPE_RE = re.compile(r"^\s*([A-Ga-g])\s*(\d+)\s*$")
 _VALID_SIMPLE_FAMILIES = frozenset({"A", "B", "C", "D", "E", "F", "G"})
+MAX_CLASSICAL_CARTAN_RANK = 64
 
-def validate_simple_cartan(family: str, rank: int) -> tuple[str, int]:
+
+def validate_simple_cartan(
+    family: str,
+    rank: int,
+    *,
+    max_rank: int | None = MAX_CLASSICAL_CARTAN_RANK,
+) -> tuple[str, int]:
     """Validate simple Cartan family in {A..G} and its mathematical rank domain."""
     if not isinstance(family, str):
         raise ValueError(f"Cartan family must be a string, got {type(family).__name__}.")
@@ -34,6 +41,10 @@ def validate_simple_cartan(family: str, rank: int) -> tuple[str, int]:
         raise ValueError(
             f"Invalid simple Cartan type D{rank}: D1 is abelian and D2 = A1 + A1 is not simple; "
             "expected rank >= 3."
+        )
+    if fam in {"A", "B", "C", "D"} and max_rank is not None and rank > max_rank:
+        raise ValueError(
+            f"Classical Cartan rank for {fam}{rank} exceeds safety cap {max_rank}."
         )
     if fam == "E" and rank not in {6, 7, 8}:
         raise ValueError(f"Invalid rank for E{rank}: expected 6, 7, or 8.")

@@ -155,7 +155,8 @@ def run_coupled_gut_to_ir_rg(
 
     Type-II seesaw M_L (for M_Delta >= M_GUT) is matched into the dimension-5
     Weinberg operator at M_GUT via ``W_nu(M_GUT) = -M_L / v_ew^2`` so that it
-    evolves under the Weinberg RGE down to mu_ir_gev.
+    evolves under the 1-loop SM EFT Weinberg RGE down to mu_ir_gev (all
+    renormalizable couplings run at exact 2-loop order when ``loop_order=2``).
     """
     if intermediate_chain is not None:
         raise ValueError(
@@ -163,8 +164,17 @@ def run_coupled_gut_to_ir_rg(
             "intertwiner.spin10_unification_proton.run_two_stage_coupled_gut_to_ir_rg()."
         )
 
-    if boundary.v_ew_gev <= 0.0:
-        raise ValueError(f"boundary.v_ew_gev must be positive, got {boundary.v_ew_gev}.")
+    if (not math.isfinite(boundary.v_ew_gev)) or boundary.v_ew_gev <= 0.0:
+        raise ValueError(f"boundary.v_ew_gev must be finite and positive, got {boundary.v_ew_gev}.")
+    if (not math.isfinite(mu_ir_gev)) or mu_ir_gev <= 0.0:
+        raise ValueError(f"mu_ir_gev must be finite and positive, got {mu_ir_gev}.")
+    if (not math.isfinite(mu_gut_gev)) or mu_gut_gev <= 0.0:
+        raise ValueError(f"mu_gut_gev must be finite and positive, got {mu_gut_gev}.")
+    if mu_ir_gev >= mu_gut_gev:
+        raise ValueError(
+            f"Expected 0 < mu_ir_gev < mu_gut_gev for UV->IR running, "
+            f"got mu_ir_gev={mu_ir_gev} >= mu_gut_gev={mu_gut_gev}."
+        )
 
     t_start = math.log(mu_gut_gev)
     t_end = math.log(mu_ir_gev)

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+from .bridge_checks import build_unification_proton_bridge_checks
 from .coupled_rg import (
     TwoStageCoupledRGResult,
-    build_unification_proton_bridge_checks,
     run_two_stage_coupled_gut_to_ir_rg,
 )
 from .models import (

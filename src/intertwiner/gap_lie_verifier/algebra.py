@@ -13,7 +13,12 @@ from intertwiner.blackboard_ast import ExactRational
 
 # Accepts keys like "1,2->3", "0,1->2", "T1,T2->T3", "E+,E-->H", "(1,2,3)", or "f^3_{1,2}"
 _ARROW_KEY_RE = re.compile(r"^\s*([^,\s]+)\s*,\s*([^,\s]+?)\s*->\s*([^\s]+)\s*$")
-_TUPLE_KEY_RE = re.compile(r"^\s*\(?\s*([^,\s()]+)\s*,\s*([^,\s()]+)\s*,\s*([^,\s()]+)\s*\)?\s*$")
+_TUPLE_KEY_RE = re.compile(
+    r"^\s*(?:"
+    r"\(\s*([^,\s()]+)\s*,\s*([^,\s()]+)\s*,\s*([^,\s()]+)\s*\)"
+    r"|([^,\s()]+)\s*,\s*([^,\s()]+)\s*,\s*([^,\s()]+)"
+    r")\s*$"
+)
 _LATEX_KEY_RE = re.compile(
     r"^\s*f\^\{?([^\s{}]+)\}?\s*_\{\s*"
     r"(?:([^,\s{}]+)\s*(?:,|\s+)\s*([^,\s{}]+)|([^\s,{}])([^\s,{}]))"
@@ -29,7 +34,9 @@ def _parse_sc_key(key: str) -> tuple[str, str, str]:
             return m.group(2), m.group(3), m.group(1)
         return m.group(4), m.group(5), m.group(1)
     if m := _TUPLE_KEY_RE.match(key):
-        return m.group(1), m.group(2), m.group(3)
+        if m.group(1) is not None:
+            return m.group(1), m.group(2), m.group(3)
+        return m.group(4), m.group(5), m.group(6)
     raise ValueError(
         f"Unrecognized structure_constants key {key!r}. "
         "Expected 'a,b->c', '(a,b,c)', or 'f^c_{{a,b}}'."
@@ -371,3 +378,19 @@ def canonicalize_cartan_spec(spec_str: str) -> tuple[tuple[str, ...], int]:
         raise ValueError(f"No valid Cartan tokens found in {spec_str!r}.")
 
     return (tuple(sorted(simple)), abelian_dim)
+
+
+def simple_cartan_dim(token: str) -> int:
+    """Return exact Lie algebra dimension for a canonical simple Cartan token like 'A2', 'D5', 'E6'."""
+    fam = token[0].upper()
+    rk = int(token[1:])
+    if fam == "A":
+        return rk * (rk + 2)
+    if fam in {"B", "C"}:
+        return rk * (2 * rk + 1)
+    if fam == "D":
+        return rk * (2 * rk - 1)
+    exceptional = {("E", 6): 78, ("E", 7): 133, ("E", 8): 248, ("F", 4): 52, ("G", 2): 14}
+    if (fam, rk) in exceptional:
+        return exceptional[(fam, rk)]
+    raise ValueError(f"Unsupported simple Cartan token {token!r}.")

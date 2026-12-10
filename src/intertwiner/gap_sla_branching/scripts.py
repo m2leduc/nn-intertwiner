@@ -161,21 +161,41 @@ def _emit_gap_sla_prelude(escaped_path: str) -> list[str]:
     ]
 
 
+def _emit_a1_to_u1_script_lines(hw_literals: str) -> list[str]:
+    """Emit a self-contained GAP script for pure-Cartan breaking A1 -> U(1)."""
+    return [
+        'L := SimpleLieAlgebra("A", 1, Rationals);;',
+        "R_L := RootSystem(L);;",
+        "B_L := BilinearFormMat(R_L);;",
+        f"req_hws_bourb := [{hw_literals}];;",
+        'AppendTo(out, "{\\"ok\\":true,\\"parent_type\\":\\"A1\\",\\"subgroup_semisimple_type\\":\\"\\",\\"u1_dim\\":1");',
+        'AppendTo(out, ",\\"parent_bilinear_mat\\":[[");',
+        "WriteRat(out, B_L[1][1]);",
+        'AppendTo(out, "]],\\"simple_factors\\":[],\\"dynkin_indices\\":[],\\"projection_matrix\\":[[[1,1]]],\\"factor_bilinear_mats\\":[],\\"branchings\\":[");',
+        "for h_idx in [1..Length(req_hws_bourb)] do",
+        '  if h_idx > 1 then AppendTo(out, ","); fi;',
+        "  hw_b := req_hws_bourb[h_idx];;",
+        "  m := hw_b[1];;",
+        "  p_dim := DimensionOfHighestWeightModule(L, hw_b);;",
+        '  AppendTo(out, "{\\"parent_hw\\":[", m, "],\\"parent_dim\\":", p_dim, ",\\"terms\\":[");',
+        "  for k in [0..m] do",
+        '    if k > 0 then AppendTo(out, ","); fi;',
+        "    q := m - 2 * k;;",
+        '    AppendTo(out, "{\\"mult\\":1,\\"factor_weights\\":[],\\"factor_dims\\":[],\\"u1_charges\\":[");',
+        "    WriteRat(out, q);",
+        '    AppendTo(out, "]}");',
+        "  od;",
+        '  AppendTo(out, "]}");',
+        "od;",
+        'AppendTo(out, "]}");',
+        "CloseStream(out);;",
+        "QUIT;",
+    ]
+
+
 def _emit_regular_levi_subalgebra_lines(
-    fam: str, rk: int, parent_code: str, embedding: CosetEmbeddingSpec
+    fam: str, rk: int, parent_code: str, omit_ints: list[int]
 ) -> list[str]:
-    omit_ints: list[int] = []
-    for r_idx in embedding.omit_bourbaki_roots:
-        ri = int(r_idx)
-        if not (1 <= ri <= rk):
-            raise ValueError(
-                f"omit_bourbaki_roots entry {ri} out of range 1..{rk} for {parent_code}."
-            )
-        omit_ints.append(ri)
-    if len(set(omit_ints)) >= rk:
-        raise ValueError(
-            f"Cannot omit all {rk} simple roots of {parent_code} in regular_levi mode."
-        )
     omit_list = ", ".join(str(i) for i in omit_ints)
     return [
         f'L := SimpleLieAlgebra("{fam}", {rk}, Rationals);;',
@@ -198,18 +218,10 @@ def _emit_regular_levi_subalgebra_lines(
 
 
 def _emit_sla_database_subalgebra_lines(
-    fam: str,
-    rk: int,
     parent_code: str,
     embedding: CosetEmbeddingSpec,
     validated_targets: list[str],
 ) -> list[str]:
-    if (fam in {"B", "C"} and rk == 1) or (fam == "C" and rk == 2) or (fam == "D" and rk == 3):
-        canon_hint = "A1" if rk == 1 else ("B2" if fam == "C" else "A3")
-        raise ValueError(
-            f"sla_database mode requires canonical SLA parent type {canon_hint!r} "
-            f"instead of alias {parent_code!r} to preserve Bourbaki highest-weight ordering."
-        )
     lines = [
         f'db := LieAlgebraAndSubalgebras("{parent_code}");;',
         "L := db.liealg;;",
@@ -226,7 +238,13 @@ def _emit_sla_database_subalgebra_lines(
         idx = int(embedding.sla_subalg_index)
         if idx < 1:
             raise ValueError(f"sla_subalg_index must be >= 1, got {idx}.")
-        lines.append(f"K := db.subalgs[{idx}];;")
+        lines.extend([
+            f"if {idx} > Length(db.subalgs) then",
+            '  AppendTo(out, "{\\"ok\\":false,\\"error\\":\\"SUBALGEBRA_NOT_FOUND_IN_SLA_DB\\",\\"subalg_count\\":", Length(db.subalgs), "}");',
+            "  CloseStream(out);; QuitGap(0);",
+            "fi;;",
+            f"K := db.subalgs[{idx}];;",
+        ])
         return lines
 
     target_tokens = ", ".join(f'"{t}"' for t in validated_targets)
@@ -271,6 +289,7 @@ def _emit_sla_database_subalgebra_lines(
         lines.extend([
             f"want_pairs := SortedList([{want_pairs}]);;",
             "idx_matches := [];;",
+            "had_unaligned := false;;",
             "for cand in matches do",
             "  R_c := RootSystem(cand);;",
             "  ct_c := CartanType(CartanMatrix(R_c));;",
@@ -289,10 +308,16 @@ def _emit_sla_database_subalgebra_lines(
             "    od;;",
             "    Sort(got_pairs);;",
             "    if got_pairs = want_pairs then Add(idx_matches, cand); fi;;",
+            "  else",
+            "    had_unaligned := true;;",
             "  fi;;",
             "od;;",
             "if Length(idx_matches) = 0 then",
-            '  AppendTo(out, "{\\"ok\\":false,\\"error\\":\\"SUBALGEBRA_DYNKIN_INDEX_NOT_FOUND_IN_SLA_DB\\"}");',
+            "  if had_unaligned then",
+            '    AppendTo(out, "{\\"ok\\":false,\\"error\\":\\"CARTAN_SUBALGEBRA_NOT_ALIGNED\\"}");',
+            "  else",
+            '    AppendTo(out, "{\\"ok\\":false,\\"error\\":\\"SUBALGEBRA_DYNKIN_INDEX_NOT_FOUND_IN_SLA_DB\\"}");',
+            "  fi;;",
             "  CloseStream(out);; QuitGap(0);",
             "fi;;",
             "matches := idx_matches;;",
@@ -326,23 +351,45 @@ def build_gap_sla_step_script(
     """
     fam, rk = validate_simple_cartan(parent_family, parent_rank)
     parent_code = f"{fam}{rk}"
+    if (fam in {"B", "C"} and rk == 1) or (fam == "C" and rk == 2) or (fam == "D" and rk == 3):
+        canon_hint = "A1" if rk == 1 else ("B2" if fam == "C" else "A3")
+        raise ValueError(
+            f"{embedding.mode} mode requires canonical SLA parent type {canon_hint!r} "
+            f"instead of alias {parent_code!r} to preserve Bourbaki highest-weight ordering."
+        )
     escaped_path = validate_and_escape_gap_path(out_json_path)
     validated_targets, unique_hws = _canonicalize_step_targets_and_hws(
         rk, parent_code, target_semisimple_factors, parent_hws_bourbaki
     )
+    hw_literals = ", ".join("[" + ", ".join(str(x) for x in hw) + "]" for hw in unique_hws)
 
     lines = _emit_gap_sla_prelude(escaped_path)
     if embedding.mode == "regular_levi":
-        lines.extend(_emit_regular_levi_subalgebra_lines(fam, rk, parent_code, embedding))
+        omit_ints: list[int] = []
+        for r_idx in embedding.omit_bourbaki_roots:
+            ri = int(r_idx)
+            if not (1 <= ri <= rk):
+                raise ValueError(
+                    f"omit_bourbaki_roots entry {ri} out of range 1..{rk} for {parent_code}."
+                )
+            omit_ints.append(ri)
+        if len(set(omit_ints)) >= rk:
+            if fam == "A" and rk == 1 and set(omit_ints) == {1}:
+                lines.extend(_emit_a1_to_u1_script_lines(hw_literals))
+                return "\n".join(lines) + "\n"
+            raise ValueError(
+                f"Cannot omit all {rk} simple roots of {parent_code} in regular_levi mode "
+                "(pure-Cartan breaking is supported for A1 -> U1 only)."
+            )
+        lines.extend(_emit_regular_levi_subalgebra_lines(fam, rk, parent_code, omit_ints))
     else:
         lines.extend(
             _emit_sla_database_subalgebra_lines(
-                fam, rk, parent_code, embedding, validated_targets
+                parent_code, embedding, validated_targets
             )
         )
 
     lines.extend(_GAP_PROJECTION_AND_ORIENTATION_LINES)
-    hw_literals = ", ".join("[" + ", ".join(str(x) for x in hw) + "]" for hw in unique_hws)
     lines.extend(emit_gap_json_matrices_and_branchings(parent_code, rk, hw_literals))
     return "\n".join(lines) + "\n"
 

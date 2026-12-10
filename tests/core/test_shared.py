@@ -143,8 +143,11 @@ def test_run_gap_json_script_error_and_success_paths(
             error_formatter=lambda r: f"custom:{r.returncode}",
         )
 
-    # Success path writing output JSON
+    # Success path writing output JSON (and verifying default -o 2G memory cap)
+    captured_cmds: list[list[str]] = []
+
     def fake_run(cmd: list[str], timeout_sec: float = 30.0) -> _shared.SubprocessExecutionResult:
+        captured_cmds.append(list(cmd))
         script_text = Path(cmd[-1]).read_text(encoding="utf-8")
         out_file = Path(script_text.strip())
         out_file.write_text('{"ok": true}', encoding="utf-8")
@@ -155,6 +158,18 @@ def test_run_gap_json_script_error_and_success_paths(
     assert script.endswith("result.json")
     assert raw == '{"ok": true}'
     assert parsed == {"ok": True}
+    assert "-o" in captured_cmds[-1]
+    assert captured_cmds[-1][captured_cmds[-1].index("-o") + 1] == "2G"
+
+    _shared.run_gap_json_script(lambda out: out, max_memory="512M")
+    assert captured_cmds[-1][captured_cmds[-1].index("-o") + 1] == "512M"
+
+    _shared.run_gap_json_script(lambda out: out, max_memory=None)
+    assert "-o" not in captured_cmds[-1]
+
+    for bad_mem in ["0", "0G", "-2G", "2X", "2G; rm -rf /"]:
+        with pytest.raises(ValueError, match="Invalid GAP max_memory"):
+            _shared.run_gap_json_script(lambda out: out, max_memory=bad_mem)
 
 
 def test_ivp_attrs_and_cli_validators() -> None:

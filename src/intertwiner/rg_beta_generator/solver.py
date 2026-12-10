@@ -90,12 +90,14 @@ def find_exact_2loop_fixed_points(
     rg: RGSystemSpec,
     *,
     allow_diagonal_approximation: bool = False,
+    perturbative_alpha_max: float = 1.0,
 ) -> list[FixedPointCandidate]:
     """
     Enumerate all non-trivial pure-gauge / zero-Yukawa 2-loop fixed points solving
     B_S a_S^* = -b_S over every non-empty active coupling subset S (setting couplings
-    outside S to 0), including physical U(1) 1/sqrt(k_alpha) rescaling and active-subspace
-    Jacobian eigenvalue stability classification.
+    outside S to 0), including physical U(1) 1/sqrt(k_alpha) rescaling, perturbativity
+    screening (alpha_i^* = 4*pi*a_i^* < perturbative_alpha_max and g_i^* < sqrt(4*pi*alpha_max)),
+    and active-subspace Jacobian eigenvalue stability classification.
     """
     if rg.has_kinetic_mixing and not allow_diagonal_approximation:
         raise NotImplementedError(
@@ -104,12 +106,18 @@ def find_exact_2loop_fixed_points(
             "is invalid without the full matrix-coupling beta system. "
             "Pass allow_diagonal_approximation=True to explicitly force the diagonal approximation."
         )
+    if (not math.isfinite(perturbative_alpha_max)) or perturbative_alpha_max <= 0.0:
+        raise ValueError(
+            f"perturbative_alpha_max must be finite and positive, got {perturbative_alpha_max!r}."
+        )
     names = rg.coupling_names
     if len(names) > 12:
         raise ValueError(
             f"find_exact_2loop_fixed_points refuses 2^{len(names)} subset enumeration (max 12 couplings)."
         )
     coupling_by_name = {c.name: c for c in rg.couplings}
+    a_pert_max = perturbative_alpha_max / (4.0 * math.pi)
+    g_pert_max = math.sqrt(4.0 * math.pi * perturbative_alpha_max)
     results: list[FixedPointCandidate] = []
 
     for r in range(1, len(names) + 1):
@@ -124,18 +132,24 @@ def find_exact_2loop_fixed_points(
             a_star_map = {n: ExactRational(p=0, q=1) for n in names}
             g_star_map: dict[str, float | None] = {n: 0.0 for n in names}
             all_pos = True
+            is_pert = True
             for n, val in zip(subset, sol, strict=True):
                 if val <= 0:
                     all_pos = False
+                    is_pert = False
                 a_star_map[n] = ExactRational.from_fraction(val)
                 if val > 0:
-                    g_gut = math.sqrt(16.0 * (math.pi**2) * float(val))
+                    a_flt = float(val)
+                    g_gut = math.sqrt(16.0 * (math.pi**2) * a_flt)
                     c_decl = coupling_by_name[n]
                     if c_decl.factor_kind == "u1" and c_decl.gut_normalization_k is not None:
                         k_val = float(c_decl.gut_normalization_k.to_fraction())
-                        g_star_map[n] = g_gut / math.sqrt(k_val)
+                        g_phys = g_gut / math.sqrt(k_val)
                     else:
-                        g_star_map[n] = g_gut
+                        g_phys = g_gut
+                    g_star_map[n] = g_phys
+                    if a_flt >= a_pert_max or g_phys >= g_pert_max:
+                        is_pert = False
                 else:
                     g_star_map[n] = None
             active_set = set(subset)
@@ -157,6 +171,7 @@ def find_exact_2loop_fixed_points(
                     a_star=a_star_map,
                     g_star_approx=g_star_map,
                     is_physical_positive=all_pos,
+                    is_perturbative=is_pert,
                     jacobian_eigenvalues_real=eig_reals,
                     stability=stability,
                 )

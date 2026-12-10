@@ -17,11 +17,19 @@ class CosetEmbeddingSpec(BaseModel):
     Specifies how H = K (+) u(1)^t embeds inside a simple Lie algebra G.
       - mode="regular_levi": Omit 1-based Bourbaki simple root(s) of G to form
         the Levi subalgebra K and its commuting Cartan u(1)^t centralizer
-        (e.g., E6 omit [6] -> D5 x U(1); A4 omit [3] -> A2 x A1 x U(1)).
+        (e.g., E6 omit [6] -> D5 x U(1); A4 omit [3] -> A2 x A1 x U(1);
+        A1 omit [1] -> U(1) pure-Cartan breaking). Pure-Cartan breaking omitting
+        all simple roots is supported for A1 -> U(1) only; higher-rank algebras
+        (rank >= 2) must leave at least one simple root retained.
       - mode="sla_database": Look up K in SLA's LieAlgebraAndSubalgebras(G)
         database by subgroup_cartan (and optional sla_subalg_index or
         expected_embedding_indices), covering equal-rank maximal and special
         S-subalgebras (e.g., E8 -> E6 x A2, D5 -> A3 x A1 x A1, E6 -> F4).
+
+    Note:
+        ``expected_embedding_indices`` is paired against the canonicalized
+        target simple factors sorted by ``(-rank, family)`` (e.g., ``A3``
+        before ``A1``), **not** the textual order in ``subgroup_cartan``.
     """
     mode: Literal["regular_levi", "sla_database"] = "regular_levi"
     omit_bourbaki_roots: list[int] = Field(default_factory=list)

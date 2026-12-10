@@ -267,3 +267,133 @@ def test_type_ii_seesaw_ml_evolution_rhn_decoupling_and_target_refinement() -> N
     )
     rt = verify_gut_boundary_at_mz(b_bad, ordering="NO", loop_order=1, points_per_segment=10, max_mz_chi2_accept=1e9)
     assert refine_gut_targets_from_ir(tgt0, b_bad, rt, damping=0.6).y_u[2] > 0.35
+
+
+def test_rg_blowup_initial_guard_scale_validation_and_fixed_point_perturbativity() -> None:
+    from intertwiner.rg_gauge_yukawa import _integrate_segment_fp64
+
+    # 1. Already-blown-up and non-finite initial states immediately report hit_landau=True
+    blown_state = CoupledRGState(
+        scale_log_mu=math.log(1e10),
+        g1=0.5,
+        g2=0.5,
+        g3=15.0,
+        lam=0.1,
+        Y_u=np.eye(3, dtype=np.complex128) * 0.1,
+        Y_d=np.zeros((3, 3), dtype=np.complex128),
+        Y_e=np.zeros((3, 3), dtype=np.complex128),
+        Y_nu=np.zeros((3, 0), dtype=np.complex128),
+        M_R=np.zeros((0, 0), dtype=np.complex128),
+        W_nu=np.zeros((3, 3), dtype=np.complex128),
+    )
+    states_b, hit_rhn_b, hit_landau_b = _integrate_segment_fp64(
+        blown_state, math.log(91.1876), n_points=10, loop_order=2, blowup_cap=12.0
+    )
+    assert hit_landau_b is True and hit_rhn_b is False and len(states_b) == 1
+
+    nan_state = CoupledRGState(
+        scale_log_mu=math.log(1e10),
+        g1=float("nan"),
+        g2=0.5,
+        g3=0.5,
+        lam=0.1,
+        Y_u=np.zeros((3, 3), dtype=np.complex128),
+        Y_d=np.zeros((3, 3), dtype=np.complex128),
+        Y_e=np.zeros((3, 3), dtype=np.complex128),
+        Y_nu=np.zeros((3, 0), dtype=np.complex128),
+        M_R=np.zeros((0, 0), dtype=np.complex128),
+        W_nu=np.zeros((3, 3), dtype=np.complex128),
+    )
+    _, _, hit_landau_nan = _integrate_segment_fp64(
+        nan_state, math.log(91.1876), n_points=10, loop_order=2
+    )
+    assert hit_landau_nan is True
+
+    # 2. run_coupled_gut_to_ir_rg validates 0 < mu_ir_gev < mu_gut_gev
+    boundary = GUTYukawaBoundaryExport(
+        bridge_hash="s" * 64,
+        config_label="scale_guard",
+        v_ew_gev=174.104,
+        Y_u=np.diag([1e-5, 1e-3, 0.5]).astype(np.complex128),
+        Y_d=np.diag([1e-5, 1e-4, 1e-2]).astype(np.complex128),
+        Y_e=np.diag([1e-6, 1e-4, 1e-2]).astype(np.complex128),
+        Y_nu=np.zeros((3, 3), dtype=np.complex128),
+        M_R_gev=np.diag([1e10, 1e11, 1e12]).astype(np.complex128),
+        M_L_gev=np.zeros((3, 3), dtype=np.complex128),
+        M_nu_light_ev=np.zeros((3, 3), dtype=np.complex128),
+    )
+    with pytest.raises(ValueError, match="mu_ir_gev must be finite and positive"):
+        run_coupled_gut_to_ir_rg(boundary, mu_ir_gev=0.0, mu_gut_gev=1e16)
+    with pytest.raises(ValueError, match="mu_gut_gev must be finite and positive"):
+        run_coupled_gut_to_ir_rg(boundary, mu_ir_gev=91.1876, mu_gut_gev=-10.0)
+    with pytest.raises(ValueError, match="Expected 0 < mu_ir_gev < mu_gut_gev"):
+        run_coupled_gut_to_ir_rg(boundary, mu_ir_gev=1e16, mu_gut_gev=1e16)
+
+    # 3. FixedPointCandidate.is_perturbative & RGSystemSpec.kinetic_mixing_1loop_normalized
+    st_su3 = ChainStageReport(
+        step_index=1,
+        step_name="su3_bz",
+        active_simple_factors=(("A", 2),),
+        u1_labels=(),
+        step_lifted_matrix=[],
+        composed_projection_matrix=[],
+        u1_killing_gram=[],
+        u1_gut_normalizations={},
+        u1_semisimple_cross_gram=[],
+        is_u1_orthogonal=True,
+        is_u1_centralizing=True,
+        branching_by_uv_hw={
+            (1, 0): [
+                BranchingTerm(((1, 0),), (3,), (), 1),
+                BranchingTerm(((0, 1),), (3,), (), 1),
+            ]
+        },
+        anomaly_report=None,
+        active_dynkin_embedding_indices=(Fraction(1),),
+    )
+    # N_f = 16 Dirac flavors of SU(3): perturbative Banks-Zaks fixed point (a* = 1/385, alpha* ~ 0.0326 < 1)
+    rg_pert = build_rg_system_from_stage(
+        st_su3, uv_fermion_spectrum=[ChiralMultiplet(parent_irrep=[1, 0], multiplicity=16)]
+    )
+    fp_pert = find_exact_2loop_fixed_points(rg_pert)[0]
+    assert fp_pert.is_physical_positive is True and fp_pert.is_perturbative is True
+
+    # N_f = 9 Dirac flavors of SU(3): positive 2-loop root a* = 5 / 32 ~ 0.156 (alpha* ~ 1.96 > 1, non-perturbative)
+    rg_nonpert = build_rg_system_from_stage(
+        st_su3, uv_fermion_spectrum=[ChiralMultiplet(parent_irrep=[1, 0], multiplicity=9)]
+    )
+    fp_nonpert = find_exact_2loop_fixed_points(rg_nonpert)[0]
+    assert fp_nonpert.is_physical_positive is True and fp_nonpert.is_perturbative is False
+
+    # Kinetic mixing normalization divides raw trace by sqrt(k_a * k_b)
+    st_km = ChainStageReport(
+        step_index=1,
+        step_name="u1_km",
+        active_simple_factors=(),
+        u1_labels=("U1_a", "U1_b"),
+        step_lifted_matrix=[],
+        composed_projection_matrix=[],
+        u1_killing_gram=[[Fraction(2), Fraction(0)], [Fraction(0), Fraction(8)]],
+        u1_gut_normalizations={"U1_a": Fraction(4), "U1_b": Fraction(16)},
+        u1_semisimple_cross_gram=[],
+        is_u1_orthogonal=True,
+        is_u1_centralizing=True,
+        branching_by_uv_hw={},
+        anomaly_report=None,
+    )
+    rg_km = build_rg_system_from_stage(
+        st_km,
+        extra_ir_matter=[
+            MatterMultiplet(
+                field_kind="weyl_fermion",
+                factor_weights=(),
+                factor_dims=(),
+                u1_charges=(ExactRational(p=3, q=1), ExactRational(p=2, q=1)),
+                multiplicity=1,
+            )
+        ],
+    )
+    assert rg_km.kinetic_mixing_1loop[("a_U1_a", "a_U1_b")] == Fraction(4, 1)
+    assert rg_km.kinetic_mixing_1loop_normalized[("a_U1_a", "a_U1_b")] == pytest.approx(
+        4.0 / math.sqrt(4.0 * 16.0), rel=1e-12, abs=0.0
+    )

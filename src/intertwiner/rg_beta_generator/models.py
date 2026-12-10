@@ -104,6 +104,7 @@ class FixedPointCandidate(BaseModel):
     a_star: dict[str, ExactRational]
     g_star_approx: dict[str, float | None]
     is_physical_positive: bool
+    is_perturbative: bool = False
     jacobian_eigenvalues_real: list[float] | None = None
     stability: Literal["IR_ATTRACTIVE", "UV_ATTRACTIVE", "SADDLE", "MARGINAL", "UNPHYSICAL"] | None = None
 
@@ -117,6 +118,10 @@ class RGSystemSpec:
     couplings: tuple[CouplingSymbolDecl, ...]
     one_loop_b: dict[str, Fraction]
     two_loop_B: dict[str, dict[str, Fraction]]
+    # Exact rational UNNORMALIZED 1-loop U(1) kinetic mixing trace
+    # sum_R w_R * d_R * Q_a(R) * Q_b(R) (before dividing by sqrt(k_a * k_b),
+    # which may be irrational). Use `kinetic_mixing_1loop_normalized` for the
+    # GUT-normalized off-diagonal 1-loop beta coefficient b_{ab} / sqrt(k_a k_b).
     kinetic_mixing_1loop: dict[tuple[str, str], Fraction]
     has_kinetic_mixing: bool
     beta_asts_1loop: dict[str, ExprAST]
@@ -129,6 +134,21 @@ class RGSystemSpec:
     @property
     def coupling_names(self) -> list[str]:
         return [c.name for c in self.couplings]
+
+    @property
+    def kinetic_mixing_1loop_normalized(self) -> dict[tuple[str, str], float]:
+        """Return GUT-normalized 1-loop U(1) kinetic mixing b_{ab}^{raw} / sqrt(k_a k_b)."""
+        k_by_name = {
+            c.name: float(c.gut_normalization_k.to_fraction())
+            for c in self.couplings
+            if c.factor_kind == "u1" and c.gut_normalization_k is not None
+        }
+        out: dict[tuple[str, str], float] = {}
+        for (na, nb), raw_val in self.kinetic_mixing_1loop.items():
+            ka = k_by_name.get(na, 1.0)
+            kb = k_by_name.get(nb, 1.0)
+            out[(na, nb)] = float(raw_val) / math.sqrt(ka * kb)
+        return out
 
     def gut_boundary_a(self, alpha_gut: float) -> dict[str, float]:
         """

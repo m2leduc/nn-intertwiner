@@ -53,7 +53,107 @@ def test_proton_decay_anomalous_dims_and_nonfinite_unification_checks() -> None:
         dataclasses.replace(pd_rep, tau_e_pi0_yr=float("nan"), passes_super_k=False),
         enforce_hyper_k_10yr=True,
     )
-    assert all(math.isfinite(c.discrepancy_norm) for c in chks_nan) and len(syms_nan) == 6
+    assert all(math.isfinite(c.discrepancy_norm) for c in chks_nan)
+    assert syms_nan["Unification_Proton_All_Finite"] == Rat(0)
+    assert "GUT_Log10_M_GUT_GeV" not in syms_nan
+    assert "Proton_Log10_Tau_e_pi0_Yr" not in syms_nan
+    assert {"GUT_Log10_M_I_GeV", "GUT_Alpha_Inv", "Proton_A_SL", "Proton_A_SR"} <= set(syms_nan.keys())
+
+    # Unphysical/non-converged unification produces NaN proton lifetime and EXCLUDED status
+    for bad_unif in (
+        dataclasses.replace(unif, converged=False),
+        dataclasses.replace(unif, alpha_gut_inv=-5.0, alpha_gut=-0.2),
+    ):
+        pd_bad = compute_proton_decay_e_pi0(bad_unif)
+        assert math.isnan(pd_bad.tau_e_pi0_yr)
+        assert math.isnan(pd_bad.gamma_e_pi0_gev)
+        assert pd_bad.passes_super_k is False
+        assert pd_bad.passes_super_k_conservative is False
+        assert pd_bad.hyper_k_status == "EXCLUDED_BY_SUPER_K"
+
+
+def test_two_stage_yukawa_unification_consistency_and_stage1_rhn_decoupling() -> None:
+    from intertwiner.rg_gauge_yukawa import CoupledRGState
+    from intertwiner.spin10_unification_proton import (
+        build_intermediate_beta_system,
+        run_two_stage_coupled_gut_to_ir_rg,
+    )
+    from intertwiner.spin10_unification_proton.coupled_rg import _intermediate_yukawa_step_rk4
+
+    g_mz_target = (0.461425, 0.65184, 1.2143)
+    boundary = GUTYukawaBoundaryExport(
+        bridge_hash="two_stage_consistency",
+        config_label="M1|NO|TypeI|PS_422",
+        v_ew_gev=174.104,
+        Y_u=np.diag([4.5e-6, 2.2e-3, 0.45]).astype(np.complex128),
+        Y_d=np.diag([1.0e-5, 2.0e-4, 9.6e-3]).astype(np.complex128),
+        Y_e=np.diag([2.9e-6, 6.0e-4, 1.03e-2]).astype(np.complex128),
+        Y_nu=np.diag([1e-3, 2e-2, 0.35]).astype(np.complex128),
+        # M_R3 = 5e14 GeV lies strictly between M_I (~1e11 GeV) and M_GUT (~1e16 GeV)
+        M_R_gev=np.diag([1e9, 2e10, 5e14]).astype(np.complex128),
+        M_L_gev=np.zeros((3, 3), dtype=np.complex128),
+        M_nu_light_ev=np.zeros((3, 3), dtype=np.complex128),
+    )
+
+    res = run_two_stage_coupled_gut_to_ir_rg(
+        boundary,
+        chain="PS_422",
+        g_mz=g_mz_target,
+        loop_order=2,
+        points_per_segment=24,
+    )
+    assert not res.coupled_rg.hit_landau_pole
+    final_st = res.coupled_rg.final_state
+    # Self-consistent 2-loop Yukawa feedback makes coupled IR gauge couplings match g_mz accurately
+    assert final_st.g1 == pytest.approx(g_mz_target[0], rel=0.0, abs=1e-4)
+    assert final_st.g2 == pytest.approx(g_mz_target[1], rel=0.0, abs=1e-4)
+    assert final_st.g3 == pytest.approx(g_mz_target[2], rel=0.0, abs=1e-4)
+
+    # M_R3 (~5e14 GeV) decouples in Stage 1 strictly above M_I rather than delayed to M_I
+    assert len(res.coupled_rg.thresholds) == 3
+    th_heavy = res.coupled_rg.thresholds[0]
+    assert res.unification.m_i_gev * 10.0 < th_heavy.threshold_mu_gev < res.unification.m_gut_gev
+    assert all(ev.matching_continuity_err < 1e-12 for ev in res.coupled_rg.thresholds)
+
+    # Verify Stage-1 W_nu 1-loop gauge anomalous dimension is exact -3 * g_{2L}^2 (no g4_2 / -4.5 bug)
+    for chain_name in ("PS_422", "LR_3221"):
+        int_sys = build_intermediate_beta_system(chain_name)
+        a_inv_0 = (
+            np.array([25.0, 40.0, 40.0], dtype=np.float64)
+            if chain_name == "PS_422"
+            else np.array([25.0, 40.0, 40.0, 35.0], dtype=np.float64)
+        )
+        g2L_sq = 4.0 * math.pi / 40.0
+        st0 = CoupledRGState(
+            scale_log_mu=30.0,
+            g1=0.5,
+            g2=math.sqrt(g2L_sq),
+            g3=0.5,
+            lam=0.04,
+            Y_u=np.zeros((3, 3), dtype=np.complex128),
+            Y_d=np.zeros((3, 3), dtype=np.complex128),
+            Y_e=np.zeros((3, 3), dtype=np.complex128),
+            Y_nu=np.zeros((3, 0), dtype=np.complex128),
+            M_R=np.zeros((0, 0), dtype=np.complex128),
+            W_nu=np.eye(3, dtype=np.complex128) * 1e-13,
+        )
+        dt = -1e-4
+        sts, _, hit_rhn, hit_lp = _intermediate_yukawa_step_rk4(
+            chain_name,
+            a_inv_0,
+            int_sys.b_np,
+            int_sys.B_np,
+            st0,
+            30.0 + dt,
+            loop_order=1,
+            n_points=2,
+            include_msbar_matching=True,
+            stop_at_heaviest_rhn=False,
+        )
+        assert not hit_rhn and not hit_lp
+        d_log_w = float(np.real((sts[-1].W_nu[0, 0] - st0.W_nu[0, 0]) / (st0.W_nu[0, 0] * dt)))
+        expected_slope = (-3.0 * g2L_sq) / (16.0 * math.pi**2)
+        assert d_log_w == pytest.approx(expected_slope, rel=1e-4, abs=0.0)
 
 
 def test_leptogenesis_weak_washout_large_k_and_cosmo_0nubb() -> None:

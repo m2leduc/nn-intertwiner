@@ -177,6 +177,7 @@ def solve_two_stage_unification(
     include_msbar_matching: bool = True,
     threshold_shifts_gut: Sequence[float] | None = None,
     threshold_shifts_mi: Sequence[float] | None = None,
+    sm_yukawa_alpha_inv_shift: Sequence[float] | None = None,
     extra_scalars: Sequence[ProductMultiplet] = (),
     max_newton_iters: int = 25,
     tol: float = 1e-10,
@@ -185,7 +186,21 @@ def solve_two_stage_unification(
     Solve exact 1-loop or 2-loop two-stage Spin(10) gauge unification:
         Spin(10) --(M_GUT)--> G_int --(M_I)--> SM --(M_Z)--> g_mz
     via damped 3x3 Newton-Raphson in (log10 M_I, log10 M_GUT, alpha_GUT^-1).
+
+    Pass ``sm_yukawa_alpha_inv_shift`` (length-3 ``Delta alpha_i^{-1}(M_Z)``)
+    to include the integrated 2-loop SM Yukawa feedback on ``alpha_i^{-1}(M_Z)``
+    during self-consistent coupled RG runs.
     """
+    if any((not math.isfinite(g)) or g <= 0.0 for g in g_mz):
+        raise ValueError(f"g_mz entries must be finite and positive, got {g_mz!r}.")
+    yuk_shift: np.ndarray | None = None
+    if sm_yukawa_alpha_inv_shift is not None:
+        yuk_shift = np.asarray(sm_yukawa_alpha_inv_shift, dtype=np.float64)
+        if yuk_shift.shape != (3,) or not np.all(np.isfinite(yuk_shift)):
+            raise ValueError(
+                f"sm_yukawa_alpha_inv_shift must be 3 finite floats, got {sm_yukawa_alpha_inv_shift!r}."
+            )
+
     sm_sys = build_sm_gauge_beta_system()
     int_sys = build_intermediate_beta_system(
         chain,
@@ -224,6 +239,8 @@ def solve_two_stage_unification(
         a_sm_mz = _integrate_alpha_inv_2loop(
             a_sm_mi, t_i, t_mz, b_sm, B_sm, loop_order=loop_order, n_steps=64
         )
+        if yuk_shift is not None:
+            a_sm_mz = a_sm_mz + yuk_shift
         return a_sm_mz, a_int_mi, a_sm_mi
 
     x = _solve_1loop_analytic_seed(chain, b_sm, b_int, alpha_inv_mz_tgt)

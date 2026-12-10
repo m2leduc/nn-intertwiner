@@ -12,25 +12,6 @@ from .models import BranchingTerm, ReductiveBranchingRule
 # 4. Global Stage-Wide Branching-Rule Comparator (Single U(1) Scale per Stage)
 # =============================================================================
 
-def _apply_d_spinor_swap(
-    flat_dynkin: tuple[int, ...],
-    simple_factors: Sequence[tuple[str, int]],
-    swap_mask: int,
-) -> tuple[int, ...]:
-    """Swap spinor fork nodes (rk-2, rk-1) for selected D_{n>=4} factors."""
-    if swap_mask == 0 or not simple_factors:
-        return flat_dynkin
-    out = list(flat_dynkin)
-    off = 0
-    d_bit = 0
-    for fam, rk in simple_factors:
-        if fam == "D" and rk >= 4:
-            if (swap_mask >> d_bit) & 1:
-                out[off + rk - 2], out[off + rk - 1] = out[off + rk - 1], out[off + rk - 2]
-            d_bit += 1
-        off += rk
-    return tuple(out)
-
 _D4_TRIALITY_PERMS: tuple[tuple[int, int, int], ...] = (
     (0, 2, 3),
     (0, 3, 2),

@@ -404,12 +404,17 @@ def _integrate_segment_fp64(
         svals = np.linalg.svd(st.M_R, compute_uv=False)
         return t - math.log(max(float(svals[0]), 1e-30))
 
+    if (not np.all(np.isfinite(y0))) or _max_coupling(start_state) >= blowup_cap:
+        return [start_state], False, True
+
     try:
         from scipy.integrate import solve_ivp
 
         events: list[Any] = []
 
         def landau_ev(t: float, y: np.ndarray) -> float:
+            if not np.all(np.isfinite(y)):
+                return -1.0
             return blowup_cap - _max_coupling(_unpack_state(y, t, n_R))
 
         attach_ivp_event_attrs(landau_ev, terminal=True, direction=-1)

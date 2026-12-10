@@ -50,13 +50,16 @@ def verify_symmetry_breaking_chain(
     provenance is explicitly recorded on both the certificate and ChainAnalysis.
     """
     used_override = step_results_override is not None
+    checks_branching = bool(spec.chiral_spectrum) or any(
+        st.expected_branching_rules for st in spec.steps
+    )
     checks_anomalies = bool(spec.chiral_spectrum) and any(st.require_anomaly_free for st in spec.steps)
     checked_axioms = [
         "CHAIN_SUBALGEBRA_CARTAN_MATCH",
         "PROJECTION_MATRIX_COMPOSITION_CONSISTENCY",
         *(["U1_KILLING_ORTHOGONALITY"] if spec.orthogonalize_multi_u1 else []),
         "U1_CENTRALIZES_SEMISIMPLE_COROOTS",
-        "DIMENSION_CONSERVATION",
+        *(["DIMENSION_CONSERVATION"] if checks_branching else []),
         *(["MULTI_STAGE_ANOMALY_CANCELLATION"] if checks_anomalies else []),
         *(["PROVENANCE_STEP_RESULTS_OVERRIDE"] if used_override else []),
     ]

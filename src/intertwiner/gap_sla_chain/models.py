@@ -19,10 +19,18 @@ from intertwiner.gap_sla_branching import (
 # =============================================================================
 
 class ChainStepSpec(BaseModel):
-    """One symmetry-breaking transition inside a multi-step GUT chain."""
+    """
+    One symmetry-breaking transition inside a multi-step GUT chain.
+
+    Note:
+        In ``regular_levi`` mode, pure-Cartan breaking omitting all simple roots
+        is supported for ``A1 -> U1`` (e.g., ``SU(2)_R -> U(1)_R`` in Pati-Salam
+        and Left-Right chains); higher-rank factors must retain at least one
+        simple root per step.
+    """
     step_name: str
     target_factor_index: int = 0  # Index into currently active simple factors
-    target_subgroup_cartan: str   # Expected subgroup of the broken factor, e.g. "D5 + U1"
+    target_subgroup_cartan: str   # Expected subgroup of the broken factor, e.g. "D5 + U1" or "U1"
     embedding: CosetEmbeddingSpec
     u1_labels: list[str] = Field(default_factory=list)
     u1_scale_factors: list[ExactRational] | None = None  # Optional explicit charge scaling
