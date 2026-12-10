@@ -153,15 +153,27 @@ class UnifiedAsyncBlackboardWorker(AsyncBlackboardWorker):
             eligible_payload = False
         elif kind == "BRIDGE_MORPHISM":
             vcs = payload.get("validity_constraints")
+            ccs = payload.get("commuting_checks")
             eligible_payload = (
                 isinstance(vcs, list)
                 and len(vcs) > 0
                 and all(isinstance(c, dict) and c.get("op") == "eq" for c in vcs)
+                and isinstance(ccs, list)
+                and len(ccs) > 0
+                and all(
+                    isinstance(cc, dict)
+                    and isinstance(cc.get("formal_equation"), dict)
+                    and cc["formal_equation"].get("op") == "eq"
+                    for cc in ccs
+                )
             )
         elif kind == "ALGEBRAIC_SPEC":
             inv_basis = payload.get("invariant_basis")
+            chiral_terms = payload.get("chiral_anomaly_terms")
             eligible_payload = (
-                isinstance(inv_basis, list)
+                isinstance(chiral_terms, list)
+                and len(chiral_terms) > 0
+                and isinstance(inv_basis, list)
                 and len(inv_basis) > 0
                 and all(
                     isinstance(p, dict)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import pickle
 import time
 import zipfile
 import zlib
@@ -181,6 +182,7 @@ class LocalArtifactStore(_DomainArtifactStoreMixin):
                 zipfile.BadZipFile,
                 zlib.error,
                 EOFError,
+                pickle.PickleError,
             ) as exc:
                 corrupt[h] = str(exc)
         return {"verified_count": len(ok), "corrupt_count": len(corrupt), "corrupt": corrupt}

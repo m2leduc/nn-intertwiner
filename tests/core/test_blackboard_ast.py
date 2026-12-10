@@ -36,7 +36,7 @@ def test_sympy_bridge_all_operators_and_constants() -> None:
 
     assert sympy_to_ast(sp.I) == Sym("I")
     assert sympy_to_ast(sp.pi) == Sym("pi")
-    assert sympy_to_ast(sp.E) == Sym("E")
+    assert sympy_to_ast(sp.E) == Sym("EulerE")
     assert sympy_to_ast(sp.Float("0.5")) == Rat(1, 2)
     assert ast_to_sympy(Sym("I")) is sp.I
 
@@ -191,6 +191,9 @@ def test_sympy_bridge_consistent_nc_symbols_and_pi_e_roundtrip() -> None:
     c_syms = [s for s in sym_b.free_symbols if s.name == "c"]
     assert len(c_syms) == 1 and c_syms[0].is_commutative
 
-    # pi and E round-trip losslessly between SymPy and ExprAST
+    # pi and E round-trip losslessly between SymPy and ExprAST, while Sym("E") remains a free variable
     expr_const = 2 * sp.pi + sp.E
     assert ast_to_sympy(sympy_to_ast(expr_const)) == expr_const
+    e_var = ast_to_sympy(Sym("E"))
+    assert e_var == sp.Symbol("E")
+    assert sp.diff(e_var**2, sp.Symbol("E")) == 2 * sp.Symbol("E")

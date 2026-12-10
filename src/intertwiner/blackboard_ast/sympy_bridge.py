@@ -28,7 +28,7 @@ _NC_CONTEXT_OPS = frozenset({"ncmul", "commutator", "anticommutator", "trace"})
 _RESERVED_SYMPY_CONSTANTS: dict[str, sp.Basic] = {
     "I": sp.I,
     "pi": sp.pi,
-    "E": sp.E,
+    "EulerE": sp.E,
 }
 
 
@@ -146,7 +146,7 @@ def sympy_to_ast(
     if expr is sp.pi:
         return Sym("pi")
     if expr is sp.E:
-        return Sym("E")
+        return Sym("EulerE")
     if isinstance(expr, sp.Integer):
         return Rat(int(expr), 1)
     if isinstance(expr, sp.Rational):

@@ -170,7 +170,9 @@ def compile_sindy_conservation_bundle(
     thm_vfnz = "sindy_vf_nonzero"
     vf_srcs = [t.pexpr_src for t in vf_trees]
     vf_wit = find_vf_nonzero_witness(vf_srcs, n_vars)
-    vf_comp_idx, vf_env_w = vf_wit if vf_wit is not None else (0, tuple(0 for _ in range(n_vars)))
+    if vf_wit is None:
+        raise ValueError("Unable to find non-zero witness for vector field F(x) over Int.")
+    vf_comp_idx, vf_env_w = vf_wit
     vf_env_lit = format_lean_int_env(vf_env_w)
     vf_pair_lit = f"({vf_comp_idx}, {vf_trees[vf_comp_idx].pexpr_src})"
     blocks.extend([
@@ -209,7 +211,11 @@ def compile_sindy_conservation_bundle(
                 continue
             seen_dens.add(d_tree.pexpr_src)
             thm_sd = f"sindy_inv_{idx}_subden_{subden_idx}_nonzero"
-            sd_env = find_nonzero_witness(d_tree.pexpr_src, n_vars) or tuple(0 for _ in range(n_vars))
+            sd_env = find_nonzero_witness(d_tree.pexpr_src, n_vars)
+            if sd_env is None:
+                raise ValueError(
+                    f"Unable to find non-zero witness for intermediate denominator #{subden_idx} of invariant #{idx}."
+                )
             blocks.extend([
                 (
                     f"theorem {thm_sd} : PExpr.existsNonZero ({d_tree.pexpr_src}) :=\n"
@@ -227,8 +233,9 @@ def compile_sindy_conservation_bundle(
             thm = f"sindy_conservation_inv_{idx}"
             thm_nc = f"sindy_inv_{idx}_nonconstant"
             nc_pair = find_poly_nonconstant_witness(num_tree.pexpr_src, n_vars)
-            zero_pt = tuple(0 for _ in range(n_vars))
-            e1, e2 = nc_pair if nc_pair is not None else (zero_pt, zero_pt)
+            if nc_pair is None:
+                raise ValueError(f"Unable to find non-constant witness for polynomial invariant #{idx}.")
+            e1, e2 = nc_pair
             blocks.extend([
                 f"def {def_h} : PExpr := {num_tree.pexpr_src}",
                 (
@@ -255,10 +262,13 @@ def compile_sindy_conservation_bundle(
             thm = f"sindy_quot_conservation_inv_{idx}"
             thm_den_nz = f"sindy_inv_{idx}_den_nonzero"
             thm_nc = f"sindy_inv_{idx}_nonconstant"
-            zero_pt = tuple(0 for _ in range(n_vars))
-            den_env = find_nonzero_witness(den_tree.pexpr_src, n_vars) or zero_pt
+            den_env = find_nonzero_witness(den_tree.pexpr_src, n_vars)
+            if den_env is None:
+                raise ValueError(f"Unable to find non-zero denominator witness for Laurent invariant #{idx}.")
             qnc_pair = find_quot_nonconstant_witness(num_tree.pexpr_src, den_tree.pexpr_src, n_vars)
-            qe1, qe2 = qnc_pair if qnc_pair is not None else (zero_pt, zero_pt)
+            if qnc_pair is None:
+                raise ValueError(f"Unable to find non-constant witness for Laurent invariant #{idx}.")
+            qe1, qe2 = qnc_pair
             blocks.extend([
                 f"def {def_num} : PExpr := {num_tree.pexpr_src}",
                 f"def {def_den} : PExpr := {den_tree.pexpr_src}",
@@ -303,11 +313,9 @@ def compile_sindy_conservation_bundle(
         ind_wit = find_jacobian_independence_witness(
             [(ns, ds) for _, _, ns, ds in inv_pair_defs], n_vars
         )
-        cols_w, env_ind = (
-            ind_wit
-            if ind_wit is not None
-            else (tuple(range(k_inv)), tuple(0 for _ in range(n_vars)))
-        )
+        if ind_wit is None:
+            raise ValueError("Unable to find Jacobian functional-independence witness over Int.")
+        cols_w, env_ind = ind_wit
         pairs_lean = "[" + ", ".join(f"({nr}, {dr})" for nr, dr, _, _ in inv_pair_defs) + "]"
         dens_lean = "[" + ", ".join(dr for _, dr, _, _ in inv_pair_defs) + "]"
         cols_lean = "[" + ", ".join(str(c) for c in cols_w) + "]"
@@ -357,7 +365,9 @@ def compile_sindy_conservation_bundle(
             thm_dl = f"sindy_sym_{g_idx}_{safe_g}_denom_pos"
             thm_nz = f"sindy_sym_{g_idx}_{safe_g}_nonzero"
             g_wit = find_vf_nonzero_witness([t.pexpr_src for t in g_trees], n_vars)
-            g_cidx, g_env_w = g_wit if g_wit is not None else (0, tuple(0 for _ in range(n_vars)))
+            if g_wit is None:
+                raise ValueError(f"Unable to find non-zero witness for symmetry generator #{g_idx} ({safe_g}).")
+            g_cidx, g_env_w = g_wit
             g_pair_lit = f"({g_cidx}, {g_trees[g_cidx].pexpr_src})"
             blocks.extend([
                 f"-- Symmetry generator {safe_g} (D_L = {D_L})",

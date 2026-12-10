@@ -364,3 +364,26 @@ def test_put_jet_trajectories_rejects_duplicate_symbol_order(tmp_path: Path) -> 
     trajs = [[JetSpaceSample(scale_log_mu=0.0, jet_order=0, jets={"g1": [0.5]})]]
     with pytest.raises(ValueError, match="Duplicate symbol names"):
         store.put_jet_trajectories(trajs, symbol_order=["g1", "g1"], prefer_format="npz")
+
+
+def test_neural_checkpoint_handles_0d_scalar_tensors_and_tampered_pickle(tmp_path: Path) -> None:
+    import torch
+
+    store = LocalArtifactStore(tmp_path / "ckpt_0d_blobs")
+    sd = {
+        "gamma_out": torch.tensor(0.25, dtype=torch.float64),
+        "weight": torch.tensor([[1.0, -2.0]], dtype=torch.float32),
+    }
+    rec = store.put_neural_checkpoint(sd, metadata={"model": "tanner_bp"})
+    loaded_sd = store.load_neural_checkpoint(rec.blob_hash, verify_hash=True)
+    assert rec.metadata["model"] == "tanner_bp"
+    torch.testing.assert_close(loaded_sd["gamma_out"], sd["gamma_out"])
+    torch.testing.assert_close(loaded_sd["weight"], sd["weight"])
+    assert store.verify_all()["corrupt_count"] == 0
+
+    # Tamper .pt with a corrupt pickle payload; verify_all must record it rather than crash
+    pt_path = store.root / rec.rel_path
+    pt_path.write_bytes(b"\x80\x04\x95bad_pickle_payload")
+    report = store.verify_all()
+    assert report["corrupt_count"] == 1
+    assert rec.blob_hash in report["corrupt"]

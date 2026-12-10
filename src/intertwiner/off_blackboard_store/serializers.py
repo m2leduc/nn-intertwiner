@@ -28,7 +28,7 @@ class _DomainArtifactStoreMixin(_JetArtifactStoreMixin):
             ):
                 raise ValueError(f"Non-finite tensor values in {k!r} cannot be content-hashed.")
             tensor_specs.append([k, str(t_cpu.dtype), list(t_cpu.shape)])
-            bufs.append(t_cpu.view(torch.uint8).numpy().tobytes())
+            bufs.append(t_cpu.reshape(-1).view(torch.uint8).numpy().tobytes())
         hash_meta = {"metadata": dict(meta), "tensors": tensor_specs}
         return _hash_canonical_parts("NEURAL_CHECKPOINT", hash_meta, bufs)
 

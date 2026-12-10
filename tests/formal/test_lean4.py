@@ -319,8 +319,8 @@ def test_lean4_sindy_conservation_guards_and_bridge_promotion_gate() -> None:
     with pytest.raises(ValueError, match="undeclared"):
         compile_sindy_conservation_bundle({"x": Sym("typo_var")}, [sympy_to_ast(x**2)])
 
-    b_zero = compile_sindy_conservation_bundle({"x": Rat(0), "y": Rat(0)}, [sympy_to_ast(x**2 + y**2)])
-    assert "sindy_vf_nonzero" in b_zero.theorem_names
+    with pytest.raises(ValueError, match="non-zero witness"):
+        compile_sindy_conservation_bundle({"x": Rat(0), "y": Rat(0)}, [sympy_to_ast(x**2 + y**2)])
 
     t0 = time.perf_counter()
     with pytest.raises(ValueError, match="outside allowed Laurent PExpr range"):
@@ -620,3 +620,21 @@ def test_lean4_soundness_theorem_emission_and_sindy_guards() -> None:
     assert "lie_antisymmetry" in ab_bundle.theorem_names
     assert "lie_jacobi_identity" in ab_bundle.theorem_names
     assert any(t.startswith("sindy_lie_closure_0_1_") for t in ab_bundle.theorem_names)
+
+    # Unfound existential witness must map to UNDECIDED (via ValueError) instead of false FAIL
+    zero_vf_payload = DynamicalInvariantSpec(
+        phase_symbols=[SymbolDecl(name="x")],
+        jet_order=1,
+        ambient_dim=1,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=0,
+        noise_scale_plateau=(0.01, 0.1),
+        vector_field_ast={"x": sympy_to_ast(sp.Integer(0))},
+        conserved_invariants=[CandidateInvariant(expr=sympy_to_ast(x), complexity_nodes=1, max_drift_dh_dt=0.0)],
+    ).model_dump(mode="json")
+    res_zero = Lean4ConservationPlugin().verify_artifact(
+        canonical_hash="d" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=zero_vf_payload
+    )
+    assert res_zero.verdict == "UNDECIDED"
+    assert res_zero.counterexample_witness is not None
+    assert res_zero.counterexample_witness["violation"] == "LEAN4_UNFORMALIZABLE"

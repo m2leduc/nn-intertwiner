@@ -247,9 +247,25 @@ def test_async_worker_process_one_job_pass_and_retry_on_error(monkeypatch: pytes
 @pytest.mark.parametrize(
     ("kind", "payload", "should_enqueue"),
     [
-        ("BRIDGE_MORPHISM", {"validity_constraints": [{"op": "eq"}]}, True),
+        (
+            "BRIDGE_MORPHISM",
+            {
+                "validity_constraints": [{"op": "eq"}],
+                "commuting_checks": [{"formal_equation": {"op": "eq"}}],
+            },
+            True,
+        ),
+        ("BRIDGE_MORPHISM", {"validity_constraints": [{"op": "eq"}]}, False),
         ("BRIDGE_MORPHISM", {"validity_constraints": [{"op": "le"}]}, False),
-        ("ALGEBRAIC_SPEC", {"invariant_basis": [{"expr": {"op": "eq"}}]}, True),
+        (
+            "ALGEBRAIC_SPEC",
+            {
+                "invariant_basis": [{"expr": {"op": "eq"}}],
+                "chiral_anomaly_terms": [{"multiplicity": 1}],
+            },
+            True,
+        ),
+        ("ALGEBRAIC_SPEC", {"invariant_basis": [{"expr": {"op": "eq"}}]}, False),
         ("ALGEBRAIC_SPEC", {"invariant_basis": []}, False),
         ("DYNAMICAL_INVARIANT", {"vector_field_ast": {"x": {"op": "sym", "value": "x"}}}, True),
         ("DYNAMICAL_INVARIANT", {"structure_constants": {"J1,J2->J3": {"p": 1, "q": 1}}}, True),

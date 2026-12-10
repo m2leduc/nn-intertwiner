@@ -132,13 +132,27 @@ async def enqueue_lean4_promotions(dsn: str, *, limit: int = 25) -> int:
                      WHERE (
                            (
                                a.epistemic_state = 'SYMBOLIC_PASS'
-                               AND a.artifact_kind IN ('ALGEBRAIC_SPEC', 'DISCRETE_COMPLEX', 'DYNAMICAL_INVARIANT')
+                               AND a.artifact_kind IN ('DISCRETE_COMPLEX', 'DYNAMICAL_INVARIANT')
+                           )
+                           OR (
+                               a.epistemic_state = 'SYMBOLIC_PASS'
+                               AND a.artifact_kind = 'ALGEBRAIC_SPEC'
+                               AND jsonb_typeof(a.payload->'chiral_anomaly_terms') = 'array'
+                               AND jsonb_array_length(a.payload->'chiral_anomaly_terms') > 0
                            )
                            OR (
                                a.epistemic_state = 'SYMBOLIC_PASS'
                                AND a.artifact_kind = 'BRIDGE_MORPHISM'
                                AND jsonb_typeof(a.payload->'validity_constraints') = 'array'
                                AND jsonb_array_length(a.payload->'validity_constraints') > 0
+                               AND jsonb_typeof(a.payload->'commuting_checks') = 'array'
+                               AND jsonb_array_length(a.payload->'commuting_checks') > 0
+                               AND NOT EXISTS (
+                                   SELECT 1
+                                     FROM jsonb_array_elements(a.payload->'commuting_checks') cc
+                                    WHERE jsonb_typeof(cc->'formal_equation') <> 'object'
+                                       OR cc->'formal_equation'->>'op' <> 'eq'
+                               )
                            )
                      )
                        AND NOT EXISTS (
