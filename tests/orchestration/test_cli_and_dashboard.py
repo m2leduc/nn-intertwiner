@@ -436,3 +436,77 @@ def test_cli_dsn_env_fallback_keyboard_interrupt_and_device_validation(
     with caplog.at_level("WARNING"):
         cli_cmds.main(["search", "--rounds", "2"])
     assert any("except --rounds are ignored" in rec.message for rec in caplog.records)
+
+
+def test_cli_watermark_stale_cursor_expiry_and_replay_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import intertwiner.training_generators_base as tgb
+    from intertwiner.cli.train_helpers import (
+        _ack_feedback_watermarks,
+        _load_persisted_replay,
+        _save_feedback_cursors,
+        _save_persisted_replay,
+    )
+    from intertwiner.clifford_yukawa_generator import CliffordRealFormGenerator
+
+    acked: list[dict[str, int]] = []
+
+    async def _fake_ack(_dsn: str, watermarks: dict[str, int]) -> int:
+        acked.append(dict(watermarks))
+        return len(watermarks)
+
+    monkeypatch.setattr(tgb, "ack_feedback_watermark_in_postgres", _fake_ack)
+
+    t0 = 1_000_000.0
+    ckpt_dir = tmp_path / "wm_ckpts"
+    _save_feedback_cursors(
+        ckpt_dir,
+        {"clifford": 10, "yukawa_flow_M1_10_126_t1": 50, "yukawa_flow_M3_10_126_120_scpv_t2": 5},
+        active_keys=("clifford", "yukawa_flow_M1_10_126_t1", "yukawa_flow_M3_10_126_120_scpv_t2"),
+        now=t0,
+    )
+    # While all three are fresh, bridge_opt is bounded by the minimum across all three (5)
+    cursors = {"clifford": 10, "yukawa_flow_M1_10_126_t1": 50, "yukawa_flow_M3_10_126_120_scpv_t2": 5}
+    asyncio.run(
+        _ack_feedback_watermarks(
+            "postgresql://fake",
+            cursors,
+            "yukawa_flow_M1_10_126_t1",
+            ckpt_dir=ckpt_dir,
+            active_families=("yukawa_flow_M1_10_126_t1",),
+            stale_ttl_sec=3600.0,
+            now=t0 + 60.0,
+        )
+    )
+    assert acked[-1]["bridge_opt"] == 5
+
+    # After stale_ttl_sec elapses and only M1 Yukawa refreshes its timestamp, stale clifford & M3 expire
+    _save_feedback_cursors(
+        ckpt_dir,
+        {"yukawa_flow_M1_10_126_t1": 50},
+        active_keys=("yukawa_flow_M1_10_126_t1",),
+        now=t0 + 7200.0,
+    )
+    asyncio.run(
+        _ack_feedback_watermarks(
+            "postgresql://fake",
+            cursors,
+            "yukawa_flow_M1_10_126_t1",
+            ckpt_dir=ckpt_dir,
+            active_families=("yukawa_flow_M1_10_126_t1",),
+            stale_ttl_sec=3600.0,
+            now=t0 + 7200.0,
+        )
+    )
+    assert acked[-1]["bridge_opt"] == 50
+
+    # Replay persistence across --resume reloads earlier hard negatives
+    gen1 = CliffordRealFormGenerator(seed=7)
+    gen1.replay.add_negative("fb:1:deadbeef", "NON_COMPACT_REAL_FORM", {"feature_vec": [0.0] * 10})
+    _save_persisted_replay(gen1, ckpt_dir, "clifford")
+
+    gen2 = CliffordRealFormGenerator(seed=8)
+    loaded = _load_persisted_replay(gen2, ckpt_dir, "clifford")
+    assert loaded == {"negatives_loaded": 1, "positives_loaded": 0}
+    assert gen2.replay.num_negatives == 1

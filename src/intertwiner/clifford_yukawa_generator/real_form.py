@@ -19,8 +19,11 @@ from intertwiner.training_generators_base import (
     BaseTrainingGenerator,
     CheckpointManifest,
     ContentAddressedCheckpointStore,
+    CurriculumState,
     ReplaySample,
 )
+
+SubalgebraName = Literal["su2", "sl2r", "so4", "so31", "so22"]
 
 # =============================================================================
 # PART A: Clifford Real-Form Obstruction & Spin-Equivariant Bivector Generator
@@ -39,7 +42,7 @@ class CliffordSubalgebraSample:
 
 def _canonical_subalgebra_frame(
     alg: CliffordBivectorAlgebra,
-    subalgebra: Literal["su2", "sl2r", "so4", "so31"],
+    subalgebra: SubalgebraName,
 ) -> np.ndarray | None:
     """
     Construct an exact canonical bivector frame W_0 (k, m) inside Cl(p, q) when
@@ -55,23 +58,18 @@ def _canonical_subalgebra_frame(
         return W
 
     if subalgebra == "su2":
-        # Requires >= 3 same-sign basis vectors (p >= 3 or q >= 3)
         if p >= 3:
             return _select_pairs([(0, 1), (0, 2), (1, 2)])
         if q >= 3:
             return _select_pairs([(p, p + 1), (p, p + 2), (p + 1, p + 2)])
         return None
-
     if subalgebra == "sl2r":
-        # Requires >= 2 of one sign and >= 1 of opposite sign
         if p >= 2 and q >= 1:
             return _select_pairs([(0, 1), (0, p), (1, p)])
         if q >= 2 and p >= 1:
             return _select_pairs([(0, p), (0, p + 1), (p, p + 1)])
         return None
-
     if subalgebra == "so4":
-        # so(4) ~= su(2) (+) su(2): embeds via p >= 4, q >= 4, or split (p >= 3 and q >= 3)
         if p >= 4:
             return _select_pairs([(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)])
         if q >= 4:
@@ -81,13 +79,15 @@ def _canonical_subalgebra_frame(
         if p >= 3 and q >= 3:
             return _select_pairs([(0, 1), (0, 2), (1, 2), (p, p + 1), (p, p + 2), (p + 1, p + 2)])
         return None
-
     if subalgebra == "so31":
-        # so(3, 1) ~= so(1, 3): symmetric under (p, q) <-> (q, p)
         if p >= 3 and q >= 1:
             return _select_pairs([(0, 1), (0, 2), (0, p), (1, 2), (1, p), (2, p)])
         if q >= 3 and p >= 1:
             return _select_pairs([(0, p), (0, p + 1), (0, p + 2), (p, p + 1), (p, p + 2), (p + 1, p + 2)])
+        return None
+    if subalgebra == "so22":
+        if p >= 2 and q >= 2:
+            return _select_pairs([(0, 1), (0, p), (1, p), (0, p + 1), (1, p + 1), (p, p + 1)])
         return None
 
     raise ValueError(f"Unknown subalgebra: {subalgebra!r}")
@@ -122,13 +122,21 @@ def _real_form_feature_vector(
         dtype=np.float64,
     )
 
-_ALGEBRA_KILLING_SIGS: dict[Literal["su2", "sl2r", "so4", "so31"], tuple[int, int, int, int]] = {
+_ALGEBRA_KILLING_SIGS: dict[SubalgebraName, tuple[int, int, int, int]] = {
     # name -> (dim, n_pos, n_neg, n_zero)
     "su2": (3, 0, 3, 0),
     "sl2r": (3, 2, 1, 0),
     "so4": (6, 0, 6, 0),
     "so31": (6, 3, 3, 0),
+    "so22": (6, 4, 2, 0),
 }
+_ALL_SUBALGEBRAS: tuple[SubalgebraName, ...] = ("su2", "sl2r", "so4", "so31", "so22")
+_DEFAULT_TRAIN_SIGNATURES: tuple[tuple[int, int], ...] = (
+    (2, 0), (1, 1),
+    (3, 0), (2, 1), (1, 2), (0, 3),
+    (4, 0), (3, 1), (2, 2), (1, 3), (0, 4),
+    (6, 0), (5, 1), (4, 2), (3, 3),
+)
 
 class CliffordRealFormGenerator(BaseTrainingGenerator[CliffordSubalgebraSample]):
     """
@@ -140,7 +148,7 @@ class CliffordRealFormGenerator(BaseTrainingGenerator[CliffordSubalgebraSample])
     def __init__(
         self,
         *,
-        signatures: Sequence[tuple[int, int]] = ((3, 0), (2, 1), (4, 0), (3, 1), (1, 3), (2, 2)),
+        signatures: Sequence[tuple[int, int]] = _DEFAULT_TRAIN_SIGNATURES,
         seed: int = 42,
         device: torch.device | None = None,
     ) -> None:
@@ -152,10 +160,7 @@ class CliffordRealFormGenerator(BaseTrainingGenerator[CliffordSubalgebraSample])
         self.signatures = tuple(signatures)
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.rng = np.random.default_rng(seed)
-        self._algebras: dict[tuple[int, int], CliffordBivectorAlgebra] = {
-            sig: CliffordBivectorAlgebra(sig[0], sig[1], device=self.device)
-            for sig in self.signatures
-        }
+        self._algebras: dict[tuple[int, int], CliffordBivectorAlgebra] = {}
 
     def get_algebra(self, sig: tuple[int, int]) -> CliffordBivectorAlgebra:
         if sig not in self._algebras:
@@ -167,12 +172,11 @@ class CliffordRealFormGenerator(BaseTrainingGenerator[CliffordSubalgebraSample])
     ) -> list[CliffordSubalgebraSample]:
         diff = self.curriculum.difficulty if difficulty is None else float(difficulty)
         noise_sigma = 0.04 + 0.16 * diff
-        alg_names: tuple[Literal["su2", "sl2r", "so4", "so31"], ...] = ("su2", "sl2r", "so4", "so31")
         out: list[CliffordSubalgebraSample] = []
 
         for _ in range(batch_size):
             sig = self.signatures[int(self.rng.integers(0, len(self.signatures)))]
-            name = alg_names[int(self.rng.integers(0, len(alg_names)))]
+            name = _ALL_SUBALGEBRAS[int(self.rng.integers(0, len(_ALL_SUBALGEBRAS)))]
             alg = self.get_algebra(sig)
             sub_dim, k_pos, k_neg, k_zero = _ALGEBRA_KILLING_SIGS[name]
             feat = _real_form_feature_vector(sig[0], sig[1], sub_dim, k_pos, k_neg, k_zero)
@@ -181,14 +185,8 @@ class CliffordRealFormGenerator(BaseTrainingGenerator[CliffordSubalgebraSample])
             if W0 is None:
                 out.append(
                     CliffordSubalgebraSample(
-                        signature=sig,
-                        algebra_name=name,
-                        feasible=False,
-                        subalgebra_dim=sub_dim,
-                        feature_vec=feat,
-                        noisy_frame=None,
-                        target_frame=None,
-                        target_sc=None,
+                        signature=sig, algebra_name=name, feasible=False, subalgebra_dim=sub_dim,
+                        feature_vec=feat, noisy_frame=None, target_frame=None, target_sc=None,
                     )
                 )
                 continue
@@ -202,23 +200,15 @@ class CliffordRealFormGenerator(BaseTrainingGenerator[CliffordSubalgebraSample])
             Ad_R = alg.spin_adjoint_matrix(theta).cpu().numpy()
             W_rot = W0 @ Ad_R.T  # (k, m)
 
-            # Exact structure constants of W0 (invariant under Ad_R) in alg.S_t
             S_np = alg.S_t.cpu().numpy()
-            br = np.einsum("ai,bj,ijk->abk", W0, W0, S_np)  # (k, k, m)
-            # Project onto W0 (orthonormal rows)
+            br = np.einsum("ai,bj,ijk->abk", W0, W0, S_np)
             sc = np.einsum("abk,ck->abc", br, W0)
             W_noisy = W_rot + self.rng.normal(scale=noise_sigma, size=W_rot.shape)
 
             out.append(
                 CliffordSubalgebraSample(
-                    signature=sig,
-                    algebra_name=name,
-                    feasible=True,
-                    subalgebra_dim=sub_dim,
-                    feature_vec=feat,
-                    noisy_frame=W_noisy,
-                    target_frame=W_rot,
-                    target_sc=sc,
+                    signature=sig, algebra_name=name, feasible=True, subalgebra_dim=sub_dim,
+                    feature_vec=feat, noisy_frame=W_noisy, target_frame=W_rot, target_sc=sc,
                 )
             )
         return out
@@ -226,16 +216,20 @@ class CliffordRealFormGenerator(BaseTrainingGenerator[CliffordSubalgebraSample])
     def sample_denoising_batch(
         self,
         signature: tuple[int, int],
-        subalgebra: Literal["su2", "sl2r", "so4", "so31"],
+        subalgebra: SubalgebraName,
         batch_size: int,
         *,
-        noise_sigma: float = 0.10,
+        noise_sigma: float | None = None,
+        difficulty: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Generate a homogeneous (B, k, m) denoising batch for SpinEquivariantBivectorLayer."""
         alg = self.get_algebra(signature)
         W0 = _canonical_subalgebra_frame(alg, subalgebra)
         if W0 is None:
             raise ValueError(f"{subalgebra} does not embed in Cl{signature}.")
+        diff = self.curriculum.difficulty if difficulty is None else float(difficulty)
+        sigma = (0.04 + 0.16 * diff) if noise_sigma is None else float(noise_sigma)
+        rotor_scale = 0.35 + 0.35 * diff if difficulty is not None else 0.45
         S_np = alg.S_t.cpu().numpy()
         sc = np.einsum("abk,ck->abc", np.einsum("ai,bj,ijk->abk", W0, W0, S_np), W0)
 
@@ -243,12 +237,12 @@ class CliffordRealFormGenerator(BaseTrainingGenerator[CliffordSubalgebraSample])
         W_noisys = []
         for _ in range(batch_size):
             theta = torch.tensor(
-                self.rng.normal(scale=0.45, size=alg.m), dtype=torch.float64, device=self.device
+                self.rng.normal(scale=rotor_scale, size=alg.m), dtype=torch.float64, device=self.device
             )
             Ad_R = alg.spin_adjoint_matrix(theta).cpu().numpy()
             W_rot = W0 @ Ad_R.T
             W_targets.append(W_rot)
-            W_noisys.append(W_rot + self.rng.normal(scale=noise_sigma, size=W_rot.shape))
+            W_noisys.append(W_rot + self.rng.normal(scale=sigma, size=W_rot.shape))
 
         return (
             torch.tensor(np.stack(W_noisys, axis=0), dtype=torch.float64, device=self.device),
@@ -342,7 +336,7 @@ def train_clifford_bivector_and_feasibility(
     feas_net: RealFormFeasibilityNet | None = None,
     biv_layer: SpinEquivariantBivectorLayer | None = None,
     denoiser_sig: tuple[int, int] = (2, 1),
-    denoiser_subalgebra: Literal["su2", "sl2r", "so4", "so31"] = "sl2r",
+    denoiser_subalgebra: SubalgebraName = "sl2r",
     steps: int = 120,
     batch_size: int = 32,
     lr: float = 1e-2,
@@ -373,6 +367,9 @@ def train_clifford_bivector_and_feasibility(
 
     last_feas_acc = 0.0
     last_biv_loss = 0.0
+    denoiser_curr = CurriculumState(max_stage=generator.curriculum.max_stage)
+    if resumed_biv:
+        denoiser_curr.steps_completed = generator.curriculum.steps_completed
 
     feas_net.train()
     biv_layer.train()
@@ -396,14 +393,14 @@ def train_clifford_bivector_and_feasibility(
         last_feas_acc = float(
             ((torch.sigmoid(logits) > 0.5).to(torch.float64) == y_f).float().mean().item()
         )
+        generator.curriculum.update(loss=float(loss_f.item()), pass_rate=last_feas_acc)
 
-        # 2. Spin-equivariant bivector denoising step (bracket closure + frame fidelity)
-        denoiser_sigma = 0.04 + 0.16 * generator.curriculum.difficulty
+        # 2. Spin-equivariant bivector denoising step (independent denoiser curriculum)
         W_noisy, W_tgt, sc_t = generator.sample_denoising_batch(
             denoiser_sig,
             denoiser_subalgebra,
             batch_size=max(8, batch_size // 2),
-            noise_sigma=denoiser_sigma,
+            difficulty=denoiser_curr.difficulty,
         )
         opt_b.zero_grad(set_to_none=True)
         W_pred = W_noisy + biv_layer(W_noisy)  # Residual Spin(p, q)-equivariant refinement
@@ -415,8 +412,7 @@ def train_clifford_bivector_and_feasibility(
         loss_b.backward()
         opt_b.step()
         last_biv_loss = float(loss_b.item())
-
-        generator.curriculum.update(loss=last_biv_loss, pass_rate=last_feas_acc)
+        denoiser_curr.update(loss=last_biv_loss, pass_rate=1.0 if last_biv_loss < 0.05 else 0.0)
 
     # Exact post-training Spin(p, q) rotor equivariance audit on biv_layer
     biv_layer.eval()
@@ -431,14 +427,13 @@ def train_clifford_bivector_and_feasibility(
         rhs_eq = biv_layer(W_probe) @ Ad_R.T
         rotor_eq_err = float(torch.max(torch.abs(lhs_eq - rhs_eq)).item())
 
-        # Held-out OOD signature feasibility audit on unseen signatures
+        # Held-out OOD signature feasibility audit on unseen p+q=5 signatures
         ood_sigs: tuple[tuple[int, int], ...] = ((5, 0), (4, 1), (3, 2))
-        alg_names_ood: tuple[Literal["su2", "sl2r", "so4", "so31"], ...] = ("su2", "sl2r", "so4", "so31")
         ood_feats: list[np.ndarray] = []
         ood_labels: list[float] = []
         for sig_o in ood_sigs:
             alg_o = generator.get_algebra(sig_o)
-            for a_name in alg_names_ood:
+            for a_name in _ALL_SUBALGEBRAS:
                 sd_o, kp_o, kn_o, kz_o = _ALGEBRA_KILLING_SIGS[a_name]
                 ood_feats.append(_real_form_feature_vector(sig_o[0], sig_o[1], sd_o, kp_o, kn_o, kz_o))
                 ood_labels.append(1.0 if _canonical_subalgebra_frame(alg_o, a_name) is not None else 0.0)
@@ -469,13 +464,14 @@ def train_clifford_bivector_and_feasibility(
             "rotor_equivariance_err": rotor_eq_err,
             f"spin{denoiser_sig[0]}{denoiser_sig[1]}_rotor_equivariance_err": rotor_eq_err,
         }
+        denoiser_curr.steps_completed = cum_step
         manifests["bivector_denoiser"] = checkpoint_store.save(
             biv_layer,
             model_family=f"clifford_biv_{denoiser_sig[0]}_{denoiser_sig[1]}_{denoiser_subalgebra}",
             producer_module="clifford_gatr",
             step=cum_step,
             metrics=biv_metrics,
-            curriculum=generator.curriculum,
+            curriculum=denoiser_curr,
             arch_config={"signature": list(denoiser_sig), "subalgebra": denoiser_subalgebra},
         )
 

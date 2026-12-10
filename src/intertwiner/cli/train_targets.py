@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from .train_helpers import (
     _ingest_replay_sources,
+    _load_persisted_replay,
     _restore_best_curriculum,
+    _save_persisted_replay,
     _try_load_resume_checkpoint,
 )
 
@@ -43,6 +45,8 @@ async def _train_clifford_target(
 
     t0 = time.perf_counter()
     gen_cl = CliffordRealFormGenerator(seed=fam_seed, device=device)
+    if resume:
+        await asyncio.to_thread(_load_persisted_replay, gen_cl, ckpt_store.root, "clifford")
     ing, new_cursor = await _ingest_replay_sources(
         gen_cl, dsn=dsn, blob_store=blob_store, limit=feedback_limit, after_id=fam_cursor
     )
@@ -91,6 +95,7 @@ async def _train_clifford_target(
         batch_size=batch_size if batch_size is not None else 32,
         checkpoint_store=ckpt_store,
     )
+    await asyncio.to_thread(_save_persisted_replay, gen_cl, ckpt_store.root, "clifford")
     metrics: dict[str, Any] = {
         "feasibility_acc": out["feasibility_acc"],
         "bivector_loss": out["bivector_loss"],
@@ -140,6 +145,8 @@ async def _train_yukawa_target(
         max_replay_chi2=250.0,
         seed=fam_seed,
     )
+    if resume:
+        await asyncio.to_thread(_load_persisted_replay, gen_yk, ckpt_store.root, gen_yk.model_family)
     ing, new_cursor = await _ingest_replay_sources(
         gen_yk, dsn=dsn, blob_store=blob_store, limit=feedback_limit, after_id=yk_after
     )
@@ -182,6 +189,7 @@ async def _train_yukawa_target(
         batch_size=batch_size if batch_size is not None else 64,
         checkpoint_store=ckpt_store,
     )
+    await asyncio.to_thread(_save_persisted_replay, gen_yk, ckpt_store.root, gen_yk.model_family)
     man = stats["manifest"]
     yk_metrics: dict[str, Any] = {
         "initial_nll": stats["initial_nll"],
@@ -220,6 +228,8 @@ async def _train_su2_gnn_target(
 
     t0 = time.perf_counter()
     gen_su2 = SU2LatticeRGGenerator(seed=fam_seed, device=device)
+    if resume:
+        await asyncio.to_thread(_load_persisted_replay, gen_su2, ckpt_store.root, "su2_gnn")
     ing, new_cursor = await _ingest_replay_sources(
         gen_su2, dsn=dsn, blob_store=blob_store, limit=feedback_limit, after_id=fam_cursor
     )
@@ -254,6 +264,7 @@ async def _train_su2_gnn_target(
         batch_size=batch_size if batch_size is not None else 3,
         checkpoint_store=ckpt_store,
     )
+    await asyncio.to_thread(_save_persisted_replay, gen_su2, ckpt_store.root, "su2_gnn")
     man = stats["manifest"]
     metrics: dict[str, Any] = {
         "initial_loss": stats["initial_loss"],
@@ -294,6 +305,8 @@ async def _train_qec_bp_target(
 
     t0 = time.perf_counter()
     gen_qec = QECTannerTrainingGenerator(seed=fam_seed, device=device)
+    if resume:
+        await asyncio.to_thread(_load_persisted_replay, gen_qec, ckpt_store.root, "qec_bp")
     ing, new_cursor = await _ingest_replay_sources(
         gen_qec, dsn=dsn, blob_store=blob_store, limit=feedback_limit, after_id=fam_cursor
     )
@@ -324,6 +337,7 @@ async def _train_qec_bp_target(
         codes_per_step=batch_size if batch_size is not None else 3,
         checkpoint_store=ckpt_store,
     )
+    await asyncio.to_thread(_save_persisted_replay, gen_qec, ckpt_store.root, "qec_bp")
     man = stats["manifest"]
     metrics: dict[str, Any] = {
         "initial_loss": stats["initial_loss"],
@@ -369,6 +383,8 @@ async def _train_sindy_target(
 
     t0 = time.perf_counter()
     gen_sindy = SINDyTrajectoryGenerator(seed=fam_seed, device=device)
+    if resume:
+        await asyncio.to_thread(_load_persisted_replay, gen_sindy, ckpt_store.root, "sindy")
     ing, new_cursor = await _ingest_replay_sources(
         gen_sindy, dsn=dsn, blob_store=blob_store, limit=feedback_limit, after_id=fam_cursor
     )
@@ -427,6 +443,7 @@ async def _train_sindy_target(
         batch_size=batch_size if batch_size is not None else 10,
         checkpoint_store=ckpt_store,
     )
+    await asyncio.to_thread(_save_persisted_replay, gen_sindy, ckpt_store.root, "sindy")
     sindy_metrics: dict[str, Any] = {
         "initial_dim_mae": stats["initial_dim_mae"],
         "final_dim_mae": stats["final_dim_mae"],

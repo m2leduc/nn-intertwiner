@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -90,10 +91,21 @@ class _PhysicsArtifactStoreMixin:
         bufs = [_le_bytes(a, "<c16") for a in arrs]
         return _hash_canonical_parts("GUT_YUKAWA_BOUNDARY", meta, bufs), meta
 
-    def put_gut_boundary(self, boundary: GUTYukawaBoundaryExport) -> BlobRecord:
+    def put_gut_boundary(
+        self,
+        boundary: GUTYukawaBoundaryExport,
+        *,
+        extra_metadata: Mapping[str, Any] | None = None,
+    ) -> BlobRecord:
         blob_hash, meta = self._hash_gut_boundary(boundary)
         if self.exists(blob_hash):
             return self.get_record(blob_hash)
+
+        sidecar_meta = dict(meta)
+        if extra_metadata:
+            for k, v in extra_metadata.items():
+                if k not in sidecar_meta:
+                    sidecar_meta[k] = v
 
         data_path = self._data_path(blob_hash, "npz")
         arrays = {
@@ -112,7 +124,7 @@ class _PhysicsArtifactStoreMixin:
             blob_kind="GUT_YUKAWA_BOUNDARY",
             storage_format="npz",
             data_path=data_path,
-            metadata=meta,
+            metadata=sidecar_meta,
         )
 
     def load_gut_boundary(self, blob_hash: str, *, verify_hash: bool = True) -> GUTYukawaBoundaryExport:

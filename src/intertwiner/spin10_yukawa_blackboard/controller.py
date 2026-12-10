@@ -27,10 +27,12 @@ from intertwiner.clifford_bridge_proposer import (
     CommutingCheck,
     hash_bridge_morphism,
 )
+from intertwiner.clifford_yukawa_generator import TextureParameterCodec
 from intertwiner.off_blackboard_store import (
     LocalArtifactStore,
     register_blob_in_postgres,
 )
+from intertwiner.spin10_yukawa_observables import BatchedSpin10YukawaTexture
 from intertwiner.spin10_yukawa_optimizer import (
     OptimizerConfig,
 )
@@ -262,7 +264,33 @@ class YukawaOuterSearchController(OuterSearchController):
 
         # 3. Persist off-blackboard numerical blobs via LocalArtifactStore (+ PG registration)
         if self.blob_store is not None:
-            rec_b = await asyncio.to_thread(self.blob_store.put_gut_boundary, anchored_boundary)
+            extra_meta: dict[str, Any] = {
+                "texture_mode": fit.config.mode,
+                "include_type_ii": bool(fit.config.include_type_ii),
+            }
+            try:
+                extractor = self.yukawa_addon._ensure_engine()
+                single_tex = BatchedSpin10YukawaTexture(
+                    extractor,
+                    batch_size=1,
+                    mode=fit.config.mode,
+                    include_type_ii=fit.config.include_type_ii,
+                    v_ew_gev=anchored_boundary.v_ew_gev,
+                ).to(self.yukawa_addon.device)
+                single_tex.load_state_dict(fit.state_dict, strict=True)
+                codec = TextureParameterCodec(
+                    extractor, mode=fit.config.mode, include_type_ii=fit.config.include_type_ii
+                )
+                with torch.no_grad():
+                    theta_np = codec.pack(single_tex)[0].detach().cpu().numpy()
+                if np.all(np.isfinite(theta_np)):
+                    extra_meta["theta"] = [float(x) for x in theta_np.tolist()]
+            except (RuntimeError, KeyError, ValueError) as exc:
+                logger.warning("Skipping raw theta sidecar metadata on GUT boundary blob: %s", exc)
+
+            rec_b = await asyncio.to_thread(
+                self.blob_store.put_gut_boundary, anchored_boundary, extra_metadata=extra_meta
+            )
             rec_rg = await asyncio.to_thread(self.blob_store.put_coupled_rg_result, rt.rg_result)
             await self._persist_and_link_blob(rec_b, h_uv, "gut_boundary")
             await self._persist_and_link_blob(rec_rg, h_rg, "rg_states")

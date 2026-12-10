@@ -272,3 +272,105 @@ def test_conditional_yukawa_flow_prior_training_and_warm_start(tmp_path: Path) -
         with torch.no_grad():
             obs_w = compute_flavor_observables(warm_m(), ordering=ordering)  # type: ignore[arg-type]
         assert torch.isfinite(obs_w.m_u_gev).all() and torch.isfinite(obs_w.pmns_sin2_12).all()
+
+
+def test_yukawa_m3_theta_blob_ingestion_and_counterexample_blob_lookup(tmp_path: Path) -> None:
+    dev = torch.device("cpu")
+    blob_store = LocalArtifactStore(tmp_path / "m3_blobs")
+    ckpt_store = ContentAddressedCheckpointStore(tmp_path / "m3_ckpts")
+    extractor = DifferentiableSpin10MassExtractor(Spin10YukawaBasis(device=dev)).to(dev)
+    gen_m3 = Spin10YukawaForwardGenerator(
+        extractor, mode="M3_10_126_120_scpv", include_type_ii=False, max_replay_chi2=None, seed=11
+    )
+    gen_m1 = Spin10YukawaForwardGenerator(
+        extractor, mode="M1_10_126", include_type_ii=False, max_replay_chi2=None, seed=11
+    )
+
+    m_ref = gen_m3._sample_random_model(1, difficulty=0.3)
+    with torch.no_grad():
+        theta_ref = gen_m3.codec.pack(m_ref)[0].cpu().numpy()
+        masses = m_ref()
+        v_ew = m_ref.v_ew_gev
+        bridge_h = "e" * 64
+        b_m3 = GUTYukawaBoundaryExport(
+            bridge_hash=bridge_h,
+            config_label="M3_10_126_120_scpv|NO|TypeI",
+            v_ew_gev=v_ew,
+            Y_u=masses.M_u[0].cpu().numpy() / v_ew,
+            Y_d=masses.M_d[0].cpu().numpy() / v_ew,
+            Y_e=masses.M_e[0].cpu().numpy() / v_ew,
+            Y_nu=masses.M_nu_D[0].cpu().numpy() / v_ew,
+            M_R_gev=masses.M_R[0].cpu().numpy(),
+            M_L_gev=masses.M_L[0].cpu().numpy(),
+            M_nu_light_ev=masses.M_nu_light_ev[0].cpu().numpy(),
+        )
+
+    blob_store.put_gut_boundary(
+        b_m3,
+        extra_metadata={
+            "theta": [float(x) for x in theta_ref.tolist()],
+            "texture_mode": "M3_10_126_120_scpv",
+            "include_type_ii": False,
+        },
+    )
+    assert blob_store.verify_all()["corrupt"] == {}
+
+    # M3 generator ingests M3 blob via sidecar theta; M1 generator rejects it cleanly
+    assert gen_m1.ingest_verified_blobs(blob_store) == 0
+    assert gen_m1.last_skipped_mode_blobs == 1
+
+    ing = gen_m3.ingest_feedback(
+        counterexamples=[
+            CounterexampleRow(
+                feedback_id=99,
+                target_hash=bridge_h,
+                target_producer="bridge_opt",
+                violation_code="NON_PERTURBATIVE_YUKAWA",
+                witness={},
+            )
+        ],
+        blob_store=blob_store,
+    )
+    assert ing == {"negatives_ingested": 1, "positives_ingested": 1}
+    neg = gen_m3.replay.sample_negatives(1)[0]
+    assert neg.payload["replay_source"] == "blob_lookup"
+    np.testing.assert_allclose(neg.payload["theta"], theta_ref, rtol=0.0, atol=1e-12)
+
+    # steps=0 must not clobber/create checkpoints
+    _, stats0 = train_yukawa_flow_prior(
+        gen_m3, steps=0, batch_size=8, hidden_dim=32, n_layers=2, validate_warm_starts=False, checkpoint_store=ckpt_store
+    )
+    assert stats0["manifest"] is None
+    assert ckpt_store.get_latest_hash(gen_m3.model_family) is None
+
+
+def test_clifford_expanded_signatures_so22_and_decoupled_curriculum(tmp_path: Path) -> None:
+    from intertwiner.clifford_yukawa_generator.real_form import _canonical_subalgebra_frame
+
+    dev = torch.device("cpu")
+    ckpt_store = ContentAddressedCheckpointStore(tmp_path / "cl_multi")
+    gen = CliffordRealFormGenerator(seed=19, device=dev)
+
+    # Expanded signatures must remain strictly disjoint from p+q=5 OOD signatures (even under (p,q)<->(q,p))
+    assert len(gen.signatures) >= 15
+    ood_canonical = {(max(p, q), min(p, q)) for p, q in ((5, 0), (4, 1), (3, 2))}
+    train_canonical = {(max(p, q), min(p, q)) for p, q in gen.signatures}
+    assert train_canonical.isdisjoint(ood_canonical)
+
+    assert _canonical_subalgebra_frame(gen.get_algebra((2, 2)), "so22") is not None
+    assert _canonical_subalgebra_frame(gen.get_algebra((3, 2)), "so22") is not None
+    assert _canonical_subalgebra_frame(gen.get_algebra((3, 1)), "so22") is None
+    assert _canonical_subalgebra_frame(gen.get_algebra((4, 1)), "so22") is None
+
+    # Train non-(2,1) bivector denoiser (3, 0) su2 and verify steps=0 guard
+    out0 = train_clifford_bivector_and_feasibility(
+        gen, denoiser_sig=(3, 0), denoiser_subalgebra="su2", steps=0, batch_size=8, checkpoint_store=ckpt_store
+    )
+    assert out0["manifests"] == {}
+
+    out30 = train_clifford_bivector_and_feasibility(
+        gen, denoiser_sig=(3, 0), denoiser_subalgebra="su2", steps=12, batch_size=16, checkpoint_store=ckpt_store
+    )
+    assert out30["rotor_equivariance_err"] < 1e-12
+    assert 0.0 <= out30["ood_feasibility_acc"] <= 1.0
+    assert ckpt_store.get_latest_hash("clifford_biv_3_0_su2") is not None

@@ -259,3 +259,48 @@ def test_base_training_generator_and_witness_formatting() -> None:
     assert fmt_yk is not None
     tgt_c = encode_gut_target_condition(GUTTargetBenchmarks.nufit60("NO"), include_type_ii=False).numpy()
     np.testing.assert_allclose(fmt_yk["condition"], tgt_c, rtol=0.0, atol=1e-12)
+
+
+def test_replay_buffer_json_roundtrip_and_sindy_unlabeled_blob(tmp_path: Path) -> None:
+    from intertwiner.off_blackboard_store import LocalArtifactStore
+    from intertwiner.rg_beta_generator import JetSpaceSample
+    from intertwiner.sindy_training_generator import SINDyTrajectoryGenerator
+
+    buf = CounterexampleReplayBuffer(max_negatives=4, max_positives=4, seed=11)
+    buf.add_negative("fb:1:aaaa", "HIGH_CHI2_FIT", {"v": [1.0, 2.0]}, priority=2.5)
+    buf.add_negative("fb:2:bbbb", "INVARIANT_DRIFT_EXCEEDED", {"v": [3.0, 4.0]}, priority=3.0)
+    buf.add_positive("blob:cccc", {"x": 42}, priority=1.5)
+
+    replay_path = tmp_path / "replay" / "unit.json"
+    buf.save_json(replay_path)
+
+    restored = CounterexampleReplayBuffer(max_negatives=4, max_positives=4, seed=11)
+    loaded = restored.load_json(replay_path)
+    assert loaded == {"negatives_loaded": 2, "positives_loaded": 1}
+    assert restored.num_negatives == 2 and restored.num_positives == 1
+    assert restored.violation_histogram() == {"HIGH_CHI2_FIT": 1, "INVARIANT_DRIFT_EXCEEDED": 1}
+    assert {s.sample_id for s in restored.sample_negatives(4)} == {"fb:1:aaaa", "fb:2:bbbb"}
+    assert [s.sample_id for s in restored.sample_positives(4)] == ["blob:cccc"]
+
+    # Non-finite payload values must fail strict JSON serialization
+    bad_buf = CounterexampleReplayBuffer(seed=3)
+    bad_buf.add_negative("bad", "ERR", {"val": float("nan")}, priority=1.0)
+    with pytest.raises(ValueError, match="Out of range float values"):
+        bad_buf.save_json(tmp_path / "replay" / "bad.json")
+
+    # SINDy blob ingestion without true_intrinsic_dim metadata must mark dim=0 (unlabeled), not 1
+    bstore = LocalArtifactStore(tmp_path / "jet_blobs")
+    ts = np.linspace(0.0, 1.0, 32)
+    traj = [
+        JetSpaceSample(
+            scale_log_mu=float(t),
+            jet_order=1,
+            jets={"x": (float(np.cos(t)), float(-np.sin(t))), "y": (float(np.sin(t)), float(np.cos(t)))},
+        )
+        for t in ts
+    ]
+    bstore.put_jet_trajectories([traj])
+    s_gen = SINDyTrajectoryGenerator(seed=5, device=torch.device("cpu"))
+    assert s_gen.ingest_verified_blobs(bstore) == 1
+    decoded = s_gen.decode_positive_replay(s_gen.replay.sample_positives(1)[0])
+    assert decoded.true_intrinsic_dim == 0

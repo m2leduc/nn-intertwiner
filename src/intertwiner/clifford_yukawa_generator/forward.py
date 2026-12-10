@@ -178,6 +178,34 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
             collected = [collected[int(i)] for i in perm]
         return collected
 
+    def _recover_theta_from_record(self, blob_store: LocalArtifactStore, blob_hash: str) -> tuple[torch.Tensor | None, Any]:
+        """Recover canonical `theta` for a stored GUT_YUKAWA_BOUNDARY blob if mode-compatible."""
+        rec = blob_store.get_record(blob_hash)
+        if rec.blob_kind != "GUT_YUKAWA_BOUNDARY":
+            return None, None
+        meta_mode = rec.metadata.get("texture_mode")
+        if isinstance(meta_mode, str) and meta_mode != self.mode:
+            return None, None
+        meta_t2 = rec.metadata.get("include_type_ii")
+        if isinstance(meta_t2, bool) and meta_t2 != self.include_type_ii:
+            return None, None
+
+        b = blob_store.load_gut_boundary(blob_hash, verify_hash=True)
+        theta_t: torch.Tensor | None = None
+        raw_theta = rec.metadata.get("theta")
+        if isinstance(raw_theta, list) and len(raw_theta) == self.codec.dim:
+            try:
+                cand = torch.tensor(raw_theta, dtype=torch.float64, device=self.device)
+                if bool(torch.isfinite(cand).all()):
+                    theta_t = cand
+            except (TypeError, ValueError):
+                theta_t = None
+        if theta_t is None:
+            theta_t = invert_m1_boundary_to_theta(
+                b, self.extractor, self.codec, vev_consts=self.vev_consts
+            )
+        return theta_t, b
+
     def ingest_verified_blobs(
         self,
         blob_store: LocalArtifactStore,
@@ -196,21 +224,8 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
             rec = blob_store.get_record(h)
             if rec.blob_kind != "GUT_YUKAWA_BOUNDARY":
                 continue
-            b = blob_store.load_gut_boundary(h, verify_hash=True)
-            theta_t: torch.Tensor | None = None
-            raw_theta = rec.metadata.get("theta")
-            if isinstance(raw_theta, list) and len(raw_theta) == self.codec.dim:
-                try:
-                    cand = torch.tensor(raw_theta, dtype=torch.float64, device=self.device)
-                    if bool(torch.isfinite(cand).all()):
-                        theta_t = cand
-                except (TypeError, ValueError):
-                    theta_t = None
-            if theta_t is None:
-                theta_t = invert_m1_boundary_to_theta(
-                    b, self.extractor, self.codec, vev_consts=self.vev_consts
-                )
-            if theta_t is None:
+            theta_t, b = self._recover_theta_from_record(blob_store, h)
+            if theta_t is None or b is None:
                 skipped_mode += 1
                 continue
 
@@ -262,6 +277,65 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
         self.last_skipped_mode_blobs = skipped_mode
         self.last_skipped_high_chi2_blobs = skipped_chi2
         return ingested
+
+    def format_counterexample_with_store(
+        self,
+        row: CounterexampleRow,
+        blob_store: LocalArtifactStore | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Prefer explicit witness parameters; if absent and `blob_store` holds the
+        refuted GUT_YUKAWA_BOUNDARY artifact (matched by `blob_hash` or `bridge_hash`),
+        recover its exact `theta` before falling back to synthetic violation augmentation.
+        """
+        if row.violation_code not in _HANDLED_VIOLATION_CODES:
+            return None
+        if "theta" in row.witness and "condition" in row.witness:
+            return self.format_counterexample(row)
+        if blob_store is not None:
+            cand_hashes: list[str] = []
+            w_bh = row.witness.get("blob_hash")
+            if isinstance(w_bh, str) and len(w_bh) == 64:
+                cand_hashes.append(w_bh)
+            if isinstance(row.target_hash, str) and len(row.target_hash) == 64:
+                cand_hashes.append(row.target_hash)
+            matched_hash: str | None = None
+            for ch in cand_hashes:
+                try:
+                    if blob_store.exists(ch):
+                        rec_c = blob_store.get_record(ch)
+                        if rec_c.blob_kind == "GUT_YUKAWA_BOUNDARY":
+                            matched_hash = ch
+                            break
+                except (ValueError, OSError):
+                    continue
+            if matched_hash is None:
+                for h in blob_store.list_blob_hashes():
+                    rec_h = blob_store.get_record(h)
+                    if (
+                        rec_h.blob_kind == "GUT_YUKAWA_BOUNDARY"
+                        and rec_h.metadata.get("bridge_hash") == row.target_hash
+                    ):
+                        matched_hash = h
+                        break
+            if matched_hash is not None:
+                theta_t, b = self._recover_theta_from_record(blob_store, matched_hash)
+                if theta_t is not None and b is not None:
+                    ordering = _parse_ordering_from_label(b.config_label)
+                    with torch.no_grad():
+                        cond = encode_gut_target_condition(
+                            GUTTargetBenchmarks.nufit60(ordering),
+                            include_type_ii=self.include_type_ii,
+                            device=self.device,
+                        )
+                    if torch.isfinite(cond).all() and torch.isfinite(theta_t).all():
+                        return {
+                            "theta": theta_t.cpu().numpy().tolist(),
+                            "condition": cond.cpu().numpy().tolist(),
+                            "violation_code": row.violation_code,
+                            "replay_source": "blob_lookup",
+                        }
+        return self.format_counterexample(row)
 
     def format_counterexample(self, row: CounterexampleRow) -> dict[str, Any] | None:
         """

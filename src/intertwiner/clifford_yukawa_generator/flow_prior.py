@@ -293,16 +293,19 @@ def train_yukawa_flow_prior(
             n_layers=n_layers,
         ).to(dev)
 
-        # Fit standardization buffers on a balanced NO/IO warm-up draw
+        # Fit standardization buffers on balanced NO/IO warm-up + any verified positive blobs
         init_pairs = generator.sample_synthetic(max(128, batch_size * 2), difficulty=0.25)
         if not init_pairs:
             init_pairs = generator.sample_synthetic(max(128, batch_size * 2), difficulty=0.0)
+        if generator.replay.num_positives > 0:
+            init_pairs.extend(
+                generator.decode_positive_replay(s)
+                for s in generator.replay.sample_positives(min(64, generator.replay.num_positives))
+            )
         if not init_pairs:
             raise ValueError("Cannot fit Yukawa flow normalizers on empty synthetic warm-up batch.")
-        t_init = torch.tensor(np.stack([p.theta for p in init_pairs], axis=0), dtype=torch.float64, device=dev)
-        c_init = torch.tensor(
-            np.stack([p.condition for p in init_pairs], axis=0), dtype=torch.float64, device=dev
-        )
+        t_init = torch.tensor(np.stack([p.theta for p in init_pairs]), dtype=torch.float64, device=dev)
+        c_init = torch.tensor(np.stack([p.condition for p in init_pairs]), dtype=torch.float64, device=dev)
         flow.fit_normalizers(t_init, c_init)
     else:
         flow = flow.to(dev)
@@ -353,16 +356,12 @@ def train_yukawa_flow_prior(
         loss_neg = torch.tensor(0.0, dtype=torch.float64, device=dev)
         if mb.counterexamples:
             t_neg = torch.tensor(
-                np.stack(
-                    [np.asarray(n.payload["theta"], dtype=np.float64) for n in mb.counterexamples], axis=0
-                ),
+                np.stack([np.asarray(n.payload["theta"], dtype=np.float64) for n in mb.counterexamples]),
                 dtype=torch.float64,
                 device=dev,
             )
             c_neg = torch.tensor(
-                np.stack(
-                    [np.asarray(n.payload["condition"], dtype=np.float64) for n in mb.counterexamples], axis=0
-                ),
+                np.stack([np.asarray(n.payload["condition"], dtype=np.float64) for n in mb.counterexamples]),
                 dtype=torch.float64,
                 device=dev,
             )

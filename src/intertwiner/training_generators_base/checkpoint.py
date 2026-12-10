@@ -339,6 +339,14 @@ class BaseTrainingGenerator(ABC, Generic[SampleT]):
     def decode_positive_replay(self, sample: ReplaySample) -> SampleT:
         """Convert a positive ReplaySample back into a typed SampleT item."""
 
+    def format_counterexample_with_store(
+        self,
+        row: CounterexampleRow,
+        blob_store: LocalArtifactStore | None = None,
+    ) -> dict[str, Any] | None:
+        """Optional hook allowing subclasses to resolve refuted artifacts from `blob_store`."""
+        return self.format_counterexample(row)
+
     def ingest_feedback(
         self,
         counterexamples: Sequence[CounterexampleRow] = (),
@@ -349,7 +357,7 @@ class BaseTrainingGenerator(ABC, Generic[SampleT]):
         """Ingest counterexample witnesses and optional verified blobs into replay memory."""
         n_neg = 0
         for row in counterexamples:
-            formatted = self.format_counterexample(row)
+            formatted = self.format_counterexample_with_store(row, blob_store=blob_store)
             if formatted is None:
                 continue
             self.replay.add_negative(

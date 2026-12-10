@@ -111,11 +111,15 @@ async def run_training_targets(
                 feedback_limit=feedback_limit, resume=resume, fam_cursor=fam_cursor,
             )
         if dsn is not None and cursors:
-            _save_feedback_cursors(ckpt_dir, cursors)
+            active_k = yukawa_cursor_key if fam == "yukawa" else fam
+            _save_feedback_cursors(ckpt_dir, cursors, active_keys=(active_k,))
 
     if dsn is not None and cursors:
-        _save_feedback_cursors(ckpt_dir, cursors)
-        await _ack_feedback_watermarks(dsn, cursors, yukawa_cursor_key)
+        active_fams = tuple(yukawa_cursor_key if fam == "yukawa" else fam for fam in targets)
+        _save_feedback_cursors(ckpt_dir, cursors, active_keys=active_fams)
+        await _ack_feedback_watermarks(
+            dsn, cursors, yukawa_cursor_key, ckpt_dir=ckpt_dir, active_families=active_fams
+        )
 
     return {
         "target": target,

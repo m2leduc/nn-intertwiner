@@ -280,8 +280,6 @@ def run_qec_tanner_rg_experiment(
     """
     if n_shots < 1:
         raise ValueError(f"n_shots must be >= 1, got {n_shots}.")
-    if n_shots < 1:
-        raise ValueError(f"n_shots must be >= 1, got {n_shots}.")
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     cplx_primary = TorusCellComplex2D(L, device=dev)
     bp = (decoder or EquivariantTannerNeuralBP(n_iters=8)).to(dev)

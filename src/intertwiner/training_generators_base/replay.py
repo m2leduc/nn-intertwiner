@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
 import math
 import random
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from intertwiner._contracts import CounterexampleRow, ProducerName
+from intertwiner._shared import atomic_write_text, load_json_file
 
 from .models import DEFAULT_VIOLATION_PRIORITIES, ReplaySample
 
@@ -135,6 +138,118 @@ class CounterexampleReplayBuffer:
             code = s.violation_code or "UNKNOWN"
             counts[code] = counts.get(code, 0) + 1
         return counts
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize replay buffer state to a JSON-safe dictionary."""
+        def _encode(sample: ReplaySample) -> dict[str, Any]:
+            return {
+                "sample_id": sample.sample_id,
+                "source": sample.source,
+                "priority": sample.priority,
+                "violation_code": sample.violation_code,
+                "payload": sample.payload,
+                "created_step": sample.created_step,
+            }
+
+        negs = sorted(self._negatives.values(), key=lambda s: (s.created_step, s.sample_id))
+        poss = sorted(self._positives.values(), key=lambda s: (s.created_step, s.sample_id))
+        return {
+            "schema_version": 1,
+            "step_counter": int(self._step_counter),
+            "negatives": [_encode(s) for s in negs],
+            "positives": [_encode(s) for s in poss],
+        }
+
+    def load_from_dict(self, data: Mapping[str, Any]) -> dict[str, int]:
+        """Merge serialized replay samples into this buffer, enforcing capacity caps."""
+        if not isinstance(data, Mapping):
+            return {"negatives_loaded": 0, "positives_loaded": 0}
+        n_neg = 0
+        n_pos = 0
+        raw_step = data.get("step_counter", 0)
+        if isinstance(raw_step, int) and not isinstance(raw_step, bool) and raw_step > self._step_counter:
+            self._step_counter = raw_step
+
+        raw_negs = data.get("negatives")
+        if isinstance(raw_negs, list):
+            for entry in raw_negs:
+                if not isinstance(entry, Mapping):
+                    continue
+                sid = entry.get("sample_id")
+                vcode = entry.get("violation_code")
+                payload = entry.get("payload")
+                prio = entry.get("priority", 1.5)
+                if (
+                    isinstance(sid, str)
+                    and sid
+                    and isinstance(vcode, str)
+                    and isinstance(payload, dict)
+                    and isinstance(prio, (int, float))
+                    and not isinstance(prio, bool)
+                    and math.isfinite(float(prio))
+                ):
+                    cstep = int(entry.get("created_step", self._step_counter + 1))
+                    self._step_counter = max(self._step_counter, cstep)
+                    self._negatives[sid] = ReplaySample(
+                        sample_id=sid,
+                        source="counterexample",
+                        priority=max(1e-3, float(prio)),
+                        violation_code=vcode,
+                        payload=payload,
+                        created_step=cstep,
+                    )
+                    n_neg += 1
+            self._evict_if_needed(self._negatives, self.max_negatives)
+
+        raw_poss = data.get("positives")
+        if isinstance(raw_poss, list):
+            for entry in raw_poss:
+                if not isinstance(entry, Mapping):
+                    continue
+                sid = entry.get("sample_id")
+                payload = entry.get("payload")
+                prio = entry.get("priority", 1.0)
+                if (
+                    isinstance(sid, str)
+                    and sid
+                    and isinstance(payload, dict)
+                    and isinstance(prio, (int, float))
+                    and not isinstance(prio, bool)
+                    and math.isfinite(float(prio))
+                ):
+                    cstep = int(entry.get("created_step", self._step_counter + 1))
+                    self._step_counter = max(self._step_counter, cstep)
+                    self._positives[sid] = ReplaySample(
+                        sample_id=sid,
+                        source="verified_blob",
+                        priority=max(1e-3, float(prio)),
+                        violation_code=None,
+                        payload=payload,
+                        created_step=cstep,
+                    )
+                    n_pos += 1
+            self._evict_if_needed(self._positives, self.max_positives)
+
+        return {"negatives_loaded": n_neg, "positives_loaded": n_pos}
+
+    def save_json(self, path: str | Path) -> None:
+        """Atomically persist the replay buffer as strict JSON (no NaN/Infinity)."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(
+            target,
+            json.dumps(self.to_dict(), indent=2, sort_keys=True, allow_nan=False) + "\n",
+        )
+
+    def load_json(self, path: str | Path) -> dict[str, int]:
+        """Load persisted replay samples from JSON if the file exists."""
+        target = Path(path)
+        if not target.is_file():
+            return {"negatives_loaded": 0, "positives_loaded": 0}
+        raw = load_json_file(target)
+        if not isinstance(raw, dict):
+            return {"negatives_loaded": 0, "positives_loaded": 0}
+        return self.load_from_dict(raw)
 
 async def claim_feedback_from_postgres(
     dsn: str,

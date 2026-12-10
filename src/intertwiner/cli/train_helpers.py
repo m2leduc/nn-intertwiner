@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -34,6 +36,11 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 _FEEDBACK_CURSORS_FILENAME = "feedback_cursors.json"
+_FEEDBACK_CURSOR_TS_FILENAME = "feedback_cursor_timestamps.json"
+_REPLAY_DIRNAME = "replay"
+_SAFE_REPLAY_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+DEFAULT_STALE_CURSOR_TTL_SEC = 86400.0
+
 
 def _load_feedback_cursors(ckpt_dir: str | Path) -> dict[str, int]:
     path = Path(ckpt_dir) / _FEEDBACK_CURSORS_FILENAME
@@ -52,11 +59,38 @@ def _load_feedback_cursors(ckpt_dir: str | Path) -> dict[str, int]:
             out[k] = v
     return out
 
-def _save_feedback_cursors(ckpt_dir: str | Path, cursors: dict[str, int]) -> None:
+
+def _load_feedback_cursor_timestamps(ckpt_dir: str | Path) -> dict[str, float]:
+    path = Path(ckpt_dir) / _FEEDBACK_CURSOR_TS_FILENAME
+    if not path.exists():
+        return {}
+    try:
+        raw = load_json_file(path)
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to load cursor timestamps from %s: %s", path, exc)
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, float] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool):
+            out[k] = float(v)
+    return out
+
+
+def _save_feedback_cursors(
+    ckpt_dir: str | Path,
+    cursors: dict[str, int],
+    *,
+    active_keys: Sequence[str] | None = None,
+    now: float | None = None,
+) -> None:
     root = Path(ckpt_dir)
     root.mkdir(parents=True, exist_ok=True)
     path = root / _FEEDBACK_CURSORS_FILENAME
+    ts_path = root / _FEEDBACK_CURSOR_TS_FILENAME
     lock_path = root / f".{_FEEDBACK_CURSORS_FILENAME}.lock"
+    ts_now = time.time() if now is None else float(now)
     with open(lock_path, "a+", encoding="utf-8") as lock_fh:
         if _fcntl is not None:
             _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
@@ -66,10 +100,54 @@ def _save_feedback_cursors(ckpt_dir: str | Path, cursors: dict[str, int]) -> Non
             for k, v in cursors.items():
                 merged[k] = max(merged.get(k, 0), int(v))
             atomic_write_text(path, json.dumps(merged, indent=2, sort_keys=True, allow_nan=False) + "\n")
+            timestamps = _load_feedback_cursor_timestamps(root)
+            touched = list(active_keys) if active_keys is not None else list(cursors.keys())
+            for k in touched:
+                if k in merged:
+                    timestamps[k] = ts_now
+            atomic_write_text(
+                ts_path, json.dumps(timestamps, indent=2, sort_keys=True, allow_nan=False) + "\n"
+            )
             cursors.update(merged)
         finally:
             if _fcntl is not None:
                 _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+
+
+def _replay_buffer_path(ckpt_dir: str | Path, family_key: str) -> Path:
+    if not _SAFE_REPLAY_KEY_RE.match(family_key) or ".." in family_key:
+        raise ValueError(f"Invalid replay family key: {family_key!r}")
+    root = Path(ckpt_dir).resolve()
+    target = (root / _REPLAY_DIRNAME / f"{family_key}.json").resolve()
+    if not target.is_relative_to(root):
+        raise ValueError(f"Replay path {target} escapes checkpoint root {root}.")
+    return target
+
+
+def _load_persisted_replay(
+    gen: BaseTrainingGenerator[Any], ckpt_dir: str | Path, family_key: str
+) -> dict[str, int]:
+    path = _replay_buffer_path(ckpt_dir, family_key)
+    if not path.is_file():
+        return {"negatives_loaded": 0, "positives_loaded": 0}
+    try:
+        return gen.replay.load_json(path)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        logger.warning("Failed to reload persisted replay buffer from %s: %s", path, exc)
+        return {"negatives_loaded": 0, "positives_loaded": 0}
+
+
+def _save_persisted_replay(
+    gen: BaseTrainingGenerator[Any], ckpt_dir: str | Path, family_key: str
+) -> None:
+    if len(gen.replay) == 0:
+        return
+    path = _replay_buffer_path(ckpt_dir, family_key)
+    try:
+        gen.replay.save_json(path)
+    except (OSError, ValueError) as exc:
+        logger.warning("Failed to persist replay buffer to %s: %s", path, exc)
+
 
 async def _ingest_replay_sources(
     gen: BaseTrainingGenerator[Any],
@@ -85,26 +163,16 @@ async def _ingest_replay_sources(
     other model families (defaults to non-destructive per-family cursor replay).
     """
     if dsn is not None:
-        # Keep disk blob I/O off the asyncio event loop by passing blob_store=None here
-        # and running sync blob ingestion separately via asyncio.to_thread.
+        # ingest_postgres_feedback runs sync ingest_feedback (including blob lookup
+        # and verified blob ingestion) inside asyncio.to_thread, keeping disk I/O off the loop.
         stats = await gen.ingest_postgres_feedback(
             dsn,
-            blob_store=None,
+            blob_store=blob_store,
             limit=limit,
             after_id=after_id,
             mark_consumed=mark_consumed,
         )
         new_cursor = max(after_id, int(getattr(gen, "_last_feedback_id", after_id)))
-        if blob_store is not None:
-            blob_stats = await asyncio.to_thread(
-                gen.ingest_feedback, (), blob_store=blob_store, blob_limit=limit
-            )
-            stats = {
-                "negatives_ingested": int(stats.get("negatives_ingested", 0))
-                + int(blob_stats.get("negatives_ingested", 0)),
-                "positives_ingested": int(stats.get("positives_ingested", 0))
-                + int(blob_stats.get("positives_ingested", 0)),
-            }
         return stats, new_cursor
     if blob_store is not None:
         stats = await asyncio.to_thread(gen.ingest_feedback, (), blob_store=blob_store, blob_limit=limit)
@@ -164,11 +232,31 @@ async def _ack_feedback_watermarks(
     dsn: str,
     cursors: dict[str, int],
     yukawa_cursor_key: str,
+    *,
+    ckpt_dir: str | Path | None = None,
+    active_families: Sequence[str] | None = None,
+    stale_ttl_sec: float = DEFAULT_STALE_CURSOR_TTL_SEC,
+    now: float | None = None,
 ) -> None:
     from intertwiner.blackboard_controller import ProducerName
     from intertwiner.training_generators_base import ack_feedback_watermark_in_postgres
 
-    yukawa_keys = (yukawa_cursor_key,)
+    active_set = set(active_families) if active_families is not None else None
+    timestamps = _load_feedback_cursor_timestamps(ckpt_dir) if ckpt_dir is not None else {}
+    now_ts = time.time() if now is None else float(now)
+
+    def _is_stale(key: str) -> bool:
+        if active_set is not None and key in active_set:
+            return False
+        ts = timestamps.get(key)
+        return ts is not None and (now_ts - ts) > stale_ttl_sec
+
+    fresh_yukawa = sorted(
+        k
+        for k, v in cursors.items()
+        if k.startswith("yukawa_flow_") and v > 0 and not _is_stale(k)
+    )
+    yukawa_keys = tuple(dict.fromkeys([yukawa_cursor_key, *fresh_yukawa]))
     producer_families: dict[ProducerName, tuple[str, ...]] = {
         "clifford_gatr": ("clifford",),
         "bridge_opt": ("clifford", *yukawa_keys),
@@ -178,8 +266,9 @@ async def _ack_feedback_watermarks(
     }
     watermarks: dict[ProducerName, int] = {}
     for prod, sharing_fams in producer_families.items():
-        if all(cursors.get(sf, 0) > 0 for sf in sharing_fams):
-            watermarks[prod] = min(cursors[sf] for sf in sharing_fams)
+        non_stale = [sf for sf in sharing_fams if not _is_stale(sf)]
+        if non_stale and all(cursors.get(sf, 0) > 0 for sf in non_stale):
+            watermarks[prod] = min(cursors[sf] for sf in non_stale)
     if watermarks:
         try:
             await ack_feedback_watermark_in_postgres(dsn, watermarks)

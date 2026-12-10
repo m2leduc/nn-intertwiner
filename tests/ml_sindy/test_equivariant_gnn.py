@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -187,4 +188,33 @@ def test_gnn_pass11_validation_and_weighted_wl_hash(tmp_path: Path) -> None:
     torch.testing.assert_close(
         compute_edge_staples(cplx, U, edge_indices=idx),
         compute_edge_staples(cplx, U)[:, idx],
+    )
+
+
+def test_gnn_mid_trajectory_stalled_flow_preserves_earlier_betas() -> None:
+    class _StallingLayer(GaugeEquivariantSimplicialLayer):
+        def __init__(self, stall_after: int) -> None:
+            super().__init__()
+            self.stall_after = stall_after
+            self.calls = 0
+
+        def step_with_mean_weight(
+            self, complex_2d: Any, U: torch.Tensor, *, dt: float
+        ) -> tuple[torch.Tensor, float]:
+            self.calls += 1
+            if self.calls > self.stall_after:
+                return U, 0.0
+            return super().step_with_mean_weight(complex_2d, U, dt=dt)
+
+    spec = AlgebraicSpecRef(canonical_hash="su2", cartan_type="A1")
+    stalling = _StallingLayer(stall_after=4)
+    art = run_su2_simplicial_rg_experiment(
+        spec, L=6, beta_bare=2.6, batch_size=6, flow_steps=8, flow_dt=0.05, layer=stalling, seed=11
+    )
+    t_vals = [s.scale_log_mu for s in art.spec.rg_trajectory]
+    assert len(t_vals) == 4
+    assert all(t_vals[i] > t_vals[i + 1] for i in range(len(t_vals) - 1))
+    assert any(
+        s.beta_estimates is not None and abs(s.beta_estimates["a_su2_plaq"]) > 1e-6
+        for s in art.spec.rg_trajectory
     )
