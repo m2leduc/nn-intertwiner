@@ -144,17 +144,31 @@ def rref_sparsify(mat: np.ndarray, tol: float = 1e-8) -> np.ndarray:
     return np.asarray(A[keep], dtype=np.float64)
 
 def float_to_rational_safe(
-    val: float, *, strict_tol: float = 1e-6, max_denom: int = 10**4
+    val: float,
+    *,
+    strict_tol: float = 1e-6,
+    max_denom: int = 10**4,
+    zero_tol: float = 1e-15,
 ) -> ExactRational:
-    """Snap to exact small-denominator rational if close; else bounded by max_denom."""
+    """
+    Snap to exact small-denominator rational if close; else quantize with scaled
+    denominators so small nonzero physical couplings (< 1/max_denom) are never
+    silently snapped to 0.
+    """
     if not math.isfinite(val):
         raise ValueError(f"Cannot convert non-finite float {val!r} to ExactRational.")
-    if abs(val) < 1e-12:
+    if val == 0.0 or abs(val) <= zero_tol:
         return ExactRational(p=0, q=1)
     try:
-        return ExactRational.from_float(val, tol=strict_tol, max_denominator=max_denom)
+        return ExactRational.from_float(
+            val, tol=strict_tol, max_denominator=max_denom, zero_tol=zero_tol
+        )
     except ValueError:
         frac = Fraction(val).limit_denominator(max_denom)
+        if frac == 0 or (abs(val) < 1.0 and abs(float(frac) - val) > 1e-3 * abs(val)):
+            scale_exp = max(0, math.ceil(-math.log10(abs(val))))
+            scaled_den = min(max(max_denom, 10 ** (scale_exp + 4)), 10**18)
+            frac = Fraction(val).limit_denominator(scaled_den)
         return ExactRational.from_fraction(frac)
 
 def _snap_coeffs_to_rationals(
@@ -164,18 +178,29 @@ def _snap_coeffs_to_rationals(
     coeff_tol: float = 1e-8,
     rat_tol: float = 1e-6,
     max_denom: int = 10**4,
+    active_mask: Sequence[bool] | None = None,
 ) -> tuple[list[ExactRational], np.ndarray]:
     """Snap a coefficient vector to ExactRationals and return both rationals and float values."""
-    nz_indices = [i for i, c in enumerate(coeffs) if abs(c) > coeff_tol]
+    if active_mask is not None:
+        nz_indices = [
+            i
+            for i, (c, keep) in enumerate(zip(coeffs, active_mask, strict=True))
+            if keep and abs(c) > coeff_tol
+        ]
+    else:
+        nz_indices = [i for i, c in enumerate(coeffs) if abs(c) > coeff_tol]
     rats = [ExactRational(p=0, q=1) for _ in coeffs]
     snapped = np.zeros(len(coeffs), dtype=np.float64)
     if not nz_indices:
         return rats, snapped
 
     scale = float(coeffs[nz_indices[0]]) if make_monic else 1.0
+    zero_tol = 0.0 if active_mask is not None else 1e-15
     for i in nz_indices:
         c_scaled = float(coeffs[i] / scale)
-        rat = float_to_rational_safe(c_scaled, strict_tol=rat_tol, max_denom=max_denom)
+        rat = float_to_rational_safe(
+            c_scaled, strict_tol=rat_tol, max_denom=max_denom, zero_tol=zero_tol
+        )
         rats[i] = rat
         snapped[i] = float(rat.p) / float(rat.q)
     return rats, snapped
@@ -189,6 +214,7 @@ def linear_combo_to_ast(
     coeff_tol: float = 1e-8,
     rat_tol: float = 1e-6,
     max_denom: int = 10**4,
+    active_mask: Sequence[bool] | None = None,
 ) -> tuple[ExprAST, int]:
     """Convert a sparse linear combination of BasisTerms into a canonical ExprAST."""
     rats, _ = _snap_coeffs_to_rationals(
@@ -197,6 +223,7 @@ def linear_combo_to_ast(
         coeff_tol=coeff_tol,
         rat_tol=rat_tol,
         max_denom=max_denom,
+        active_mask=active_mask,
     )
     ast_terms: list[ExprAST] = []
 

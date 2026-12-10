@@ -84,8 +84,13 @@ def pack_jet_trajectories(
     symbol_order: Sequence[str] | None = None,
 ) -> JetDataset:
     """Convert one or more JetSpaceSample trajectories into aligned FP64 arrays."""
-    if not trajectories or not trajectories[0]:
+    if not trajectories:
         raise ValueError("At least one non-empty JetSpaceSample trajectory is required.")
+    for traj_idx, traj in enumerate(trajectories):
+        if not traj:
+            raise ValueError(
+                f"Trajectory at index {traj_idx} is empty; all JetSpaceSample trajectories must be non-empty."
+            )
 
     first = trajectories[0][0]
     names = tuple(symbol_order) if symbol_order is not None else tuple(sorted(first.jets.keys()))
@@ -98,8 +103,6 @@ def pack_jet_trajectories(
     xdot_list: list[np.ndarray] = []
 
     for traj in trajectories:
-        if not traj:
-            continue
         t_arr = np.array([s.scale_log_mu for s in traj], dtype=np.float64)
         x_arr = np.array([[s.jets[n][0] for n in names] for s in traj], dtype=np.float64)
         xdot_arr = np.array([[s.jets[n][1] for n in names] for s in traj], dtype=np.float64)

@@ -7,7 +7,6 @@ from typing import Any, Literal
 import numpy as np
 
 from intertwiner.blackboard_ast import (
-    ExactRational,
     ExprAST,
     canonicalize_ast,
     hash_expr_ast,
@@ -20,11 +19,18 @@ from .basis import (
     _snap_coeffs_to_rationals,
     build_basis_terms,
     eval_basis_and_jacobian,
-    float_to_rational_safe,
     linear_combo_to_ast,
     rref_sparsify,
 )
-from .models import CandidateInvariant, JetDataset, SymmetryGenerator
+from .models import CandidateInvariant, JetDataset
+from .symmetries import discover_symmetries_and_structure_constants
+
+__all__ = [
+    "SINDyVectorField",
+    "discover_symmetries_and_structure_constants",
+    "discover_unnamed_invariants",
+    "fit_jet_sindy",
+]
 
 # Optional integrations (clean pure-NumPy/PyTorch fallbacks included)
 ps: Any = None
@@ -86,6 +92,7 @@ def fit_jet_sindy(
     Phi, _ = eval_basis_and_jacobian(X, terms)
     xdot_global_norm = float(np.linalg.norm(Xdot))
 
+    support_mask = np.zeros((N, P), dtype=bool)
     if backend == "pysindy":
         if ps is None:
             raise ImportError("pysindy is not installed; use backend='numpy_stlsq'.")
@@ -110,6 +117,7 @@ def fit_jet_sindy(
             pred = model.predict(X)
             coeffs = np.linalg.lstsq(Phi, pred, rcond=None)[0].T
             coeffs[np.abs(coeffs) < threshold] = 0.0
+        support_mask = coeffs != 0.0
     else:
         col_norms = np.linalg.norm(Phi, axis=0)
         col_norms[col_norms < 1e-15] = 1.0
@@ -134,6 +142,7 @@ def fit_jet_sindy(
                 contrib = np.abs(w)
                 new_active = contrib >= threshold
                 if not np.any(new_active):
+                    active = np.zeros(P, dtype=bool)
                     w = np.zeros(P, dtype=np.float64)
                     break
                 if np.array_equal(new_active, active):
@@ -144,18 +153,21 @@ def fit_jet_sindy(
                 w[active] = _solve_ridge_lstsq(Phi_sub, y_scaled, ridge_alpha)
 
             coeffs[i] = (w * y_norm) / col_norms
+            support_mask[i] = active & (coeffs[i] != 0.0)
 
-    # Snap to exact rationals first, then measure residual_l2 on the snapped coefficients
+    # Snap active STLSQ support entries to exact rationals (preserving small physical couplings)
+    # and measure residual_l2 on the snapped coefficients.
     asts: dict[str, ExprAST] = {}
     hashes: dict[str, str] = {}
     coeffs_snapped = np.zeros_like(coeffs)
     for i, name in enumerate(dataset.symbol_names):
+        mask_i = support_mask[i].tolist()
         _, snapped_i = _snap_coeffs_to_rationals(
-            coeffs[i], make_monic=False, coeff_tol=1e-7
+            coeffs[i], make_monic=False, coeff_tol=0.0, active_mask=mask_i
         )
         coeffs_snapped[i] = snapped_i
         ast_i, _ = linear_combo_to_ast(
-            coeffs[i], terms, dataset.symbol_names, make_monic=False, coeff_tol=1e-7
+            coeffs[i], terms, dataset.symbol_names, make_monic=False, coeff_tol=0.0, active_mask=mask_i
         )
         canon_i, h_i = hash_expr_ast(ast_i, make_monic=False)
         asts[name] = canon_i
@@ -194,6 +206,9 @@ def discover_unnamed_invariants(
       3. Filter out functionally dependent duplicates via gradient Jacobian rank.
       4. Evaluate max_drift_dh_dt directly on the emitted monic canonical ExprAST.
     """
+    if max_invariants is not None and max_invariants <= 0:
+        return []
+
     X, Xdot = dataset.x_all, dataset.xdot_all
     N = dataset.ambient_dim
 
@@ -273,29 +288,6 @@ def discover_unnamed_invariants(
         row = np.zeros_like(norm_row)
         row[nz_idx] = norm_row[nz_idx] / scales[nz_idx]
 
-        # Gradient of candidate h at probe points: grad_h[m, j] = sum_p row[p] * dPhi[m, p, j]
-        grad_probe = np.einsum("p,mpj->mj", row, dPhi_eff[probe_idx])
-        grad_norm = np.linalg.norm(grad_probe, axis=1, keepdims=True)
-        if float(np.median(grad_norm)) < 1e-12:
-            continue
-
-        # Project grad_probe orthogonal to already-accepted invariant gradients pointwise
-        if accepted_grads:
-            is_indep = False
-            for m_idx in range(grad_probe.shape[0]):
-                G_prev = np.stack([g[m_idx] for g in accepted_grads], axis=1)  # (N, k)
-                g_cur = grad_probe[m_idx]
-                g_c_norm = float(np.linalg.norm(g_cur))
-                if g_c_norm < 1e-12:
-                    continue
-                proj_coef, _, _, _ = np.linalg.lstsq(G_prev, g_cur, rcond=None)
-                resid = float(np.linalg.norm(g_cur - G_prev @ proj_coef))
-                if resid > 1e-4 * g_c_norm:
-                    is_indep = True
-                    break
-            if not is_indep:
-                continue
-
         # Rescale active entries by min(|row[nz]|) so every active term has |c| >= 1.0
         # before rational snapping with make_monic=False (preventing multi-scale terms like 1e-8 from being dropped),
         # then let canonicalize_ast(..., make_monic=True) divide by the exact grlex-leading term.
@@ -313,7 +305,7 @@ def discover_unnamed_invariants(
         if expr_ast.op == "rat":
             continue
 
-        # Evaluate drift directly on the emitted canonical monic ExprAST (zero scale mismatch)
+        # Evaluate drift AND gradient strictly on the emitted rational-snapped canonical ExprAST
         _, grad_ast = _eval_ast_and_grad(expr_ast, dataset.symbol_names, X_eval)
         dh_dt = np.sum(grad_ast * Xdot_eval, axis=-1)
         max_drift = float(np.max(np.abs(dh_dt)))
@@ -322,6 +314,31 @@ def discover_unnamed_invariants(
         rel_drift = (max_drift / max_term_scale) if max_term_scale > 1e-15 else 0.0
         if not math.isfinite(max_drift) or rel_drift > max_rel_drift_tol:
             continue
+
+        # Functional independence check strictly on the snapped AST gradient at probe_idx
+        if eval_trajectories_xdot is None:
+            grad_probe = grad_ast[probe_idx]
+        else:
+            _, grad_probe = _eval_ast_and_grad(expr_ast, dataset.symbol_names, X[probe_idx])
+        grad_norm = np.linalg.norm(grad_probe, axis=1, keepdims=True)
+        if not np.all(np.isfinite(grad_probe)) or float(np.median(grad_norm)) < 1e-12:
+            continue
+
+        if accepted_grads:
+            is_indep = False
+            for m_idx in range(grad_probe.shape[0]):
+                G_prev = np.stack([g[m_idx] for g in accepted_grads], axis=1)  # (N, k)
+                g_cur = grad_probe[m_idx]
+                g_c_norm = float(np.linalg.norm(g_cur))
+                if g_c_norm < 1e-12:
+                    continue
+                proj_coef, _, _, _ = np.linalg.lstsq(G_prev, g_cur, rcond=None)
+                resid = float(np.linalg.norm(g_cur - G_prev @ proj_coef))
+                if resid > 1e-4 * g_c_norm:
+                    is_indep = True
+                    break
+            if not is_indep:
+                continue
 
         accepted_grads.append(grad_probe)
         candidates.append(
@@ -334,161 +351,3 @@ def discover_unnamed_invariants(
         )
 
     return candidates
-
-# =============================================================================
-# 6. Infinitesimal Symmetry Discovery ([L, F] = 0) & Exact Structure Constants
-# =============================================================================
-
-def discover_symmetries_and_structure_constants(
-    dataset: JetDataset,
-    sindy_field: SINDyVectorField,
-    *,
-    max_sym_degree: int = 1,
-    include_constant_translations: bool = False,
-    sym_sv_tol: float = 1e-6,
-    closure_tol: float = 1e-5,
-    max_probe_points: int = 256,
-) -> tuple[list[SymmetryGenerator], dict[str, ExactRational] | None]:
-    """
-    Solve [L, F] = 0 over polynomial vector fields up to degree `max_sym_degree`:
-      [E_{k,a}, F]^j = m_a * dF^j/dx_k - delta_{jk} * (grad m_a . F).
-    Sparsifies the nullspace via RREF, computes exact Lie brackets [L_a, L_b],
-    and extracts ExactRational structure constants f^c_{ab} for gap_lie_verifier.py.
-    """
-    X_full = dataset.x_all
-    M_full, N = X_full.shape
-    probe_idx = np.linspace(0, M_full - 1, min(max_probe_points, M_full), dtype=int)
-    X = X_full[probe_idx]
-    M = X.shape[0]
-
-    F_vals, J_F = sindy_field.eval_F_and_J(X)  # (M, N), (M, N, N)
-
-    monoms = build_basis_terms(
-        N, max_sym_degree, include_constant=include_constant_translations, include_inverse=False
-    )
-    P = len(monoms)
-    if P == 0:
-        return [], None
-
-    Phi_m, dPhi_m = eval_basis_and_jacobian(X, monoms)  # (M, P), (M, P, N)
-    # Lie derivative of each monomial along F: (grad m_a . F) -> shape (M, P)
-    F_dot_grad_m = np.einsum("mpj,mj->mp", dPhi_m, F_vals)
-
-    # Basis index b = k * P + p corresponds to E_{k, p} = m_p(x) * d/dx_k
-    K_basis = N * P
-    C_mat = np.zeros((M * N, K_basis), dtype=np.float64)
-    col_scales = np.ones(K_basis, dtype=np.float64)
-
-    for k in range(N):
-        for p in range(P):
-            b_idx = k * P + p
-            rms_m = float(np.sqrt(np.mean(Phi_m[:, p] ** 2)))
-            scale = max(rms_m, 1e-12)
-            col_scales[b_idx] = scale
-
-            # [E_{k,p}, F]^j(x_m) = m_p(x_m) * J_F[m, j, k] - delta_{jk} * F_dot_grad_m[m, p]
-            bracket = Phi_m[:, p : p + 1] * J_F[:, :, k]  # (M, N)
-            bracket[:, k] -= F_dot_grad_m[:, p]
-            C_mat[:, b_idx] = (bracket / scale).reshape(M * N)
-
-    # Use full_matrices=True so the right nullspace is never truncated when M*N < K_basis
-    _, svals, Vt = np.linalg.svd(C_mat, full_matrices=True)
-    svals_full = np.zeros(K_basis, dtype=np.float64)
-    svals_full[: len(svals)] = svals
-    s_ref = max(float(svals_full[0]), 1e-15) if K_basis > 0 else 1e-15
-    null_mask = svals_full < (sym_sv_tol * s_ref)
-    if not np.any(null_mask):
-        return [], None
-
-    # Sparsify via RREF in normalized space BEFORE unscaling
-    sparse_gens_norm = rref_sparsify(Vt[null_mask], tol=1e-7)
-    sparse_gens = sparse_gens_norm / col_scales
-    n_gens = sparse_gens.shape[0]
-
-    # Precompute vector-field values V_a(X) and exact Jacobians J_a(X) AFTER rational snapping
-    gen_V: list[np.ndarray] = []
-    gen_J: list[np.ndarray] = []
-    generators: list[SymmetryGenerator] = []
-    f_scale = max(1.0, float(np.max(np.abs(F_vals)))) if F_vals.size else 1.0
-    max_snapped_comm_tol = max(closure_tol, 1e-3) * f_scale
-
-    for g_idx in range(n_gens):
-        coeff_mat = sparse_gens[g_idx].reshape(N, P)  # (N, P)
-        # Normalize each generator so its largest coefficient magnitude is 1
-        max_abs = float(np.max(np.abs(coeff_mat)))
-        if max_abs > 1e-12:
-            coeff_mat = coeff_mat / max_abs
-
-        coeff_snapped = np.zeros_like(coeff_mat)
-        vf_ast: dict[str, ExprAST] = {}
-        for k, sym_name in enumerate(dataset.symbol_names):
-            _, snapped_k = _snap_coeffs_to_rationals(
-                coeff_mat[k], make_monic=False, coeff_tol=1e-7
-            )
-            coeff_snapped[k] = snapped_k
-            ast_k, _ = linear_combo_to_ast(
-                coeff_mat[k], monoms, dataset.symbol_names, make_monic=False, coeff_tol=1e-7
-            )
-            vf_ast[sym_name] = ast_k
-
-        if float(np.max(np.abs(coeff_snapped))) <= 1e-12:
-            continue
-
-        V_a = Phi_m @ coeff_snapped.T                           # (M, N)
-        if float(np.max(np.abs(V_a))) <= 1e-12:
-            continue
-        J_a = np.einsum("kp,mpj->mkj", coeff_snapped, dPhi_m)   # (M, N, N)
-        comm_a = np.einsum("mj,mkj->mk", V_a, J_F) - np.einsum("mj,mkj->mk", F_vals, J_a)
-        res_inf = float(np.max(np.abs(comm_a)))
-        if not math.isfinite(res_inf) or res_inf > max_snapped_comm_tol:
-            continue
-
-        gen_V.append(V_a)
-        gen_J.append(J_a)
-
-        generators.append(
-            SymmetryGenerator(
-                name=f"L{len(generators) + 1}",
-                vector_field_ast=vf_ast,
-                commutator_residual_inf=res_inf,
-            )
-        )
-
-    n_gens = len(generators)
-    # Compute exact structure constants [L_a, L_b] = sum_c f^c_{ab} L_c.
-    # Note: returns {} (empty dict, not None) for a closed abelian Lie algebra,
-    # and None only when the generators fail to close under the Lie bracket.
-    if n_gens == 0:
-        return generators, None
-
-    basis_flat = np.column_stack([V.reshape(M * N) for V in gen_V])  # (MN, n_gens)
-    s_basis = np.linalg.svd(basis_flat, compute_uv=False)
-    if s_basis.size < n_gens or float(s_basis[-1]) <= 1e-8 * max(float(s_basis[0]), 1e-15):
-        return generators, None
-    sc_dict: dict[str, ExactRational] = {}
-    is_closed = True
-
-    for a in range(n_gens):
-        for b in range(a + 1, n_gens):
-            br_ab = (
-                np.einsum("mj,mkj->mk", gen_V[a], gen_J[b])
-                - np.einsum("mj,mkj->mk", gen_V[b], gen_J[a])
-            ).reshape(M * N)
-
-            br_norm = float(np.linalg.norm(br_ab))
-            if br_norm < 1e-10:
-                continue  # Commuting pair
-
-            f_vec, _, _, _ = np.linalg.lstsq(basis_flat, br_ab, rcond=None)
-            fit_resid = float(np.linalg.norm(basis_flat @ f_vec - br_ab))
-            if fit_resid > closure_tol * max(1.0, br_norm):
-                is_closed = False
-                continue
-
-            for c in range(n_gens):
-                if abs(f_vec[c]) > 1e-6:
-                    sc_dict[f"L{a + 1},L{b + 1}->L{c + 1}"] = float_to_rational_safe(
-                        float(f_vec[c]), strict_tol=1e-5
-                    )
-
-    return generators, (sc_dict if is_closed else None)

@@ -392,7 +392,7 @@ def compile_sindy_conservation_bundle(
             axioms.append(f"LEAN4_ALGEBRAIC_Z_SYMMETRY_COMMUTATOR_{safe_g.upper()}")
 
     # 3. Prove [L_a, L_b] = f^c_{ab} L_c directly linking symmetry_generators to structure_constants
-    if structure_constants:
+    if structure_constants is not None and (bool(structure_constants) or bool(symmetry_generators)):
         if not verify_symmetries or not compiled_gens:
             raise ValueError(
                 "Cannot certify structure_constants alongside vector_field_ast without matching "

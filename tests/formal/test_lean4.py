@@ -592,3 +592,31 @@ def test_lean4_soundness_theorem_emission_and_sindy_guards() -> None:
     assert "PExpr.existsNonConstant" in ind_bundle.lean_source
     assert "sindy_invariants_functionally_independent" in ind_bundle.theorem_names
     assert "LEAN4_ALGEBRAIC_Z_FUNCTIONAL_INDEPENDENCE" in ind_bundle.checked_axioms
+
+    # Abelian structure_constants={} alongside symmetry_generators emits Lie closure & Jacobi Lean 4 blocks
+    abelian_payload = DynamicalInvariantSpec(
+        phase_symbols=[SymbolDecl(name="x"), SymbolDecl(name="y")],
+        jet_order=1,
+        ambient_dim=2,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=0,
+        noise_scale_plateau=(0.01, 0.1),
+        vector_field_ast={"x": sympy_to_ast(x), "y": sympy_to_ast(2 * y)},
+        symmetry_generators=[
+            SymmetryGenerator(
+                name="L1",
+                vector_field_ast={"x": sympy_to_ast(x), "y": sympy_to_ast(sp.Integer(0))},
+                commutator_residual_inf=0.0,
+            ),
+            SymmetryGenerator(
+                name="L2",
+                vector_field_ast={"x": sympy_to_ast(sp.Integer(0)), "y": sympy_to_ast(y)},
+                commutator_residual_inf=0.0,
+            ),
+        ],
+        structure_constants={},
+    ).model_dump(mode="json")
+    ab_bundle = Lean4ConservationPlugin().compile_artifact_bundle("DYNAMICAL_INVARIANT", abelian_payload)
+    assert "lie_antisymmetry" in ab_bundle.theorem_names
+    assert "lie_jacobi_identity" in ab_bundle.theorem_names
+    assert any(t.startswith("sindy_lie_closure_0_1_") for t in ab_bundle.theorem_names)

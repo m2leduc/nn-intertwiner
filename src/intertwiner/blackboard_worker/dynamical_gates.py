@@ -261,7 +261,7 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                                 {"generator": gen.name, "component": s_out.name, "generator_index": g_idx},
                             )
 
-                if sc_passed and sc_tensor and not failures and len(compiled_sym_vfs) == len(sc_names):
+                if sc_passed and not failures and len(compiled_sym_vfs) == len(sc_names):
                     for a in range(len(compiled_sym_vfs)):
                         name_a, vf_a = compiled_sym_vfs[a]
                         for b in range(a + 1, len(compiled_sym_vfs)):
@@ -376,7 +376,10 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
         drift_limit = precision_floor if precision_floor is not None else self.drift_tol
         axioms = ["INVARIANT_AST_CANONICAL"]
 
-        if not spec.conserved_invariants and not spec.structure_constants and not spec.symmetry_generators:
+        has_sc = spec.structure_constants is not None and (
+            bool(spec.structure_constants) or bool(spec.symmetry_generators)
+        )
+        if not spec.conserved_invariants and not has_sc and not spec.symmetry_generators:
             empty_witness: dict[str, Any] = {"violation": "EMPTY_DYNAMICAL_INVARIANT"}
             return GateEvaluationResult(
                 target_hash=target_hash,
@@ -398,7 +401,7 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
         sc_log_hash = ""
         sc_names: list[str] = []
         sc_tensor: dict[tuple[int, int, int], Fraction] = {}
-        if spec.structure_constants:
+        if has_sc:
             err_res, sc_passed, sc_engine, sc_axioms, sc_log_hash, sc_names, sc_tensor = (
                 self._verify_structure_constants_subgate(target_hash, spec, parents, axioms)
             )

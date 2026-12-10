@@ -408,3 +408,69 @@ def test_dispatcher_undecided_without_gap_and_fails_missing_anomaly_fields() -> 
     )
     assert r_coset.verdict == "FAIL" and r_coset.counterexample_witness is not None
     assert r_coset.counterexample_witness["violation"] == "MISSING_DECLARED_ANOMALY_FIELDS"
+
+
+def test_dispatcher_verifies_abelian_empty_dict_structure_constants() -> None:
+    import sympy as sp
+
+    from intertwiner.blackboard_ast import sympy_to_ast
+    from intertwiner.blackboard_worker import VerificationGateDispatcher
+    from intertwiner.jet_sindy_poincare import DynamicalInvariantSpec, SymbolDecl, SymmetryGenerator
+
+    x, y = sp.symbols("x y")
+    disp = VerificationGateDispatcher(gap_binary="nonexistent_gap_bin_xyz")
+
+    # Genuine 2D abelian symmetry algebra: L1 = x d/dx, L2 = y d/dy commute ([L1, L2] = 0)
+    abelian_ok = DynamicalInvariantSpec(
+        phase_symbols=[SymbolDecl(name="x"), SymbolDecl(name="y")],
+        jet_order=1,
+        ambient_dim=2,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=0,
+        noise_scale_plateau=(0.01, 0.1),
+        vector_field_ast={"x": sympy_to_ast(x), "y": sympy_to_ast(2 * y)},
+        symmetry_generators=[
+            SymmetryGenerator(
+                name="L1",
+                vector_field_ast={"x": sympy_to_ast(x), "y": sympy_to_ast(sp.Integer(0))},
+                commutator_residual_inf=0.0,
+            ),
+            SymmetryGenerator(
+                name="L2",
+                vector_field_ast={"x": sympy_to_ast(sp.Integer(0)), "y": sympy_to_ast(y)},
+                commutator_residual_inf=0.0,
+            ),
+        ],
+        structure_constants={},
+    ).model_dump(mode="json")
+    r_ok = disp.evaluate(canonical_hash="3" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=abelian_ok)
+    assert r_ok.verdict == "PASS" and r_ok.granted_state == "SYMBOLIC_PASS"
+    assert "LIE_ANTISYMMETRY" in r_ok.checked_axioms and "JACOBI_IDENTITY" in r_ok.checked_axioms
+
+    # Non-commuting generators falsely declaring abelian structure_constants={} must FAIL closure
+    # F = (0, y) commutes with both L1 = x d/dx and L2 = x^2 d/dx, while [L1, L2] = x^2 d/dx != 0
+    abelian_false = DynamicalInvariantSpec(
+        phase_symbols=[SymbolDecl(name="x"), SymbolDecl(name="y")],
+        jet_order=1,
+        ambient_dim=2,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=0,
+        noise_scale_plateau=(0.01, 0.1),
+        vector_field_ast={"x": sympy_to_ast(sp.Integer(0)), "y": sympy_to_ast(y)},
+        symmetry_generators=[
+            SymmetryGenerator(
+                name="L1",
+                vector_field_ast={"x": sympy_to_ast(x), "y": sympy_to_ast(sp.Integer(0))},
+                commutator_residual_inf=0.0,
+            ),
+            SymmetryGenerator(
+                name="L2",
+                vector_field_ast={"x": sympy_to_ast(x**2), "y": sympy_to_ast(sp.Integer(0))},
+                commutator_residual_inf=0.0,
+            ),
+        ],
+        structure_constants={},
+    ).model_dump(mode="json")
+    r_bad = disp.evaluate(canonical_hash="4" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=abelian_false)
+    assert r_bad.verdict == "FAIL" and r_bad.counterexample_witness is not None
+    assert r_bad.counterexample_witness["violation"] == "INVARIANT_DRIFT_EXCEEDED"

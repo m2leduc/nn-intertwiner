@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -25,7 +26,8 @@ class NoiseConditionedDenoiser(nn.Module):
 
     def forward(self, x_noisy: torch.Tensor, log10_L: torch.Tensor) -> torch.Tensor:
         inp = torch.cat([x_noisy, log10_L], dim=-1)
-        out: torch.Tensor = x_noisy + self.net(inp)
+        L = torch.pow(10.0, log10_L)
+        out: torch.Tensor = x_noisy + L * self.net(inp)
         return out
 
 @dataclass(frozen=True)
@@ -66,6 +68,11 @@ def estimate_intrinsic_dimension_ai_poincare(
     n_sweep = max(1, int(n_sweep))
     n_probes = max(2, int(n_probes))
     n_anchors = max(1, int(n_anchors))
+    lo_log, hi_log = float(log10_L_range[0]), float(log10_L_range[1])
+    if (not math.isfinite(lo_log)) or (not math.isfinite(hi_log)) or lo_log >= hi_log:
+        raise ValueError(
+            f"log10_L_range must be finite with lo < hi, got {log10_L_range!r}."
+        )
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # Standardize active coordinates; constant coordinates stay 0
@@ -79,7 +86,7 @@ def estimate_intrinsic_dimension_ai_poincare(
             ambient_dim=N,
             intrinsic_dim_est=0.0,
             invariant_count_gap=N,
-            noise_scale_plateau=(10.0 ** log10_L_range[0], 10.0 ** log10_L_range[1]),
+            noise_scale_plateau=(10.0 ** lo_log, 10.0 ** hi_log),
             sweep_L=[],
             sweep_dim_soft=[],
             sweep_dim_hard=[],
@@ -88,18 +95,22 @@ def estimate_intrinsic_dimension_ai_poincare(
     Z_act = (X_manifold[:, active_mask] - mean[active_mask]) / std[active_mask]
     Z_t = torch.tensor(Z_act, dtype=torch.float64, device=dev)
 
+    # Bound network capacity and training budget on small-M trajectories to prevent
+    # discrete-point memorization while keeping full Monte Carlo noise batching.
+    eff_hidden = min(hidden_dim, max(32, 2 * M))
+    eff_steps = min(train_steps, max(600, 15 * M)) if train_steps > 0 else 0
+
     fork_devices = [dev] if dev.type == "cuda" else []
     with torch.random.fork_rng(devices=fork_devices):
         torch.manual_seed(seed)
-        model = NoiseConditionedDenoiser(n_active, hidden_dim=hidden_dim).to(
+        model = NoiseConditionedDenoiser(n_active, hidden_dim=eff_hidden).to(
             device=dev, dtype=torch.float64
         )
         opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, train_steps))
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, eff_steps))
 
-        lo_log, hi_log = log10_L_range
         model.train()
-        for _ in range(train_steps):
+        for _ in range(eff_steps):
             idx = torch.randint(0, M, (batch_size,), device=dev)
             z_clean = Z_t[idx]
             logL = torch.empty((batch_size, 1), dtype=torch.float64, device=dev).uniform_(lo_log, hi_log)
@@ -121,7 +132,10 @@ def estimate_intrinsic_dimension_ai_poincare(
         anchors = Z_t[anchor_indices]  # (A, n_active)
         A = anchors.shape[0]
 
-        log_grid = np.linspace(lo_log + 0.15, hi_log - 0.05, n_sweep)
+        span = hi_log - lo_log
+        grid_lo = lo_log + min(0.15, 0.10 * span)
+        grid_hi = hi_log - min(0.05, 0.05 * span)
+        log_grid = np.linspace(grid_lo, grid_hi, n_sweep)
         sweep_L: list[float] = []
         sweep_soft: list[float] = []
         sweep_hard: list[int] = []
@@ -146,9 +160,10 @@ def estimate_intrinsic_dimension_ai_poincare(
                 sweep_soft.append(float(np.median(d_soft_per_anchor)))
                 sweep_hard.append(int(np.round(np.median(d_hard_per_anchor))))
 
-    # Identify widest stable integer plateau (breaking ties by minimum soft-dim variance)
-    best_run: tuple[int, int] = (0, len(sweep_hard) - 1)
-    best_score: tuple[int, float] = (-1, -1e9)
+    # Identify widest stable integer plateau, excluding trivial d=0 saturation and
+    # preferring genuine interior plateaus (0 < d < n_active, len >= 2) over saturated
+    # boundary regimes (d = n_active at tiny L).
+    runs: list[tuple[int, int, int, int, float]] = []
     start = 0
     while start < len(sweep_hard):
         end = start
@@ -156,13 +171,23 @@ def estimate_intrinsic_dimension_ai_poincare(
             end += 1
         run_len = end - start + 1
         run_var = float(np.var(sweep_soft[start : end + 1]))
-        score = (run_len, -run_var)
-        if score > best_score:
-            best_score = score
-            best_run = (start, end)
+        runs.append((start, end, sweep_hard[start], run_len, run_var))
         start = end + 1
 
-    i0, i1 = best_run
+    positive_runs = [r for r in runs if r[2] > 0]
+    pool = positive_runs if positive_runs else runs
+    interior_runs = [r for r in pool if 0 < r[2] < n_active and r[3] >= 2]
+    candidates = interior_runs if interior_runs else pool
+
+    best = max(
+        candidates,
+        key=lambda r: (
+            r[3],
+            int(not (r[0] == 0 and r[2] == n_active)),
+            -r[4],
+        ),
+    )
+    i0, i1 = best[0], best[1]
     d_est = float(np.median(sweep_soft[i0 : i1 + 1]))
     d_round = int(np.clip(round(d_est), 0, N))
     gap = N - d_round

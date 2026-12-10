@@ -362,7 +362,9 @@ def compile_lie_structure_constant_blocks(
     DynamicalInvariantSpec with non-empty structure_constants.
     Returns (blocks, theorem_names, checked_axioms).
     """
-    if not spec.structure_constants:
+    if spec.structure_constants is None or (
+        not spec.structure_constants and not spec.symmetry_generators
+    ):
         return [], [], []
     gen_names = [g.name for g in spec.symmetry_generators] or None
     names, tensor, antisym_w = normalize_structure_constants(

@@ -73,7 +73,7 @@ class Lean4ConservationPlugin(Lean4VerifierPlugin):
                     phase_symbol_order=phase_order,
                     symmetry_generators=spec.symmetry_generators,
                     verify_symmetries=self.verify_symmetries,
-                    structure_constants=spec.structure_constants or None,
+                    structure_constants=spec.structure_constants,
                     extra_tail_blocks=extra_blocks,
                     extra_theorems=extra_thms,
                     extra_axioms=extra_ax,
