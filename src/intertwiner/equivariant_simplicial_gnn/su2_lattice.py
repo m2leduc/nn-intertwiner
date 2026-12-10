@@ -88,10 +88,18 @@ def compute_rect_wilson_loops(
         W = quat_mul(W, quat_orient(U[..., re[:, k], :], rs[:, k]))
     return W[..., 0]
 
-def compute_edge_staples(complex_2d: TorusCellComplex2D, U: torch.Tensor) -> torch.Tensor:
-    """Compute both staples S_{e,0}, S_{e,1} for every edge e: shape (..., n1, 2, 4)."""
-    se = complex_2d.staple_edges_t  # (n1, 2, 3)
-    ss = complex_2d.staple_signs_t  # (n1, 2, 3)
+def compute_edge_staples(
+    complex_2d: TorusCellComplex2D,
+    U: torch.Tensor,
+    edge_indices: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute both staples S_{e,0}, S_{e,1} for selected edges (or all n1 edges): shape (..., K, 2, 4)."""
+    if edge_indices is None:
+        se = complex_2d.staple_edges_t  # (n1, 2, 3)
+        ss = complex_2d.staple_signs_t  # (n1, 2, 3)
+    else:
+        se = complex_2d.staple_edges_t[edge_indices]  # (K, 2, 3)
+        ss = complex_2d.staple_signs_t[edge_indices]  # (K, 2, 3)
     a = quat_orient(U[..., se[:, :, 0], :], ss[:, :, 0])
     b = quat_orient(U[..., se[:, :, 1], :], ss[:, :, 1])
     c = quat_orient(U[..., se[:, :, 2], :], ss[:, :, 2])
@@ -110,6 +118,8 @@ def sample_su2_wilson_ensemble(
     Vectorized checkerboard Metropolis sampler for 2D pure SU(2) Wilson gauge theory
     S[U] = -beta * sum_f (1/2) Tr(P_f). Exact detailed balance on 4 disjoint sublattices.
     """
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
     L = complex_2d.L
     if L % 2 != 0:
         raise ValueError(
@@ -139,7 +149,7 @@ def sample_su2_wilson_ensemble(
     with torch.no_grad():
         for _ in range(n_sweeps):
             for sub_idx in sublattices:
-                staples = compute_edge_staples(complex_2d, U)[:, sub_idx]  # (B, K, 2, 4)
+                staples = compute_edge_staples(complex_2d, U, edge_indices=sub_idx)  # (B, K, 2, 4)
                 staple_sum = staples.sum(dim=-2)                           # (B, K, 4)
                 U_cur = U[:, sub_idx]
 

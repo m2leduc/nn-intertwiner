@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import argparse
-import math
+import os
 from typing import Any, Literal
 
 from intertwiner._shared import (
     non_negative_float as _non_negative_float,
+)
+from intertwiner._shared import (
+    non_negative_int as _non_negative_int,
+)
+from intertwiner._shared import (
+    positive_float as _positive_float,
 )
 from intertwiner._shared import (
     positive_int as _positive_int,
@@ -22,18 +28,6 @@ ALL_TRAIN_TARGETS: tuple[SingleTrainTarget, ...] = (
 )
 
 
-def _non_negative_int(value: str) -> int:
-    iv = int(value)
-    if iv < 0:
-        raise argparse.ArgumentTypeError(f"must be >= 0, got {iv}")
-    return iv
-
-def _positive_float(value: str) -> float:
-    fv = float(value)
-    if not math.isfinite(fv) or fv <= 0.0:
-        raise argparse.ArgumentTypeError(f"must be a finite float > 0, got {value!r}")
-    return fv
-
 def _device_arg(value: str) -> str:
     if value in ("auto", "cpu", "cuda"):
         return value
@@ -48,19 +42,36 @@ def _resolve_device(device_arg: str) -> Any:
 
     if device_arg == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if device_arg.startswith("cuda") and not torch.cuda.is_available():
-        raise RuntimeError(f"Requested device '{device_arg}', but CUDA is not available.")
+    if device_arg.startswith("cuda"):
+        if not torch.cuda.is_available():
+            raise RuntimeError(f"Requested device '{device_arg}', but CUDA is not available.")
+        if device_arg.startswith("cuda:"):
+            idx = int(device_arg.split(":", 1)[1])
+            count = int(torch.cuda.device_count())
+            if idx < 0 or idx >= count:
+                raise ValueError(
+                    f"Requested device '{device_arg}' is out of range (cuda device_count={count})."
+                )
     return torch.device(device_arg)
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="intertwiner", description="Symbolic Physics Blackboard CLI")
     sub = parser.add_subparsers(dest="command", required=True)
+    default_dsn = os.environ.get("INTERTWINER_DSN") or os.environ.get("DATABASE_URL")
 
     p_init = sub.add_parser("init-db", help="Apply PostgreSQL DDL and blob migration")
-    p_init.add_argument("--dsn", required=True, help="PostgreSQL DSN")
+    p_init.add_argument(
+        "--dsn",
+        default=default_dsn,
+        help="PostgreSQL DSN (defaults to INTERTWINER_DSN or DATABASE_URL)",
+    )
 
     p_work = sub.add_parser("worker", help="Run UnifiedAsyncBlackboardWorker daemon")
-    p_work.add_argument("--dsn", required=True, help="PostgreSQL DSN")
+    p_work.add_argument(
+        "--dsn",
+        default=default_dsn,
+        help="PostgreSQL DSN (defaults to INTERTWINER_DSN or DATABASE_URL)",
+    )
     p_work.add_argument("--gap-bin", default="gap")
     p_work.add_argument("--lean-bin", default="lean")
     p_work.add_argument("--lake-dir", default=None)

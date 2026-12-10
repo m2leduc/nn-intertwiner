@@ -284,6 +284,7 @@ def train_yukawa_flow_prior(
     to prevent RealNVP collapse onto repeated discrete blob modes.
     """
     dev = generator.device
+    resumed = flow is not None
     if flow is None:
         flow = ConditionalYukawaFlowPrior(
             theta_dim=generator.codec.dim,
@@ -294,6 +295,10 @@ def train_yukawa_flow_prior(
 
         # Fit standardization buffers on a balanced NO/IO warm-up draw
         init_pairs = generator.sample_synthetic(max(128, batch_size * 2), difficulty=0.25)
+        if not init_pairs:
+            init_pairs = generator.sample_synthetic(max(128, batch_size * 2), difficulty=0.0)
+        if not init_pairs:
+            raise ValueError("Cannot fit Yukawa flow normalizers on empty synthetic warm-up batch.")
         t_init = torch.tensor(np.stack([p.theta for p in init_pairs], axis=0), dtype=torch.float64, device=dev)
         c_init = torch.tensor(
             np.stack([p.condition for p in init_pairs], axis=0), dtype=torch.float64, device=dev
@@ -305,8 +310,11 @@ def train_yukawa_flow_prior(
     effective_neg_margin = (
         -1.0 * float(flow.theta_dim) if neg_logp_margin is None else float(neg_logp_margin)
     )
-    opt = torch.optim.AdamW(flow.parameters(), lr=lr, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.05)
+    effective_lr = lr * 0.25 if resumed else lr
+    opt = torch.optim.AdamW(flow.parameters(), lr=effective_lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=max(1, steps), eta_min=effective_lr * 0.05
+    )
     t_gen = torch.Generator(device=dev).manual_seed(generator.seed + 505)
     nll_history: list[float] = []
     last_neg_pen = 0.0
@@ -316,6 +324,8 @@ def train_yukawa_flow_prior(
         mb = generator.mix_batch(batch_size, negative_replay_ratio=0.25, positive_replay_ratio=0.15)
         n_syn = len(mb.synthetic)
         pos_all = mb.synthetic + mb.verified_positives
+        if not pos_all:
+            continue
         t_pos = torch.tensor(np.stack([p.theta for p in pos_all], axis=0), dtype=torch.float64, device=dev)
         c_pos = torch.tensor(
             np.stack([p.condition for p in pos_all], axis=0), dtype=torch.float64, device=dev
@@ -381,7 +391,7 @@ def train_yukawa_flow_prior(
     skipped_mode_blobs = int(getattr(generator, "last_skipped_mode_blobs", 0))
     skipped_high_chi2_blobs = int(getattr(generator, "last_skipped_high_chi2_blobs", 0))
     manifest: CheckpointManifest | None = None
-    if checkpoint_store is not None:
+    if checkpoint_store is not None and steps > 0:
         save_metrics: dict[str, float] = {
             "initial_nll": initial_nll,
             "final_nll": final_nll,
@@ -405,7 +415,7 @@ def train_yukawa_flow_prior(
             flow,
             model_family=generator.model_family,
             producer_module="bridge_opt",
-            step=steps,
+            step=generator.curriculum.steps_completed,
             metrics=save_metrics,
             curriculum=generator.curriculum,
             arch_config={

@@ -168,9 +168,7 @@ async def _ack_feedback_watermarks(
     from intertwiner.blackboard_controller import ProducerName
     from intertwiner.training_generators_base import ack_feedback_watermark_in_postgres
 
-    yukawa_keys = tuple(sorted(k for k in cursors if k.startswith("yukawa_flow_"))) or (
-        yukawa_cursor_key,
-    )
+    yukawa_keys = (yukawa_cursor_key,)
     producer_families: dict[ProducerName, tuple[str, ...]] = {
         "clifford_gatr": ("clifford",),
         "bridge_opt": ("clifford", *yukawa_keys),

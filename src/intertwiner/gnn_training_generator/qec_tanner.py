@@ -179,7 +179,8 @@ class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
                 cluster.append(nxt)
                 cluster_set.add(nxt)
             e_clu[r, cluster] = 1
-        w_clu = np.ones(n_clu, dtype=np.float64)
+        cluster_scale = min(0.25, max(0.02, p_phys * 2.0))
+        w_clu = np.full(n_clu, cluster_scale, dtype=np.float64)
 
         errors = np.vstack([e_imp, e_clu])
         weights = np.concatenate([w_imp, w_clu])
@@ -294,13 +295,21 @@ class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
             if len(raw_err) != code.n:
                 return None
             err = [int(x) % 2 for x in raw_err]
+            replay_src = "witness"
         else:
-            # Synthesize a weight-2 error on a check neighborhood if witness omitted raw bitstring
+            # Violation-guided synthetic augmentation when witness omitted raw bitstring
             e_arr = np.zeros(code.n, dtype=np.int64)
-            nbrs = np.flatnonzero(code.hz_dense[0])
+            raw_chk = w.get("check_idx")
+            chk_idx = (
+                int(raw_chk) % code.hz_dense.shape[0]
+                if isinstance(raw_chk, (int, float))
+                else int(self.rng.integers(0, code.hz_dense.shape[0]))
+            )
+            nbrs = np.flatnonzero(code.hz_dense[chk_idx])
             e_arr[nbrs[: min(2, len(nbrs))]] = 1
             err = e_arr.tolist()
-        return {"code_name": c_name, "p_phys": p_phys, "true_error": err}
+            replay_src = "synthetic_violation_augmentation"
+        return {"code_name": c_name, "p_phys": p_phys, "true_error": err, "replay_source": replay_src}
 
     def decode_positive_replay(self, sample: ReplaySample) -> TannerSyndromeBatch:
         batches = self._assemble_replay_batch([sample])

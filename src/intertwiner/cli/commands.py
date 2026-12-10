@@ -24,6 +24,8 @@ _MIGRATION_SENTINELS: dict[str, tuple[str, ...]] = {
 }
 
 def _cmd_init_db(dsn: str) -> None:
+    if not dsn:
+        raise ValueError("PostgreSQL DSN is required (--dsn or INTERTWINER_DSN / DATABASE_URL).")
     import psycopg
 
     sql_pkg = resources.files("intertwiner.sql")
@@ -44,7 +46,6 @@ def _cmd_init_db(dsn: str) -> None:
             for script in scripts:
                 if script.name in applied:
                     logger.info("Skipping already-applied migration %s", script.name)
-                    print(f"[SKIP] Already applied {script.name}")
                     continue
                 sql_text = script.read_text(encoding="utf-8")
                 try:
@@ -85,9 +86,11 @@ def _cmd_init_db(dsn: str) -> None:
                     """,
                     (script.name,),
                 )
-                print(f"[OK] Applied {script.name}")
+                logger.info("Applied migration %s", script.name)
 
 def _cmd_worker(args: argparse.Namespace) -> None:
+    if not args.dsn:
+        raise ValueError("PostgreSQL DSN is required (--dsn or INTERTWINER_DSN / DATABASE_URL).")
     from intertwiner.unified_blackboard_worker import (
         UnifiedAsyncBlackboardWorker,
         UnifiedGateDispatcher,
@@ -116,7 +119,10 @@ def _cmd_search(args: argparse.Namespace) -> None:
     )
 
     if args.dsn is None:
-        logger.info("Running offline in-memory shooting demo (PostgreSQL flags ignored without --dsn).")
+        logger.warning(
+            "Running offline in-memory shooting demo (--dsn omitted); all hyperparameter, "
+            "chain, device, and storage flags except --rounds are ignored."
+        )
         demo_rounds = args.rounds if args.rounds > 0 else 6
         asyncio.run(_run_full_shooting_and_blob_test(rounds=demo_rounds))
         return
@@ -153,14 +159,21 @@ def main(argv: Sequence[str] | None = None) -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    args = build_parser().parse_args(argv)
-    if args.command == "init-db":
-        _cmd_init_db(args.dsn)
-    elif args.command == "worker":
-        _cmd_worker(args)
-    elif args.command == "search":
-        _cmd_search(args)
-    elif args.command == "dashboard":
-        _cmd_dashboard(args)
-    elif args.command == "train":
-        _cmd_train(args)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command in ("init-db", "worker") and not args.dsn:
+        parser.error("--dsn is required (or set INTERTWINER_DSN / DATABASE_URL)")
+    try:
+        if args.command == "init-db":
+            _cmd_init_db(args.dsn)
+        elif args.command == "worker":
+            _cmd_worker(args)
+        elif args.command == "search":
+            _cmd_search(args)
+        elif args.command == "dashboard":
+            _cmd_dashboard(args)
+        elif args.command == "train":
+            _cmd_train(args)
+    except KeyboardInterrupt:
+        logger.info("Interrupted by user; shutting down cleanly.")
+        raise SystemExit(130) from None

@@ -12,8 +12,8 @@ from .models import (
     BlobIntegrityError,
     BlobRecord,
     StorageFormat,
-    _atomic_write_npz,
-    _atomic_write_parquet,
+    _atomic_create_npz,
+    _atomic_create_parquet,
     _hash_canonical_parts,
     _le_bytes,
 )
@@ -35,11 +35,12 @@ class _JetArtifactStoreMixin(_PhysicsArtifactStoreMixin):
         if not trajectories or not any(trajectories):
             raise ValueError("Cannot persist an empty JetSpaceSample ensemble.")
 
-        names = (
-            list(symbol_order)
-            if symbol_order is not None
-            else sorted({k for traj in trajectories for s in traj for k in s.jets.keys()})
-        )
+        if symbol_order is not None:
+            names = list(symbol_order)
+            if len(set(names)) != len(names):
+                raise ValueError(f"Duplicate symbol names in symbol_order: {names!r}")
+        else:
+            names = sorted({k for traj in trajectories for s in traj for k in s.jets.keys()})
         max_order = max(s.jet_order for traj in trajectories for s in traj)
 
         traj_ids: list[int] = []
@@ -143,11 +144,11 @@ class _JetArtifactStoreMixin(_PhysicsArtifactStoreMixin):
             schema_meta = dict(table.schema.metadata or {})
             schema_meta[b"offbb_meta_json"] = _canonical_json_bytes(meta)
             table = table.replace_schema_metadata(schema_meta)
-            _atomic_write_parquet(data_path, table, compression="zstd")
+            _atomic_create_parquet(data_path, table, compression="zstd")
         else:
             arrays_out = dict(arrays)
             arrays_out["meta_json"] = np.frombuffer(_canonical_json_bytes(meta), dtype=np.uint8)
-            _atomic_write_npz(data_path, arrays_out, compressed=self.compressed_npz)
+            _atomic_create_npz(data_path, arrays_out, compressed=self.compressed_npz)
 
         rec = self._write_sidecar(
             blob_hash=blob_hash,

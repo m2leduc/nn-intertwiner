@@ -18,7 +18,7 @@ LOCAL_PCA_SCALES = (6, 12, 24)
 # For each scale (global + 3 local kNN):
 #   variance ratios (MAX_AMBIENT_DIM) + singular-value ratios (MAX_AMBIENT_DIM)
 #   + participation ratio (1) + effective Shannon-rank exp(H) (1).
-# Strictly O(D)-rotation-invariant with ZERO raw ambient_dim shortcut feature!
+# Strictly O(D)-rotation-invariant; trailing zeros beyond D reflect the ambient subspace embedding.
 _PER_SCALE_DIM = 2 * MAX_AMBIENT_DIM + 2
 TRAJ_GEOM_FEATURE_DIM = (1 + len(LOCAL_PCA_SCALES)) * _PER_SCALE_DIM
 
@@ -48,8 +48,8 @@ def compute_multiscale_pca_spectrum(
     """
     Strictly O(D)-rotation-invariant multi-scale local-PCA singular-value spectrum
     used to condition AmortizedAIPoincareEstimator across unseen systems.
-    Uses isotropic scalar RMS normalization (preserving exact orthogonal invariance)
-    and omits any raw ambient-dimension shortcut feature.
+    Uses isotropic scalar RMS normalization (preserving exact orthogonal invariance);
+    note that spectra for D < max_dim are zero-padded in entries [D:max_dim].
     """
     T, D = X.shape
     if D > max_dim:

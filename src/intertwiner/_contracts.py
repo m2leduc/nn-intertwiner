@@ -10,6 +10,8 @@ from typing import Any, Literal
 
 import numpy as np
 
+from intertwiner._shared import canonical_le_bytes
+
 ProducerName = Literal[
     "clifford_gatr", "equivariant_gnn", "jet_sindy", "rg_generator", "bridge_opt", "verifier"
 ]
@@ -61,20 +63,11 @@ class GUTYukawaBoundaryExport:
             self.M_nu_light_ev,
         ):
             c = np.ascontiguousarray(arr, dtype="<c16")
-            if not np.all(np.isfinite(c)):
-                raise ValueError("Non-finite complex matrix entry cannot be content-hashed.")
-            re_p = c.real
-            im_p = c.imag
-            if np.any(re_p == 0.0) or np.any(im_p == 0.0):
-                re_c = re_p.copy()
-                im_c = im_p.copy()
-                re_c[re_c == 0.0] = 0.0
-                im_c[im_c == 0.0] = 0.0
-                c = np.ascontiguousarray(re_c + 1j * im_c, dtype="<c16")
+            raw_bytes = canonical_le_bytes(c, "<c16")
             h.update(struct.pack("<I", c.ndim))
             for dim_s in c.shape:
                 h.update(struct.pack("<Q", dim_s))
-            h.update(c.tobytes())
+            h.update(raw_bytes)
         return h.hexdigest()
 
 

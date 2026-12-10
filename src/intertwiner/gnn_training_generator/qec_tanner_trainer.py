@@ -150,17 +150,22 @@ def train_equivariant_tanner_bp(
     differentiable BCE + syndrome + logical-coset loss.
     """
     dev = generator.device
+    resumed = decoder is not None
     bp = (decoder or EquivariantTannerNeuralBP(n_iters=n_iters)).to(dev)
     bp.train()
-    opt = torch.optim.AdamW(bp.parameters(), lr=lr, weight_decay=0.0)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.02)
+    effective_lr = lr * 0.25 if resumed else lr
+    opt = torch.optim.AdamW(bp.parameters(), lr=effective_lr, weight_decay=0.0)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=max(1, steps), eta_min=effective_lr * 0.02
+    )
 
     loss_hist: list[float] = []
     mined_total = 0
 
     for step in range(1, steps + 1):
         if mine_every > 0 and (step == 1 or step % mine_every == 0):
-            mined_total += generator.mine_stalled_syndromes(bp, p_phys=0.06, n_probe=64, max_store=12)
+            p_mine = float(generator.rng.uniform(*generator.p_range))
+            mined_total += generator.mine_stalled_syndromes(bp, p_phys=p_mine, n_probe=64, max_store=12)
 
         mb = generator.mix_batch(codes_per_step, negative_replay_ratio=0.0, positive_replay_ratio=0.0)
         n_neg_shots = min(
@@ -247,7 +252,7 @@ def train_equivariant_tanner_bp(
 
     mean_damp = float(torch.sigmoid(bp.logit_damp).mean().item())
     manifest: CheckpointManifest | None = None
-    if checkpoint_store is not None:
+    if checkpoint_store is not None and steps > 0:
         flat_metrics = {
             "initial_loss": loss_hist[0] if loss_hist else 0.0,
             "final_loss": loss_hist[-1] if loss_hist else 0.0,
@@ -265,7 +270,7 @@ def train_equivariant_tanner_bp(
             bp,
             model_family=generator.model_family,
             producer_module="equivariant_gnn",
-            step=steps,
+            step=generator.curriculum.steps_completed,
             metrics=flat_metrics,
             curriculum=generator.curriculum,
             arch_config={

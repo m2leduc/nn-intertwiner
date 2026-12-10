@@ -138,3 +138,53 @@ def test_gnn_zero_smearing_qec_scale_and_gate_contracts() -> None:
     assert len(qec.spec.observables) == 2 * len(qec.spec.rg_trajectory)
     with pytest.raises(ValidationError, match="field"):
         SparseMatrixCSR(shape=(1, 2), field="Z", row_ptr=[0, 1], col_idx=[0], vals=[0])
+
+
+def test_gnn_pass11_validation_and_weighted_wl_hash(tmp_path: Path) -> None:
+    import torch
+
+    from intertwiner.equivariant_simplicial_gnn import (
+        EquivariantTannerNeuralBP,
+        SparseMatrixCSR,
+        TorusCellComplex2D,
+        compute_edge_staples,
+        compute_wl_complex_hash,
+        random_su2,
+        run_qec_tanner_rg_experiment,
+        run_su2_simplicial_rg_experiment,
+    )
+
+    spec = AlgebraicSpecRef(canonical_hash="su2", cartan_type="A1")
+    with pytest.raises(ValueError, match="flow_steps must be >= 1"):
+        run_su2_simplicial_rg_experiment(spec, L=4, flow_steps=0, batch_size=2)
+    with pytest.raises(ValueError, match="batch_size must be >= 1"):
+        run_su2_simplicial_rg_experiment(spec, L=4, flow_steps=2, batch_size=0)
+    with pytest.raises(ValueError, match="n_shots must be >= 1"):
+        run_qec_tanner_rg_experiment(spec, L=4, n_shots=0)
+
+    # TannerBP rejects non-GF2 matrices and mismatched shapes
+    bp = EquivariantTannerNeuralBP(n_iters=2)
+    h_z = SparseMatrixCSR(shape=(2, 3), field="Z", row_ptr=[0, 1, 2], col_idx=[0, 1], vals=[1, -1])
+    with pytest.raises(ValueError, match="requires a GF2 parity-check matrix"):
+        bp(h_z, torch.zeros((2, 2)), torch.ones((2, 3)))
+    h_gf2 = SparseMatrixCSR(shape=(2, 3), field="GF2", row_ptr=[0, 1, 2], col_idx=[0, 1], vals=[1, 1])
+    with pytest.raises(ValueError, match="channel_llr qubit count"):
+        bp(h_gf2, torch.zeros((2, 2)), torch.ones((2, 4)))
+    with pytest.raises(ValueError, match="syndrome shape"):
+        bp(h_gf2, torch.zeros((2, 3)), torch.ones((2, 3)))
+
+    # WL hash distinguishes non-unit integer weights in Z mode
+    d1_a = SparseMatrixCSR(shape=(2, 2), field="Z", row_ptr=[0, 1, 2], col_idx=[0, 1], vals=[1, -1])
+    d1_b = SparseMatrixCSR(shape=(2, 2), field="Z", row_ptr=[0, 1, 2], col_idx=[0, 1], vals=[2, -3])
+    d2_empty = SparseMatrixCSR(shape=(2, 0), field="Z", row_ptr=[0, 0, 0], col_idx=[], vals=[])
+    assert compute_wl_complex_hash(d1_a, d2_empty) != compute_wl_complex_hash(d1_b, d2_empty)
+
+    # Subset compute_edge_staples matches full staple tensor slice
+    cplx = TorusCellComplex2D(4, device=torch.device("cpu"))
+    gen = torch.Generator().manual_seed(7)
+    U = random_su2((2, cplx.n1), torch.device("cpu"), gen)
+    idx = torch.tensor([0, 3, 7, 11], dtype=torch.long)
+    torch.testing.assert_close(
+        compute_edge_staples(cplx, U, edge_indices=idx),
+        compute_edge_staples(cplx, U)[:, idx],
+    )

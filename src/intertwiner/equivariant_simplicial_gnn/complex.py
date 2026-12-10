@@ -18,6 +18,8 @@ from intertwiner.rg_beta_generator import RGFlowSample
 # =============================================================================
 
 class SparseMatrixCSR(BaseModel):
+    """Sparse CSR matrix over GF(2), Z, or Q (cleared-denominator integer numerators)."""
+
     model_config = ConfigDict(frozen=True)
 
     shape: tuple[int, int]
@@ -207,23 +209,6 @@ def _exact_real_rank_csr(mat: SparseMatrixCSR) -> int:
     """Exact rank over Q estimated via two large primes (zero floating-point rounding)."""
     return max(_mod_p_rank_csr(mat, 1_000_003), _mod_p_rank_csr(mat, 1_000_033))
 
-def _gf2_rank(mat: np.ndarray) -> int:
-    """Exact matrix rank over GF(2) via bitmask elimination."""
-    A = mat.astype(np.int64) & 1
-    basis: dict[int, int] = {}
-    for r in range(A.shape[0]):
-        mask = 0
-        for c in np.flatnonzero(A[r]):
-            mask |= 1 << int(c)
-        while mask:
-            piv = mask.bit_length() - 1
-            piv_row = basis.get(piv)
-            if piv_row is None:
-                basis[piv] = mask
-                break
-            mask ^= piv_row
-    return len(basis)
-
 
 def compute_wl_complex_hash(
     d1: SparseMatrixCSR,
@@ -254,10 +239,10 @@ def compute_wl_complex_hash(
         for idx in range(d1.row_ptr[v], d1.row_ptr[v + 1]):
             e_local = d1.col_idx[idx]
             val = d1.vals[idx]
-            sgn = 1 if d1.field == "GF2" else (1 if val > 0 else (-1 if val < 0 else 0))
+            tag = 1 if d1.field == "GF2" else int(val)
             e = n0 + e_local
-            adj[v].append((e, sgn))
-            adj[e].append((v, sgn))
+            adj[v].append((e, tag))
+            adj[e].append((v, tag))
             edge_verts[e_local].append(v)
 
     # Oriented incidence edges between 1-cells [n0..n0+n1-1] and 2-cells [n0+n1..total-1]
@@ -266,9 +251,9 @@ def compute_wl_complex_hash(
         for idx in range(d2.row_ptr[e_local], d2.row_ptr[e_local + 1]):
             f = n0 + n1 + d2.col_idx[idx]
             val = d2.vals[idx]
-            sgn = 1 if d2.field == "GF2" else (1 if val > 0 else (-1 if val < 0 else 0))
-            adj[e].append((f, sgn))
-            adj[f].append((e, sgn))
+            tag = 1 if d2.field == "GF2" else int(val)
+            adj[e].append((f, tag))
+            adj[f].append((e, tag))
 
     # 1-skeleton vertex adjacency for permutation-invariant distance spectra & beta_0
     v_adj: list[list[int]] = [[] for _ in range(n0)]
@@ -428,9 +413,7 @@ class TorusCellComplex2D:
         self.d2_gf2 = SparseMatrixCSR.from_coo((self.n1, self.n2), d2_entries, field="GF2")
         assert self.hx_gf2.matmul_is_zero(self.d2_gf2), "CSS checks violated H_X @ H_Z^T == 0 mod 2!"
 
-        # Canonical logical Z-operators (non-contractible cycles on the 2-torus)
-        # L_Z1: horizontal cycle at y=0 (sum of vertical edges crossing y=0? Wait: Z-logicals commute with H_X
-        # and are 1-cocycles / dual cycles detecting X-errors wrapping around the torus).
+        # Canonical logical Z-operators: primal 1-cycles in ker(H_X) detecting dual-cycle X-errors.
         lz_1 = np.zeros(self.n1, dtype=np.int64)
         lz_2 = np.zeros(self.n1, dtype=np.int64)
         for k in range(L):

@@ -16,8 +16,10 @@ import tempfile
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal
 
 __all__ = [
     "PGError",
@@ -27,9 +29,12 @@ __all__ = [
     "atomic_write_text",
     "attach_ivp_event_attrs",
     "canonical_json_bytes",
+    "canonical_le_bytes",
     "canonical_sha256",
     "load_json_file",
     "non_negative_float",
+    "non_negative_int",
+    "positive_float",
     "positive_int",
     "run_gap_json_script",
     "run_sandboxed_subprocess",
@@ -94,6 +99,13 @@ def canonical_json_bytes(obj: Any) -> bytes:
     ).encode("utf-8")
 
 
+def _canonical_json_default(obj: Any) -> str:
+    """Serialize explicit deterministic value types; reject arbitrary objects."""
+    if isinstance(obj, (Path, Fraction, Decimal)):
+        return str(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not deterministically JSON-serializable.")
+
+
 def canonical_sha256(obj: Any, *, prefix: bytes = b"") -> str:
     """Hash `obj` deterministically as SHA-256 over canonical ASCII JSON."""
     raw = json.dumps(
@@ -101,10 +113,35 @@ def canonical_sha256(obj: Any, *, prefix: bytes = b"") -> str:
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
-        default=str,
+        default=_canonical_json_default,
         allow_nan=False,
     ).encode("utf-8")
     return hashlib.sha256(prefix + raw).hexdigest()
+
+
+def canonical_le_bytes(arr: Any, dtype: Literal["<f8", "<c16", "<i4", "<i8"] = "<f8") -> bytes:
+    """Return contiguous little-endian bytes for `arr`, rejecting NaN/Inf and normalizing -0.0 -> +0.0."""
+    import numpy as np
+
+    c = np.ascontiguousarray(arr, dtype=dtype)
+    if dtype in ("<f8", "<c16") and not np.all(np.isfinite(c)):
+        raise ValueError(
+            f"Non-finite array values (NaN/Inf) cannot be content-hashed (dtype={dtype})."
+        )
+    if dtype == "<f8":
+        if np.any(c == 0.0):
+            c = c.copy()
+            c[c == 0.0] = 0.0
+    elif dtype == "<c16":
+        re_part = c.real
+        im_part = c.imag
+        if np.any(re_part == 0.0) or np.any(im_part == 0.0):
+            re_c = re_part.copy()
+            im_c = im_part.copy()
+            re_c[re_c == 0.0] = 0.0
+            im_c[im_c == 0.0] = 0.0
+            c = np.ascontiguousarray(re_c + 1j * im_c, dtype="<c16")
+    return bytes(c.tobytes())
 
 
 def load_json_file(path: Path | str) -> Any:
@@ -251,6 +288,22 @@ def positive_int(value: str) -> int:
     if iv <= 0:
         raise argparse.ArgumentTypeError(f"Expected a positive integer (> 0), got {value!r}.")
     return iv
+
+
+def non_negative_int(value: str) -> int:
+    """Argparse type validator for non-negative integers (>= 0)."""
+    iv = int(value)
+    if iv < 0:
+        raise argparse.ArgumentTypeError(f"Expected a non-negative integer (>= 0), got {value!r}.")
+    return iv
+
+
+def positive_float(value: str) -> float:
+    """Argparse type validator for finite strictly positive floats (> 0.0)."""
+    fv = float(value)
+    if not math.isfinite(fv) or fv <= 0.0:
+        raise argparse.ArgumentTypeError(f"Expected a finite positive float (> 0.0), got {value!r}.")
+    return fv
 
 
 def non_negative_float(value: str) -> float:

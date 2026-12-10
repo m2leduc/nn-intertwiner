@@ -95,7 +95,7 @@ async def _train_clifford_target(
         "feasibility_acc": out["feasibility_acc"],
         "bivector_loss": out["bivector_loss"],
     }
-    for opt_k in ("rotor_equivariance_err", "spin21_rotor_equivariance_err"):
+    for opt_k in ("ood_feasibility_acc", "rotor_equivariance_err", "spin21_rotor_equivariance_err"):
         if opt_k in out:
             metrics[opt_k] = out[opt_k]
     return {
@@ -224,9 +224,16 @@ async def _train_su2_gnn_target(
         gen_su2, dsn=dsn, blob_store=blob_store, limit=feedback_limit, after_id=fam_cursor
     )
     layer = None
+    n_smear_steps = 2
+    smear_dt = 0.25
     if resume:
+        su2_cfg: dict[str, Any] = {"n_smear_steps": n_smear_steps, "smear_dt": smear_dt}
 
-        def _build_su2(arch_g: dict[str, Any]) -> GaugeEquivariantSimplicialLayer | None:
+        def _build_su2(
+            arch_g: dict[str, Any], su2_cfg: dict[str, Any] = su2_cfg
+        ) -> GaugeEquivariantSimplicialLayer | None:
+            su2_cfg["n_smear_steps"] = int(arch_g.get("n_smear_steps", su2_cfg["n_smear_steps"]))
+            su2_cfg["smear_dt"] = float(arch_g.get("smear_dt", su2_cfg["smear_dt"]))
             return GaugeEquivariantSimplicialLayer(hidden_dim=int(arch_g.get("hidden_dim", 16)))
 
         layer, man_g = _try_load_resume_checkpoint(
@@ -234,11 +241,15 @@ async def _train_su2_gnn_target(
         )
         if man_g is not None:
             gen_su2.curriculum.restore_from_dict(man_g.curriculum)
+            n_smear_steps = int(su2_cfg["n_smear_steps"])
+            smear_dt = float(su2_cfg["smear_dt"])
 
     _, stats = await asyncio.to_thread(
         train_gauge_equivariant_simplicial_rg,
         gen_su2,
         layer=layer,
+        n_smear_steps=n_smear_steps,
+        smear_dt=smear_dt,
         steps=steps if steps is not None else 40,
         batch_size=batch_size if batch_size is not None else 3,
         checkpoint_store=ckpt_store,

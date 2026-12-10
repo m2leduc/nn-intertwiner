@@ -312,9 +312,14 @@ class SU2LatticeRGGenerator(BaseTrainingGenerator[SU2LatticeBatchSample]):
                 else:
                     e0 = 6.0 * (math.pi ** 2) * a0
                 beta_est = su2_2d_invert_plaquette_to_beta(1.0 - e0, self.beta_range)
+            raw_l = rec.metadata.get("L", rec.metadata.get("lattice_size"))
+            if isinstance(raw_l, (int, float)) and int(raw_l) >= 4 and int(raw_l) % 2 == 0:
+                blob_l = int(raw_l)
+            else:
+                blob_l = self.lattice_sizes[0]
             self.replay.add_positive(
                 sample_id=f"su2_blob:{h}",
-                payload={"L": self.lattice_sizes[0], "beta_bare": beta_est},
+                payload={"L": blob_l, "beta_bare": beta_est},
                 priority=1.5,
             )
             ingested += 1

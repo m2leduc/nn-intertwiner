@@ -124,6 +124,10 @@ def run_su2_simplicial_rg_experiment(
         )
     if flow_dt <= 0.0:
         raise ValueError(f"flow_dt must be positive, got {flow_dt}.")
+    if flow_steps < 1:
+        raise ValueError(f"flow_steps must be >= 1, got {flow_steps}.")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
 
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     cplx = TorusCellComplex2D(L, device=dev)
@@ -170,6 +174,9 @@ def run_su2_simplicial_rg_experiment(
                 step_tau = flow_dt * mean_rho
                 if step_tau >= 1e-9:
                     tau_eff += step_tau
+                elif tau_eff > 1e-8:
+                    # Mid-trajectory flow stalled; stop so t_log_mu remains strictly monotonic.
+                    break
 
                 _, w11 = compute_plaquette_holonomies(cplx, U_flow)   # (B, n2)
                 w21 = compute_rect_wilson_loops(cplx, U_flow)         # (B, n2)
@@ -271,6 +278,10 @@ def run_qec_tanner_rg_experiment(
     increasing lattice sizes L_1 < L_2 < ... at fixed bare physical error rate p_bare,
     with UV-to-IR scale_log_mu = -ln(L_k).
     """
+    if n_shots < 1:
+        raise ValueError(f"n_shots must be >= 1, got {n_shots}.")
+    if n_shots < 1:
+        raise ValueError(f"n_shots must be >= 1, got {n_shots}.")
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     cplx_primary = TorusCellComplex2D(L, device=dev)
     bp = (decoder or EquivariantTannerNeuralBP(n_iters=8)).to(dev)

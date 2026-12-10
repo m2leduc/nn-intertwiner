@@ -225,3 +225,117 @@ def test_sql_ddl_hardening_invariants() -> None:
         assert token in schema_sql, f"Missing {token!r} in 01_blackboard_schema.sql"
     for token in ("chk_blob_kind_storage_format", "t_forbid_blob_link_update"):
         assert token in blob_sql, f"Missing {token!r} in 02_artifact_blobs_migration.sql"
+
+
+def test_neural_checkpoint_roundtrip_and_corruption_detection(tmp_path: Path) -> None:
+    import torch
+
+    store = LocalArtifactStore(tmp_path / "ckpt_blobs")
+    sd = {
+        "layer.weight": torch.tensor([[1.0, -2.0], [3.0, 4.0]], dtype=torch.float32),
+        "layer.bias": torch.tensor([0.5, -0.5], dtype=torch.float32),
+    }
+    rec = store.put_neural_checkpoint(sd, metadata={"epoch": 3})
+    assert rec.blob_kind == "NEURAL_CHECKPOINT"
+    assert rec.storage_format == "pt"
+    assert rec.already_existed is False
+    assert store.put_neural_checkpoint(sd, metadata={"epoch": 3}).already_existed is True
+
+    loaded = store.load_neural_checkpoint(rec.blob_hash, verify_hash=True)
+    for k, expected_t in sd.items():
+        torch.testing.assert_close(loaded[k], expected_t)
+    assert store.verify_all() == {"verified_count": 1, "corrupt_count": 0, "corrupt": {}}
+
+    # Same-size bit-flip corruption in .pt tensor payload must be caught by verify_all()
+    data_path = store.root / rec.rel_path
+    orig_bytes = data_path.read_bytes()
+    # 1.0 in IEEE-754 float32 little-endian is 0x00 0x00 0x80 0x3f
+    idx = orig_bytes.index(b"\x00\x00\x80\x3f")
+    tampered = bytearray(orig_bytes)
+    tampered[idx + 3] ^= 0x01
+    data_path.write_bytes(bytes(tampered))
+    res = store.verify_all()
+    assert res["corrupt_count"] == 1
+    assert rec.blob_hash in res["corrupt"]
+
+
+def test_verify_all_handles_bad_zip_and_non_dict_sidecar(tmp_path: Path) -> None:
+    store = LocalArtifactStore(tmp_path / "corrupt_blobs")
+    trajs = [[JetSpaceSample(scale_log_mu=0.0, jet_order=0, jets={"g1": [0.5]})]]
+    rec = store.put_jet_trajectories(trajs, prefer_format="npz")
+    h = rec.blob_hash
+    data_path = store.root / rec.rel_path
+    # Corrupt .npz with exact same byte_size to trigger BadZipFile
+    data_path.write_bytes(b"\x00" * rec.byte_size)
+    res_zip = store.verify_all()
+    assert res_zip["corrupt_count"] == 1 and h in res_zip["corrupt"]
+
+    # Non-dict JSON sidecar (e.g. []) must be reported in corrupt, not crash with AttributeError
+    meta_path = store.blobs_dir / h[:2] / h[2:4] / f"{h}.meta.json"
+    meta_path.write_text("[]", encoding="utf-8")
+    res_nondict = store.verify_all()
+    assert res_nondict["corrupt_count"] == 1
+    assert "must be a JSON object" in res_nondict["corrupt"][h]
+
+
+def test_register_blob_in_postgres_rejects_nan_metadata_and_bad_rel_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pg_mod, "psycopg", type("_FakePsycopg", (), {})())
+    monkeypatch.setattr(pg_mod, "Jsonb", lambda obj: {"jsonb": obj})
+
+    bad_meta_rec = BlobRecord(
+        blob_hash="d" * 64,
+        blob_kind="NEURAL_CHECKPOINT",
+        storage_format="pt",
+        rel_path=f"blobs/dd/dd/{'d' * 64}.pt",
+        byte_size=128,
+        metadata={"nan": float("nan")},
+        already_existed=False,
+    )
+    with pytest.raises(ValueError, match="Out of range float values"):
+        asyncio.run(register_blob_in_postgres("postgresql://fake", bad_meta_rec))
+
+    bad_path_rec = BlobRecord(
+        blob_hash="d" * 64,
+        blob_kind="NEURAL_CHECKPOINT",
+        storage_format="pt",
+        rel_path="../../etc/passwd",
+        byte_size=128,
+        metadata={"epoch": 1},
+        already_existed=False,
+    )
+    with pytest.raises(ValueError, match="Invalid rel_path"):
+        asyncio.run(register_blob_in_postgres("postgresql://fake", bad_path_rec))
+
+
+def test_gc_unreferenced_skips_stray_meta_and_sweeps_orphan_data(tmp_path: Path) -> None:
+    import os
+    import time
+
+    store = LocalArtifactStore(tmp_path / "gc_blobs")
+    stray_meta = store.blobs_dir / "bad.meta.json"
+    stray_meta.write_text("{}", encoding="utf-8")
+
+    orphan_hash = "f" * 64
+    orphan_data = store.blobs_dir / orphan_hash[:2] / orphan_hash[2:4] / f"{orphan_hash}.npz"
+    orphan_data.parent.mkdir(parents=True, exist_ok=True)
+    orphan_data.write_bytes(b"orphan")
+    old_ts = time.time() - 7200.0
+    os.utime(orphan_data, (old_ts, old_ts))
+
+    found = store.gc_unreferenced(set(), dry_run=True, orphan_grace_seconds=3600.0)
+    assert found == [orphan_hash]
+    assert orphan_data.exists()
+
+    removed = store.gc_unreferenced(set(), dry_run=False, orphan_grace_seconds=3600.0)
+    assert removed == [orphan_hash]
+    assert not orphan_data.exists()
+    assert stray_meta.exists()
+
+
+def test_put_jet_trajectories_rejects_duplicate_symbol_order(tmp_path: Path) -> None:
+    store = LocalArtifactStore(tmp_path / "dup_sym_blobs")
+    trajs = [[JetSpaceSample(scale_log_mu=0.0, jet_order=0, jets={"g1": [0.5]})]]
+    with pytest.raises(ValueError, match="Duplicate symbol names"):
+        store.put_jet_trajectories(trajs, symbol_order=["g1", "g1"], prefer_format="npz")

@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import os
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 
 import numpy as np
 
@@ -16,6 +17,9 @@ from intertwiner._shared import (
 )
 from intertwiner._shared import (
     canonical_json_bytes as _canonical_json_bytes,
+)
+from intertwiner._shared import (
+    canonical_le_bytes,
 )
 from intertwiner._shared import (
     validate_sha256_hex as _validate_sha256_hex,
@@ -56,25 +60,7 @@ def _validate_blob_hash(blob_hash: str) -> str:
     return _validate_sha256_hex(blob_hash, label="blob_hash")
 
 def _le_bytes(arr: np.ndarray, dtype: Literal["<f8", "<c16", "<i4", "<i8"] = "<f8") -> bytes:
-    c = np.ascontiguousarray(arr, dtype=dtype)
-    if dtype in ("<f8", "<c16") and not np.all(np.isfinite(c)):
-        raise ValueError(
-            f"Non-finite array values (NaN/Inf) cannot be content-hashed (dtype={dtype})."
-        )
-    if dtype == "<f8":
-        if np.any(c == 0.0):
-            c = c.copy()
-            c[c == 0.0] = 0.0
-    elif dtype == "<c16":
-        re_part = c.real
-        im_part = c.imag
-        if np.any(re_part == 0.0) or np.any(im_part == 0.0):
-            re_c = re_part.copy()
-            im_c = im_part.copy()
-            re_c[re_c == 0.0] = 0.0
-            im_c[im_c == 0.0] = 0.0
-            c = np.ascontiguousarray(re_c + 1j * im_c, dtype="<c16")
-    return c.tobytes()
+    return canonical_le_bytes(arr, dtype)
 
 def _hash_canonical_parts(domain_tag: str, meta: dict[str, Any], buffers: Sequence[bytes]) -> str:
     h = hashlib.sha256()
@@ -87,6 +73,37 @@ def _hash_canonical_parts(domain_tag: str, meta: dict[str, Any], buffers: Sequen
         h.update(buf)
     return h.hexdigest()
 
+def _link_or_create_exclusive(tmp: Path, dest: Path) -> bool:
+    """Link `tmp` to `dest` only if `dest` is absent. Returns True if created, False if already present."""
+    try:
+        os.link(tmp, dest)
+        return True
+    except FileExistsError:
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
+            if dest.exists():
+                return False
+            os.replace(tmp, dest)
+            return True
+        raise
+
+
+@contextlib.contextmanager
+def _atomic_create_binary(dest: Path) -> Iterator[BinaryIO]:
+    """Yield a sibling temp binary handle and atomically create `dest` only if absent."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".tmp_{uuid.uuid4().hex}"
+    try:
+        with open(tmp, "wb") as fh:
+            yield fh
+            fh.flush()
+            os.fsync(fh.fileno())
+        _link_or_create_exclusive(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def _atomic_create_bytes(dest: Path, data: bytes) -> bool:
     """Atomically create `dest` only if absent. Returns True if created, False if it already existed."""
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -96,20 +113,10 @@ def _atomic_create_bytes(dest: Path, data: bytes) -> bool:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        try:
-            os.link(tmp, dest)
-            return True
-        except FileExistsError:
-            return False
-        except OSError as exc:
-            if exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
-                if dest.exists():
-                    return False
-                os.replace(tmp, dest)
-                return True
-            raise
+        return _link_or_create_exclusive(tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)
+
 
 def _atomic_write_npz(dest: Path, arrays: dict[str, np.ndarray], *, compressed: bool = True) -> None:
     """Write NPZ atomically via an open binary handle (avoids NumPy's auto-.npz suffix)."""
@@ -118,8 +125,15 @@ def _atomic_write_npz(dest: Path, arrays: dict[str, np.ndarray], *, compressed: 
         saver(fh, **arrays)
 
 
-def _atomic_write_parquet(dest: Path, table: Any, *, compression: str = "zstd") -> None:
+def _atomic_create_npz(dest: Path, arrays: dict[str, np.ndarray], *, compressed: bool = True) -> None:
+    """Create NPZ atomically only if absent (avoids concurrent-write byte_size TOCTOU races)."""
+    saver: Any = np.savez_compressed if compressed else np.savez
+    with _atomic_create_binary(dest) as fh:
+        saver(fh, **arrays)
+
+
+def _atomic_create_parquet(dest: Path, table: Any, *, compression: str = "zstd") -> None:
     if pq is None:
         raise ImportError("pyarrow is required for Parquet storage.")
-    with _atomic_write_binary(dest) as fh:
+    with _atomic_create_binary(dest) as fh:
         pq.write_table(table, fh, compression=compression)

@@ -393,3 +393,46 @@ def test_cli_feedback_cursors_merge_and_parser_flags(tmp_path: Path) -> None:
     assert ns_s.chain == "LR_3221" and ns_s.sum_mnu_policy_io == "desi_dr2_w0wa"
     ns_w = build_parser().parse_args(["worker", "--dsn", "postgresql://localhost/bb", "--poll-interval", "1.5", "--stale-lock-timeout", "120"])
     assert ns_w.poll_interval == 1.5 and ns_w.stale_lock_timeout == 120.0
+
+
+def test_cli_dsn_env_fallback_keyboard_interrupt_and_device_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import torch
+
+    from intertwiner.cli.args import _resolve_device, build_parser
+
+    monkeypatch.delenv("INTERTWINER_DSN", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with pytest.raises(SystemExit, match="2") as exc_missing:
+        cli_cmds.main(["init-db"])
+    assert exc_missing.value.code == 2
+
+    monkeypatch.setenv("INTERTWINER_DSN", "postgresql://env_user@localhost/bb")
+    ns_env = build_parser().parse_args(["worker"])
+    assert ns_env.dsn == "postgresql://env_user@localhost/bb"
+
+    monkeypatch.setattr(
+        cli_cmds,
+        "_cmd_dashboard",
+        lambda _args: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+    with pytest.raises(SystemExit, match="130") as exc_kb:
+        cli_cmds.main(["dashboard"])
+    assert exc_kb.value.code == 130
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    with pytest.raises(ValueError, match="out of range"):
+        _resolve_device("cuda:3")
+
+    import intertwiner.spin10_yukawa_blackboard as syb
+
+    async def _fake_smoke(rounds: int = 6) -> None:
+        assert rounds == 2
+
+    monkeypatch.setattr(syb, "_run_full_shooting_and_blob_test", _fake_smoke)
+    with caplog.at_level("WARNING"):
+        cli_cmds.main(["search", "--rounds", "2"])
+    assert any("except --rounds are ignored" in rec.message for rec in caplog.records)

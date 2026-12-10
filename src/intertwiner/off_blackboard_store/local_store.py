@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import logging
+import time
+import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +25,8 @@ from .models import (
 )
 from .serializers import _DomainArtifactStoreMixin
 
+logger = logging.getLogger(__name__)
+
 # =============================================================================
 # 2. Content-Addressed Local Artifact Store
 # =============================================================================
@@ -28,8 +34,8 @@ from .serializers import _DomainArtifactStoreMixin
 class LocalArtifactStore(_DomainArtifactStoreMixin):
     """
     Sharded SHA-256 content-addressed store for heavy physics numerical artifacts:
-      /blobs///.
-      /blobs///.meta.json
+      <root>/blobs/<h[:2]>/<h[2:4]>/<h>.<fmt>
+      <root>/blobs/<h[:2]>/<h[2:4]>/<h>.meta.json
     """
 
     def __init__(self, root_dir: str | Path, *, compressed_npz: bool = True) -> None:
@@ -73,6 +79,10 @@ class LocalArtifactStore(_DomainArtifactStoreMixin):
         if not mp.is_file():
             raise FileNotFoundError(f"Blob {h} not found in {self.root}")
         raw = load_json_file(mp)
+        if not isinstance(raw, dict):
+            raise BlobIntegrityError(
+                f"Sidecar for {h} must be a JSON object, got {type(raw).__name__}"
+            )
         rec_hash = raw.get("blob_hash")
         if rec_hash != h:
             raise BlobIntegrityError(
@@ -157,35 +167,73 @@ class LocalArtifactStore(_DomainArtifactStoreMixin):
                 elif rec.blob_kind == "JET_TRAJECTORY_ENSEMBLE":
                     self.load_jet_trajectories(h, verify_hash=True)
                 elif rec.blob_kind == "NEURAL_CHECKPOINT":
-                    data_path = self._resolve_rel_path(rec.rel_path)
-                    if not data_path.is_file():
-                        raise BlobIntegrityError(f"Missing NEURAL_CHECKPOINT blob file: {rec.rel_path}")
-                    if data_path.stat().st_size != rec.byte_size:
-                        raise BlobIntegrityError(
-                            f"NEURAL_CHECKPOINT byte_size mismatch for {h}: "
-                            f"expected {rec.byte_size}, got {data_path.stat().st_size}"
-                        )
+                    self.load_neural_checkpoint(h, verify_hash=True)
                 else:
                     raise BlobIntegrityError(f"Unknown blob_kind: {rec.blob_kind!r}")
                 ok.append(h)
-            except (BlobIntegrityError, ValueError, TypeError, OSError, KeyError) as exc:
+            except (
+                BlobIntegrityError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                OSError,
+                KeyError,
+                zipfile.BadZipFile,
+                zlib.error,
+                EOFError,
+            ) as exc:
                 corrupt[h] = str(exc)
         return {"verified_count": len(ok), "corrupt_count": len(corrupt), "corrupt": corrupt}
 
     def gc_unreferenced(
-        self, referenced_hashes: set[str], *, dry_run: bool = True
+        self,
+        referenced_hashes: set[str],
+        *,
+        dry_run: bool = True,
+        orphan_grace_seconds: float = 3600.0,
     ) -> list[str]:
         """Remove local blobs not present in `referenced_hashes` (e.g. from PostgreSQL)."""
-        orphans = [h for h in self.list_blob_hashes() if h not in referenced_hashes]
-        if not dry_run:
-            for h in orphans:
+        orphans: list[str] = []
+        seen_orphans: set[str] = set()
+        for h in self.list_blob_hashes():
+            try:
                 _validate_blob_hash(h)
+            except ValueError:
+                logger.warning("Skipping stray non-SHA256 sidecar filename in blobs_dir: %r", h)
+                continue
+            if h not in referenced_hashes and h not in seen_orphans:
+                orphans.append(h)
+                seen_orphans.add(h)
+                if not dry_run:
+                    try:
+                        rec = self.get_record(h)
+                        self._resolve_rel_path(rec.rel_path).unlink(missing_ok=True)
+                    except (OSError, ValueError, BlobIntegrityError):
+                        pass
+                    for fmt in _ALL_STORAGE_FORMATS:
+                        self._data_path(h, fmt).unlink(missing_ok=True)
+                    self._meta_path(h).unlink(missing_ok=True)
+
+        now = time.time()
+        for fmt in _ALL_STORAGE_FORMATS:
+            for dp in self.blobs_dir.rglob(f"*.{fmt}"):
+                stem = dp.name.removesuffix(f".{fmt}")
                 try:
-                    rec = self.get_record(h)
-                    self._resolve_rel_path(rec.rel_path).unlink(missing_ok=True)
-                except (OSError, ValueError, BlobIntegrityError):
-                    pass
-                for fmt in _ALL_STORAGE_FORMATS:
-                    self._data_path(h, fmt).unlink(missing_ok=True)
-                self._meta_path(h).unlink(missing_ok=True)
+                    _validate_blob_hash(stem)
+                except ValueError:
+                    continue
+                if stem in referenced_hashes or self._meta_path(stem).is_file():
+                    continue
+                try:
+                    age = now - dp.stat().st_mtime
+                except OSError:
+                    continue
+                if age < orphan_grace_seconds:
+                    continue
+                if stem not in seen_orphans:
+                    orphans.append(stem)
+                    seen_orphans.add(stem)
+                if not dry_run:
+                    dp.unlink(missing_ok=True)
+
         return orphans

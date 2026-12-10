@@ -229,8 +229,12 @@ class SINDyTrajectoryGenerator(_FamilyGeneratorMixin, BaseTrainingGenerator[SIND
                 )
                 if not (np.all(np.isfinite(X)) and np.all(np.isfinite(dX))):
                     continue
-                raw_dim = int(rec.metadata.get("true_intrinsic_dim", 1))
-                true_dim = max(1, min(len(syms), raw_dim))
+                raw_dim_val = rec.metadata.get("true_intrinsic_dim")
+                true_dim = (
+                    max(1, min(len(syms), int(raw_dim_val)))
+                    if isinstance(raw_dim_val, (int, float))
+                    else 0
+                )
                 self.replay.add_positive(
                     sample_id=f"jet_blob:{h}:s{seg_idx}" if len(trajs) > 1 else f"jet_blob:{h}",
                     payload={
@@ -273,13 +277,14 @@ class SINDyTrajectoryGenerator(_FamilyGeneratorMixin, BaseTrainingGenerator[SIND
                 "violation_code": row.violation_code,
                 "invariant_features": feat_arr.tolist(),
                 "cegar_tag": f"pg_{row.violation_code.lower()}",
+                "replay_source": "witness",
             }
 
         # Do not poison inv_head with unrelated Lie-bracket JACOBI_IDENTITY_FAILED rows
         if row.violation_code == "JACOBI_IDENTITY_FAILED":
             return None
 
-        # Otherwise synthesize the canonical CEGAR hard negative matching the violation family
+        # Violation-guided synthetic augmentation when witness omitted invariant_features
         fam: SystemFamily = "coupled_sm_rg_2loop_7d"
         s = self.generate_family_sample(fam, noise_level=1e-4)
         neg_item = next((it for it in s.invariant_items if not it.is_exact), s.invariant_items[0])
@@ -287,6 +292,7 @@ class SINDyTrajectoryGenerator(_FamilyGeneratorMixin, BaseTrainingGenerator[SIND
             "violation_code": row.violation_code,
             "invariant_features": neg_item.features.tolist(),
             "cegar_tag": f"pg_{row.violation_code.lower()}",
+            "replay_source": "synthetic_violation_augmentation",
         }
 
     def decode_positive_replay(self, sample: ReplaySample) -> SINDyTrajectorySample:
@@ -297,7 +303,7 @@ class SINDyTrajectoryGenerator(_FamilyGeneratorMixin, BaseTrainingGenerator[SIND
         return SINDyTrajectorySample(
             system_family=str(p["system_family"]),
             ambient_dim=X.shape[1],
-            true_intrinsic_dim=int(p.get("true_intrinsic_dim", 1)),
+            true_intrinsic_dim=int(p.get("true_intrinsic_dim", 0)),
             symbol_names=tuple(p["symbol_names"]),
             t_grid=t,
             X_clean=X,

@@ -47,10 +47,14 @@ def train_gauge_equivariant_simplicial_rg(
     Audits exact SU(2) gauge equivariance and zero-shot OOD transfer to `ood_eval_L`.
     """
     dev = generator.device
+    resumed = layer is not None
     model = (layer or GaugeEquivariantSimplicialLayer(hidden_dim=16, base_rate=0.28)).to(dev)
     model.train()
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.1)
+    effective_lr = lr * 0.25 if resumed else lr
+    opt = torch.optim.AdamW(model.parameters(), lr=effective_lr, weight_decay=0.0)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=max(1, steps), eta_min=effective_lr * 0.1
+    )
 
     def _eval_sample_loss(s: SU2LatticeBatchSample) -> tuple[torch.Tensor, float, float]:
         fine = generator.get_complex(s.L)
@@ -131,9 +135,20 @@ def train_gauge_equivariant_simplicial_rg(
     model.eval()
     with torch.no_grad():
         cplx_ood = generator.get_complex(ood_eval_L)
-        ood_sample = generator._build_sample(ood_eval_L, beta=3.0, n_cfgs=12)
-        _, ood_rel_err, ood_mc_floor = _eval_sample_loss(ood_sample)
-        _, mean_smear_weight = model.step_with_mean_weight(cplx_ood, ood_sample.U_fine, dt=smear_dt)
+        ood_betas = (2.4, 3.0, 3.6)
+        ood_errs: list[float] = []
+        ood_floors: list[float] = []
+        last_ood_sample: SU2LatticeBatchSample | None = None
+        for b_ood in ood_betas:
+            ood_sample = generator._build_sample(ood_eval_L, beta=b_ood, n_cfgs=24)
+            _, rel_b, floor_b = _eval_sample_loss(ood_sample)
+            ood_errs.append(rel_b)
+            ood_floors.append(floor_b)
+            last_ood_sample = ood_sample
+        ood_rel_err = float(np.mean(ood_errs))
+        ood_mc_floor = float(np.mean(ood_floors))
+        assert last_ood_sample is not None
+        _, mean_smear_weight = model.step_with_mean_weight(cplx_ood, last_ood_sample.U_fine, dt=smear_dt)
 
         gen = torch.Generator(device=dev).manual_seed(generator.seed + 99)
         U_t = random_su2((2, cplx_ood.n1), dev, gen)
@@ -146,12 +161,12 @@ def train_gauge_equivariant_simplicial_rg(
     actual_hidden_dim = int(first_linear.out_features) if isinstance(first_linear, nn.Linear) else 16
     mean_mc_floor = float(np.mean(mc_floors)) if mc_floors else ood_mc_floor
     manifest: CheckpointManifest | None = None
-    if checkpoint_store is not None:
+    if checkpoint_store is not None and steps > 0:
         manifest = checkpoint_store.save(
             model,
             model_family=generator.model_family,
             producer_module="equivariant_gnn",
-            step=steps,
+            step=generator.curriculum.steps_completed,
             metrics={
                 "initial_loss": loss_hist[0] if loss_hist else 0.0,
                 "final_loss": loss_hist[-1] if loss_hist else 0.0,

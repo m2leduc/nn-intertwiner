@@ -14,7 +14,7 @@ from .models import (
     BlobKind,
     BlobRecord,
     StorageFormat,
-    _atomic_write_npz,
+    _atomic_create_npz,
     _hash_canonical_parts,
     _le_bytes,
 )
@@ -106,7 +106,7 @@ class _PhysicsArtifactStoreMixin:
             "M_nu_light_ev": np.ascontiguousarray(boundary.M_nu_light_ev, dtype="<c16"),
             "meta_json": np.frombuffer(_canonical_json_bytes(meta), dtype=np.uint8),
         }
-        _atomic_write_npz(data_path, arrays, compressed=self.compressed_npz)
+        _atomic_create_npz(data_path, arrays, compressed=self.compressed_npz)
         return self._write_sidecar(
             blob_hash=blob_hash,
             blob_kind="GUT_YUKAWA_BOUNDARY",
@@ -263,7 +263,7 @@ class _PhysicsArtifactStoreMixin:
         data_path = self._data_path(blob_hash, "npz")
         arrays_out = dict(arrays)
         arrays_out["meta_json"] = np.frombuffer(_canonical_json_bytes(meta), dtype=np.uint8)
-        _atomic_write_npz(data_path, arrays_out, compressed=self.compressed_npz)
+        _atomic_create_npz(data_path, arrays_out, compressed=self.compressed_npz)
         return self._write_sidecar(
             blob_hash=blob_hash,
             blob_kind="COUPLED_RG_RESULT",

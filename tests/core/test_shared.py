@@ -5,9 +5,12 @@ import json
 import math
 import subprocess
 import sys
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from intertwiner import _shared
@@ -51,6 +54,27 @@ def test_sanitize_json_and_hash_helpers() -> None:
     h2 = _shared.canonical_sha256(payload, prefix=b"v2:")
     assert len(h1) == 64
     assert h1 != h2
+
+    # Explicit deterministic value types succeed; unsupported objects fail fast
+    det_h = _shared.canonical_sha256(
+        {"p": Path("/tmp/x"), "f": Fraction(3, 4), "d": Decimal("1.25")}
+    )
+    assert len(det_h) == 64
+    with pytest.raises(TypeError, match="not deterministically JSON-serializable"):
+        _shared.canonical_sha256({"bad_set": {1, 2, 3}})
+
+
+def test_canonical_le_bytes_signed_zero_and_nonfinite() -> None:
+    b_pos = _shared.canonical_le_bytes(np.array([0.0], dtype=np.float64), "<f8")
+    b_neg = _shared.canonical_le_bytes(np.array([-0.0], dtype=np.float64), "<f8")
+    assert b_pos == b_neg
+
+    c_pos = _shared.canonical_le_bytes(np.array([0.0 + 0.0j], dtype=np.complex128), "<c16")
+    c_neg = _shared.canonical_le_bytes(np.array([-0.0 - 0.0j], dtype=np.complex128), "<c16")
+    assert c_pos == c_neg
+
+    with pytest.raises(ValueError, match="Non-finite array values"):
+        _shared.canonical_le_bytes(np.array([complex(float("nan"), 0.0)]), "<c16")
 
 
 def test_load_json_file_and_atomic_writes(tmp_path: Path) -> None:
@@ -146,6 +170,15 @@ def test_ivp_attrs_and_cli_validators() -> None:
     for bad_int in ["0", "-2"]:
         with pytest.raises(argparse.ArgumentTypeError, match="positive integer"):
             _shared.positive_int(bad_int)
+
+    assert _shared.non_negative_int("0") == 0
+    with pytest.raises(argparse.ArgumentTypeError, match="non-negative integer"):
+        _shared.non_negative_int("-1")
+
+    assert _shared.positive_float("1.5") == 1.5
+    for bad_pfloat in ["0.0", "-1.0", "nan", "inf"]:
+        with pytest.raises(argparse.ArgumentTypeError, match="positive float"):
+            _shared.positive_float(bad_pfloat)
 
     assert _shared.non_negative_float("0.0") == 0.0
     assert _shared.non_negative_float("2.5") == 2.5

@@ -357,6 +357,8 @@ def train_clifford_bivector_and_feasibility(
     dev = generator.device
     alg = generator.get_algebra(denoiser_sig)
     sub_dim = _ALGEBRA_KILLING_SIGS[denoiser_subalgebra][0]
+    resumed_feas = feas_net is not None
+    resumed_biv = biv_layer is not None
     if feas_net is None or biv_layer is None:
         with torch.random.fork_rng(devices=[dev] if dev.type == "cuda" else []):
             torch.manual_seed(generator.seed)
@@ -365,9 +367,9 @@ def train_clifford_bivector_and_feasibility(
             if biv_layer is None:
                 biv_layer = SpinEquivariantBivectorLayer(alg, c_in=sub_dim, c_out=sub_dim)
     feas_net = feas_net.to(dev)
-    opt_f = torch.optim.AdamW(feas_net.parameters(), lr=lr)
+    opt_f = torch.optim.AdamW(feas_net.parameters(), lr=lr * 0.25 if resumed_feas else lr)
     biv_layer = biv_layer.to(dev)
-    opt_b = torch.optim.AdamW(biv_layer.parameters(), lr=lr)
+    opt_b = torch.optim.AdamW(biv_layer.parameters(), lr=lr * 0.25 if resumed_biv else lr)
 
     last_feas_acc = 0.0
     last_biv_loss = 0.0
@@ -396,8 +398,12 @@ def train_clifford_bivector_and_feasibility(
         )
 
         # 2. Spin-equivariant bivector denoising step (bracket closure + frame fidelity)
+        denoiser_sigma = 0.04 + 0.16 * generator.curriculum.difficulty
         W_noisy, W_tgt, sc_t = generator.sample_denoising_batch(
-            denoiser_sig, denoiser_subalgebra, batch_size=max(8, batch_size // 2)
+            denoiser_sig,
+            denoiser_subalgebra,
+            batch_size=max(8, batch_size // 2),
+            noise_sigma=denoiser_sigma,
         )
         opt_b.zero_grad(set_to_none=True)
         W_pred = W_noisy + biv_layer(W_noisy)  # Residual Spin(p, q)-equivariant refinement
@@ -443,12 +449,13 @@ def train_clifford_bivector_and_feasibility(
         )
 
     manifests: dict[str, CheckpointManifest] = {}
-    if checkpoint_store is not None:
+    if checkpoint_store is not None and steps > 0:
+        cum_step = generator.curriculum.steps_completed
         manifests["feasibility"] = checkpoint_store.save(
             feas_net,
             model_family="clifford_feasibility",
             producer_module="clifford_gatr",
-            step=steps,
+            step=cum_step,
             metrics={"accuracy": last_feas_acc, "ood_accuracy": ood_feas_acc},
             curriculum=generator.curriculum,
             arch_config={
@@ -466,7 +473,7 @@ def train_clifford_bivector_and_feasibility(
             biv_layer,
             model_family=f"clifford_biv_{denoiser_sig[0]}_{denoiser_sig[1]}_{denoiser_subalgebra}",
             producer_module="clifford_gatr",
-            step=steps,
+            step=cum_step,
             metrics=biv_metrics,
             curriculum=generator.curriculum,
             arch_config={"signature": list(denoiser_sig), "subalgebra": denoiser_subalgebra},

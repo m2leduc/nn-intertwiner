@@ -65,10 +65,30 @@ class EquivariantTannerNeuralBP(nn.Module):
         channel_llr: (B, n_qubits) float prior log((1-p)/p)
         returns:     (B, n_qubits) posterior LLR (>0 => no error, <0 => error)
         """
+        if H_csr.field != "GF2":
+            raise ValueError(
+                f"EquivariantTannerNeuralBP requires a GF2 parity-check matrix, got field={H_csr.field!r}."
+            )
+        if channel_llr.ndim != 2:
+            raise ValueError(
+                f"channel_llr must be 2D (B, n_qubits), got shape {tuple(channel_llr.shape)}."
+            )
+        if syndrome.ndim != 2:
+            raise ValueError(
+                f"syndrome must be 2D (B, n_checks), got shape {tuple(syndrome.shape)}."
+            )
         dev = channel_llr.device
         dtype = channel_llr.dtype
         B, n_vars = channel_llr.shape
         n_chks = H_csr.shape[0]
+        if n_vars != H_csr.shape[1]:
+            raise ValueError(
+                f"channel_llr qubit count {n_vars} != H_csr.shape[1] ({H_csr.shape[1]})."
+            )
+        if syndrome.shape != (B, n_chks):
+            raise ValueError(
+                f"syndrome shape {tuple(syndrome.shape)} != expected {(B, n_chks)}."
+            )
         chk_idx, var_idx = self._get_tanner_edges(H_csr, dev)
         n_edges = chk_idx.shape[0]
 

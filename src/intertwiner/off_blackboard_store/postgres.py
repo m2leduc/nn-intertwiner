@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from .models import BlobRecord, _validate_blob_hash
+from intertwiner._shared import canonical_json_bytes as _canonical_json_bytes
+
+from .models import _ALL_STORAGE_FORMATS, BlobRecord, _validate_blob_hash
 
 # Optional PostgreSQL v3 driver for registering blobs alongside blackboard_artifacts
 psycopg: Any = None
@@ -31,7 +33,15 @@ async def register_blob_in_postgres(
     """Upsert blob metadata into artifact_blobs and optionally link to blackboard_artifacts."""
     if psycopg is None or Jsonb is None:
         raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL registration.")
-    _validate_blob_hash(record.blob_hash)
+    h = _validate_blob_hash(record.blob_hash)
+    if record.storage_format not in _ALL_STORAGE_FORMATS:
+        raise ValueError(f"Unsupported storage_format: {record.storage_format!r}")
+    expected_rel_path = f"blobs/{h[:2]}/{h[2:4]}/{h}.{record.storage_format}"
+    if record.rel_path != expected_rel_path:
+        raise ValueError(
+            f"Invalid rel_path for {h}: expected {expected_rel_path!r}, got {record.rel_path!r}"
+        )
+    _canonical_json_bytes(record.metadata)
     if artifact_hash is not None:
         _validate_blob_hash(artifact_hash)
 

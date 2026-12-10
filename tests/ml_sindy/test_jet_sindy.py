@@ -204,3 +204,17 @@ def test_sindy_generator_families_and_poincare_denoiser_guards(tmp_path: Path) -
     seg = [JetSpaceSample(scale_log_mu=float(i), jet_order=1, jets={k: [0.01, -0.001] for k in syms11}) for i in range(15)]
     bs.put_jet_trajectories([seg, seg])
     assert s_gen.ingest_verified_blobs(bs) == 2
+
+    # Blobs without true_intrinsic_dim metadata must decode with true_intrinsic_dim=0 (unlabeled), not 1
+    pos_sample = s_gen.decode_positive_replay(s_gen.replay.sample_positives(1)[0])
+    assert pos_sample.true_intrinsic_dim == 0
+
+    # steps=0 must not overwrite latest checkpoint pointer
+    from intertwiner.training_generators_base import ContentAddressedCheckpointStore
+
+    cstore0 = ContentAddressedCheckpointStore(tmp_path / "ckpt_steps0")
+    _, _, stats_zero = train_sindy_and_amortized_poincare(
+        s_gen, steps=0, batch_size=2, checkpoint_store=cstore0
+    )
+    assert stats_zero["manifests"] == {}
+    assert cstore0.get_latest_hash("amortized_ai_poincare") is None

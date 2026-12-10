@@ -197,9 +197,19 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
             if rec.blob_kind != "GUT_YUKAWA_BOUNDARY":
                 continue
             b = blob_store.load_gut_boundary(h, verify_hash=True)
-            theta_t = invert_m1_boundary_to_theta(
-                b, self.extractor, self.codec, vev_consts=self.vev_consts
-            )
+            theta_t: torch.Tensor | None = None
+            raw_theta = rec.metadata.get("theta")
+            if isinstance(raw_theta, list) and len(raw_theta) == self.codec.dim:
+                try:
+                    cand = torch.tensor(raw_theta, dtype=torch.float64, device=self.device)
+                    if bool(torch.isfinite(cand).all()):
+                        theta_t = cand
+                except (TypeError, ValueError):
+                    theta_t = None
+            if theta_t is None:
+                theta_t = invert_m1_boundary_to_theta(
+                    b, self.extractor, self.codec, vev_consts=self.vev_consts
+                )
             if theta_t is None:
                 skipped_mode += 1
                 continue
@@ -281,6 +291,7 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
                 "theta": th_arr.tolist(),
                 "condition": c_arr.tolist(),
                 "violation_code": row.violation_code,
+                "replay_source": "witness",
             }
 
         witness_ord = row.witness.get("ordering")
@@ -308,6 +319,7 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
             "theta": theta.cpu().numpy().tolist(),
             "condition": cond.cpu().numpy().tolist(),
             "violation_code": row.violation_code,
+            "replay_source": "synthetic_violation_augmentation",
         }
 
     def decode_positive_replay(self, sample: ReplaySample) -> YukawaForwardPair:

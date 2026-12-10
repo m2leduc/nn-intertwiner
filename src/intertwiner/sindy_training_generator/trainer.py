@@ -79,7 +79,13 @@ def _run_sindy_training_loop(
         opt_p.zero_grad(set_to_none=True)
         ctx = p_net.encode_context(geom_t)                                                       # (B, C)
         d_pred_t = p_net.predict_intrinsic_dim(geom_t, amb_t, ctx=ctx)
-        loss_dim = F_nn.smooth_l1_loss(d_pred_t, d_true_t, beta=0.25)
+        dim_mask = d_true_t > 0
+        if bool(dim_mask.any()):
+            loss_dim = F_nn.smooth_l1_loss(d_pred_t[dim_mask], d_true_t[dim_mask], beta=0.25)
+            dim_mae = float(torch.mean(torch.abs(d_pred_t[dim_mask] - d_true_t[dim_mask])).item())
+        else:
+            loss_dim = torch.tensor(0.0, dtype=torch.float64, device=dev)
+            dim_mae = 0.0
 
         # Multi-scale denoising loss across log-uniform sigma in [0.005, 0.30]
         loss_denoise = torch.tensor(0.0, dtype=torch.float64, device=dev)
@@ -110,7 +116,6 @@ def _run_sindy_training_loop(
         opt_p.step()
         sched_p.step()
 
-        dim_mae = float(torch.mean(torch.abs(d_pred_t - d_true_t)).item())
         dim_mae_hist.append(dim_mae)
         denoise_hist.append(float(loss_denoise.item()))
 
@@ -343,6 +348,7 @@ def train_sindy_and_amortized_poincare(
     Evaluates held-out validation metrics including genuinely unseen dynamical families.
     """
     dev = generator.device
+    resumed = (poincare_net is not None) or (pruner_net is not None)
     with torch.random.fork_rng(devices=[dev] if dev.type == "cuda" else []):
         torch.manual_seed(generator.seed)
         p_net = (poincare_net or AmortizedAIPoincareEstimator()).to(dev)
@@ -350,10 +356,15 @@ def train_sindy_and_amortized_poincare(
     p_net.train()
     s_net.train()
 
-    opt_p = torch.optim.AdamW(p_net.parameters(), lr=lr_poincare * 1.6, weight_decay=1e-5)
-    opt_s = torch.optim.AdamW(s_net.parameters(), lr=lr_pruner * 1.5, weight_decay=1e-5)
-    sched_p = torch.optim.lr_scheduler.CosineAnnealingLR(opt_p, T_max=max(1, steps), eta_min=lr_poincare * 0.05)
-    sched_s = torch.optim.lr_scheduler.CosineAnnealingLR(opt_s, T_max=max(1, steps), eta_min=lr_pruner * 0.05)
+    lr_scale = 0.25 if resumed else 1.0
+    opt_p = torch.optim.AdamW(p_net.parameters(), lr=lr_poincare * 1.6 * lr_scale, weight_decay=1e-5)
+    opt_s = torch.optim.AdamW(s_net.parameters(), lr=lr_pruner * 1.5 * lr_scale, weight_decay=1e-5)
+    sched_p = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt_p, T_max=max(1, steps), eta_min=lr_poincare * 0.05 * lr_scale
+    )
+    sched_s = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt_s, T_max=max(1, steps), eta_min=lr_pruner * 0.05 * lr_scale
+    )
     t_gen = torch.Generator(device=dev).manual_seed(generator.seed + 303)
 
     dim_mae_hist: list[float] = []
@@ -403,12 +414,13 @@ def train_sindy_and_amortized_poincare(
     initial_dim_mae = dim_mae_hist[0] if dim_mae_hist else final_dim_mae
 
     manifests: dict[str, CheckpointManifest] = {}
-    if checkpoint_store is not None:
+    if checkpoint_store is not None and steps > 0:
+        cum_step = generator.curriculum.steps_completed
         manifests["amortized_poincare"] = checkpoint_store.save(
             p_net,
             model_family="amortized_ai_poincare",
             producer_module="jet_sindy",
-            step=steps,
+            step=cum_step,
             metrics={
                 "final_dim_mae": final_dim_mae,
                 "unseen_family_dim_mae": unseen_family_dim_mae,
@@ -426,7 +438,7 @@ def train_sindy_and_amortized_poincare(
             s_net,
             model_family="sindy_cegar_pruner",
             producer_module="jet_sindy",
-            step=steps,
+            step=cum_step,
             metrics={
                 "final_inv_acc": final_inv_acc,
                 "final_term_acc": final_term_acc,
