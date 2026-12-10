@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from fractions import Fraction
 from typing import Any
 
+import numpy as np
 import sympy as sp
 from pydantic import ValidationError
 
@@ -121,10 +122,13 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
             all_exact_zero = True
             max_probe_drift = 0.0
             sym_list = sorted(vf_sym.keys(), key=lambda s: s.name)
-            rng_probe = random.Random(20260101)
+            probe_seed = int.from_bytes(
+                hashlib.sha256(f"probe:{target_hash}".encode("ascii")).digest()[:8], "little"
+            )
+            rng_probe = random.Random(probe_seed)
             probe_pts = [
-                {s: rng_probe.uniform(0.25, 1.85) for s in sym_list}
-                for _ in range(8)
+                {s: rng_probe.choice((-1.0, 1.0)) * rng_probe.uniform(0.25, 1.85) for s in sym_list}
+                for _ in range(12)
             ]
 
             def _probe_rel_drift(
@@ -157,6 +161,7 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                             term_scale = 1.0
                     max_probe_drift = max(max_probe_drift, abs(val) / term_scale)
 
+            inv_gradients: list[list[sp.Expr]] = []
             for idx, inv in enumerate(spec.conserved_invariants):
                 if _ast_node_count(inv.expr) > _MAX_STAGE1_AST_NODES:
                     failures.append({"violation": "AST_COMPLEXITY_EXCEEDED", "invariant_index": idx})
@@ -177,6 +182,7 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                         "invariant_index": idx,
                     })
                     continue
+                inv_gradients.append([partials[s_var] for s_var in sym_list])
                 term_list = [partials[sym_var] * f_expr for sym_var, f_expr in vf_sym.items()]
                 lie_deriv = sp.Add(*term_list) if term_list else sp.Integer(0)
                 if not _is_sympy_zero(lie_deriv):
@@ -188,6 +194,32 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                         "LIE_DERIVATIVE_NONFINITE",
                         {"invariant_index": idx},
                     )
+
+            # Check functional independence of multiple conserved invariants via Jacobian rank
+            if not failures and len(inv_gradients) >= 2:
+                max_jac_rank = 0
+                for pt in probe_pts[:4]:
+                    j_mat = np.zeros((len(inv_gradients), len(sym_list)), dtype=np.complex128)
+                    valid_pt = True
+                    for r_idx, grad_row in enumerate(inv_gradients):
+                        for c_idx, g_expr in enumerate(grad_row):
+                            gv = complex(g_expr.evalf(subs=pt))
+                            if not (math.isfinite(gv.real) and math.isfinite(gv.imag)):
+                                valid_pt = False
+                                break
+                            j_mat[r_idx, c_idx] = gv
+                        if not valid_pt:
+                            break
+                    if valid_pt:
+                        sv = np.linalg.svd(j_mat, compute_uv=False)
+                        tol_sv = max(1e-9, 1e-9 * float(sv[0])) if sv.size > 0 else 1e-9
+                        max_jac_rank = max(max_jac_rank, int(np.sum(sv > tol_sv)))
+                if max_jac_rank < len(inv_gradients):
+                    failures.append({
+                        "violation": "REDUNDANT_CONSERVED_INVARIANTS",
+                        "claimed_count": len(inv_gradients),
+                        "jacobian_rank": max_jac_rank,
+                    })
 
             # Validate symmetry generators [L_a, F] = 0 and optional [L_a, L_b] = f^c_{ab} L_c
             compiled_sym_vfs: list[tuple[str, dict[sp.Symbol, sp.Expr]]] = []
@@ -261,33 +293,41 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                                 {"generator": gen.name, "component": s_out.name, "generator_index": g_idx},
                             )
 
-                if sc_passed and not failures and len(compiled_sym_vfs) == len(sc_names):
-                    for a in range(len(compiled_sym_vfs)):
-                        name_a, vf_a = compiled_sym_vfs[a]
-                        for b in range(a + 1, len(compiled_sym_vfs)):
-                            name_b, vf_b = compiled_sym_vfs[b]
-                            for s_out in sym_list:
-                                lhs_terms = [
-                                    *(vf_a[s_k] * sp.diff(vf_b[s_out], s_k) for s_k in sym_list),
-                                    *(-vf_b[s_k] * sp.diff(vf_a[s_out], s_k) for s_k in sym_list),
-                                ]
-                                rhs_terms = [
-                                    -sp.Rational(sc_tensor[(a + 1, b + 1, c + 1)].numerator, sc_tensor[(a + 1, b + 1, c + 1)].denominator)
-                                    * compiled_sym_vfs[c][1][s_out]
-                                    for c in range(len(compiled_sym_vfs))
-                                    if (a + 1, b + 1, c + 1) in sc_tensor
-                                ]
-                                all_t = lhs_terms + rhs_terms
-                                diff_ab = sp.Add(*all_t) if all_t else sp.Integer(0)
-                                if not _is_sympy_zero(diff_ab):
-                                    all_exact_zero = False
-                                    _probe_rel_drift(
-                                        sp.expand(diff_ab),
-                                        all_t,
-                                        None,
-                                        "LIE_CLOSURE_NONFINITE",
-                                        {"generators": [name_a, name_b], "component": s_out.name},
-                                    )
+                if sc_passed and not failures:
+                    sym_names_compiled = [n for n, _ in compiled_sym_vfs]
+                    if len(sym_names_compiled) != len(sc_names) or sym_names_compiled != sc_names:
+                        failures.append({
+                            "violation": "LIE_CLOSURE_GENERATOR_MISMATCH",
+                            "symmetry_generators": sym_names_compiled,
+                            "structure_constant_generators": list(sc_names),
+                        })
+                    else:
+                        for a in range(len(compiled_sym_vfs)):
+                            name_a, vf_a = compiled_sym_vfs[a]
+                            for b in range(a + 1, len(compiled_sym_vfs)):
+                                name_b, vf_b = compiled_sym_vfs[b]
+                                for s_out in sym_list:
+                                    lhs_terms = [
+                                        *(vf_a[s_k] * sp.diff(vf_b[s_out], s_k) for s_k in sym_list),
+                                        *(-vf_b[s_k] * sp.diff(vf_a[s_out], s_k) for s_k in sym_list),
+                                    ]
+                                    rhs_terms = [
+                                        -sp.Rational(sc_tensor[(a + 1, b + 1, c + 1)].numerator, sc_tensor[(a + 1, b + 1, c + 1)].denominator)
+                                        * compiled_sym_vfs[c][1][s_out]
+                                        for c in range(len(compiled_sym_vfs))
+                                        if (a + 1, b + 1, c + 1) in sc_tensor
+                                    ]
+                                    all_t = lhs_terms + rhs_terms
+                                    diff_ab = sp.Add(*all_t) if all_t else sp.Integer(0)
+                                    if not _is_sympy_zero(diff_ab):
+                                        all_exact_zero = False
+                                        _probe_rel_drift(
+                                            sp.expand(diff_ab),
+                                            all_t,
+                                            None,
+                                            "LIE_CLOSURE_NONFINITE",
+                                            {"generators": [name_a, name_b], "component": s_out.name},
+                                        )
             if failures:
                 return GateEvaluationResult(
                     target_hash=target_hash,
@@ -313,10 +353,10 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
             if max_probe_drift <= drift_limit:
                 return GateEvaluationResult(
                     target_hash=target_hash,
-                    verifier_engine="FP64_INTEGRATOR",
+                    verifier_engine="SYMPY",
                     verdict="PASS",
                     granted_state="NUMERICAL_PASS",
-                    checked_axioms=base_axioms + ["NUMERICAL_LIE_DERIVATIVE_BOUND"],
+                    checked_axioms=base_axioms + ["NUMERICAL_LIE_DERIVATIVE_PROBE_BOUND"],
                     proof_or_log_hash=hashlib.sha256(f"num_lie:{target_hash}:{max_probe_drift:.3e}".encode("ascii")).hexdigest(),
                     counterexample_witness=None,
                     elapsed_ms=0,
@@ -328,10 +368,10 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
             }
             return GateEvaluationResult(
                 target_hash=target_hash,
-                verifier_engine="FP64_INTEGRATOR",
+                verifier_engine="SYMPY",
                 verdict="FAIL",
                 granted_state=None,
-                checked_axioms=base_axioms + ["NUMERICAL_LIE_DERIVATIVE_BOUND"],
+                checked_axioms=base_axioms + ["NUMERICAL_LIE_DERIVATIVE_PROBE_BOUND"],
                 proof_or_log_hash=_safe_json_sha256(drift_witness),
                 counterexample_witness=drift_witness,
                 elapsed_ms=0,

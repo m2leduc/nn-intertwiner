@@ -2,7 +2,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from intertwiner._shared import canonical_json_bytes as _canonical_json_bytes
+from intertwiner._shared import (
+    canonical_json_bytes as _canonical_json_bytes,
+)
+from intertwiner._shared import (
+    open_async_pg_connection,
+    strict_jsonb,
+)
 
 from .models import _ALL_STORAGE_FORMATS, BlobRecord, _validate_blob_hash
 
@@ -61,7 +67,7 @@ async def register_blob_in_postgres(
                         record.storage_format,
                         record.rel_path,
                         record.byte_size,
-                        Jsonb(record.metadata),
+                        strict_jsonb(record.metadata, jsonb_cls=Jsonb),
                     ),
                 )
                 if artifact_hash is not None:
@@ -79,5 +85,5 @@ async def register_blob_in_postgres(
         return
     if not dsn:
         raise ValueError("Either `dsn` or an existing `conn` must be provided.")
-    async with await psycopg.AsyncConnection.connect(dsn) as new_conn:
+    async with await open_async_pg_connection(psycopg, dsn) as new_conn:
         await _execute_with_conn(new_conn)

@@ -38,7 +38,13 @@ def test_cli_init_db_migrations_and_sqlstate_handling(monkeypatch: pytest.Monkey
                 raise _FakePgError(self.fail_state)
 
         def fetchall(self) -> list[tuple[str]]:
-            return [("01_blackboard_schema.sql",), ("02_artifact_blobs_migration.sql",)] if self.already_applied else []
+            if not self.already_applied:
+                return []
+            return [
+                ("01_blackboard_schema.sql",),
+                ("02_artifact_blobs_migration.sql",),
+                ("03_indexes_and_immutability_migration.sql",),
+            ]
 
         def fetchone(self) -> tuple[str | None]:
             return (None,) if self.missing_sentinel else ("ok",)
@@ -58,6 +64,8 @@ def test_cli_init_db_migrations_and_sqlstate_handling(monkeypatch: pytest.Monkey
 
     _install_fake_psycopg(_FakeCur())
     cli_cmds.main(["init-db", "--dsn", "postgresql://fake"])
+    assert any("pg_advisory_lock" in s for s in executed)
+    assert any("pg_advisory_unlock" in s for s in executed)
     assert any("INSERT INTO intertwiner_schema_migrations" in s for s in executed)
 
     executed.clear()
@@ -83,14 +91,17 @@ def test_cli_worker_dispatch_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ubw, "UnifiedGateDispatcher", lambda **_kw: object())
 
     class _FakeWorker:
-        def __init__(self, **_kw: Any) -> None:
-            pass
+        captured_worker_id: str | None = None
+
+        def __init__(self, **kw: Any) -> None:
+            _FakeWorker.captured_worker_id = kw.get("worker_id")
 
         async def run_forever(self) -> None:
             return None
 
     monkeypatch.setattr(ubw, "UnifiedAsyncBlackboardWorker", _FakeWorker)
-    cli_cmds.main(["worker", "--dsn", "postgresql://fake"])
+    cli_cmds.main(["worker", "--dsn", "postgresql://fake", "--worker-id", "pod-worker-42"])
+    assert _FakeWorker.captured_worker_id == "pod-worker-42"
 
 
 def test_dashboard_pg_collector_import_guard(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -510,3 +521,53 @@ def test_cli_watermark_stale_cursor_expiry_and_replay_persistence(
     loaded = _load_persisted_replay(gen2, ckpt_dir, "clifford")
     assert loaded == {"negatives_loaded": 1, "positives_loaded": 0}
     assert gen2.replay.num_negatives == 1
+
+
+def test_dashboard_matched_dof_verdict_and_offline_ordering_sign() -> None:
+    import numpy as np
+
+    from intertwiner._contracts import GUTYukawaBoundaryExport
+    from intertwiner.blackboard_dashboard.models import YukawaFitRow, _compute_no_vs_io_verdict
+    from intertwiner.blackboard_dashboard.offline_collector import _score_gut_boundary_offline
+
+    def _mk_row(h: str, ordering: str, model: str, chi2: float, dof: int) -> YukawaFitRow:
+        return YukawaFitRow(
+            artifact_hash=h, ordering=ordering, epistemic_state="NUMERICAL_PASS",  # type: ignore[arg-type]
+            model_version=model, ood_regime_tag=f"yukawa_{model}_{ordering}_TypeI",
+            chi2_gut=chi2, chi2_mz=chi2, max_abs_y=0.8, type_ii_frac=0.0, log10_mr1=11.0,
+            sum_mnu_mev=65.0, m_bb_mev=2.0, delta_cp_deg=200.0, min_lambda=0.01, linked_blobs=1,
+            dof=dof,
+        )
+
+    # Unmatched DOF between NO (M1, dof=2) and IO (M3, dof=0) is explicitly annotated
+    v_unmatched = _compute_no_vs_io_verdict(
+        [_mk_row("a" * 64, "NO", "M1_10_126", 8.0, 2)],
+        [_mk_row("b" * 64, "IO", "M3_10_126_120_scpv", 4.0, 0)],
+    )
+    assert "unmatched model/DOF" in v_unmatched["verdict"]
+
+    # When a matched (model, dof) group exists, comparison stays within the matched group
+    v_matched = _compute_no_vs_io_verdict(
+        [_mk_row("a" * 64, "NO", "M1_10_126", 5.0, 2)],
+        [_mk_row("b" * 64, "IO", "M1_10_126", 12.0, 2), _mk_row("c" * 64, "IO", "M3_10_126_120_scpv", 2.0, 0)],
+    )
+    assert "unmatched" not in v_matched["verdict"]
+    assert v_matched["best_io_hash"] == "b" * 64
+    assert "M1_10_126|TypeI|dof=2" in v_matched["matched_groups"]
+
+    # Offline boundary scorer penalizes wrong neutrino ordering sign (NO masses scored as IO)
+    b_no_mass = GUTYukawaBoundaryExport(
+        bridge_hash="d" * 64,
+        config_label="M1_10_126|IO|TypeI",
+        v_ew_gev=174.104,
+        Y_u=np.diag([1e-5, 4e-3, 0.5]).astype(np.complex128),
+        Y_d=np.diag([2e-5, 4e-4, 0.01]).astype(np.complex128),
+        Y_e=np.diag([3e-6, 6e-4, 0.01]).astype(np.complex128),
+        Y_nu=np.zeros((3, 3), dtype=np.complex128),
+        M_R_gev=np.diag([1e11, 1e12, 1e13]).astype(np.complex128),
+        M_L_gev=np.zeros((3, 3), dtype=np.complex128),
+        M_nu_light_ev=np.diag([0.001, 0.0086, 0.050]).astype(np.complex128),  # NO spectrum!
+    )
+    sc_wrong = _score_gut_boundary_offline(b_no_mass, ordering="IO")
+    assert sc_wrong["ordering_sign_ok"] is False
+    assert sc_wrong["chi2_gut"] >= 1e6

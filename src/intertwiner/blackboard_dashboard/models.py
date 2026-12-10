@@ -96,6 +96,7 @@ class YukawaFitRow:
     desi_status: str = "-"
     mbb_status: str = "-"
     rg_epistemic_state: str | None = None
+    dof: int | None = None
 
 @dataclass(frozen=True)
 class DashboardSnapshot:
@@ -217,10 +218,29 @@ def _render_table(
         lines.extend(_fmt_row(r) for r in clean_rows)
     return "\n".join(lines)
 
+def _fit_model_group_key(row: YukawaFitRow) -> tuple[str, int | None]:
+    """Extract normalized (texture_family_and_seesaw, dof) key for matched NO vs IO comparisons."""
+    tag = f"{row.model_version}|{row.ood_regime_tag}".upper()
+    if "M3_10_126_120" in tag or "M3" in tag:
+        mode = "M3_10_126_120_scpv"
+    elif "FULL_10_126_120" in tag:
+        mode = "full_10_126_120"
+    elif "M1_10_126" in tag or "M1" in tag:
+        mode = "M1_10_126"
+    else:
+        mode = "generic"
+    seesaw = "TypeI+II" if ("TYPEI+II" in tag or "_T2" in tag) else "TypeI"
+    return (f"{mode}|{seesaw}", row.dof)
+
+
 def _compute_no_vs_io_verdict(
     no_fits: Sequence[YukawaFitRow], io_fits: Sequence[YukawaFitRow]
 ) -> dict[str, Any]:
-    """Compare NO vs IO strictly on the same energy scale (chi2_mz vs chi2_mz, or chi2_gut vs chi2_gut)."""
+    """
+    Compare NO vs IO strictly on the same energy scale (MZ vs MZ or GUT vs GUT),
+    preferring matched `(model_family, dof)` groups so raw chi2 is not silently
+    compared across models with different parameter counts.
+    """
     no_mz = [r for r in no_fits if r.chi2_mz is not None and math.isfinite(r.chi2_mz)]
     io_mz = [r for r in io_fits if r.chi2_mz is not None and math.isfinite(r.chi2_mz)]
     no_gut = [r for r in no_fits if r.chi2_gut is not None and math.isfinite(r.chi2_gut)]
@@ -231,19 +251,64 @@ def _compute_no_vs_io_verdict(
     best_io: YukawaFitRow | None = None
     s_no: float | None = None
     s_io: float | None = None
+    dof_matched = True
+    matched_groups: dict[str, dict[str, Any]] = {}
 
     if no_mz and io_mz:
         comparison_scale = "MZ"
-        best_no = min(no_mz, key=lambda r: _finite_or_inf(r.chi2_mz))
-        best_io = min(io_mz, key=lambda r: _finite_or_inf(r.chi2_mz))
-        s_no = best_no.chi2_mz
-        s_io = best_io.chi2_mz
+        no_pool, io_pool = no_mz, io_mz
     elif no_gut and io_gut:
         comparison_scale = "GUT"
-        best_no = min(no_gut, key=lambda r: _finite_or_inf(r.chi2_gut))
-        best_io = min(io_gut, key=lambda r: _finite_or_inf(r.chi2_gut))
-        s_no = best_no.chi2_gut
-        s_io = best_io.chi2_gut
+        no_pool, io_pool = no_gut, io_gut
+    else:
+        no_pool, io_pool = [], []
+
+    if comparison_scale is not None:
+        chi2_attr = "chi2_mz" if comparison_scale == "MZ" else "chi2_gut"
+        no_by_grp: dict[tuple[str, int | None], YukawaFitRow] = {}
+        io_by_grp: dict[tuple[str, int | None], YukawaFitRow] = {}
+        for r in no_pool:
+            gk = _fit_model_group_key(r)
+            if gk not in no_by_grp or _finite_or_inf(getattr(r, chi2_attr)) < _finite_or_inf(getattr(no_by_grp[gk], chi2_attr)):
+                no_by_grp[gk] = r
+        for r in io_pool:
+            gk = _fit_model_group_key(r)
+            if gk not in io_by_grp or _finite_or_inf(getattr(r, chi2_attr)) < _finite_or_inf(getattr(io_by_grp[gk], chi2_attr)):
+                io_by_grp[gk] = r
+
+        shared_keys = sorted(set(no_by_grp.keys()) & set(io_by_grp.keys()), key=lambda t: (t[0], -1 if t[1] is None else t[1]))
+        for gk in shared_keys:
+            rn, ri = no_by_grp[gk], io_by_grp[gk]
+            cn, ci = getattr(rn, chi2_attr), getattr(ri, chi2_attr)
+            glabel = f"{gk[0]}|dof={gk[1]}" if gk[1] is not None else gk[0]
+            matched_groups[glabel] = {
+                "best_no_hash": rn.artifact_hash,
+                "best_no_chi2": cn,
+                "best_io_hash": ri.artifact_hash,
+                "best_io_chi2": ci,
+                "delta_chi2_io_minus_no": ci - cn,
+            }
+        if shared_keys:
+            best_gk = min(
+                shared_keys,
+                key=lambda gk: min(
+                    _finite_or_inf(getattr(no_by_grp[gk], chi2_attr)),
+                    _finite_or_inf(getattr(io_by_grp[gk], chi2_attr)),
+                ),
+            )
+            best_no = no_by_grp[best_gk]
+            best_io = io_by_grp[best_gk]
+            s_no = getattr(best_no, chi2_attr)
+            s_io = getattr(best_io, chi2_attr)
+            dof_matched = True
+        else:
+            best_no = min(no_pool, key=lambda r: _finite_or_inf(getattr(r, chi2_attr)))
+            best_io = min(io_pool, key=lambda r: _finite_or_inf(getattr(r, chi2_attr)))
+            s_no = getattr(best_no, chi2_attr)
+            s_io = getattr(best_io, chi2_attr)
+            dof_matched = (
+                best_no.dof == best_io.dof and _fit_model_group_key(best_no) == _fit_model_group_key(best_io)
+            )
     else:
         # Single-ordering or incomparable scales (one has only MZ, the other only GUT)
         if no_mz:
@@ -269,12 +334,13 @@ def _compute_no_vs_io_verdict(
         and math.isfinite(s_io)
     ):
         delta_io_minus_no = s_io - s_no
+        suffix = "" if dof_matched else ", unmatched model/DOF"
         if abs(delta_io_minus_no) < 1.0:
-            preferred = f"TIE ({comparison_scale}, |dchi2| < 1)"
+            preferred = f"TIE ({comparison_scale}, |dchi2| < 1{suffix})"
         elif delta_io_minus_no > 0:
-            preferred = f"NO favored ({comparison_scale}, dchi2 = +{delta_io_minus_no:.2f})"
+            preferred = f"NO favored ({comparison_scale}, dchi2 = +{delta_io_minus_no:.2f}{suffix})"
         else:
-            preferred = f"IO favored ({comparison_scale}, dchi2 = +{-delta_io_minus_no:.2f})"
+            preferred = f"IO favored ({comparison_scale}, dchi2 = +{-delta_io_minus_no:.2f}{suffix})"
     elif s_no is not None and s_io is not None:
         preferred = "INCOMPARABLE_SCALES (MZ vs GUT)"
     elif s_no is not None and math.isfinite(s_no):
@@ -282,7 +348,7 @@ def _compute_no_vs_io_verdict(
     elif s_io is not None and math.isfinite(s_io):
         preferred = "IO_ONLY"
 
-    return {
+    out: dict[str, Any] = {
         "no_count": len(no_fits),
         "io_count": len(io_fits),
         "comparison_scale": comparison_scale,
@@ -293,6 +359,9 @@ def _compute_no_vs_io_verdict(
         "delta_chi2_io_minus_no": delta_io_minus_no,
         "verdict": preferred,
     }
+    if matched_groups:
+        out["matched_groups"] = matched_groups
+    return out
 
 def _compute_pheno_rollup(
     no_fits: Sequence[YukawaFitRow], io_fits: Sequence[YukawaFitRow]

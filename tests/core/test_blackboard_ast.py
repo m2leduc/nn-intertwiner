@@ -176,3 +176,21 @@ def test_ast_canonicalization_idempotence_and_bounded_rationals() -> None:
 
     with pytest.raises(ValidationError, match="value"):
         ExprAST(op="add", value="bogus", args=[Sym("x")])
+
+
+def test_sympy_bridge_consistent_nc_symbols_and_pi_e_roundtrip() -> None:
+    # A symbol appearing inside ncmul must be non-commutative everywhere in the same expression
+    # so mixed add/mul/ncmul expressions cancel cleanly without creating two unequal symbols.
+    mixed = Op("add", Op("ncmul", Sym("A"), Rat(1)), Op("mul", Rat(-1), Sym("A")))
+    assert sp.expand(ast_to_sympy(mixed)) == 0
+
+    mixed_b = Op("add", Op("ncmul", Sym("A"), Sym("B")), Op("mul", Sym("c"), Sym("A")))
+    sym_b = ast_to_sympy(mixed_b)
+    a_syms = [s for s in sym_b.free_symbols if s.name == "A"]
+    assert len(a_syms) == 1 and not a_syms[0].is_commutative
+    c_syms = [s for s in sym_b.free_symbols if s.name == "c"]
+    assert len(c_syms) == 1 and c_syms[0].is_commutative
+
+    # pi and E round-trip losslessly between SymPy and ExprAST
+    expr_const = 2 * sp.pi + sp.E
+    assert ast_to_sympy(sympy_to_ast(expr_const)) == expr_const

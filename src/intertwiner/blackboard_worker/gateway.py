@@ -7,6 +7,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from intertwiner._shared import open_async_pg_connection, strict_jsonb
+
 from .models import ArtifactKind, canonical_payload_hash, extract_indexed_exprs
 
 # Optional PostgreSQL driver (allows offline dry-run self-test without psycopg installed)
@@ -46,6 +48,7 @@ class BlackboardGateway:
         parent_hashes: Sequence[str] = (),
         residual_l2: float | None = None,
         precision_floor: float | None = None,
+        conn: Any = None,
     ) -> str:
         for fname, fval in (("residual_l2", residual_l2), ("precision_floor", precision_floor)):
             if fval is not None and (not math.isfinite(fval) or fval < 0.0):
@@ -62,9 +65,9 @@ class BlackboardGateway:
             else extract_indexed_exprs(artifact_kind, payload)
         )
 
-        async with await psycopg.AsyncConnection.connect(self.dsn) as conn:
-            async with conn.transaction():
-                async with conn.cursor() as cur:
+        async def _execute(active_conn: Any) -> None:
+            async with active_conn.transaction():
+                async with active_conn.cursor() as cur:
                     await cur.execute(
                         """
                         INSERT INTO blackboard_artifacts (
@@ -75,6 +78,7 @@ class BlackboardGateway:
                             %s, %s, %s, %s, %s, %s, %s, %s, 'CONJECTURED', %s, %s, %s
                         )
                         ON CONFLICT (canonical_hash) DO NOTHING
+                        RETURNING artifact_id
                         """,
                         (
                             str(uuid.uuid4()),
@@ -87,9 +91,12 @@ class BlackboardGateway:
                             invariance_class,
                             residual_l2,
                             precision_floor,
-                            Jsonb(payload),
+                            strict_jsonb(payload, jsonb_cls=Jsonb),
                         ),
                     )
+                    inserted_row = await cur.fetchone()
+                    if inserted_row is None:
+                        return
                     for p_hash in parent_hashes:
                         await cur.execute(
                             """
@@ -113,7 +120,13 @@ class BlackboardGateway:
                                 expr.role,
                                 expr.label,
                                 expr.is_monic,
-                                Jsonb(expr.canonical_ast),
+                                strict_jsonb(expr.canonical_ast, jsonb_cls=Jsonb),
                             ),
                         )
+
+        if conn is not None:
+            await _execute(conn)
+            return c_hash
+        async with await open_async_pg_connection(psycopg, self.dsn) as new_conn:
+            await _execute(new_conn)
         return c_hash

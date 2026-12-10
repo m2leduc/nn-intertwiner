@@ -176,7 +176,7 @@ END;
 $$;
 
 CREATE TRIGGER t_enforce_provenance_dag
-    BEFORE INSERT OR UPDATE ON artifact_provenance
+    BEFORE INSERT ON artifact_provenance
     FOR EACH ROW EXECUTE FUNCTION trg_enforce_provenance_dag();
 
 CREATE OR REPLACE FUNCTION trg_forbid_provenance_mutation()
@@ -197,7 +197,7 @@ CREATE TRIGGER t_forbid_provenance_mutation
 CREATE TABLE expr_ast_index (
     expr_hash     CHAR(64) NOT NULL CHECK (expr_hash ~ '^[0-9a-f]{64}$'),
     artifact_hash CHAR(64) NOT NULL
-        REFERENCES blackboard_artifacts(canonical_hash) ON DELETE CASCADE,
+        REFERENCES blackboard_artifacts(canonical_hash) ON DELETE RESTRICT,
     role          TEXT     NOT NULL, -- e.g. 'invariant_poly', 'beta_2loop', 'conserved_invariant', 'casimir_2'
     label         TEXT     NOT NULL,
     is_monic      BOOLEAN  NOT NULL DEFAULT TRUE,
@@ -266,8 +266,9 @@ CREATE TABLE verification_certificates (
 CREATE TABLE verification_jobs (
     job_id         BIGSERIAL PRIMARY KEY,
     target_hash    CHAR(64)  NOT NULL
-        REFERENCES blackboard_artifacts(canonical_hash) ON DELETE CASCADE,
-    requested_gate TEXT      NOT NULL DEFAULT 'AUTO',
+        REFERENCES blackboard_artifacts(canonical_hash) ON DELETE RESTRICT,
+    requested_gate TEXT      NOT NULL DEFAULT 'AUTO'
+        CHECK (requested_gate IN ('AUTO', 'LEAN4')),
     status         TEXT      NOT NULL DEFAULT 'PENDING'
         CHECK (status IN ('PENDING', 'RUNNING', 'DONE', 'FAILED')),
     priority       SMALLINT  NOT NULL DEFAULT 50,
@@ -304,12 +305,47 @@ CREATE TABLE counterexample_feedback (
     created_at           TIMESTAMPTZ          NOT NULL DEFAULT now()
 );
 
+CREATE OR REPLACE FUNCTION trg_guard_counterexample_feedback_immutability()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'counterexample_feedback is strictly append-only (DELETE forbidden).';
+    END IF;
+    IF NEW.feedback_id IS DISTINCT FROM OLD.feedback_id
+       OR NEW.cert_id IS DISTINCT FROM OLD.cert_id
+       OR NEW.target_hash IS DISTINCT FROM OLD.target_hash
+       OR NEW.target_producer IS DISTINCT FROM OLD.target_producer
+       OR NEW.violation_code IS DISTINCT FROM OLD.violation_code
+       OR NEW.witness IS DISTINCT FROM OLD.witness
+       OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+        RAISE EXCEPTION 'counterexample_feedback witness fields are strictly immutable (only consumed_by_training/consumed_at may update).';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER t_guard_counterexample_feedback_immutability
+    BEFORE UPDATE OR DELETE ON counterexample_feedback
+    FOR EACH ROW EXECUTE FUNCTION trg_guard_counterexample_feedback_immutability();
+
 -- ---------------------------------------------------------------------------
 -- 8. High-Selectivity JSONB, Graph & Queue Indexes
 -- ---------------------------------------------------------------------------
 
 CREATE INDEX idx_artifacts_kind_state
     ON blackboard_artifacts (artifact_kind, epistemic_state, created_at DESC);
+
+CREATE INDEX idx_artifacts_updated_at
+    ON blackboard_artifacts (updated_at DESC);
+
+CREATE INDEX idx_artifacts_symbolic_pass_updated
+    ON blackboard_artifacts (updated_at ASC)
+    WHERE epistemic_state = 'SYMBOLIC_PASS';
+
+CREATE INDEX idx_artifacts_yukawa_bridge
+    ON blackboard_artifacts (epistemic_state, updated_at DESC)
+    WHERE artifact_kind = 'BRIDGE_MORPHISM'
+      AND (payload->'symbol_dictionary' ? 'Yukawa_Chi2_Total');
 
 CREATE INDEX idx_artifacts_payload_gin
     ON blackboard_artifacts USING GIN (payload jsonb_path_ops);
@@ -321,10 +357,6 @@ CREATE INDEX idx_artifacts_algebraic_cartan
 CREATE INDEX idx_artifacts_discrete_wl_hash
     ON blackboard_artifacts ((payload->>'canonical_graph_hash'))
     WHERE artifact_kind = 'DISCRETE_COMPLEX';
-
-CREATE INDEX idx_artifacts_dynamical_gap
-    ON blackboard_artifacts (((payload->>'invariant_count_gap')::INT))
-    WHERE artifact_kind = 'DYNAMICAL_INVARIANT';
 
 CREATE INDEX idx_artifacts_bridge_endpoints
     ON blackboard_artifacts ((payload->>'source_hash'), (payload->>'target_hash'))
@@ -339,12 +371,19 @@ CREATE INDEX idx_expr_ast_hash_lookup
 CREATE INDEX idx_certs_target_time
     ON verification_certificates (target_hash, created_at DESC);
 
+CREATE INDEX idx_certs_formal_created
+    ON verification_certificates ((granted_state = 'FORMALLY_PROVEN') DESC, created_at DESC);
+
 CREATE INDEX idx_jobs_claimable
     ON verification_jobs (priority DESC, available_at ASC)
     WHERE status = 'PENDING';
 
+CREATE INDEX idx_jobs_running_locked
+    ON verification_jobs (locked_at ASC)
+    WHERE status = 'RUNNING';
+
 CREATE INDEX idx_feedback_unconsumed
-    ON counterexample_feedback (target_producer, created_at ASC)
+    ON counterexample_feedback (target_producer, feedback_id ASC)
     WHERE NOT consumed_by_training;
 
 -- ---------------------------------------------------------------------------
@@ -401,7 +440,8 @@ BEGIN
 
     IF NEW.epistemic_state <> OLD.epistemic_state THEN
         IF OLD.epistemic_state IN ('FORMALLY_PROVEN', 'REFUTED') THEN
-            RAISE EXCEPTION 'Terminal epistemic_state % cannot transition to %.', OLD.epistemic_state, NEW.epistemic_state;
+            RAISE EXCEPTION 'Terminal epistemic_state % cannot transition to %.', OLD.epistemic_state, NEW.epistemic_state
+                USING ERRCODE = 'P0002';
         END IF;
 
         IF NEW.epistemic_state <> 'REFUTED'
@@ -460,7 +500,9 @@ CREATE TRIGGER t_forbid_cert_mutation
     BEFORE UPDATE OR DELETE ON verification_certificates
     FOR EACH ROW EXECUTE FUNCTION trg_forbid_cert_mutation();
 
--- Certificate insert drives epistemic_state upgrade & routes counterexample witnesses
+-- Certificate insert drives epistemic_state upgrade & routes counterexample witnesses.
+-- Note: This schema is designed for installation in the PostgreSQL `public` schema
+-- (SECURITY DEFINER pins search_path = public, pg_temp to prevent search_path hijacking).
 CREATE OR REPLACE FUNCTION trg_apply_verification_certificate()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -479,11 +521,13 @@ BEGIN
        FOR UPDATE;
 
     IF NEW.verdict = 'FAIL' AND v_cur_state = 'FORMALLY_PROVEN' THEN
-        RAISE EXCEPTION 'Contradictory FAIL certificate rejected for already FORMALLY_PROVEN artifact %.', NEW.target_hash;
+        RAISE EXCEPTION 'Contradictory FAIL certificate rejected for already FORMALLY_PROVEN artifact %.', NEW.target_hash
+            USING ERRCODE = 'P0002';
     END IF;
 
     IF NEW.verdict = 'PASS' AND v_cur_state = 'REFUTED' THEN
-        RAISE EXCEPTION 'Contradictory PASS certificate rejected for already REFUTED artifact %.', NEW.target_hash;
+        RAISE EXCEPTION 'Contradictory PASS certificate rejected for already REFUTED artifact %.', NEW.target_hash
+            USING ERRCODE = 'P0002';
     END IF;
 
     IF NEW.verdict = 'PASS' THEN
@@ -563,7 +607,7 @@ SELECT
     ARRAY_AGG(DISTINCT a.artifact_kind::TEXT)         AS artifact_kinds,
     ARRAY_AGG(DISTINCT a.producer_module::TEXT)       AS producers,
     ARRAY_AGG(DISTINCT e.artifact_hash)               AS artifact_hashes,
-    (ARRAY_AGG(e.canonical_ast))[1]                   AS canonical_ast
+    (ARRAY_AGG(e.canonical_ast ORDER BY e.artifact_hash, e.role, e.label))[1] AS canonical_ast
 FROM expr_ast_index e
 JOIN blackboard_artifacts a ON a.canonical_hash = e.artifact_hash
 WHERE a.epistemic_state IN ('NUMERICAL_PASS', 'SYMBOLIC_PASS', 'FORMALLY_PROVEN')

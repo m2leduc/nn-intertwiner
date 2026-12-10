@@ -73,12 +73,13 @@ def test_blackboard_gateway_validation_and_submit(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(gw_mod, "psycopg", orig_pg)
 
     executed: list[tuple[str, Any]] = []
+    script: list[Any] = [("uuid-new-1",)]
 
     class _FakePsycopg:
         class AsyncConnection:
             @staticmethod
             async def connect(_dsn: str) -> _FakeConn:
-                return _FakeConn([], executed)
+                return _FakeConn(script, executed)
 
     monkeypatch.setattr(gw_mod, "psycopg", _FakePsycopg)
     monkeypatch.setattr(gw_mod, "Jsonb", lambda x: {"jsonb": x})
@@ -116,6 +117,26 @@ def test_blackboard_gateway_validation_and_submit(monkeypatch: pytest.MonkeyPatc
     assert [(sql.split()[0], sql.split()[2]) for sql, _ in executed] == [
         ("INSERT", "blackboard_artifacts"),
         ("INSERT", "artifact_provenance"),
+    ]
+
+    # Duplicate submission (ON CONFLICT DO NOTHING -> RETURNING None) must skip provenance & expr_ast_index
+    executed.clear()
+    script.append(None)
+    c_dup = asyncio.run(
+        gw.submit_artifact(
+            artifact_kind="ALGEBRAIC_SPEC",
+            payload_obj={"cartan_type": "A1"},
+            producer_module="CLIFFORD_GATR",
+            model_version="v1",
+            precision_mode="exact",
+            ood_regime_tag="id",
+            invariance_class="STRICT_INVARIANT",
+            parent_hashes=["p" * 64],
+        )
+    )
+    assert c_dup == c_hash
+    assert [(sql.split()[0], sql.split()[2]) for sql, _ in executed] == [
+        ("INSERT", "blackboard_artifacts"),
     ]
 
 
@@ -474,3 +495,170 @@ def test_dispatcher_verifies_abelian_empty_dict_structure_constants() -> None:
     r_bad = disp.evaluate(canonical_hash="4" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=abelian_false)
     assert r_bad.verdict == "FAIL" and r_bad.counterexample_witness is not None
     assert r_bad.counterexample_witness["violation"] == "INVARIANT_DRIFT_EXCEEDED"
+
+
+def test_pass2_worker_id_strict_jsonb_and_p0002_terminal_handling(monkeypatch: pytest.MonkeyPatch) -> None:
+    from intertwiner._shared import default_worker_id, strict_jsonb
+
+    w1 = default_worker_id("gate-worker")
+    w2 = default_worker_id("gate-worker")
+    assert w1 != w2 and w1.startswith("gate-worker-")
+
+    with pytest.raises(ValueError, match="Out of range float values"):
+        strict_jsonb({"bad": float("nan")}, sanitize=False, jsonb_cls=lambda x: x)
+    assert strict_jsonb({"bad": float("nan")}, sanitize=True, jsonb_cls=lambda x: x) == {"bad": None}
+
+    executed, _script, _disp, worker, conn = _install_fake_worker_psycopg(monkeypatch)
+    gate_nan_witness = GateEvaluationResult(
+        target_hash="a" * 64,
+        verifier_engine="SYMPY",
+        verdict="FAIL",
+        granted_state=None,
+        checked_axioms=["AX"],
+        proof_or_log_hash="b" * 64,
+        counterexample_witness={"violation": "ERR", "val": float("inf")},
+        elapsed_ms=1,
+    )
+    asyncio.run(
+        worker._persist_certificate_tx(
+            conn,
+            job={"job_id": 1, "requested_gate": "AUTO", "attempts": 1, "max_attempts": 3},
+            artifact={"artifact_kind": "BRIDGE_MORPHISM", "invariance_class": "STRICT_INVARIANT"},
+            gate_res=gate_nan_witness,
+            violation_code="ERR",
+        )
+    )
+    cert_inserts = [p for sql, p in executed if "INSERT INTO verification_certificates" in sql]
+    assert len(cert_inserts) == 1
+    assert cert_inserts[0][6] == {"jsonb": {"violation": "ERR", "val": None}}
+
+
+def test_pass3_bridge_validity_dynamical_closure_and_coset_invariants() -> None:
+    import sympy as sp
+
+    from intertwiner.blackboard_ast import ExactRational, Op, Rat, Sym, sympy_to_ast
+    from intertwiner.clifford_bridge_proposer import BridgeMorphism, CommutingCheck
+    from intertwiner.jet_sindy_poincare import (
+        CandidateInvariant,
+        DynamicalInvariantSpec,
+        SymbolDecl,
+        SymmetryGenerator,
+    )
+
+    disp = VerificationGateDispatcher(gap_binary="nonexistent_gap_bin_xyz")
+
+    # 1. BRIDGE_MORPHISM evaluates validity_constraints and fails closed on false eq/le
+    bad_eq_bridge = BridgeMorphism(
+        source_hash="a" * 64,
+        target_hash="b" * 64,
+        morphism_kind="DUALITY_INTERTWINER",
+        symbol_dictionary={"x": Sym("x")},
+        commuting_checks=[
+            CommutingCheck(source_op="id", target_op="id", discrepancy_norm=0.0, exact_symbolic_match=True)
+        ],
+        validity_constraints=[Op("eq", Rat(1), Rat(0))],
+    ).model_dump(mode="json")
+    r_bad_eq = disp.evaluate(canonical_hash="5" * 64, artifact_kind="BRIDGE_MORPHISM", payload=bad_eq_bridge)
+    assert r_bad_eq.verdict == "FAIL" and r_bad_eq.counterexample_witness is not None
+    assert r_bad_eq.counterexample_witness["violation"] == "VALIDITY_CONSTRAINT_VIOLATED"
+
+    bad_le_bridge = BridgeMorphism(
+        source_hash="a" * 64,
+        target_hash="b" * 64,
+        morphism_kind="DUALITY_INTERTWINER",
+        symbol_dictionary={"x": Sym("x")},
+        commuting_checks=[
+            CommutingCheck(source_op="id", target_op="id", discrepancy_norm=0.0, exact_symbolic_match=True)
+        ],
+        validity_constraints=[Op("le", Rat(100), Rat(0))],
+    ).model_dump(mode="json")
+    r_bad_le = disp.evaluate(canonical_hash="6" * 64, artifact_kind="BRIDGE_MORPHISM", payload=bad_le_bridge)
+    assert r_bad_le.verdict == "FAIL" and r_bad_le.counterexample_witness is not None
+    assert r_bad_le.counterexample_witness["violation"] == "VALIDITY_CONSTRAINT_VIOLATED"
+
+    # 2. Pure algebraic identity bridge with proven eq(...) earns SYMBOLIC_PASS (unblocking Stage-2 Lean 4)
+    good_alg_bridge = BridgeMorphism(
+        source_hash="a" * 64,
+        target_hash="b" * 64,
+        morphism_kind="DUALITY_INTERTWINER",
+        symbol_dictionary={"x": Sym("x"), "y": Sym("y")},
+        commuting_checks=[
+            CommutingCheck(source_op="comm", target_op="comm", discrepancy_norm=0.0, exact_symbolic_match=True)
+        ],
+        validity_constraints=[Op("eq", Op("add", Sym("x"), Sym("y")), Op("add", Sym("y"), Sym("x")))],
+    ).model_dump(mode="json")
+    r_good_alg = disp.evaluate(canonical_hash="7" * 64, artifact_kind="BRIDGE_MORPHISM", payload=good_alg_bridge)
+    assert r_good_alg.verdict == "PASS" and r_good_alg.granted_state == "SYMBOLIC_PASS"
+
+    # 3. DYNAMICAL_INVARIANT rejects functionally redundant conserved_invariants [H, 2*H, H^2]
+    q, p = sp.symbols("q p")
+    H = q**2 + p**2
+    redundant_spec = DynamicalInvariantSpec(
+        phase_symbols=[SymbolDecl(name="q"), SymbolDecl(name="p")],
+        jet_order=1,
+        ambient_dim=2,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=1,
+        noise_scale_plateau=(0.01, 0.1),
+        vector_field_ast={"q": sympy_to_ast(p), "p": sympy_to_ast(-q)},
+        conserved_invariants=[
+            CandidateInvariant(expr=sympy_to_ast(H), complexity_nodes=5, max_drift_dh_dt=0.0),
+            CandidateInvariant(expr=sympy_to_ast(2 * H), complexity_nodes=6, max_drift_dh_dt=0.0),
+            CandidateInvariant(expr=sympy_to_ast(H**2), complexity_nodes=7, max_drift_dh_dt=0.0),
+        ],
+    ).model_dump(mode="json")
+    r_red = disp.evaluate(canonical_hash="8" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=redundant_spec)
+    assert r_red.verdict == "FAIL" and r_red.counterexample_witness is not None
+    assert r_red.counterexample_witness["violation"] == "REDUNDANT_CONSERVED_INVARIANTS"
+
+    # 4. DYNAMICAL_INVARIANT fails closed when structure_constants generator count mismatches symmetry_generators
+    x, y = sp.symbols("x y")
+    mismatch_sc = DynamicalInvariantSpec(
+        phase_symbols=[SymbolDecl(name="x"), SymbolDecl(name="y")],
+        jet_order=1,
+        ambient_dim=2,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=0,
+        noise_scale_plateau=(0.01, 0.1),
+        vector_field_ast={"x": sympy_to_ast(x), "y": sympy_to_ast(2 * y)},
+        symmetry_generators=[
+            SymmetryGenerator(
+                name="L1",
+                vector_field_ast={"x": sympy_to_ast(x), "y": sympy_to_ast(sp.Integer(0))},
+                commutator_residual_inf=0.0,
+            ),
+        ],
+        structure_constants={
+            "L1,L2->L3": ExactRational(p=0, q=1),
+            "L2,L1->L3": ExactRational(p=0, q=1),
+        },
+    ).model_dump(mode="json")
+    r_mm = disp.evaluate(canonical_hash="9" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=mismatch_sc)
+    assert r_mm.verdict == "FAIL" and r_mm.counterexample_witness is not None
+    assert r_mm.counterexample_witness["violation"] == "INVALID_STRUCTURE_CONSTANTS"
+    assert "undeclared generators" in r_mm.counterexample_witness["error"]
+
+    # Direct subgate guard also fails closed with LIE_CLOSURE_GENERATOR_MISMATCH on count/name drift
+    parsed_mm = DynamicalInvariantSpec.model_validate(
+        {**mismatch_sc, "structure_constants": {}}
+    )
+    r_sub_mm = disp._verify_vector_field_invariants_subgate(
+        "9" * 64, parsed_mm, 1e-6, ["INVARIANT_AST_CANONICAL"], True, "SYMPY", "h", ["L1", "L2"], {}
+    )
+    assert r_sub_mm is not None and r_sub_mm.verdict == "FAIL"
+    assert r_sub_mm.counterexample_witness is not None
+    assert r_sub_mm.counterexample_witness["violation"] == "LIE_CLOSURE_GENERATOR_MISMATCH"
+
+    # 5. Coset ALGEBRAIC_SPEC validates declared anomaly values & invariant_basis ASTs before GAP
+    bad_coset = {
+        "cartan_type": "D5",
+        "subgroup_cartan": "A4+U1",
+        "embedding": {"mode": "regular_levi", "omit_bourbaki_roots": [5]},
+        "anomaly_cubic_gauge": {"p": 1, "q": 1},
+        "anomaly_mixed_grav": {"p": 0, "q": 1},
+        "witten_su2_parity": 0,
+        "invariant_basis": [{"label": "bad", "expr": {"op": "bogus_op"}}],
+    }
+    r_coset = disp.evaluate(canonical_hash="c" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=bad_coset)
+    assert r_coset.verdict == "FAIL" and r_coset.counterexample_witness is not None
+    assert r_coset.counterexample_witness["violation"] == "NONZERO_ANOMALY_CUBIC_GAUGE"

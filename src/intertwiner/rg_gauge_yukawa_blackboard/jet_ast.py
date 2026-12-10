@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Literal
 
 import numpy as np
@@ -20,6 +21,8 @@ from intertwiner.rg_gauge_yukawa import (
 )
 
 from .models import CoupledBetaASTBundle, ObservableSubset
+
+logger = logging.getLogger(__name__)
 
 
 def build_coupled_sm_beta_asts(
@@ -277,6 +280,33 @@ def compute_state_invariants_and_derivatives(
 
     return vals, derivs
 
+def compute_rank1_closure_defects(state: CoupledRGState) -> dict[str, float]:
+    """
+    Compute the rank-1 / 3rd-generation-dominance closure defect
+    ``1 - Tr(H_f^2) / Tr(H_f)^2`` for ``H_f = Y_f Y_f^dag`` across sectors
+    ``(u, d, e, nu)``. Exact rank-1 or zero matrices give 0.0; non-hierarchical
+    multi-generation Yukawa matrices (often Y_nu in SO(10) seesaw) yield O(1) defects.
+    """
+    def _defect(H: np.ndarray) -> float:
+        tr1 = float(np.real(np.trace(H)))
+        if tr1 <= 1e-30:
+            return 0.0
+        tr2 = float(np.real(np.trace(H @ H)))
+        return max(0.0, 1.0 - tr2 / (tr1 * tr1))
+
+    Hnu = (
+        state.Y_nu @ state.Y_nu.conj().T
+        if state.n_active_rhn > 0
+        else np.zeros((3, 3), dtype=np.complex128)
+    )
+    return {
+        "u": _defect(state.Y_u @ state.Y_u.conj().T),
+        "d": _defect(state.Y_d @ state.Y_d.conj().T),
+        "e": _defect(state.Y_e @ state.Y_e.conj().T),
+        "nu": _defect(Hnu),
+    }
+
+
 def coupled_rg_to_segmented_jet_trajectories(
     rg_res: CoupledRGResult,
     *,
@@ -296,10 +326,15 @@ def coupled_rg_to_segmented_jet_trajectories(
     cur_rg: list[RGFlowSample] = []
     cur_jet: list[JetSpaceSample] = []
     cur_n_rhn: int | None = None
+    max_rank1_defects: dict[str, float] = {"u": 0.0, "d": 0.0, "e": 0.0, "nu": 0.0}
 
     for st in rg_res.states:
         if max_mu_gev is not None and st.mu_gev > max_mu_gev * (1.0 + 1e-12):
             continue
+        if subset == "loop_traces":
+            for sec, d_val in compute_rank1_closure_defects(st).items():
+                if d_val > max_rank1_defects[sec]:
+                    max_rank1_defects[sec] = d_val
         if cur_n_rhn is not None and st.n_active_rhn != cur_n_rhn:
             if cur_rg:
                 segments.append((cur_rg, cur_jet))
@@ -330,6 +365,13 @@ def coupled_rg_to_segmented_jet_trajectories(
         )
     if cur_rg:
         segments.append((cur_rg, cur_jet))
+    if subset == "loop_traces":
+        elevated = {k: round(v, 4) for k, v in max_rank1_defects.items() if v > 0.1}
+        if elevated:
+            logger.warning(
+                "loop_traces projection rank-1 closure defect (1 - Tr(H^2)/Tr(H)^2) > 0.1: %s",
+                elevated,
+            )
     return segments
 
 def coupled_rg_to_jet_trajectories(

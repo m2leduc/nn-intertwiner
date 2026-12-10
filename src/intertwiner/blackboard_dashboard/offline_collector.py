@@ -104,6 +104,18 @@ def _score_gut_boundary_offline(
             for p, t, s in zip(pred, ref, rel, strict=True)
         )
 
+    # 18-observable flavor chi2 (matches verifier.score_mz_observables; delta_CP/J_PMNS is predicted).
+    # Enforce non-tautological neutrino ordering-sign consistency so an inverted-sign spectrum
+    # cannot score an artificially low chi2_gut offline.
+    m_raw = [float(x) for x in obs["m_nu_ev"]]
+    if all(math.isfinite(x) for x in m_raw):
+        m_asc = sorted(m_raw)
+        gap_low = m_asc[1] ** 2 - m_asc[0] ** 2
+        gap_high = m_asc[2] ** 2 - m_asc[1] ** 2
+        ord_sign_ok = (gap_high > gap_low > 0.0) if ordering == "NO" else (gap_low > gap_high > 0.0)
+    else:
+        ord_sign_ok = False
+
     chi2 = (
         _log_pull(obs["m_u_gev"], tgt.m_u_gev, tgt.rel_err_u)
         + _log_pull(obs["m_d_gev"], tgt.m_d_gev, tgt.rel_err_d)
@@ -118,6 +130,8 @@ def _score_gut_boundary_offline(
         + ((float(obs["pmns_sin2_23"]) - tgt.pmns_sin2_23) / tgt.err_pmns_sin2_23) ** 2
         + ((float(obs["pmns_sin2_13"]) - tgt.pmns_sin2_13) / tgt.err_pmns_sin2_13) ** 2
     )
+    if not ord_sign_ok:
+        chi2 += 1e6
 
     m_l_ev = b.M_L_gev * 1e9
     norm_l = float(np.linalg.norm(m_l_ev))
@@ -130,6 +144,7 @@ def _score_gut_boundary_offline(
     )
     return {
         "chi2_gut": chi2,
+        "ordering_sign_ok": ord_sign_ok,
         "max_abs_y": max_y,
         "type_ii_frac": norm_l / (norm_l + norm_1 + 1e-30),
         "log10_mr1": math.log10(max(float(mR[0]), 1.0)),

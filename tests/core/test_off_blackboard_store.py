@@ -211,20 +211,45 @@ def test_local_store_concurrent_cross_format_jet_trajectories(tmp_path: Path) ->
 
 
 def test_sql_ddl_hardening_invariants() -> None:
-    schema_sql = (ROOT_DIR / "src" / "intertwiner" / "sql" / "01_blackboard_schema.sql").read_text(encoding="utf-8")
-    blob_sql = (ROOT_DIR / "src" / "intertwiner" / "sql" / "02_artifact_blobs_migration.sql").read_text(encoding="utf-8")
+    sql_dir = ROOT_DIR / "src" / "intertwiner" / "sql"
+    schema_sql = (sql_dir / "01_blackboard_schema.sql").read_text(encoding="utf-8")
+    blob_sql = (sql_dir / "02_artifact_blobs_migration.sql").read_text(encoding="utf-8")
+    mig3_sql = (sql_dir / "03_indexes_and_immutability_migration.sql").read_text(encoding="utf-8")
+    assert "idx_artifacts_dynamical_gap" not in schema_sql
     for token in (
         "residual_l2 <> 'NaN'::DOUBLE PRECISION",
         "pg_advisory_xact_lock",
+        "BEFORE INSERT ON artifact_provenance",
         "t_forbid_provenance_mutation",
         "t_forbid_expr_ast_mutation",
+        "t_guard_counterexample_feedback_immutability",
         "chk_formally_proven_requires_lean4",
         "chk_symbolic_pass_requires_symbolic_engine",
+        "CHECK (requested_gate IN ('AUTO', 'LEAN4'))",
+        "idx_jobs_running_locked",
+        "idx_artifacts_updated_at",
+        "idx_artifacts_symbolic_pass_updated",
+        "idx_artifacts_yukawa_bridge",
+        "idx_certs_formal_created",
+        "USING ERRCODE = 'P0002'",
+        "ORDER BY e.artifact_hash, e.role, e.label",
         "a.invariance_class <> 'GAUGE_FIXED_REP'",
     ):
         assert token in schema_sql, f"Missing {token!r} in 01_blackboard_schema.sql"
-    for token in ("chk_blob_kind_storage_format", "t_forbid_blob_link_update"):
+    for token in (
+        "chk_blob_kind_storage_format",
+        "BEFORE UPDATE OR DELETE ON artifact_blobs",
+        "BEFORE UPDATE OR DELETE ON artifact_blob_links",
+        "t_forbid_blob_link_update",
+        "REFERENCES blackboard_artifacts(canonical_hash) ON DELETE RESTRICT",
+    ):
         assert token in blob_sql, f"Missing {token!r} in 02_artifact_blobs_migration.sql"
+    for token in (
+        "DROP INDEX IF EXISTS idx_artifacts_dynamical_gap",
+        "idx_jobs_running_locked",
+        "t_guard_counterexample_feedback_immutability",
+    ):
+        assert token in mig3_sql, f"Missing {token!r} in 03_indexes_and_immutability_migration.sql"
 
 
 def test_neural_checkpoint_roundtrip_and_corruption_detection(tmp_path: Path) -> None:

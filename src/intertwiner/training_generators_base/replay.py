@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from intertwiner._contracts import CounterexampleRow, ProducerName
-from intertwiner._shared import atomic_write_text, load_json_file
+from intertwiner._shared import atomic_write_text, load_json_file, open_async_pg_connection
 
 from .models import DEFAULT_VIOLATION_PRIORITIES, ReplaySample
 
@@ -271,7 +271,7 @@ async def claim_feedback_from_postgres(
     if psycopg is None or dict_row is None:
         raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL replay.")
 
-    async with await psycopg.AsyncConnection.connect(dsn) as conn:
+    async with await open_async_pg_connection(psycopg, dsn) as conn:
         async with conn.transaction():
             async with conn.cursor(row_factory=dict_row) as cur:
                 if mark_consumed:
@@ -333,7 +333,7 @@ async def ack_feedback_in_postgres(dsn: str, feedback_ids: Sequence[int]) -> int
         return 0
     if psycopg is None:
         raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL replay.")
-    async with await psycopg.AsyncConnection.connect(dsn) as conn:
+    async with await open_async_pg_connection(psycopg, dsn) as conn:
         async with conn.transaction():
             async with conn.cursor() as cur:
                 await cur.execute(
@@ -353,7 +353,7 @@ async def ack_feedback_watermark_in_postgres(
 ) -> int:
     """
     Mark unconsumed counterexample_feedback rows at or below each producer's
-    shared minimum watermark as consumed_by_training = TRUE via ack_feedback_in_postgres.
+    shared minimum watermark as consumed_by_training = TRUE in a single UPDATE statement.
     """
     active = {prod: int(wm) for prod, wm in producer_watermarks.items() if int(wm) > 0}
     if not active:
@@ -361,21 +361,21 @@ async def ack_feedback_watermark_in_postgres(
     if psycopg is None:
         raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL replay.")
 
-    ids_to_ack: list[int] = []
-    async with await psycopg.AsyncConnection.connect(dsn) as conn:
-        async with conn.cursor() as cur:
-            for prod, wm in active.items():
+    prods = list(active.keys())
+    wms = [active[p] for p in prods]
+    async with await open_async_pg_connection(psycopg, dsn) as conn:
+        async with conn.transaction():
+            async with conn.cursor() as cur:
                 await cur.execute(
                     """
-                    SELECT feedback_id
-                      FROM counterexample_feedback
-                     WHERE target_producer = %s::producer_module_enum
-                       AND feedback_id <= %s
-                       AND NOT consumed_by_training
+                    UPDATE counterexample_feedback f
+                       SET consumed_by_training = TRUE,
+                           consumed_at = now()
+                      FROM unnest(%s::producer_module_enum[], %s::bigint[]) AS wm(prod, max_id)
+                     WHERE f.target_producer = wm.prod
+                       AND f.feedback_id <= wm.max_id
+                       AND NOT f.consumed_by_training
                     """,
-                    (prod, wm),
+                    (prods, wms),
                 )
-                ids_to_ack.extend(int(r[0]) for r in await cur.fetchall())
-    if not ids_to_ack:
-        return 0
-    return await ack_feedback_in_postgres(dsn, ids_to_ack)
+                return int(cur.rowcount or 0)

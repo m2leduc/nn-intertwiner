@@ -6,9 +6,10 @@ from collections.abc import Sequence
 from fractions import Fraction
 from typing import Any
 
+import sympy as sp
 from pydantic import ValidationError
 
-from intertwiner.blackboard_ast import ExactRational, canonicalize_ast
+from intertwiner.blackboard_ast import ExactRational, ast_to_sympy, canonicalize_ast
 from intertwiner.clifford_bridge_proposer import BridgeMorphism
 from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis
 from intertwiner.equivariant_simplicial_gnn import (
@@ -17,8 +18,10 @@ from intertwiner.equivariant_simplicial_gnn import (
 )
 
 from .models import (
+    EpistemicState,
     GateEvaluationResult,
     VerifierEngine,
+    _is_sympy_zero,
     _safe_json_sha256,
 )
 
@@ -198,6 +201,7 @@ class _BridgeAndComplexGateMixin:
 
         # 4. Canonicalize and validate all symbol_dictionary & validity_constraints ASTs
         rational_vals: dict[str, float] = {}
+        sym_subs: dict[sp.Symbol, sp.Basic] = {}
         for lbl, ast_obj in bridge.symbol_dictionary.items():
             try:
                 canon = canonicalize_ast(ast_obj, make_monic=False)
@@ -211,13 +215,54 @@ class _BridgeAndComplexGateMixin:
                             failures.append({"violation": "NONFINITE_SYMBOL_VALUE", "symbol": lbl})
                         else:
                             rational_vals[lbl] = f_val
+                            sym_subs[sp.Symbol(lbl)] = sp.Rational(canon.value.p, q_val)
             except (ValidationError, ValueError, TypeError, OverflowError, RecursionError) as exc:
                 failures.append({"violation": "INVALID_BRIDGE_SYMBOL_AST", "symbol": lbl, "error": str(exc)})
 
+        all_vc_eq_proven = bool(bridge.validity_constraints)
         for c_idx, c_ast in enumerate(bridge.validity_constraints):
             try:
-                canonicalize_ast(c_ast, make_monic=False)
-            except (ValidationError, ValueError, TypeError, RecursionError) as exc:
+                canon_c = canonicalize_ast(c_ast, make_monic=False)
+                if canon_c.op not in ("eq", "le", "lt") or len(canon_c.args) != 2:
+                    all_vc_eq_proven = False
+                    failures.append({
+                        "violation": "INVALID_VALIDITY_CONSTRAINT_AST",
+                        "index": c_idx,
+                        "error": f"Expected relational op eq/le/lt, got {canon_c.op!r}.",
+                    })
+                    continue
+                lhs_s = ast_to_sympy(canon_c.args[0]).subs(sym_subs)
+                rhs_s = ast_to_sympy(canon_c.args[1]).subs(sym_subs)
+                diff_s = sp.expand(lhs_s - rhs_s)
+                if canon_c.op == "eq":
+                    if not _is_sympy_zero(diff_s):
+                        all_vc_eq_proven = False
+                        failures.append({
+                            "violation": "VALIDITY_CONSTRAINT_VIOLATED",
+                            "index": c_idx,
+                            "op": "eq",
+                            "residual": str(diff_s),
+                        })
+                else:
+                    all_vc_eq_proven = False
+                    rel_expr = sp.Le(lhs_s, rhs_s) if canon_c.op == "le" else sp.Lt(lhs_s, rhs_s)
+                    truth = sp.simplify(rel_expr)
+                    if truth is sp.S.true or truth is True:
+                        continue
+                    if not diff_s.free_symbols:
+                        val_d = complex(diff_s.evalf())
+                        if math.isfinite(val_d.real) and abs(val_d.imag) <= 1e-12:
+                            ok_ineq = (val_d.real <= 0.0) if canon_c.op == "le" else (val_d.real < 0.0)
+                            if ok_ineq:
+                                continue
+                    failures.append({
+                        "violation": "VALIDITY_CONSTRAINT_VIOLATED",
+                        "index": c_idx,
+                        "op": canon_c.op,
+                        "residual": str(diff_s),
+                    })
+            except (ValidationError, ValueError, TypeError, ArithmeticError, RecursionError) as exc:
+                all_vc_eq_proven = False
                 failures.append({"violation": "INVALID_VALIDITY_CONSTRAINT_AST", "index": c_idx, "error": str(exc)})
 
         for m_idx, m_ast in enumerate(bridge.metric_axioms):
@@ -297,13 +342,26 @@ class _BridgeAndComplexGateMixin:
                 elapsed_ms=0,
             )
 
-        # Bridge commuting_checks are producer-reported unless independently re-proved in
-        # Stage-2 Lean 4; grant NUMERICAL_PASS (never rubber-stamp as SYMBOLIC_PASS).
+        # Pure algebraic identity bridges whose eq(...) validity_constraints were
+        # independently proven identically zero by SymPy (with zero-discrepancy checks
+        # and no numerical Spin(10)/RG fit markers) earn SYMBOLIC_PASS and unlock Stage-2 Lean 4.
+        all_checks_zero_disc = all(
+            chk.exact_symbolic_match and chk.discrepancy_norm == 0.0 for chk in bridge.commuting_checks
+        )
+        is_pure_algebraic_bridge = (
+            engine == "SYMPY"
+            and bridge.morphism_kind != "RG_FLOW_LIFT"
+            and all_vc_eq_proven
+            and all_checks_zero_disc
+        )
+        granted: EpistemicState = "SYMBOLIC_PASS" if is_pure_algebraic_bridge else "NUMERICAL_PASS"
+        if is_pure_algebraic_bridge:
+            axioms.append("BRIDGE_VALIDITY_CONSTRAINTS_PROVEN")
         return GateEvaluationResult(
             target_hash=target_hash,
             verifier_engine=engine,
             verdict="PASS",
-            granted_state="NUMERICAL_PASS",
+            granted_state=granted,
             checked_axioms=axioms,
             proof_or_log_hash=log_hash,
             counterexample_witness=None,

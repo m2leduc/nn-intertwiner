@@ -27,6 +27,8 @@ class CommutingCheck(BaseModel):
 class BridgeMorphism(BaseModel):
     source_hash: str
     target_hash: str
+    source_label: str | None = None
+    target_label: str | None = None
     morphism_kind: Literal[
         "COSET_TO_LATTICE",
         "RG_FLOW_LIFT",
@@ -41,7 +43,7 @@ class BridgeMorphism(BaseModel):
     metric_axioms: list[ExprAST] = Field(default_factory=list)
 
 def hash_bridge_morphism(bridge: BridgeMorphism) -> str:
-    payload = bridge.model_dump(mode="json")
+    payload = bridge.model_dump(mode="json", exclude_none=True)
     raw = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
     ).encode("utf-8")

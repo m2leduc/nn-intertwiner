@@ -236,25 +236,39 @@ def package_yukawa_fit_as_bridge(
     mr3_log = math.log10(max(viab.mr3_gev, 1.0)) if math.isfinite(viab.mr3_gev) else float("nan")
     sym_dict.update({
         "Yukawa_Neutrino_Ordering": Rat(1 if fit.config.ordering == "NO" else -1),
-        "Yukawa_Chi2_Total": _rat_ast(fit.chi2_total, max_den=1000, allow_nonfinite=True),
         "Yukawa_Free_Params": Rat(fit.n_free_params),
         "Yukawa_Effective_Params": Rat(fit.n_effective_params),
         "Yukawa_DOF": Rat(fit.dof),
         "Yukawa_Observables": Rat(fit.n_observables),
-        "Yukawa_Max_Abs_Coupling": _rat_ast(viab.max_yukawa_abs, max_den=1000, allow_nonfinite=True),
-        "Yukawa_TypeII_Fraction": _rat_ast(viab.type_ii_fraction, max_den=1000, allow_nonfinite=True),
-        "Yukawa_Log10_MR1_GeV": _rat_ast(mr1_log, max_den=1000, allow_nonfinite=True),
-        "Yukawa_Log10_MR3_GeV": _rat_ast(mr3_log, max_den=1000, allow_nonfinite=True),
-        "Yukawa_Sum_Mnu_meV": _rat_ast(1e3 * viab.sum_m_nu_ev, max_den=1000, allow_nonfinite=True),
-        "Yukawa_M_BetaBeta_meV": _rat_ast(1e3 * obs["m_betabeta_ev"], max_den=1000, allow_nonfinite=True),
-        "Yukawa_PMNS_DeltaCP_Deg": _rat_ast(obs["pmns_delta_deg"], max_den=100, allow_nonfinite=True),
-        "Yukawa_CKM_J_x1e5": _rat_ast(1e5 * obs["ckm_J"], max_den=1000, allow_nonfinite=True),
     })
+    # Omit non-finite observables rather than silently coercing NaN/Inf to Rat(0)
+    nonfinite_obs = 0
+    for k_obs, v_obs, den in (
+        ("Yukawa_Chi2_Total", fit.chi2_total, 1000),
+        ("Yukawa_Max_Abs_Coupling", viab.max_yukawa_abs, 1000),
+        ("Yukawa_TypeII_Fraction", viab.type_ii_fraction, 1000),
+        ("Yukawa_Log10_MR1_GeV", mr1_log, 1000),
+        ("Yukawa_Log10_MR3_GeV", mr3_log, 1000),
+        ("Yukawa_Sum_Mnu_meV", 1e3 * viab.sum_m_nu_ev, 1000),
+        ("Yukawa_M_BetaBeta_meV", 1e3 * obs["m_betabeta_ev"], 1000),
+        ("Yukawa_PMNS_DeltaCP_Deg", obs["pmns_delta_deg"], 100),
+        ("Yukawa_CKM_J_x1e5", 1e5 * obs["ckm_J"], 1000),
+    ):
+        fv = float(v_obs)
+        if math.isfinite(fv):
+            sym_dict[k_obs] = _rat_ast(fv, max_den=den, allow_nonfinite=False)
+        else:
+            nonfinite_obs += 1
+    if nonfinite_obs > 0:
+        sym_dict["Yukawa_NonFinite_Observable_Count"] = Rat(nonfinite_obs)
 
     all_checks = list(higgs_rep.bridge.commuting_checks) + extra_checks
+    target_slug = f"so10_yukawa_{stage_slug}_dim{higgs_rep.unbroken_dim}"
     bridge = BridgeMorphism(
         source_hash=source_hash,
-        target_hash=f"so10_yukawa_{stage_slug}_dim{higgs_rep.unbroken_dim}",
+        target_hash=target_slug,
+        source_label=None if len(source_hash.strip()) == 64 else source_hash,
+        target_label=target_slug,
         morphism_kind="UV_TO_IR_SYMMETRY_BREAKING",
         symbol_dictionary=sym_dict,
         commuting_checks=all_checks,

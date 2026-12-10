@@ -19,27 +19,15 @@ from intertwiner._shared import (
     atomic_write_binary as _atomic_write_binary,
 )
 from intertwiner._shared import (
-    load_json_file as _load_json_file,
-)
-from intertwiner.off_blackboard_store import LocalArtifactStore
-
-try:
-    import psycopg as _psycopg_mod
-    from psycopg.rows import dict_row as _dict_row_fn
-
-    _psycopg = _psycopg_mod
-    _dict_row = _dict_row_fn
-except ImportError:
-    pass
-# =============================================================================
-# 3. Content-Addressed Model Checkpoint Store (Outside PostgreSQL)
-# =============================================================================
-from intertwiner._shared import (
     atomic_write_bytes as _atomic_write_bytes,
 )
 from intertwiner._shared import (
     canonical_json_bytes as _canonical_json_bytes,
 )
+from intertwiner._shared import (
+    load_json_file as _load_json_file,
+)
+from intertwiner.off_blackboard_store import LocalArtifactStore
 
 from .models import (
     CheckpointIntegrityError,

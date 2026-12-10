@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import uuid
@@ -31,15 +32,18 @@ __all__ = [
     "canonical_json_bytes",
     "canonical_le_bytes",
     "canonical_sha256",
+    "default_worker_id",
     "load_json_file",
     "non_negative_float",
     "non_negative_int",
+    "open_async_pg_connection",
     "positive_float",
     "positive_int",
     "run_gap_json_script",
     "run_sandboxed_subprocess",
     "sanitize_for_hash",
     "sanitize_json",
+    "strict_jsonb",
     "validate_sha256_hex",
 ]
 
@@ -98,6 +102,71 @@ def canonical_json_bytes(obj: Any) -> bytes:
         ensure_ascii=True,
         allow_nan=False,
     ).encode("utf-8")
+
+
+def _strict_json_dumps(obj: Any) -> str:
+    return json.dumps(obj, allow_nan=False, ensure_ascii=True)
+
+
+def strict_jsonb(obj: Any, *, sanitize: bool = False, jsonb_cls: Any = None) -> Any:
+    """
+    Wrap `obj` for PostgreSQL JSONB with strict `allow_nan=False` validation.
+    When `sanitize=True`, non-finite floats are replaced with `None` before serialization
+    (preventing PostgreSQL `22P02` errors on diagnostic witnesses).
+    """
+    prepared = sanitize_json(obj) if sanitize else obj
+    _strict_json_dumps(prepared)
+    wrapper = jsonb_cls
+    if wrapper is None:
+        from psycopg.types.json import Jsonb as _PgJsonb
+
+        wrapper = _PgJsonb
+    try:
+        return wrapper(prepared, dumps=_strict_json_dumps)
+    except TypeError:
+        return wrapper(prepared)
+
+
+def default_worker_id(prefix: str) -> str:
+    """Build a container-safe unique worker identifier (hostname + pid + random suffix)."""
+    host = socket.gethostname() or "host"
+    return f"{prefix}-{host}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
+async def open_async_pg_connection(
+    psycopg_mod: Any,
+    dsn: str,
+    *,
+    autocommit: bool = False,
+    connect_timeout: int = 10,
+    statement_timeout_ms: int | None = None,
+) -> Any:
+    """
+    Open an async psycopg v3 connection with TCP keepalives and timeouts when the
+    underlying connector accepts libpq keyword arguments (falling back cleanly for mocks).
+    """
+    import inspect
+
+    connect_fn = psycopg_mod.AsyncConnection.connect
+    kwargs: dict[str, Any] = {}
+    if autocommit:
+        kwargs["autocommit"] = True
+    try:
+        sig = inspect.signature(connect_fn)
+        accepts_varkw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if accepts_varkw or "connect_timeout" in sig.parameters:
+            kwargs["connect_timeout"] = int(connect_timeout)
+            kwargs["keepalives"] = 1
+            kwargs["keepalives_idle"] = 30
+            kwargs["keepalives_interval"] = 10
+            kwargs["keepalives_count"] = 3
+            if statement_timeout_ms is not None and statement_timeout_ms > 0:
+                kwargs["options"] = f"-c statement_timeout={int(statement_timeout_ms)}"
+    except (TypeError, ValueError):
+        pass
+    return await connect_fn(dsn, **kwargs)
 
 
 def _canonical_json_default(obj: Any) -> str:

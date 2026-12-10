@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 
 import torch
@@ -93,6 +94,10 @@ class OuterSearchController:
         except OSError as exc:
             logger.warning("Failed to persist controller feedback cursor %s: %s", cpath, exc)
 
+    def _extra_tracked_hashes(self) -> Sequence[str]:
+        """Hook for subclasses to include additional tracked hashes in window-overflow lookups."""
+        return ()
+
     async def ingest_blackboard_signals(self) -> tuple[list[BlackboardArtifactRow], int, int]:
         """
         Pull latest artifacts, score newly settled or upgraded proposals for UCB1,
@@ -111,7 +116,7 @@ class OuterSearchController:
             after_id=self.memory.last_seen_feedback_id,
         )
 
-        # Fetch only non-terminal submitted hashes + failed hashes outside the recent 250-row window
+        # Fetch only non-terminal submitted hashes + subclass-tracked + failed hashes outside 250-row window
         terminal_states = ("FORMALLY_PROVEN", "REFUTED")
         missing_hashes = [
             h
@@ -121,6 +126,7 @@ class OuterSearchController:
                     for sh in self.memory.submitted_by_arm.keys()
                     if self.memory.scored_state_by_hash.get(sh) not in terminal_states
                 ),
+                *self._extra_tracked_hashes(),
                 *(fb.target_hash for fb in feedback_batch),
             )
             if h not in by_hash
@@ -128,6 +134,7 @@ class OuterSearchController:
         if missing_hashes:
             extra_rows = await self.store.fetch_artifacts_by_hashes(missing_hashes)
             by_hash.update(extra_rows)
+        self._last_by_hash: dict[str, BlackboardArtifactRow] = by_hash
 
         # 1. Score newly settled or epistemically upgraded/refuted artifacts (per-pull weighted)
         for c_hash, arm_name in list(self.memory.submitted_by_arm.items()):

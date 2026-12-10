@@ -95,6 +95,7 @@ async def _fetch_yukawa_fit_rows(
                            END
                        )
                        ORDER BY epistemic_state_rank(uv.epistemic_state) DESC,
+                                (rg.residual_l2 IS NOT NULL) DESC,
                                 COALESCE(rg.residual_l2, uv.residual_l2) ASC NULLS LAST,
                                 uv.updated_at DESC
                    ) AS ord_rn
@@ -168,6 +169,7 @@ async def _fetch_yukawa_fit_rows(
         log10_taup = _ast_rat_float(rg_dict, "Proton_Log10_Tau_e_pi0_Yr")
         eta_b_10 = _ast_rat_float(rg_dict, "Lepto_Eta_B_x1e10")
         reg_f = _ast_rat_float(rg_dict, "Lepto_Flavor_Regime")
+        dof_f = _ast_rat_float(uv_dict, "Yukawa_DOF")
 
         fit_row = YukawaFitRow(
             artifact_hash=r["canonical_hash"].strip(),
@@ -197,6 +199,7 @@ async def _fetch_yukawa_fit_rows(
             desi_status=_classify_desi_tag(sum_mnu_mev, ordering=ordering),
             mbb_status=_classify_mbb_tag(m_bb_mev),
             rg_epistemic_state=r["rg_state"],
+            dof=int(round(dof_f)) if dof_f is not None else None,
         )
         (all_io_fits if ordering == "IO" else all_no_fits).append(fit_row)
 

@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from intertwiner._shared import default_worker_id
 from intertwiner.blackboard_worker import AsyncBlackboardWorker, GateEvaluationResult
 from intertwiner.lean4_sindy_conservation import (
     Lean4ConservationDispatcher,
@@ -108,7 +108,7 @@ class UnifiedAsyncBlackboardWorker(AsyncBlackboardWorker):
         super().__init__(
             dsn=dsn,
             dispatcher=resolved_dispatcher,
-            worker_id=worker_id or f"unified-gate-{os.getpid()}",
+            worker_id=worker_id or default_worker_id("unified-gate"),
             poll_interval_sec=poll_interval_sec,
             stale_lock_timeout_sec=stale_lock_timeout_sec,
             allowed_gates=("AUTO", "LEAN4"),

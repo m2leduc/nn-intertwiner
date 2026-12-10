@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 _MIGRATION_SENTINELS: dict[str, tuple[str, ...]] = {
     "01_blackboard_schema.sql": (
         "blackboard_artifacts",
+        "artifact_provenance",
         "verification_certificates",
         "verification_jobs",
         "counterexample_feedback",
@@ -21,7 +22,15 @@ _MIGRATION_SENTINELS: dict[str, tuple[str, ...]] = {
         "v_cross_module_invariant_matches",
     ),
     "02_artifact_blobs_migration.sql": ("artifact_blobs", "artifact_blob_links"),
+    "03_indexes_and_immutability_migration.sql": (
+        "idx_jobs_running_locked",
+        "idx_artifacts_updated_at",
+        "idx_artifacts_symbolic_pass_updated",
+        "idx_feedback_unconsumed",
+    ),
 }
+
+_MIGRATION_ADVISORY_LOCK_KEY = "intertwiner_schema_migrations"
 
 def _cmd_init_db(dsn: str) -> None:
     if not dsn:
@@ -32,61 +41,73 @@ def _cmd_init_db(dsn: str) -> None:
     scripts = sorted((p for p in sql_pkg.iterdir() if p.name.endswith(".sql")), key=lambda p: p.name)
     with psycopg.connect(dsn, autocommit=True) as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS intertwiner_schema_migrations (
-                    script_name TEXT PRIMARY KEY,
-                    applied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-                )
-                """
-            )
-            cur.execute("SELECT script_name FROM intertwiner_schema_migrations")
-            applied = {str(r[0]) for r in cur.fetchall()}
-
-            for script in scripts:
-                if script.name in applied:
-                    logger.info("Skipping already-applied migration %s", script.name)
-                    continue
-                sql_text = script.read_text(encoding="utf-8")
-                try:
-                    cur.execute(sql_text)
-                except psycopg.Error as exc:
-                    # SQL scripts wrap statements in BEGIN; ... COMMIT;, so an error leaves
-                    # the session in PQTRANS_INERROR until explicitly rolled back.
-                    try:
-                        cur.execute("ROLLBACK")
-                    except psycopg.Error:
-                        pass
-                    # Handle idempotent bootstrap against an already-initialized database
-                    if exc.sqlstate in ("42710", "42P07"):
-                        sentinels = _MIGRATION_SENTINELS.get(script.name, ())
-                        missing_objs: list[str] = []
-                        for sentinel in sentinels:
-                            cur.execute("SELECT to_regclass(%s)", (sentinel,))
-                            row_s = cur.fetchone()
-                            if row_s is None or row_s[0] is None:
-                                missing_objs.append(sentinel)
-                        if missing_objs:
-                            raise RuntimeError(
-                                f"Migration {script.name} failed with {exc.sqlstate}, "
-                                f"and required objects are missing: {missing_objs}."
-                            ) from exc
-                        logger.info(
-                            "Migration %s objects already exist (sqlstate=%s); recording as applied.",
-                            script.name,
-                            exc.sqlstate,
-                        )
-                    else:
-                        raise
+            cur.execute("SELECT pg_advisory_lock(hashtext(%s))", (_MIGRATION_ADVISORY_LOCK_KEY,))
+            try:
                 cur.execute(
                     """
-                    INSERT INTO intertwiner_schema_migrations (script_name)
-                    VALUES (%s)
-                    ON CONFLICT (script_name) DO NOTHING
-                    """,
-                    (script.name,),
+                    CREATE TABLE IF NOT EXISTS intertwiner_schema_migrations (
+                        script_name TEXT PRIMARY KEY,
+                        applied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+                    )
+                    """
                 )
-                logger.info("Applied migration %s", script.name)
+                cur.execute("SELECT script_name FROM intertwiner_schema_migrations")
+                applied = {str(r[0]) for r in cur.fetchall()}
+
+                for script in scripts:
+                    if script.name in applied:
+                        logger.info("Skipping already-applied migration %s", script.name)
+                        continue
+                    sql_text = script.read_text(encoding="utf-8")
+                    try:
+                        cur.execute(sql_text)
+                    except psycopg.Error as exc:
+                        # SQL scripts wrap statements in BEGIN; ... COMMIT;, so an error leaves
+                        # the session in PQTRANS_INERROR until explicitly rolled back.
+                        try:
+                            cur.execute("ROLLBACK")
+                        except psycopg.Error:
+                            pass
+                        # Handle idempotent bootstrap against an already-initialized database
+                        if exc.sqlstate in ("42710", "42P07"):
+                            sentinels = _MIGRATION_SENTINELS.get(script.name)
+                            if not sentinels:
+                                raise RuntimeError(
+                                    f"Migration {script.name} failed with {exc.sqlstate} and has no "
+                                    f"registered _MIGRATION_SENTINELS entry (failing closed)."
+                                ) from exc
+                            missing_objs: list[str] = []
+                            for sentinel in sentinels:
+                                cur.execute("SELECT to_regclass(%s)", (sentinel,))
+                                row_s = cur.fetchone()
+                                if row_s is None or row_s[0] is None:
+                                    missing_objs.append(sentinel)
+                            if missing_objs:
+                                raise RuntimeError(
+                                    f"Migration {script.name} failed with {exc.sqlstate}, "
+                                    f"and required objects are missing: {missing_objs}."
+                                ) from exc
+                            logger.info(
+                                "Migration %s objects already exist (sqlstate=%s); recording as applied.",
+                                script.name,
+                                exc.sqlstate,
+                            )
+                        else:
+                            raise
+                    cur.execute(
+                        """
+                        INSERT INTO intertwiner_schema_migrations (script_name)
+                        VALUES (%s)
+                        ON CONFLICT (script_name) DO NOTHING
+                        """,
+                        (script.name,),
+                    )
+                    logger.info("Applied migration %s", script.name)
+            finally:
+                try:
+                    cur.execute("SELECT pg_advisory_unlock(hashtext(%s))", (_MIGRATION_ADVISORY_LOCK_KEY,))
+                except psycopg.Error:
+                    pass
 
 def _cmd_worker(args: argparse.Namespace) -> None:
     if not args.dsn:
@@ -104,6 +125,7 @@ def _cmd_worker(args: argparse.Namespace) -> None:
     worker = UnifiedAsyncBlackboardWorker(
         dsn=args.dsn,
         dispatcher=dispatcher,
+        worker_id=getattr(args, "worker_id", None),
         poll_interval_sec=args.poll_interval,
         stale_lock_timeout_sec=args.stale_lock_timeout,
         auto_enqueue_lean4=(not args.no_auto_lean4),

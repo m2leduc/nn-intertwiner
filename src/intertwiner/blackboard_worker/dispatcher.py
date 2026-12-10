@@ -18,7 +18,7 @@ from intertwiner.gap_sla_chain import (
     SymmetryBreakingChainSpec,
     verify_symmetry_breaking_chain,
 )
-from intertwiner.rg_beta_generator import build_rg_system_from_stage, find_exact_2loop_fixed_points
+from intertwiner.rg_beta_generator import build_rg_system_from_stage
 
 from .bridge_gates import _BridgeAndComplexGateMixin
 from .dynamical_gates import _DynamicalInvariantMixin
@@ -107,6 +107,53 @@ class VerificationGateDispatcher(_DynamicalInvariantMixin, _BridgeAndComplexGate
     # -------------------------------------------------------------------------
     # Gate 1: ALGEBRAIC_SPEC -> gap_sla_branching.py + blackboard_ast.py
     # -------------------------------------------------------------------------
+    @staticmethod
+    def _validate_declared_anomalies_and_invariants(payload: dict[str, Any]) -> list[dict[str, Any]]:
+        """Validate declared anomaly fields (present, well-formed, zero) and canonicalize invariant_basis ASTs."""
+        failures: list[dict[str, Any]] = []
+        for field_name in ("anomaly_cubic_gauge", "anomaly_mixed_grav"):
+            if field_name not in payload or not isinstance(payload[field_name], dict):
+                failures.append({"violation": f"MISSING_{field_name.upper()}"})
+                continue
+            val = payload[field_name]
+            p_val = val.get("p")
+            q_val = val.get("q")
+            if (
+                not isinstance(p_val, int)
+                or isinstance(p_val, bool)
+                or not isinstance(q_val, int)
+                or isinstance(q_val, bool)
+                or q_val == 0
+            ):
+                failures.append({"violation": f"MALFORMED_{field_name.upper()}", "value": val})
+            elif p_val != 0:
+                failures.append({"violation": f"NONZERO_{field_name.upper()}", "value": val})
+
+        if "witten_su2_parity" not in payload:
+            failures.append({"violation": "MISSING_WITTEN_SU2_PARITY"})
+        else:
+            w_val = payload["witten_su2_parity"]
+            if not isinstance(w_val, int) or isinstance(w_val, bool):
+                failures.append({"violation": "MALFORMED_WITTEN_SU2_PARITY", "value": w_val})
+            elif w_val != 0:
+                failures.append({"violation": "NONZERO_WITTEN_SU2_PARITY", "value": w_val})
+
+        inv_basis = payload.get("invariant_basis", [])
+        if not isinstance(inv_basis, list):
+            failures.append({"violation": "INVALID_INVARIANT_BASIS", "error": "invariant_basis must be a list"})
+        else:
+            for idx, poly in enumerate(inv_basis):
+                if not isinstance(poly, dict) or "expr" not in poly:
+                    failures.append({"violation": "INVALID_INVARIANT_AST", "index": idx, "error": "Missing expr"})
+                    continue
+                try:
+                    canonicalize_ast(ExprAST.model_validate(poly["expr"]), make_monic=True)
+                except (ValidationError, ValueError, TypeError, KeyError) as exc:
+                    failures.append(
+                        {"violation": "INVALID_INVARIANT_AST", "label": poly.get("label"), "error": str(exc)}
+                    )
+        return failures
+
     def _verify_algebraic_spec(
         self, target_hash: str, payload: dict[str, Any]
     ) -> GateEvaluationResult:
@@ -130,6 +177,22 @@ class VerificationGateDispatcher(_DynamicalInvariantMixin, _BridgeAndComplexGate
                     checked_axioms=["ALGEBRAIC_SPEC_SCHEMA"],
                     proof_or_log_hash=_safe_json_sha256(witness),
                     counterexample_witness=witness,
+                    elapsed_ms=0,
+                )
+            coset_pre_failures = self._validate_declared_anomalies_and_invariants(payload)
+            if coset_pre_failures:
+                witness_pre = {
+                    "violation": coset_pre_failures[0]["violation"],
+                    "failures": coset_pre_failures,
+                }
+                return GateEvaluationResult(
+                    target_hash=target_hash,
+                    verifier_engine="GAP_SLA",
+                    verdict="FAIL",
+                    granted_state=None,
+                    checked_axioms=["AST_CANONICALIZATION", "ANOMALY_FIELDS_PRESENT_AND_ZERO"],
+                    proof_or_log_hash=_safe_json_sha256(witness_pre),
+                    counterexample_witness=witness_pre,
                     elapsed_ms=0,
                 )
             try:
@@ -173,42 +236,7 @@ class VerificationGateDispatcher(_DynamicalInvariantMixin, _BridgeAndComplexGate
 
         # Standalone AlgebraicSpec without coset embedding: fail closed on missing/malformed
         # anomaly fields and never rubber-stamp self-declared JSON as SYMBOLIC_PASS.
-        failures: list[dict[str, Any]] = []
-        for field_name in ("anomaly_cubic_gauge", "anomaly_mixed_grav"):
-            if field_name not in payload or not isinstance(payload[field_name], dict):
-                failures.append({"violation": f"MISSING_{field_name.upper()}"})
-                continue
-            val = payload[field_name]
-            p_val = val.get("p")
-            q_val = val.get("q")
-            if not isinstance(p_val, int) or isinstance(p_val, bool) or not isinstance(q_val, int) or isinstance(q_val, bool) or q_val == 0:
-                failures.append({"violation": f"MALFORMED_{field_name.upper()}", "value": val})
-            elif p_val != 0:
-                failures.append({"violation": f"NONZERO_{field_name.upper()}", "value": val})
-
-        if "witten_su2_parity" not in payload:
-            failures.append({"violation": "MISSING_WITTEN_SU2_PARITY"})
-        else:
-            w_val = payload["witten_su2_parity"]
-            if not isinstance(w_val, int) or isinstance(w_val, bool):
-                failures.append({"violation": "MALFORMED_WITTEN_SU2_PARITY", "value": w_val})
-            elif w_val != 0:
-                failures.append({"violation": "NONZERO_WITTEN_SU2_PARITY", "value": w_val})
-
-        inv_basis = payload.get("invariant_basis", [])
-        if not isinstance(inv_basis, list):
-            failures.append({"violation": "INVALID_INVARIANT_BASIS", "error": "invariant_basis must be a list"})
-        else:
-            for idx, poly in enumerate(inv_basis):
-                if not isinstance(poly, dict) or "expr" not in poly:
-                    failures.append({"violation": "INVALID_INVARIANT_AST", "index": idx, "error": "Missing expr"})
-                    continue
-                try:
-                    canonicalize_ast(ExprAST.model_validate(poly["expr"]), make_monic=True)
-                except (ValidationError, ValueError, TypeError, KeyError) as exc:
-                    failures.append(
-                        {"violation": "INVALID_INVARIANT_AST", "label": poly.get("label"), "error": str(exc)}
-                    )
+        failures = self._validate_declared_anomalies_and_invariants(payload)
 
         log_hash = _safe_json_sha256(payload)
         if failures:
@@ -282,7 +310,6 @@ class VerificationGateDispatcher(_DynamicalInvariantMixin, _BridgeAndComplexGate
             try:
                 ir_stage = analysis.stages[-1]
                 rg_sys = build_rg_system_from_stage(ir_stage, uv_fermion_spectrum=spec.chiral_spectrum)
-                _ = find_exact_2loop_fixed_points(rg_sys)
                 for name in rg_sys.coupling_names:
                     derived_exprs.append(
                         IndexedExpr(

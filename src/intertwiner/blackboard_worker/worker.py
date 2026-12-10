@@ -3,14 +3,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import os
 import signal
 import subprocess
 import time
 from collections.abc import Sequence
 from typing import Any
 
-from intertwiner._shared import PGError
+from intertwiner._shared import PGError, default_worker_id, open_async_pg_connection, strict_jsonb
 
 # --- Local 9-module mathematical-physics stack ---
 from .dispatcher import VerificationGateDispatcher
@@ -60,7 +59,7 @@ class AsyncBlackboardWorker:
             )
         self.dsn = dsn
         self.dispatcher = dispatcher or VerificationGateDispatcher()
-        self.worker_id = worker_id or f"gate-worker-{os.getpid()}"
+        self.worker_id = worker_id or default_worker_id("gate-worker")
         self.poll_interval_sec = max(0.1, float(poll_interval_sec))
         self.stale_lock_timeout_sec = max(10.0, float(stale_lock_timeout_sec))
         self.allowed_gates: tuple[str, ...] = tuple(allowed_gates) if allowed_gates else ("AUTO",)
@@ -309,7 +308,9 @@ class AsyncBlackboardWorker:
                             gate_res.granted_state,
                             gate_res.checked_axioms,
                             gate_res.proof_or_log_hash,
-                            Jsonb(gate_res.counterexample_witness)
+                            strict_jsonb(
+                                gate_res.counterexample_witness, sanitize=True, jsonb_cls=Jsonb
+                            )
                             if gate_res.counterexample_witness is not None
                             else None,
                             gate_res.elapsed_ms,
@@ -332,7 +333,7 @@ class AsyncBlackboardWorker:
                                 expr.role,
                                 expr.label,
                                 expr.is_monic,
-                                Jsonb(expr.canonical_ast),
+                                strict_jsonb(expr.canonical_ast, jsonb_cls=Jsonb),
                             ),
                         )
                     await self._on_certificate_persisted(
@@ -340,7 +341,8 @@ class AsyncBlackboardWorker:
                     )
         except (PGError, OSError) as exc:
             err_msg = str(exc)
-            if any(
+            is_terminal_sqlstate = getattr(exc, "sqlstate", None) == "P0002"
+            if is_terminal_sqlstate or any(
                 tok in err_msg
                 for tok in ("already FORMALLY_PROVEN", "already REFUTED", "Terminal epistemic_state")
             ):
@@ -447,8 +449,8 @@ class AsyncBlackboardWorker:
             listen_conn = None
             work_conn = None
             try:
-                listen_conn = await psycopg.AsyncConnection.connect(self.dsn, autocommit=True)
-                work_conn = await psycopg.AsyncConnection.connect(self.dsn)
+                listen_conn = await open_async_pg_connection(psycopg, self.dsn, autocommit=True)
+                work_conn = await open_async_pg_connection(psycopg, self.dsn)
                 await listen_conn.execute("LISTEN blackboard_jobs;")
                 logger.info(
                     "[%s] Listening for verification jobs (gates=%s) on PostgreSQL...",

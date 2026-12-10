@@ -5,6 +5,7 @@ import dataclasses
 import logging
 import math
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +23,7 @@ from intertwiner.blackboard_controller import (
     PostgresBlackboardStore,
     RepairTicket,
 )
+from intertwiner.blackboard_worker import canonical_payload_hash
 from intertwiner.clifford_bridge_proposer import (
     BridgeMorphism,
     CommutingCheck,
@@ -145,12 +147,17 @@ class YukawaOuterSearchController(OuterSearchController):
         rec: BlobRecord,
         artifact_hash: str,
         link_role: str,
+        *,
+        conn: Any = None,
     ) -> None:
         self.blob_links.setdefault(artifact_hash, []).append((link_role, rec.blob_hash))
-        if self.pg_dsn is not None:
+        if self.pg_dsn is not None or conn is not None:
             await register_blob_in_postgres(
-                self.pg_dsn, rec, artifact_hash=artifact_hash, link_role=link_role
+                self.pg_dsn, rec, artifact_hash=artifact_hash, link_role=link_role, conn=conn
             )
+
+    def _extra_tracked_hashes(self) -> Sequence[str]:
+        return list(self._pending_yukawa_niches.keys())
 
     async def ingest_blackboard_signals(self) -> tuple[list[BlackboardArtifactRow], int, int]:
         if self._pending_round_signals is not None:
@@ -158,14 +165,21 @@ class YukawaOuterSearchController(OuterSearchController):
             self._pending_round_signals = None
             return cached
         verified, n_fb, n_matches = await super().ingest_blackboard_signals()
-        verified_hashes = {r.canonical_hash for r in verified}
+        by_hash = getattr(self, "_last_by_hash", {})
+        verified_hashes = {r.canonical_hash for r in verified} | {
+            h
+            for h, row in by_hash.items()
+            if row.epistemic_state in ("NUMERICAL_PASS", "SYMBOLIC_PASS", "FORMALLY_PROVEN")
+        }
         for h_y in list(self._pending_yukawa_niches.keys()):
             if h_y in verified_hashes:
                 niche = self._pending_yukawa_niches.pop(h_y)
                 if niche not in self.memory.discovered_niches:
                     self.memory.discovered_niches.add(niche)
                     self.memory.arms["yukawa_fit"].reward_sum += 0.5
-            elif h_y in self.memory.refuted_hashes:
+            elif h_y in self.memory.refuted_hashes or (
+                h_y in by_hash and by_hash[h_y].epistemic_state == "REFUTED"
+            ):
                 self._pending_yukawa_niches.pop(h_y, None)
         return verified, n_fb, n_matches
 
@@ -191,7 +205,6 @@ class YukawaOuterSearchController(OuterSearchController):
                 self._pending_round_selection = None
 
         # --- Execute 'yukawa_fit' Arm (16 NO/IO + 2-Loop Shooting + Off-Blackboard Blobs) ---
-        self.memory.arms["yukawa_fit"].pulls += 1
         shot = await asyncio.to_thread(
             self.yukawa_addon.propose_with_shooting,
             verified,
@@ -203,66 +216,25 @@ class YukawaOuterSearchController(OuterSearchController):
         fit = shot.fit
         rt = shot.round_trip
 
-        # 1. Submit UV Spin(10) Yukawa BridgeMorphism
+        # Precompute deterministic hashes and write local blobs BEFORE DB submission so
+        # no committed blackboard artifact is ever observed without its linked local blobs.
         uv_model_ver = (
             self.yukawa_addon._last_flow_version_tag
             or f"spin10_yukawa_{fit.config.mode}_{fit.config.ordering}"
         )
-        h_uv = await self.store.submit(
-            artifact_kind="BRIDGE_MORPHISM",
-            payload=pkg.bridge.model_dump(mode="json"),
-            producer_module="bridge_opt",
-            model_version=uv_model_ver,
-            precision_mode="fp64",
-            ood_regime_tag=shot.ood_regime_tag,
-            invariance_class="STRICT_INVARIANT",
-            parent_hashes=shot.parent_hashes,
-            residual_l2=(fit.chi2_total if math.isfinite(fit.chi2_total) else None),
-        )
-
-        # 2. Anchor IR RG_FLOW_LIFT BridgeMorphism to h_uv BEFORE hashing & submission
-        #    so rt.bridge_hash matches the submitted payload's canonical hash.
-        anchored_rg_bridge = rt.bridge.model_copy(update={"source_hash": h_uv})
+        uv_payload = pkg.bridge.model_dump(mode="json")
+        h_uv_pre = canonical_payload_hash("BRIDGE_MORPHISM", uv_payload)
+        anchored_rg_bridge = rt.bridge.model_copy(update={"source_hash": h_uv_pre})
         rt = dataclasses.replace(
             rt,
             bridge=anchored_rg_bridge,
             bridge_hash=hash_bridge_morphism(anchored_rg_bridge),
         )
         rg_bridge_payload = anchored_rg_bridge.model_dump(mode="json")
-        h_rg = await self.store.submit(
-            artifact_kind="BRIDGE_MORPHISM",
-            payload=rg_bridge_payload,
-            producer_module="rg_generator",
-            model_version=f"coupled_rg_loop{rt.rg_result.loop_order}_{fit.config.ordering}",
-            precision_mode="fp64",
-            ood_regime_tag=f"{shot.ood_regime_tag}_mz",
-            invariance_class="STRICT_INVARIANT",
-            parent_hashes=[h_uv],
-            residual_l2=(rt.chi2_mz_total if math.isfinite(rt.chi2_mz_total) else None),
-        )
+        h_rg_pre = canonical_payload_hash("BRIDGE_MORPHISM", rg_bridge_payload)
+        anchored_boundary = dataclasses.replace(pkg.boundary_export, bridge_hash=h_uv_pre)
 
-        self._pending_yukawa_niches[h_uv] = pkg.niche
-        self.memory.submitted_by_arm[h_uv] = "yukawa_fit"
-        self.memory.submitted_by_arm[h_rg] = "yukawa_fit"
-        weight_map: dict[str, float] | None = getattr(self.memory, "submitted_weight_by_hash", None)
-        if weight_map is not None:
-            weight_map[h_uv] = 0.5
-            weight_map[h_rg] = 0.5
-        anchored_boundary = dataclasses.replace(pkg.boundary_export, bridge_hash=h_uv)
-        self.yukawa_addon.config_by_hash[h_uv] = fit.config
-        self.yukawa_addon.config_by_hash[h_rg] = fit.config
-        self.yukawa_addon.last_boundary_exports[h_uv] = anchored_boundary
-        # Bound long-running daemon caches to 2048 entries (FIFO eviction)
-        cache_maps: tuple[dict[str, Any], ...] = (
-            self.yukawa_addon.config_by_hash,
-            self.yukawa_addon.last_boundary_exports,
-            self.blob_links,
-        )
-        for cache_map in cache_maps:
-            while len(cache_map) > 2048:
-                cache_map.pop(next(iter(cache_map)))
-
-        # 3. Persist off-blackboard numerical blobs via LocalArtifactStore (+ PG registration)
+        staged_blobs: list[tuple[BlobRecord, str, str]] = []
         if self.blob_store is not None:
             extra_meta: dict[str, Any] = {
                 "texture_mode": fit.config.mode,
@@ -292,15 +264,94 @@ class YukawaOuterSearchController(OuterSearchController):
                 self.blob_store.put_gut_boundary, anchored_boundary, extra_metadata=extra_meta
             )
             rec_rg = await asyncio.to_thread(self.blob_store.put_coupled_rg_result, rt.rg_result)
-            await self._persist_and_link_blob(rec_b, h_uv, "gut_boundary")
-            await self._persist_and_link_blob(rec_rg, h_rg, "rg_states")
-
+            staged_blobs.append((rec_b, h_uv_pre, "gut_boundary"))
+            staged_blobs.append((rec_rg, h_rg_pre, "rg_states"))
             jet_segs = [list(seg) for seg in rt.jet_segments if seg]
             if not jet_segs and rt.jet_samples:
                 jet_segs = [list(rt.jet_samples)]
             if jet_segs:
                 rec_j = await asyncio.to_thread(self.blob_store.put_jet_trajectories, jet_segs)
-                await self._persist_and_link_blob(rec_j, h_rg, "sindy_jets")
+                staged_blobs.append((rec_j, h_rg_pre, "sindy_jets"))
+
+        # Submit h_uv, h_rg, and all PostgreSQL blob registrations atomically on one connection
+        if isinstance(self.store, PostgresBlackboardStore):
+            async with self.store._acquire_conn() as pg_conn:
+                async with pg_conn.transaction():
+                    h_uv = await self.store.submit(
+                        artifact_kind="BRIDGE_MORPHISM",
+                        payload=uv_payload,
+                        producer_module="bridge_opt",
+                        model_version=uv_model_ver,
+                        precision_mode="fp64",
+                        ood_regime_tag=shot.ood_regime_tag,
+                        invariance_class="STRICT_INVARIANT",
+                        parent_hashes=shot.parent_hashes,
+                        residual_l2=(fit.chi2_total if math.isfinite(fit.chi2_total) else None),
+                        conn=pg_conn,
+                    )
+                    h_rg = await self.store.submit(
+                        artifact_kind="BRIDGE_MORPHISM",
+                        payload=rg_bridge_payload,
+                        producer_module="rg_generator",
+                        model_version=f"coupled_rg_loop{rt.rg_result.loop_order}_{fit.config.ordering}",
+                        precision_mode="fp64",
+                        ood_regime_tag=f"{shot.ood_regime_tag}_mz",
+                        invariance_class="STRICT_INVARIANT",
+                        parent_hashes=[h_uv],
+                        residual_l2=(rt.chi2_mz_total if math.isfinite(rt.chi2_mz_total) else None),
+                        conn=pg_conn,
+                    )
+                    for rec_item, target_h, role_name in staged_blobs:
+                        await self._persist_and_link_blob(rec_item, target_h, role_name, conn=pg_conn)
+        else:
+            h_uv = await self.store.submit(
+                artifact_kind="BRIDGE_MORPHISM",
+                payload=uv_payload,
+                producer_module="bridge_opt",
+                model_version=uv_model_ver,
+                precision_mode="fp64",
+                ood_regime_tag=shot.ood_regime_tag,
+                invariance_class="STRICT_INVARIANT",
+                parent_hashes=shot.parent_hashes,
+                residual_l2=(fit.chi2_total if math.isfinite(fit.chi2_total) else None),
+            )
+            h_rg = await self.store.submit(
+                artifact_kind="BRIDGE_MORPHISM",
+                payload=rg_bridge_payload,
+                producer_module="rg_generator",
+                model_version=f"coupled_rg_loop{rt.rg_result.loop_order}_{fit.config.ordering}",
+                precision_mode="fp64",
+                ood_regime_tag=f"{shot.ood_regime_tag}_mz",
+                invariance_class="STRICT_INVARIANT",
+                parent_hashes=[h_uv],
+                residual_l2=(rt.chi2_mz_total if math.isfinite(rt.chi2_mz_total) else None),
+            )
+            for rec_item, target_h, role_name in staged_blobs:
+                await self._persist_and_link_blob(rec_item, target_h, role_name)
+
+        # Match OuterSearchController duplicate pull accounting: increment pulls only on novel hashes
+        if (h_uv not in self.memory.submitted_by_arm) or (h_rg not in self.memory.submitted_by_arm):
+            self.memory.arms["yukawa_fit"].pulls += 1
+
+        self._pending_yukawa_niches[h_uv] = pkg.niche
+        self.memory.submitted_by_arm[h_uv] = "yukawa_fit"
+        self.memory.submitted_by_arm[h_rg] = "yukawa_fit"
+        weight_map: dict[str, float] | None = getattr(self.memory, "submitted_weight_by_hash", None)
+        if weight_map is not None:
+            weight_map[h_uv] = 0.5
+            weight_map[h_rg] = 0.5
+        self.yukawa_addon.config_by_hash[h_uv] = fit.config
+        self.yukawa_addon.config_by_hash[h_rg] = fit.config
+        self.yukawa_addon.last_boundary_exports[h_uv] = anchored_boundary
+        # Bound long-running daemon caches to 2048 entries (FIFO eviction)
+        cache_maps: tuple[dict[str, Any], ...] = (
+            self.yukawa_addon.config_by_hash,
+            self.yukawa_addon.last_boundary_exports,
+            self.blob_links,
+        )
+        for cache_map in cache_maps:
+            while len(cache_map) > 2048:
+                cache_map.pop(next(iter(cache_map)))
 
         return ControllerRoundSummary(
             round_index=round_index,

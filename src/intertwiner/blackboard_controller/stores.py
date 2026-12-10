@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+import contextlib
+from collections.abc import AsyncIterator, Sequence
 from typing import Any, Literal, Protocol
 
 from intertwiner._contracts import CounterexampleRow, ProducerName
+from intertwiner._shared import open_async_pg_connection
 from intertwiner.blackboard_worker import (
     ArtifactKind,
     BlackboardGateway,
@@ -75,11 +77,21 @@ class BlackboardStore(Protocol):
 class PostgresBlackboardStore:
     """Production PostgreSQL store talking directly to blackboard_schema.sql."""
 
-    def __init__(self, dsn: str) -> None:
+    def __init__(self, dsn: str, *, pool: Any = None) -> None:
         if psycopg is None:
             raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL mode.")
         self.dsn = dsn
+        self.pool = pool
         self.gateway = BlackboardGateway(dsn)
+
+    @contextlib.asynccontextmanager
+    async def _acquire_conn(self) -> AsyncIterator[Any]:
+        if self.pool is not None:
+            async with self.pool.connection() as conn:
+                yield conn
+            return
+        async with await open_async_pg_connection(psycopg, self.dsn) as conn:
+            yield conn
 
     async def fetch_artifacts(
         self,
@@ -99,7 +111,7 @@ class PostgresBlackboardStore:
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         params.append(limit)
 
-        async with await psycopg.AsyncConnection.connect(self.dsn) as conn:
+        async with self._acquire_conn() as conn:
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     f"""
@@ -132,7 +144,7 @@ class PostgresBlackboardStore:
         unique_hashes = sorted({h.strip() for h in hashes if h})
         if not unique_hashes:
             return {}
-        async with await psycopg.AsyncConnection.connect(self.dsn) as conn:
+        async with self._acquire_conn() as conn:
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     """
@@ -157,7 +169,7 @@ class PostgresBlackboardStore:
         }
 
     async def fetch_cross_model_matches(self, limit: int = 50) -> list[CrossModelMatchRow]:
-        async with await psycopg.AsyncConnection.connect(self.dsn) as conn:
+        async with self._acquire_conn() as conn:
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     """
@@ -193,7 +205,7 @@ class PostgresBlackboardStore:
             if producers:
                 params_ro.append(list(producers))
             params_ro.append(limit)
-            async with await psycopg.AsyncConnection.connect(self.dsn) as conn:
+            async with self._acquire_conn() as conn:
                 async with conn.cursor(row_factory=dict_row) as cur:
                     await cur.execute(
                         f"""
@@ -224,7 +236,7 @@ class PostgresBlackboardStore:
             params.append(list(producers))
         params.append(limit)
 
-        async with await psycopg.AsyncConnection.connect(self.dsn) as conn:
+        async with self._acquire_conn() as conn:
             async with conn.transaction():
                 async with conn.cursor(row_factory=dict_row) as cur:
                     await cur.execute(
@@ -274,19 +286,24 @@ class PostgresBlackboardStore:
         parent_hashes: Sequence[str] = (),
         residual_l2: float | None = None,
         precision_floor: float | None = None,
+        conn: Any = None,
     ) -> str:
-        return await self.gateway.submit_artifact(
-            artifact_kind=artifact_kind,
-            payload_obj=payload,
-            producer_module=producer_module,
-            model_version=model_version,
-            precision_mode=precision_mode,
-            ood_regime_tag=ood_regime_tag,
-            invariance_class=invariance_class,
-            parent_hashes=parent_hashes,
-            residual_l2=residual_l2,
-            precision_floor=precision_floor,
-        )
+        sub_kw: dict[str, Any] = {
+            "artifact_kind": artifact_kind,
+            "payload_obj": payload,
+            "producer_module": producer_module,
+            "model_version": model_version,
+            "precision_mode": precision_mode,
+            "ood_regime_tag": ood_regime_tag,
+            "invariance_class": invariance_class,
+            "parent_hashes": parent_hashes,
+            "residual_l2": residual_l2,
+            "precision_floor": precision_floor,
+        }
+        if conn is not None or self.pool is None:
+            return await self.gateway.submit_artifact(**sub_kw, conn=conn)
+        async with self._acquire_conn() as pooled_conn:
+            return await self.gateway.submit_artifact(**sub_kw, conn=pooled_conn)
 
 class InMemoryBlackboardStore:
     """
@@ -396,8 +413,9 @@ class InMemoryBlackboardStore:
         self.artifacts[c_hash] = row
         self.parents[c_hash] = [p for p in parent_hashes if p in self.artifacts]
 
-        for expr in extract_indexed_exprs(artifact_kind, payload):
-            self.expr_index.setdefault(expr.expr_hash, []).append((c_hash, producer_module))
+        if invariance_class != "GAUGE_FIXED_REP":
+            for expr in extract_indexed_exprs(artifact_kind, payload):
+                self.expr_index.setdefault(expr.expr_hash, []).append((c_hash, producer_module))
 
         parent_dicts = [
             {

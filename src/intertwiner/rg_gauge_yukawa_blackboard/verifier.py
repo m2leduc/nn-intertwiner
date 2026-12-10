@@ -86,6 +86,11 @@ def score_mz_observables(
         + ((obs_mz["ckm_J"] - mz_target.ckm_J) / mz_target.err_ckm_J) ** 2
     )
 
+    # 18-observable flavor chi2: 9 charged fermion masses + 4 CKM (s12, s23, s13, J_CKM)
+    # + 2 neutrino mass-squared splittings + 3 PMNS mixing angles (sin^2 theta_12, 23, 13).
+    # Leptonic CP (delta_CP / J_PMNS) is kept as an out-of-sample prediction here (matching
+    # offline_collector and default UV weight_pmns_J=0.0); ordering sign is enforced separately
+    # by the coupled_rg_neutrino_ordering_sign gate.
     dm3l_pred_abs = abs(float(obs_mz["dm3l_sq_ev2"]))
     dm3l_tgt_abs = abs(mz_target.dm3l_sq_ev2)
     c_dm = (
@@ -280,25 +285,34 @@ def verify_gut_boundary_at_mz(
         ),
     ]
 
-    # Guard against non-finite floats on Landau-pole blowup so BridgeMorphism
-    # construction never crashes (Landau gate above already marks exact_symbolic_match=False).
-    allow_nf = rg_res.hit_landau_pole or (not chi2_finite)
+    # Omit non-finite observables on Landau-pole blowup rather than silently encoding them as Rat(0)
+    # (Landau gate above already marks exact_symbolic_match=False).
     sym_dict: dict[str, ExprAST] = {
         "RG_Loop_Order": Rat(loop_order),
         "RG_Neutrino_Ordering": Rat(1 if ordering == "NO" else -1),
         "RG_RHN_Thresholds_Decoupled": Rat(len(rg_res.thresholds)),
-        "RG_MZ_Chi2_Total": rat_ast_bounded(chi2_mz, max_denom=1000, allow_nonfinite=allow_nf),
-        "RG_Min_Higgs_Lambda": rat_ast_bounded(min_lam_st.lam, max_denom=10000, allow_nonfinite=allow_nf),
-        "RG_IR_m_t_GeV": rat_ast_bounded(obs_ir["m_u_gev"][2], max_denom=1000, allow_nonfinite=allow_nf),
-        "RG_IR_m_b_GeV": rat_ast_bounded(obs_ir["m_d_gev"][2], max_denom=1000, allow_nonfinite=allow_nf),
-        "RG_IR_m_tau_GeV": rat_ast_bounded(obs_ir["m_e_gev"][2], max_denom=1000, allow_nonfinite=allow_nf),
-        "RG_IR_dm3l_sq_x1e3": rat_ast_bounded(1e3 * obs_ir["dm3l_sq_ev2"], max_denom=10000, allow_nonfinite=allow_nf),
-        "RG_IR_CKM_J_x1e5": rat_ast_bounded(1e5 * obs_ir["ckm_J"], max_denom=1000, allow_nonfinite=allow_nf),
-        "RG_IR_PMNS_Sin2_12": rat_ast_bounded(obs_ir["pmns_sin2_12"], max_denom=10000, allow_nonfinite=allow_nf),
-        "RG_IR_PMNS_Sin2_23": rat_ast_bounded(obs_ir["pmns_sin2_23"], max_denom=10000, allow_nonfinite=allow_nf),
-        "RG_IR_PMNS_Sin2_13": rat_ast_bounded(obs_ir["pmns_sin2_13"], max_denom=10000, allow_nonfinite=allow_nf),
-        "RG_IR_M_BetaBeta_meV": rat_ast_bounded(1e3 * obs_ir["m_betabeta_ev"], max_denom=1000, allow_nonfinite=allow_nf),
     }
+    rg_nonfinite = 0
+    for k_rg, v_rg, den in (
+        ("RG_MZ_Chi2_Total", chi2_mz, 1000),
+        ("RG_Min_Higgs_Lambda", min_lam_st.lam, 10000),
+        ("RG_IR_m_t_GeV", obs_ir["m_u_gev"][2], 1000),
+        ("RG_IR_m_b_GeV", obs_ir["m_d_gev"][2], 1000),
+        ("RG_IR_m_tau_GeV", obs_ir["m_e_gev"][2], 1000),
+        ("RG_IR_dm3l_sq_x1e3", 1e3 * obs_ir["dm3l_sq_ev2"], 10000),
+        ("RG_IR_CKM_J_x1e5", 1e5 * obs_ir["ckm_J"], 1000),
+        ("RG_IR_PMNS_Sin2_12", obs_ir["pmns_sin2_12"], 10000),
+        ("RG_IR_PMNS_Sin2_23", obs_ir["pmns_sin2_23"], 10000),
+        ("RG_IR_PMNS_Sin2_13", obs_ir["pmns_sin2_13"], 10000),
+        ("RG_IR_M_BetaBeta_meV", 1e3 * obs_ir["m_betabeta_ev"], 1000),
+    ):
+        fv = float(v_rg)
+        if math.isfinite(fv):
+            sym_dict[k_rg] = rat_ast_bounded(fv, max_denom=den, allow_nonfinite=False)
+        else:
+            rg_nonfinite += 1
+    if rg_nonfinite > 0:
+        sym_dict["RG_NonFinite_Observable_Count"] = Rat(rg_nonfinite)
 
     if unif_res is not None and pdecay_res is not None:
         u_checks, u_syms = build_unification_proton_bridge_checks(
@@ -307,9 +321,12 @@ def verify_gut_boundary_at_mz(
         checks.extend(u_checks)
         sym_dict.update(u_syms)
 
+    ir_label = f"ir_mz_{ordering}_loop{loop_order}_{boundary.content_hash()[:16]}"
     bridge = BridgeMorphism(
         source_hash=boundary.bridge_hash,
-        target_hash=f"ir_mz_{ordering}_loop{loop_order}_{boundary.content_hash()[:16]}",
+        target_hash=ir_label,
+        source_label=None if len(boundary.bridge_hash.strip()) == 64 else boundary.bridge_hash,
+        target_label=ir_label,
         morphism_kind="RG_FLOW_LIFT",
         symbol_dictionary=sym_dict,
         commuting_checks=checks,

@@ -72,6 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=default_dsn,
         help="PostgreSQL DSN (defaults to INTERTWINER_DSN or DATABASE_URL)",
     )
+    p_work.add_argument("--worker-id", default=None, help="Explicit worker ID for optimistic lock fencing")
     p_work.add_argument("--gap-bin", default="gap")
     p_work.add_argument("--lean-bin", default="lean")
     p_work.add_argument("--lake-dir", default=None)

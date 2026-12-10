@@ -24,73 +24,117 @@ _SYMPY_FN_TO_OP: dict[Any, AstOp] = {
     TraceFn: "trace",
 }
 
-def ast_to_sympy(node: ExprAST, *, noncommutative: bool = False) -> sp.Basic:
+_NC_CONTEXT_OPS = frozenset({"ncmul", "commutator", "anticommutator", "trace"})
+_RESERVED_SYMPY_CONSTANTS: dict[str, sp.Basic] = {
+    "I": sp.I,
+    "pi": sp.pi,
+    "E": sp.E,
+}
+
+
+def _collect_nc_symbols(node: ExprAST, *, in_nc: bool = False) -> set[str]:
+    """Collect symbol names appearing inside any non-commutative operator context."""
     op = node.op
     if op == "sym":
-        if node.value == "I":
-            return sp.I
-        return sp.Symbol(str(node.value), commutative=not noncommutative)
+        name = str(node.value)
+        if in_nc and name not in _RESERVED_SYMPY_CONSTANTS:
+            return {name}
+        return set()
+    if op == "rat":
+        return set()
+    if op in _NC_CONTEXT_OPS:
+        out: set[str] = set()
+        for a in node.args:
+            out.update(_collect_nc_symbols(a, in_nc=True))
+        return out
+    if op in ("pow", "diff"):
+        return _collect_nc_symbols(node.args[0], in_nc=in_nc)
+    out = set()
+    for a in node.args:
+        out.update(_collect_nc_symbols(a, in_nc=in_nc))
+    return out
+
+
+def _ast_to_sympy_inner(
+    node: ExprAST, *, noncommutative: bool, nc_symbols: frozenset[str]
+) -> sp.Basic:
+    op = node.op
+    if op == "sym":
+        name = str(node.value)
+        if name in _RESERVED_SYMPY_CONSTANTS:
+            return _RESERVED_SYMPY_CONSTANTS[name]
+        is_nc = noncommutative or (name in nc_symbols)
+        return sp.Symbol(name, commutative=not is_nc)
     if op == "rat":
         assert isinstance(node.value, ExactRational)
         return node.value.to_sympy()
     if op == "add":
-        return sp.Add(*(ast_to_sympy(a, noncommutative=noncommutative) for a in node.args))
+        return sp.Add(
+            *(_ast_to_sympy_inner(a, noncommutative=noncommutative, nc_symbols=nc_symbols) for a in node.args)
+        )
     if op == "mul":
-        return sp.Mul(*(ast_to_sympy(a, noncommutative=noncommutative) for a in node.args))
+        return sp.Mul(
+            *(_ast_to_sympy_inner(a, noncommutative=noncommutative, nc_symbols=nc_symbols) for a in node.args)
+        )
     if op == "ncmul":
-        return sp.Mul(*(ast_to_sympy(a, noncommutative=True) for a in node.args))
+        return sp.Mul(*(_ast_to_sympy_inner(a, noncommutative=True, nc_symbols=nc_symbols) for a in node.args))
     if op == "pow":
         return sp.Pow(
-            ast_to_sympy(node.args[0], noncommutative=noncommutative),
-            ast_to_sympy(node.args[1], noncommutative=False),
+            _ast_to_sympy_inner(node.args[0], noncommutative=noncommutative, nc_symbols=nc_symbols),
+            _ast_to_sympy_inner(node.args[1], noncommutative=False, nc_symbols=frozenset()),
         )
     if op == "wedge":
         return WedgeFn(
-            ast_to_sympy(node.args[0], noncommutative=noncommutative),
-            ast_to_sympy(node.args[1], noncommutative=noncommutative),
+            _ast_to_sympy_inner(node.args[0], noncommutative=noncommutative, nc_symbols=nc_symbols),
+            _ast_to_sympy_inner(node.args[1], noncommutative=noncommutative, nc_symbols=nc_symbols),
         )
     if op == "inner":
         return InnerFn(
-            ast_to_sympy(node.args[0], noncommutative=noncommutative),
-            ast_to_sympy(node.args[1], noncommutative=noncommutative),
+            _ast_to_sympy_inner(node.args[0], noncommutative=noncommutative, nc_symbols=nc_symbols),
+            _ast_to_sympy_inner(node.args[1], noncommutative=noncommutative, nc_symbols=nc_symbols),
         )
     if op == "commutator":
         return CommutatorFn(
-            ast_to_sympy(node.args[0], noncommutative=True),
-            ast_to_sympy(node.args[1], noncommutative=True),
+            _ast_to_sympy_inner(node.args[0], noncommutative=True, nc_symbols=nc_symbols),
+            _ast_to_sympy_inner(node.args[1], noncommutative=True, nc_symbols=nc_symbols),
         )
     if op == "anticommutator":
         return AntiCommutatorFn(
-            ast_to_sympy(node.args[0], noncommutative=True),
-            ast_to_sympy(node.args[1], noncommutative=True),
+            _ast_to_sympy_inner(node.args[0], noncommutative=True, nc_symbols=nc_symbols),
+            _ast_to_sympy_inner(node.args[1], noncommutative=True, nc_symbols=nc_symbols),
         )
     if op == "trace":
-        return TraceFn(ast_to_sympy(node.args[0], noncommutative=True))
+        return TraceFn(_ast_to_sympy_inner(node.args[0], noncommutative=True, nc_symbols=nc_symbols))
     if op == "diff":
         return sp.Derivative(
-            ast_to_sympy(node.args[0], noncommutative=noncommutative),
-            ast_to_sympy(node.args[1], noncommutative=False),
+            _ast_to_sympy_inner(node.args[0], noncommutative=noncommutative, nc_symbols=nc_symbols),
+            _ast_to_sympy_inner(node.args[1], noncommutative=False, nc_symbols=frozenset()),
             evaluate=False,
         )
     if op == "eq":
         return sp.Eq(
-            ast_to_sympy(node.args[0], noncommutative=noncommutative),
-            ast_to_sympy(node.args[1], noncommutative=noncommutative),
+            _ast_to_sympy_inner(node.args[0], noncommutative=noncommutative, nc_symbols=nc_symbols),
+            _ast_to_sympy_inner(node.args[1], noncommutative=noncommutative, nc_symbols=nc_symbols),
             evaluate=False,
         )
     if op == "le":
         return sp.Le(
-            ast_to_sympy(node.args[0], noncommutative=noncommutative),
-            ast_to_sympy(node.args[1], noncommutative=noncommutative),
+            _ast_to_sympy_inner(node.args[0], noncommutative=noncommutative, nc_symbols=nc_symbols),
+            _ast_to_sympy_inner(node.args[1], noncommutative=noncommutative, nc_symbols=nc_symbols),
             evaluate=False,
         )
     if op == "lt":
         return sp.Lt(
-            ast_to_sympy(node.args[0], noncommutative=noncommutative),
-            ast_to_sympy(node.args[1], noncommutative=noncommutative),
+            _ast_to_sympy_inner(node.args[0], noncommutative=noncommutative, nc_symbols=nc_symbols),
+            _ast_to_sympy_inner(node.args[1], noncommutative=noncommutative, nc_symbols=nc_symbols),
             evaluate=False,
         )
     raise ValueError(f"Unsupported AST op: {op}")
+
+
+def ast_to_sympy(node: ExprAST, *, noncommutative: bool = False) -> sp.Basic:
+    nc_symbols = frozenset(_collect_nc_symbols(node, in_nc=noncommutative))
+    return _ast_to_sympy_inner(node, noncommutative=noncommutative, nc_symbols=nc_symbols)
 
 def sympy_to_ast(
     expr: sp.Basic, *, float_tol: float = 1e-9, max_denominator: int = 10**6

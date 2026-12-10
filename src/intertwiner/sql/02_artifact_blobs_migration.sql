@@ -33,23 +33,23 @@ CREATE TABLE artifact_blobs (
         )
 );
 
--- Enforce immutability of content-addressed blob registry records
+-- Enforce append-only immutability of content-addressed blob registry records
 CREATE OR REPLACE FUNCTION trg_forbid_blob_update()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
-    RAISE EXCEPTION 'artifact_blobs records are strictly immutable (UPDATE forbidden).';
+    RAISE EXCEPTION 'artifact_blobs records are strictly append-only (UPDATE/DELETE forbidden).';
 END;
 $$;
 
 CREATE TRIGGER t_forbid_blob_update
-    BEFORE UPDATE ON artifact_blobs
+    BEFORE UPDATE OR DELETE ON artifact_blobs
     FOR EACH ROW EXECUTE FUNCTION trg_forbid_blob_update();
 
 -- Many-to-many link table so one immutable blob (e.g. a JetSpaceSample ensemble)
 -- can be referenced by both DISCRETE_COMPLEX and DYNAMICAL_INVARIANT artifacts.
 CREATE TABLE artifact_blob_links (
     artifact_hash  CHAR(64)    NOT NULL
-        REFERENCES blackboard_artifacts(canonical_hash) ON DELETE CASCADE,
+        REFERENCES blackboard_artifacts(canonical_hash) ON DELETE RESTRICT,
     blob_hash      CHAR(64)    NOT NULL
         REFERENCES artifact_blobs(blob_hash) ON DELETE RESTRICT,
     link_role      TEXT        NOT NULL, -- e.g. 'gut_boundary', 'rg_states', 'sindy_jets'
@@ -60,12 +60,12 @@ CREATE TABLE artifact_blob_links (
 CREATE OR REPLACE FUNCTION trg_forbid_blob_link_update()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
-    RAISE EXCEPTION 'artifact_blob_links records are immutable (UPDATE forbidden).';
+    RAISE EXCEPTION 'artifact_blob_links records are strictly append-only (UPDATE/DELETE forbidden).';
 END;
 $$;
 
 CREATE TRIGGER t_forbid_blob_link_update
-    BEFORE UPDATE ON artifact_blob_links
+    BEFORE UPDATE OR DELETE ON artifact_blob_links
     FOR EACH ROW EXECUTE FUNCTION trg_forbid_blob_link_update();
 
 CREATE INDEX idx_blob_links_blob ON artifact_blob_links (blob_hash);

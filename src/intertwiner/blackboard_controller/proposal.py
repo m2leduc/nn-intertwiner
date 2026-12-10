@@ -268,17 +268,18 @@ class ProposalEngine(_RgAndSindyProposalMixin):
             ).model_dump(mode="json")
             return "ALGEBRAIC_SPEC", repaired_d5, "clifford_gatr", "repair_lift_to_d5_anomaly_free"
 
-        # Normal exploration over catalog with generation-multiplicity scaling on repeat cycles
-        # so content-address deduplication does not poison UCB1 with duplicate 0.0-reward pulls.
+        # Explore catalog across physically distinct 1-gen and 3-gen chiral spectra only
+        # (do not harvest unbounded UCB1 rewards by scaling multiplicities by cycle_idx + 1).
         cycle_idx = self._coset_cursor // len(self._coset_catalog)
         entry = self._coset_catalog[self._coset_cursor % len(self._coset_catalog)]
         self._coset_cursor += 1
-        gen_scale = cycle_idx + 1
+        use_3gen = (cycle_idx % 2) == 1
+        gen_scale = 3 if use_3gen else 1
 
         scaled_spectrum = [
             ChiralMultiplet(
                 parent_irrep=list(m.parent_irrep),
-                multiplicity=m.multiplicity * gen_scale,
+                multiplicity=3 if (use_3gen and m.multiplicity == 1) else m.multiplicity,
             )
             for m in entry["chiral_spectrum"]
         ]
