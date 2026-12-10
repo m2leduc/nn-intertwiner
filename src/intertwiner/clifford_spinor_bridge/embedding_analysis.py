@@ -95,7 +95,7 @@ def analyze_spinor_embedding(
         CommutingCheck(
             source_op=f"spinor_{sector}_witten_su2_anomaly",
             target_op="pi_4(SU(2)) doublet parity = 0 (mod 2)",
-            discrepancy_norm=float(decomp.witten_su2_parity),
+            discrepancy_norm=float(abs(decomp.witten_su2_parity)),
             exact_symbolic_match=(decomp.witten_su2_parity == 0),
         ),
     ]

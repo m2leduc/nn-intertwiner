@@ -17,18 +17,70 @@ def PExpr.deriv (k : Nat) : PExpr → PExpr
   | .v i => if i == k then .c 1 else .c 0
   | .add a b => .add (a.deriv k) (b.deriv k)
   | .mul a b => .add (.mul (a.deriv k) b) (.mul a (b.deriv k))
+  | .pow _ 0 => .c 0
+  | .pow a (n + 1) => .mul (.c (Int.ofNat (n + 1))) (.mul (.pow a n) (a.deriv k))
 
--- Non-vacuity predicates inside the Lean 4 kernel:
--- 1. Denominator polynomial is algebraically non-zero (norm != [])
+-- Exact integer determinant & cleared Jacobian minor for functional independence proofs
+def removeAt {α : Type} : Nat → List α → List α
+  | _, [] => []
+  | 0, _ :: xs => xs
+  | n + 1, x :: xs => x :: removeAt n xs
+
+def detIntGo (sub : Nat → Int) : Nat → Int → List Int → Int
+  | _, _, [] => 0
+  | idx, sign, a :: as => sign * a * sub idx + detIntGo sub (idx + 1) (-sign) as
+
+def detIntAux : Nat → List (List Int) → Int
+  | 0, _ => 1
+  | _, [] => 1
+  | _, [row] => match row with | [a] => a | _ => 0
+  | fuel + 1, row :: rest =>
+    detIntGo (fun idx => detIntAux fuel (rest.map (removeAt idx))) 0 1 row
+
+def detInt (m : List (List Int)) : Int :=
+  detIntAux m.length m
+
+def jacEntry (num den : PExpr) (col : Nat) (env : Nat → Int) : Int :=
+  den.eval env * (num.deriv col).eval env - num.eval env * (den.deriv col).eval env
+
+def jacobianMinor (env : Nat → Int) (invs : List (PExpr × PExpr)) (cols : List Nat) : List (List Int) :=
+  invs.map (fun p => cols.map (fun c => jacEntry p.1 p.2 c env))
+
+def allDensNonZero (env : Nat → Int) : List PExpr → Prop
+  | [] => True
+  | d :: ds => d.eval env ≠ 0 ∧ allDensNonZero env ds
+
+def instDecidableAllDensNonZero (env : Nat → Int) : ∀ (ds : List PExpr), Decidable (allDensNonZero env ds)
+  | [] => isTrue trivial
+  | d :: ds =>
+    haveI : Decidable (allDensNonZero env ds) := instDecidableAllDensNonZero env ds
+    inferInstanceAs (Decidable (d.eval env ≠ 0 ∧ allDensNonZero env ds))
+
+instance (env : Nat → Int) (ds : List PExpr) : Decidable (allDensNonZero env ds) :=
+  instDecidableAllDensNonZero env ds
+
+-- Existential non-vacuity predicates over PExpr.eval (no unverified boolean reflection in TCB):
+def PExpr.existsNonZero (e : PExpr) : Prop :=
+  ∃ env : Nat → Int, e.eval env ≠ 0
+
+def PExpr.existsNonConstant (e : PExpr) : Prop :=
+  ∃ env1 env2 : Nat → Int, e.eval env1 ≠ e.eval env2
+
+def PExpr.quotExistsNonConstant (num den : PExpr) : Prop :=
+  ∃ env1 env2 : Nat → Int,
+    den.eval env1 ≠ 0 ∧ den.eval env2 ≠ 0 ∧
+    num.eval env1 * den.eval env2 ≠ num.eval env2 * den.eval env1
+
+def PExpr.vfExistsNonZero (vf : List (Nat × PExpr)) : Prop :=
+  ∃ env : Nat → Int, ∃ p, p ∈ vf ∧ p.2.eval env ≠ 0
+
+-- Legacy boolean helpers retained for backwards compatibility
 def PExpr.isNonZero (e : PExpr) : Bool :=
   !e.norm.isEmpty
 
--- 2. Polynomial invariant is algebraically non-constant (some partial derivative != 0)
 def PExpr.isNonConstant (nVars : Nat) (e : PExpr) : Bool :=
   (List.range nVars).any (fun k => !(e.deriv k).norm.isEmpty)
 
--- 3. Laurent invariant num / den is algebraically non-constant:
---    some partial derivative satisfies den * d(num)/dx_k != num * d(den)/dx_k
 def PExpr.quotIsNonConstant (nVars : Nat) (num den : PExpr) : Bool :=
   (List.range nVars).any (fun k =>
     (PExpr.mul den (num.deriv k)).norm != (PExpr.mul num (den.deriv k)).norm)

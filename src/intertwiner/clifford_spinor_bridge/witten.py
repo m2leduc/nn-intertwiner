@@ -62,7 +62,10 @@ def _decompose_compact_semisimple_ideals(
         break
 
     if H_cartan is None or not root_vecs:
-        return [(np.eye(d_ss, dtype=np.float64), 0, 0, 0)]
+        raise ValueError(
+            f"Failed to decompose compact semisimple algebra (dim={d_ss}) into simple ideals "
+            "via Cartan subalgebra probes."
+        )
 
     R_mat = np.stack(root_vecs, axis=0)
     dots = R_mat @ R_mat.T
@@ -102,7 +105,18 @@ def _decompose_compact_semisimple_ideals(
         U_c, s_c, _ = np.linalg.svd(M_comp, full_matrices=False)
         s_c_ref = max(float(s_c[0]), 1.0)
         dim_m = int(np.sum(s_c > 1e-7 * s_c_ref))
+        if rk_ideal <= 0 or dim_m <= 0:
+            raise ValueError(
+                f"Degenerate compact simple ideal detected during Cartan decomposition "
+                f"(dim={dim_m}, rank={rk_ideal})."
+            )
         ideals.append((U_c[:, :dim_m], rk_ideal, n_long, n_short))
+    total_ideal_dim = sum(int(q_id.shape[1]) for q_id, _, _, _ in ideals)
+    if total_ideal_dim != d_ss:
+        raise ValueError(
+            f"Incomplete compact semisimple ideal decomposition: sum of ideal dims "
+            f"{total_ideal_dim} != {d_ss}."
+        )
     return ideals
 
 def _compute_witten_su2_parity(
@@ -204,10 +218,18 @@ def _compute_witten_su2_parity(
         rho_ideal = np.einsum("pk,pij->kij", Q_ideal, rho_ss)  # (d_I, D_s, D_s)
         tr_sq_sum = complex(np.einsum("kij,kji->", rho_ideal, rho_ideal))
         if abs(tr_sq_sum.imag) > 1e-4 * max(1.0, abs(tr_sq_sum.real)):
-            continue
+            raise ValueError(
+                f"Non-real quadratic trace sum ({tr_sq_sum}) on compact Sp ideal "
+                f"(dim={d_I}, rank={rk_ideal}); refusing fail-open Witten Z_2 check."
+            )
         two_t_val = 2.0 * float(h_vee) * (-tr_sq_sum.real) / float(d_I)
         two_t_int = round(two_t_val)
-        if abs(two_t_val - two_t_int) < 1e-3 * max(1.0, abs(two_t_val)) and (two_t_int % 2 == 1):
+        if two_t_val < -1e-3 or abs(two_t_val - two_t_int) >= 1e-3 * max(1.0, abs(two_t_val)):
+            raise ValueError(
+                f"Non-integer Dynkin index 2*T(R)={two_t_val:.6g} on compact Sp ideal "
+                f"(dim={d_I}, rank={rk_ideal}); refusing fail-open Witten Z_2 check."
+            )
+        if two_t_int % 2 == 1:
             return 1
     return 0
 

@@ -259,6 +259,7 @@ def package_yukawa_fit_as_bridge(
         symbol_dictionary=sym_dict,
         commuting_checks=all_checks,
         validity_constraints=list(higgs_rep.bridge.validity_constraints),
+        metric_axioms=list(higgs_rep.bridge.metric_axioms),
     )
     b_hash = hash_bridge_morphism(bridge)
 

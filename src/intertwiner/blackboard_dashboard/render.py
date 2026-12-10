@@ -106,6 +106,10 @@ def render_dashboard_text(snap: DashboardSnapshot) -> str:
 
     # 3. Formal & Symbolic Verification Certificates
     out.append("\n[3] VERIFICATION CERTIFICATES (LEAN 4 FORMALLY_PROVEN & RECENT AUDITS)")
+    out.append(
+        "  Scope note: DYNAMICAL_INVARIANT FORMALLY_PROVEN certifies ALGEBRAIC_Z Lie-derivative "
+        "cancellation over Z (not analytic ODE flow over R)."
+    )
     c_rows = [
         [
             str(c["cert_id"]),

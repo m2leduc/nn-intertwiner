@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -11,6 +12,7 @@ import intertwiner.lean4_verifier_plugin.dispatcher as lean_disp_mod
 from intertwiner.blackboard_ast import ExactRational, Op, Rat, Sym, sympy_to_ast
 from intertwiner.blackboard_worker import GateEvaluationResult
 from intertwiner.clifford_bridge_proposer import BridgeMorphism, CommutingCheck
+from intertwiner.equivariant_simplicial_gnn import DiscreteComplexSpec, TorusCellComplex2D
 from intertwiner.jet_sindy_poincare import (
     CandidateInvariant,
     DynamicalInvariantSpec,
@@ -24,8 +26,12 @@ from intertwiner.lean4_sindy_conservation import (
 from intertwiner.lean4_verifier_plugin import (
     Lean4EnabledGateDispatcher,
     Lean4VerifierPlugin,
+    LeanRunReport,
     _sanitize_lean_ident,
+    compile_discrete_complex_obligations,
+    compile_dynamical_invariant_obligations,
     compile_expr_identities_bundle,
+    emit_lean_expr_identity_obligation,
     enqueue_lean4_promotions,
 )
 
@@ -151,16 +157,61 @@ def test_lean4_conservation_plugin_fallback_path(monkeypatch: pytest.MonkeyPatch
 
 
 def _base_algebraic_payload() -> dict[str, Any]:
-    eq_ok = Op("eq", Op("add", Sym("x"), Rat(0)), Sym("x")).model_dump(mode="json")
+    x, y = sp.symbols("x y")
+    eq_ok = Op("eq", sympy_to_ast((x + y) ** 2), sympy_to_ast(x**2 + 2 * x * y + y**2)).model_dump(
+        mode="json"
+    )
     return {
         "clifford_signature": [3, 0, 0],
         "cartan_type": "A1",
         "subgroup_cartan": None,
-        "symbols": [{"name": "x", "domain": "real"}],
-        "invariant_basis": [{"label": "id", "grade": 0, "degree": 1, "expr": eq_ok}],
+        "symbols": [{"name": "x", "domain": "real"}, {"name": "y", "domain": "real"}],
+        "invariant_basis": [{"label": "id", "grade": 0, "degree": 2, "expr": eq_ok}],
         "anomaly_cubic_gauge": {"p": 0, "q": 1},
         "anomaly_mixed_grav": {"p": 0, "q": 1},
         "witten_su2_parity": 0,
+        "chiral_anomaly_terms": [
+            {
+                "label": "Q_L",
+                "multiplicity": 1,
+                "dim": 6,
+                "cubic_gauge": {"p": 1, "q": 36},
+                "mixed_grav": {"p": 1, "q": 1},
+                "witten_2t": 3,
+            },
+            {
+                "label": "u_c",
+                "multiplicity": 1,
+                "dim": 3,
+                "cubic_gauge": {"p": -8, "q": 9},
+                "mixed_grav": {"p": -2, "q": 1},
+                "witten_2t": 0,
+            },
+            {
+                "label": "d_c",
+                "multiplicity": 1,
+                "dim": 3,
+                "cubic_gauge": {"p": 1, "q": 9},
+                "mixed_grav": {"p": 1, "q": 1},
+                "witten_2t": 0,
+            },
+            {
+                "label": "L_L",
+                "multiplicity": 1,
+                "dim": 2,
+                "cubic_gauge": {"p": -1, "q": 4},
+                "mixed_grav": {"p": -1, "q": 1},
+                "witten_2t": 1,
+            },
+            {
+                "label": "e_c",
+                "multiplicity": 1,
+                "dim": 1,
+                "cubic_gauge": {"p": 1, "q": 1},
+                "mixed_grav": {"p": 1, "q": 1},
+                "witten_2t": 0,
+            },
+        ],
     }
 
 
@@ -300,3 +351,244 @@ def test_lean4_sindy_conservation_guards_and_bridge_promotion_gate() -> None:
 
     with pytest.raises(ValueError, match="Imaginary unit"):
         compile_sindy_conservation_bundle({"x": Sym("x")}, [Op("mul", Sym("I"), Sym("x"))])
+
+
+def test_lean4_resource_exhaustion_never_refutes(monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin = Lean4VerifierPlugin()
+    monkeypatch.setattr(plugin, "is_available", lambda: True)
+    payload = _base_algebraic_payload()
+
+    for diag_msg, rc, expected_verdict, expected_viol in [
+        (
+            "(deterministic) timeout at 'whnf', maximum number of heartbeats (200000) has been reached",
+            1,
+            "TIMEOUT",
+            "LEAN4_HEARTBEAT_TIMEOUT",
+        ),
+        (
+            "maximum recursion depth has been reached",
+            1,
+            "UNDECIDED",
+            "LEAN4_RESOURCE_EXHAUSTED",
+        ),
+        (
+            "out of memory",
+            1,
+            "UNDECIDED",
+            "LEAN4_RESOURCE_EXHAUSTED",
+        ),
+        (
+            "",
+            -9,
+            "UNDECIDED",
+            "LEAN4_RESOURCE_EXHAUSTED",
+        ),
+    ]:
+        fake_rep = LeanRunReport(
+            ok=False,
+            timed_out=False,
+            returncode=rc,
+            theorem_axioms={},
+            forbidden_axioms_found={},
+            missing_theorems=("algebraic_inv_eq_0",),
+            diagnostics=[{"line": 1, "col": 1, "severity": "error", "message": diag_msg}] if diag_msg else [],
+            stdout=diag_msg,
+            stderr="",
+            proof_log_hash="1" * 64,
+        )
+        monkeypatch.setattr(plugin, "run_lean_bundle", lambda _b, r=fake_rep: r)
+        res = plugin.verify_artifact(
+            canonical_hash="a" * 64,
+            artifact_kind="ALGEBRAIC_SPEC",
+            payload=payload,
+        )
+        assert res.verdict == expected_verdict
+        assert res.granted_state is None
+        assert res.counterexample_witness is not None
+        assert res.counterexample_witness["violation"] == expected_viol
+
+    # Forbidden axiom still yields FAIL even if stdout mentions heartbeats
+    bad_ax_rep = LeanRunReport(
+        ok=False,
+        timed_out=False,
+        returncode=1,
+        theorem_axioms={"algebraic_inv_eq_0": frozenset({"sorryAx"})},
+        forbidden_axioms_found={"algebraic_inv_eq_0": ["sorryAx"]},
+        missing_theorems=(),
+        diagnostics=[],
+        stdout="maximum number of heartbeats",
+        stderr="",
+        proof_log_hash="2" * 64,
+    )
+    monkeypatch.setattr(plugin, "run_lean_bundle", lambda _b: bad_ax_rep)
+    res_ax = plugin.verify_artifact(
+        canonical_hash="a" * 64,
+        artifact_kind="ALGEBRAIC_SPEC",
+        payload=payload,
+    )
+    assert res_ax.verdict == "FAIL"
+    assert res_ax.counterexample_witness is not None
+    assert res_ax.counterexample_witness["violation"] == "UNTRUSTED_AXIOM_DETECTED"
+
+
+def test_lean4_epistemic_scope_and_trivial_identity_guards(tmp_path: Path) -> None:
+    plugin = Lean4VerifierPlugin()
+    x, y = sp.symbols("x y")
+
+    # 1. ALGEBRAIC_SPEC without chiral_anomaly_terms cannot earn FORMALLY_PROVEN
+    no_terms = {k: v for k, v in _base_algebraic_payload().items() if k != "chiral_anomaly_terms"}
+    res_no_terms = plugin.verify_artifact(
+        canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=no_terms
+    )
+    assert res_no_terms.verdict == "UNDECIDED"
+    assert res_no_terms.counterexample_witness is not None
+    assert res_no_terms.counterexample_witness["violation"] == "LEAN4_UNFORMALIZABLE"
+    assert "chiral_anomaly_terms" in res_no_terms.counterexample_witness["detail"]
+
+    # 2. ALGEBRAIC_SPEC with subgroup_cartan requires uv_dim
+    sub_no_dim = {**_base_algebraic_payload(), "subgroup_cartan": "A2 + A1 + U1"}
+    res_sub = plugin.verify_artifact(
+        canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=sub_no_dim
+    )
+    assert res_sub.verdict == "UNDECIDED"
+    assert res_sub.counterexample_witness is not None
+    assert "uv_dim" in res_sub.counterexample_witness["detail"]
+
+    # 3. Trivial non-reflexive identities (x + 0 = x, 1 * x = x, x^1 = x) rejected
+    for triv_lhs, triv_rhs in [
+        (Op("add", Sym("x"), Rat(0)), Sym("x")),
+        (Op("mul", Rat(1), Sym("x")), Sym("x")),
+        (Op("pow", Sym("x"), Rat(1)), Sym("x")),
+    ]:
+        triv_payload = {
+            **_base_algebraic_payload(),
+            "invariant_basis": [
+                {"label": "triv", "grade": 0, "degree": 1, "expr": Op("eq", triv_lhs, triv_rhs).model_dump(mode="json")}
+            ],
+        }
+        res_triv = plugin.verify_artifact(
+            canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=triv_payload
+        )
+        assert res_triv.verdict == "UNDECIDED"
+        assert res_triv.counterexample_witness is not None
+        assert res_triv.counterexample_witness["violation"] == "LEAN4_UNFORMALIZABLE"
+
+    # 4. BRIDGE_MORPHISM without formal_equation or with uncovered fabricated observables rejected
+    bridge_no_eq = BridgeMorphism(
+        source_hash="e" * 64,
+        target_hash="f" * 64,
+        morphism_kind="DUALITY_INTERTWINER",
+        symbol_dictionary={"x": Sym("x"), "y": Sym("y")},
+        commuting_checks=[
+            CommutingCheck(source_op="a", target_op="b", discrepancy_norm=0.0, exact_symbolic_match=True)
+        ],
+        validity_constraints=[Op("eq", sympy_to_ast((x + y) ** 2), sympy_to_ast(x**2 + 2 * x * y + y**2))],
+    ).model_dump(mode="json")
+    res_bne = plugin.verify_artifact(
+        canonical_hash="b" * 64, artifact_kind="BRIDGE_MORPHISM", payload=bridge_no_eq
+    )
+    assert res_bne.verdict == "UNDECIDED"
+    assert res_bne.counterexample_witness is not None
+    assert "formal_equation" in res_bne.counterexample_witness["detail"]
+
+    bridge_uncovered = BridgeMorphism(
+        source_hash="e" * 64,
+        target_hash="f" * 64,
+        morphism_kind="DUALITY_INTERTWINER",
+        symbol_dictionary={"x": Sym("x"), "y": Sym("y"), "Fabricated_Mass": Rat(999)},
+        commuting_checks=[
+            CommutingCheck(
+                source_op="a",
+                target_op="b",
+                discrepancy_norm=0.0,
+                exact_symbolic_match=True,
+                formal_equation=Op("eq", sympy_to_ast((x + y) ** 2), sympy_to_ast(x**2 + 2 * x * y + y**2)),
+            )
+        ],
+    ).model_dump(mode="json")
+    res_unc = plugin.verify_artifact(
+        canonical_hash="c" * 64, artifact_kind="BRIDGE_MORPHISM", payload=bridge_uncovered
+    )
+    assert res_unc.verdict == "UNDECIDED"
+    assert res_unc.counterexample_witness is not None
+    assert "Fabricated_Mass" in res_unc.counterexample_witness["detail"]
+
+    # 5. I^0 rejected (no bypass of imaginary unit check)
+    with pytest.raises(ValueError, match="Imaginary unit"):
+        emit_lean_expr_identity_obligation("thm_i0", Op("pow", Sym("I"), Rat(0)), Rat(1))
+
+    # 6. Non-existent lake_project_dir returns is_available() == False
+    assert not Lean4VerifierPlugin(lake_project_dir=tmp_path / "does_not_exist").is_available()
+
+    # 7. PExpr.pow emitted instead of unary PExpr.mul chain
+    pow_thm = emit_lean_expr_identity_obligation(
+        "thm_pow5", Op("pow", Sym("x"), Rat(5)), Op("mul", Op("pow", Sym("x"), Rat(2)), Op("pow", Sym("x"), Rat(3)))
+    )
+    assert "PExpr.pow" in pow_thm
+
+
+def test_lean4_soundness_theorem_emission_and_sindy_guards() -> None:
+    # CSR & Lie bundles emit reflection soundness theorems rather than bare `= true`
+    cplx = TorusCellComplex2D(4)
+    disc_payload = DiscreteComplexSpec(
+        complex_type="CELL_GAUGE_COMPLEX",
+        canonical_graph_hash=cplx.canonical_graph_hash,
+        max_dim=2,
+        boundary_ops={1: cplx.d1_z, 2: cplx.d2_z},
+    ).model_dump(mode="json")
+    disc_bundle = compile_discrete_complex_obligations(disc_payload)
+    assert "csrProductIsZeroChecked_sound" in disc_bundle.lean_source
+    assert "matMulEntry" in disc_bundle.lean_source
+
+    lie_payload = DynamicalInvariantSpec(
+        source_complex_hash="b" * 64,
+        phase_symbols=[SymbolDecl(name="x")],
+        jet_order=1,
+        ambient_dim=1,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=0,
+        noise_scale_plateau=(0.01, 0.1),
+        structure_constants={
+            "T1,T2->T3": ExactRational(p=1, q=1),
+            "T2,T3->T1": ExactRational(p=1, q=1),
+            "T3,T1->T2": ExactRational(p=1, q=1),
+        },
+    ).model_dump(mode="json")
+    lie_bundle = compile_dynamical_invariant_obligations(lie_payload)
+    assert "checkLieAntisym_sound" in lie_bundle.lean_source
+    assert "checkLieJacobi_sound" in lie_bundle.lean_source
+    assert "jacobiSum" in lie_bundle.lean_source
+
+    # verify_symmetries=False with non-empty symmetry_generators fails closed
+    x, y = sp.symbols("x y")
+    gen = SymmetryGenerator(
+        name="J",
+        vector_field_ast={"x": sympy_to_ast(y), "y": sympy_to_ast(-x)},
+        commutator_residual_inf=0.0,
+    )
+    with pytest.raises(ValueError, match="verify_symmetries=False"):
+        compile_sindy_conservation_bundle(
+            {"x": sympy_to_ast(y), "y": sympy_to_ast(-x)},
+            [sympy_to_ast(x**2 + y**2)],
+            symmetry_generators=[gen],
+            verify_symmetries=False,
+        )
+
+    # More invariants than phase dimensions rejected as functionally dependent
+    with pytest.raises(ValueError, match="cannot be functionally independent"):
+        compile_sindy_conservation_bundle(
+            {"x": sympy_to_ast(y), "y": sympy_to_ast(-x)},
+            [sympy_to_ast(x**2 + y**2), sympy_to_ast(2 * (x**2 + y**2)), sympy_to_ast((x**2 + y**2) ** 2)],
+        )
+
+    # Existential non-vacuity theorems + Jacobian independence emitted
+    z = sp.Symbol("z")
+    ind_bundle = compile_sindy_conservation_bundle(
+        {"x": sympy_to_ast(y), "y": sympy_to_ast(-x), "z": Rat(0)},
+        [sympy_to_ast(x**2 + y**2), sympy_to_ast(x**2 + y**2 + z**2)],
+        phase_symbol_order=["x", "y", "z"],
+    )
+    assert "PExpr.vfExistsNonZero" in ind_bundle.lean_source
+    assert "PExpr.existsNonConstant" in ind_bundle.lean_source
+    assert "sindy_invariants_functionally_independent" in ind_bundle.theorem_names
+    assert "LEAN4_ALGEBRAIC_Z_FUNCTIONAL_INDEPENDENCE" in ind_bundle.checked_axioms

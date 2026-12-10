@@ -14,7 +14,7 @@ import signal
 import subprocess
 import tempfile
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
@@ -191,11 +191,13 @@ def run_sandboxed_subprocess(
     *,
     cwd: str | Path | None = None,
     timeout_sec: float = 30.0,
+    env: Mapping[str, str] | None = None,
 ) -> SubprocessExecutionResult:
     """Run `cmd` in an isolated session and kill its entire process group on timeout/abort."""
     proc = subprocess.Popen(
         list(cmd),
         cwd=str(cwd) if cwd is not None else None,
+        env=dict(env) if env is not None else None,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

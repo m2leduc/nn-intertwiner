@@ -22,6 +22,7 @@ class CommutingCheck(BaseModel):
     target_op: str
     discrepancy_norm: float
     exact_symbolic_match: bool
+    formal_equation: ExprAST | None = None
 
 class BridgeMorphism(BaseModel):
     source_hash: str
@@ -37,6 +38,7 @@ class BridgeMorphism(BaseModel):
     symbol_dictionary: dict[str, ExprAST]
     commuting_checks: list[CommutingCheck]
     validity_constraints: list[ExprAST] = Field(default_factory=list)
+    metric_axioms: list[ExprAST] = Field(default_factory=list)
 
 def hash_bridge_morphism(bridge: BridgeMorphism) -> str:
     payload = bridge.model_dump(mode="json")

@@ -88,6 +88,14 @@ class _LeanPExprTree:
     pexpr_src: str
     int_src: str
 
+def _check_len_before_concat(a_len: int, b_len: int, overhead: int, label: str) -> None:
+    if a_len + b_len + overhead > MAX_PEXPR_SRC_LEN:
+        raise ValueError(
+            f"PExpr {label} length ({a_len + b_len + overhead}/{MAX_PEXPR_SRC_LEN}) "
+            "would exceed source budget; refusing exponential expansion."
+        )
+
+
 def _p_const(n: int) -> _LeanPExprTree:
     s = f"({n})" if n < 0 else str(n)
     return _LeanPExprTree(pexpr_src=f"(PExpr.c {s})", int_src=f"({n} : Int)")
@@ -96,27 +104,118 @@ def _p_var(idx: int, lean_var: str) -> _LeanPExprTree:
     return _LeanPExprTree(pexpr_src=f"(PExpr.v {idx})", int_src=lean_var)
 
 def _p_add(a: _LeanPExprTree, b: _LeanPExprTree) -> _LeanPExprTree:
+    _check_len_before_concat(len(a.pexpr_src), len(b.pexpr_src), 13, "pexpr_src")
+    _check_len_before_concat(len(a.int_src), len(b.int_src), 5, "int_src")
     return _LeanPExprTree(
         pexpr_src=f"(PExpr.add {a.pexpr_src} {b.pexpr_src})",
         int_src=f"({a.int_src} + {b.int_src})",
     )
 
 def _p_mul(a: _LeanPExprTree, b: _LeanPExprTree) -> _LeanPExprTree:
+    _check_len_before_concat(len(a.pexpr_src), len(b.pexpr_src), 13, "pexpr_src")
+    _check_len_before_concat(len(a.int_src), len(b.int_src), 5, "int_src")
     return _LeanPExprTree(
         pexpr_src=f"(PExpr.mul {a.pexpr_src} {b.pexpr_src})",
         int_src=f"({a.int_src} * {b.int_src})",
     )
 
+def _p_pow(a: _LeanPExprTree, k: int) -> _LeanPExprTree:
+    k_str = str(k)
+    _check_len_before_concat(len(a.pexpr_src), len(k_str), 13, "pexpr_src")
+    _check_len_before_concat(len(a.int_src), len(k_str), 6, "int_src")
+    return _LeanPExprTree(
+        pexpr_src=f"(PExpr.pow {a.pexpr_src} {k_str})",
+        int_src=f"({a.int_src} ^ {k_str})",
+    )
+
 def _check_pexpr_budget(tree: _LeanPExprTree, budget: list[int], denom: int = 1) -> _LeanPExprTree:
     budget[0] += 1
-    if budget[0] > MAX_PEXPR_NODES or len(tree.pexpr_src) > MAX_PEXPR_SRC_LEN:
+    if (
+        budget[0] > MAX_PEXPR_NODES
+        or len(tree.pexpr_src) > MAX_PEXPR_SRC_LEN
+        or len(tree.int_src) > MAX_PEXPR_SRC_LEN
+    ):
         raise ValueError(
             f"PExpr size budget exceeded (nodes={budget[0]}/{MAX_PEXPR_NODES}, "
-            f"chars={len(tree.pexpr_src)}/{MAX_PEXPR_SRC_LEN}); refusing exponential expansion."
+            f"pexpr_chars={len(tree.pexpr_src)}/{MAX_PEXPR_SRC_LEN}, "
+            f"int_chars={len(tree.int_src)}/{MAX_PEXPR_SRC_LEN}); refusing exponential expansion."
         )
     if abs(denom).bit_length() > MAX_INT_BITS:
         raise ValueError(f"Cleared integer denominator exceeds {MAX_INT_BITS}-bit cap.")
     return tree
+
+
+def _simplify_trivial_poly_ast(node: ExprAST) -> ExprAST:
+    """
+    Strip trivial syntactic wrappers (x + 0, 1 * x, 0 * x, x^1, x^0, nested add/mul)
+    without performing algebraic expansion or commutation, so trivial non-reflexive
+    identities like `x + 0 = x` or `1 * x = x` are detected as tautological.
+    """
+    if node.op in {"sym", "rat"}:
+        return node
+    if node.op == "add":
+        flat: list[ExprAST] = []
+        for a in node.args:
+            sa = _simplify_trivial_poly_ast(a)
+            if sa.op == "rat" and isinstance(sa.value, ExactRational) and sa.value.p == 0:
+                continue
+            if sa.op == "add":
+                flat.extend(sa.args)
+            else:
+                flat.append(sa)
+        if not flat:
+            return ExprAST(op="rat", value=ExactRational(p=0, q=1))
+        if len(flat) == 1:
+            return flat[0]
+        return ExprAST(op="add", args=flat)
+    if node.op == "mul":
+        flat_m: list[ExprAST] = []
+        for a in node.args:
+            sa = _simplify_trivial_poly_ast(a)
+            if sa.op == "rat" and isinstance(sa.value, ExactRational):
+                if sa.value.p == 0:
+                    return ExprAST(op="rat", value=ExactRational(p=0, q=1))
+                if sa.value.p == 1 and sa.value.q == 1:
+                    continue
+            if sa.op == "mul":
+                flat_m.extend(sa.args)
+            else:
+                flat_m.append(sa)
+        if not flat_m:
+            return ExprAST(op="rat", value=ExactRational(p=1, q=1))
+        if len(flat_m) == 1:
+            return flat_m[0]
+        return ExprAST(op="mul", args=flat_m)
+    if node.op == "pow":
+        base_s = _simplify_trivial_poly_ast(node.args[0])
+        exp_s = _simplify_trivial_poly_ast(node.args[1])
+        if exp_s.op == "rat" and isinstance(exp_s.value, ExactRational) and exp_s.value.q == 1:
+            if exp_s.value.p == 0:
+                return ExprAST(op="rat", value=ExactRational(p=1, q=1))
+            if exp_s.value.p == 1:
+                return base_s
+        return ExprAST(op="pow", args=[base_s, exp_s])
+    return node
+
+
+def _is_trivial_identity(lhs_ast: ExprAST, rhs_ast: ExprAST) -> bool:
+    """Return True if lhs_ast == rhs_ast syntactically or after stripping trivial 0/1 wrappers."""
+    if lhs_ast == rhs_ast:
+        return True
+    return _simplify_trivial_poly_ast(lhs_ast) == _simplify_trivial_poly_ast(rhs_ast)
+
+
+def _substitute_poly_symbols(node: ExprAST, mapping: dict[str, ExprAST]) -> ExprAST:
+    """Simultaneous single-pass substitution of symbol_dictionary polynomial bindings."""
+    if node.op == "sym" and isinstance(node.value, str):
+        return mapping.get(node.value, node)
+    if not node.args:
+        return node
+    return ExprAST(
+        op=node.op,
+        value=node.value,
+        args=[_substitute_poly_symbols(a, mapping) for a in node.args],
+    )
 
 def _compile_ast_structural(
     node: ExprAST,
@@ -179,16 +278,17 @@ def _compile_ast_structural(
             raise ValueError(
                 f"Exponent {k} outside allowed PExpr range [0, {MAX_PEXPR_EXPONENT}]."
             )
-        if k == 0:
-            return _p_const(1), 1
+        # Always compile base first (even when k == 0) so Sym('I') or oversized
+        # subexpressions inside base^0 are never silently bypassed.
         b_tree, b_den = _compile_ast_structural(base, var_index, budget)
+        if k == 0:
+            return _check_pexpr_budget(_p_const(1), budget), 1
+        if k == 1:
+            return b_tree, b_den
         if b_den > 1 and k * b_den.bit_length() > MAX_INT_BITS:
             raise ValueError(f"Power denominator exceeds {MAX_INT_BITS}-bit cap.")
         pow_den = b_den ** k
-        acc = b_tree
-        for _ in range(k - 1):
-            acc = _check_pexpr_budget(_p_mul(acc, b_tree), budget, pow_den)
-        return acc, pow_den
+        return _check_pexpr_budget(_p_pow(b_tree, k), budget, pow_den), pow_den
 
     raise ValueError(f"Non-polynomial ExprAST op cannot enter PExpr compiler: {node.op!r}")
 
@@ -220,7 +320,12 @@ def emit_lean_expr_identity_obligation(
         lhs_tree = _p_mul(_p_const(D // d_l), lhs_tree)
     if D // d_r != 1:
         rhs_tree = _p_mul(_p_const(D // d_r), rhs_tree)
-    if len(lhs_tree.pexpr_src) > MAX_PEXPR_SRC_LEN or len(rhs_tree.pexpr_src) > MAX_PEXPR_SRC_LEN:
+    if (
+        len(lhs_tree.pexpr_src) > MAX_PEXPR_SRC_LEN
+        or len(rhs_tree.pexpr_src) > MAX_PEXPR_SRC_LEN
+        or len(lhs_tree.int_src) > MAX_PEXPR_SRC_LEN
+        or len(rhs_tree.int_src) > MAX_PEXPR_SRC_LEN
+    ):
         raise ValueError(
             f"PExpr source exceeds {MAX_PEXPR_SRC_LEN}-char budget after denominator clearing."
         )

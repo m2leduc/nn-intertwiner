@@ -12,7 +12,12 @@ from intertwiner.equivariant_simplicial_gnn import DiscreteComplexSpec, SparseMa
 from intertwiner.gap_lie_verifier import normalize_structure_constants
 from intertwiner.jet_sindy_poincare import DynamicalInvariantSpec
 
-from .pexpr import _is_poly_expr_ast, _sanitize_lean_ident, emit_lean_expr_identity_obligation
+from .pexpr import (
+    _is_poly_expr_ast,
+    _is_trivial_identity,
+    _sanitize_lean_ident,
+    emit_lean_expr_identity_obligation,
+)
 from .prelude import LEAN4_CORE_PRELUDE, MAX_CSR_DIM, MAX_CSR_NNZ, MAX_INT_BITS, MAX_LIE_DIM
 
 # =============================================================================
@@ -75,67 +80,179 @@ class LeanObligationBundle:
     theorem_names: tuple[str, ...]
     checked_axioms: tuple[str, ...]
 
-def compile_algebraic_spec_obligations(payload: dict[str, Any]) -> LeanObligationBundle:
+_MAX_ANOMALY_TERMS = 256
+
+
+def _parse_strict_int(val: Any, label: str, *, require_positive: bool = False, require_nonneg: bool = False) -> int:
+    if type(val) is not int:
+        raise ValueError(f"{label} must be strict int, got {type(val).__name__}.")
+    if abs(val).bit_length() > MAX_INT_BITS:
+        raise ValueError(f"{label} integer literal exceeds {MAX_INT_BITS}-bit cap.")
+    if require_positive and val <= 0:
+        raise ValueError(f"{label} must be strictly positive, got {val}.")
+    if require_nonneg and val < 0:
+        raise ValueError(f"{label} must be non-negative, got {val}.")
+    return val
+
+
+def _parse_strict_rat_dict(raw: Any, label: str, *, require_pos_denom: bool = False) -> tuple[int, int]:
+    if not isinstance(raw, dict) or "p" not in raw or "q" not in raw:
+        raise ValueError(f"{label} must be a rational dict with 'p' and 'q'.")
+    p_val = _parse_strict_int(raw["p"], f"{label}.p")
+    q_val = _parse_strict_int(raw["q"], f"{label}.q", require_positive=require_pos_denom)
+    return p_val, q_val
+
+
+def _lean_int_lit(n: int) -> str:
+    return f"({n} : Int)"
+
+
+def _compile_algebraic_anomaly_sum_blocks(
+    payload: dict[str, Any],
+) -> tuple[list[str], list[str], list[str]]:
     """
-    Translate AlgebraicSpec anomaly checks and non-tautological equational
-    invariant_basis identities into Lean 4.
-    Fail-closed: refuses missing anomaly fields and refuses FORMALLY_PROVEN
-    if only trivial scalar `0 = 0` or `p == canonicalize(p)` tautologies exist.
+    Formalize actual multiplet anomaly-cancellation sums (cubic gauge, mixed
+    gravitational, Witten SU(2) parity, and optional branching dimension sum)
+    in Lean 4 instead of rubber-stamping self-declared scalar `0 = 0` fields.
     """
     blocks: list[str] = []
     theorems: list[str] = []
     axioms: list[str] = []
 
-    # 1. Exact rational anomaly-free obligations (fail-closed if any key is missing)
-    for field_name, thm in [
-        ("anomaly_cubic_gauge", "algebraic_cubic_gauge_anomaly_zero"),
-        ("anomaly_mixed_grav", "algebraic_mixed_grav_anomaly_zero"),
-    ]:
+    decl_rats: dict[str, tuple[int, int]] = {}
+    for field_name in ("anomaly_cubic_gauge", "anomaly_mixed_grav"):
         if field_name not in payload or payload[field_name] is None:
             raise ValueError(
                 f"ALGEBRAIC_SPEC missing required anomaly field {field_name!r}; refusing fail-open verification."
             )
-        rat_raw = payload[field_name]
-        if not isinstance(rat_raw, dict) or "p" not in rat_raw or "q" not in rat_raw:
-            raise ValueError(f"ALGEBRAIC_SPEC field {field_name!r} must be a rational dict with 'p' and 'q'.")
-        p_raw = rat_raw["p"]
-        q_raw = rat_raw["q"]
-        if type(p_raw) is not int or type(q_raw) is not int:
-            raise ValueError(
-                f"ALGEBRAIC_SPEC field {field_name!r} requires strict int 'p' and 'q', "
-                f"got ({type(p_raw).__name__}, {type(q_raw).__name__})."
-            )
-        if abs(p_raw).bit_length() > MAX_INT_BITS or abs(q_raw).bit_length() > MAX_INT_BITS:
-            raise ValueError(
-                f"ALGEBRAIC_SPEC field {field_name!r} integer literal exceeds {MAX_INT_BITS}-bit cap."
-            )
-        blocks.extend([
-            f"theorem {thm} : ({p_raw} : Int) = 0 ∧ ({q_raw} : Int) > 0 := by decide",
-            f"#print axioms {thm}",
-        ])
-        theorems.append(thm)
-        axioms.append(f"LEAN4_{thm.upper()}")
+        decl_rats[field_name] = _parse_strict_rat_dict(
+            payload[field_name], f"ALGEBRAIC_SPEC field {field_name!r}"
+        )
 
     if "witten_su2_parity" not in payload or payload["witten_su2_parity"] is None:
         raise ValueError(
             "ALGEBRAIC_SPEC missing required field 'witten_su2_parity'; refusing fail-open verification."
         )
-    witten_raw = payload["witten_su2_parity"]
-    if type(witten_raw) is not int:
+    witten_raw = _parse_strict_int(payload["witten_su2_parity"], "ALGEBRAIC_SPEC field 'witten_su2_parity'")
+
+    raw_terms = payload.get("chiral_anomaly_terms")
+    if not isinstance(raw_terms, list) or not raw_terms:
         raise ValueError(
-            f"ALGEBRAIC_SPEC field 'witten_su2_parity' must be strict int, got {type(witten_raw).__name__}."
+            "ALGEBRAIC_SPEC lacks explicit 'chiral_anomaly_terms' for Lean 4 anomaly-sum "
+            "formalization; refusing to award FORMALLY_PROVEN on self-declared scalar fields."
         )
-    if abs(witten_raw).bit_length() > MAX_INT_BITS:
+    if len(raw_terms) > _MAX_ANOMALY_TERMS:
         raise ValueError(
-            f"ALGEBRAIC_SPEC field 'witten_su2_parity' exceeds {MAX_INT_BITS}-bit cap."
+            f"ALGEBRAIC_SPEC chiral_anomaly_terms length {len(raw_terms)} exceeds cap {_MAX_ANOMALY_TERMS}."
         )
-    thm_w = "algebraic_witten_su2_parity_zero"
+
+    parsed_terms: list[tuple[int, int, tuple[int, int], tuple[int, int], int]] = []
+    d_cubic = 1
+    d_grav = 1
+    for idx, term in enumerate(raw_terms):
+        if not isinstance(term, dict):
+            raise ValueError(f"ALGEBRAIC_SPEC chiral_anomaly_terms[{idx}] must be a dict.")
+        mult = _parse_strict_int(
+            term.get("multiplicity"), f"chiral_anomaly_terms[{idx}].multiplicity", require_positive=True
+        )
+        dim = _parse_strict_int(
+            term.get("dim"), f"chiral_anomaly_terms[{idx}].dim", require_positive=True
+        )
+        cub_p, cub_q = _parse_strict_rat_dict(
+            term.get("cubic_gauge"), f"chiral_anomaly_terms[{idx}].cubic_gauge", require_pos_denom=True
+        )
+        grv_p, grv_q = _parse_strict_rat_dict(
+            term.get("mixed_grav"), f"chiral_anomaly_terms[{idx}].mixed_grav", require_pos_denom=True
+        )
+        wit_2t = _parse_strict_int(
+            term.get("witten_2t"), f"chiral_anomaly_terms[{idx}].witten_2t", require_nonneg=True
+        )
+        d_cubic = math.lcm(d_cubic, cub_q)
+        d_grav = math.lcm(d_grav, grv_q)
+        if d_cubic.bit_length() > MAX_INT_BITS or d_grav.bit_length() > MAX_INT_BITS:
+            raise ValueError(f"ALGEBRAIC_SPEC anomaly sum denominator exceeds {MAX_INT_BITS}-bit cap.")
+        parsed_terms.append((mult, dim, (cub_p, cub_q), (grv_p, grv_q), wit_2t))
+
+    cubic_summands = [
+        f"({_lean_int_lit(m)} * {_lean_int_lit(cp)} * {_lean_int_lit(d_cubic // cq)})"
+        for m, _, (cp, cq), _, _ in parsed_terms
+    ]
+    grav_summands = [
+        f"({_lean_int_lit(m)} * {_lean_int_lit(gp)} * {_lean_int_lit(d_grav // gq)})"
+        for m, _, _, (gp, gq), _ in parsed_terms
+    ]
+    witten_summands = [
+        f"({_lean_int_lit(m)} * {_lean_int_lit(w2t)})" for m, _, _, _, w2t in parsed_terms
+    ]
+    cubic_sum_expr = " + ".join(cubic_summands)
+    grav_sum_expr = " + ".join(grav_summands)
+    witten_sum_expr = " + ".join(witten_summands)
+
+    p_cub, q_cub = decl_rats["anomaly_cubic_gauge"]
+    p_grv, q_grv = decl_rats["anomaly_mixed_grav"]
+    thm_cub = "algebraic_cubic_gauge_anomaly_zero"
+    thm_grv = "algebraic_mixed_grav_anomaly_zero"
+    thm_wit = "algebraic_witten_su2_parity_zero"
+
     blocks.extend([
-        f"theorem {thm_w} : ({witten_raw} : Int) = 0 := by decide",
-        f"#print axioms {thm_w}",
+        f"def algebraic_cubic_sum : Int := {cubic_sum_expr}",
+        (
+            f"theorem {thm_cub} : {_lean_int_lit(d_cubic)} > 0 ∧ {_lean_int_lit(q_cub)} > 0 ∧ "
+            f"algebraic_cubic_sum = 0 ∧ "
+            f"algebraic_cubic_sum * {_lean_int_lit(q_cub)} = {_lean_int_lit(p_cub)} * {_lean_int_lit(d_cubic)} "
+            ":= by decide"
+        ),
+        f"#print axioms {thm_cub}",
+        f"def algebraic_mixed_grav_sum : Int := {grav_sum_expr}",
+        (
+            f"theorem {thm_grv} : {_lean_int_lit(d_grav)} > 0 ∧ {_lean_int_lit(q_grv)} > 0 ∧ "
+            f"algebraic_mixed_grav_sum = 0 ∧ "
+            f"algebraic_mixed_grav_sum * {_lean_int_lit(q_grv)} = {_lean_int_lit(p_grv)} * {_lean_int_lit(d_grav)} "
+            ":= by decide"
+        ),
+        f"#print axioms {thm_grv}",
+        f"def algebraic_witten_sum : Int := {witten_sum_expr}",
+        (
+            f"theorem {thm_wit} : (algebraic_witten_sum % 2) = {_lean_int_lit(witten_raw)} ∧ "
+            f"{_lean_int_lit(witten_raw)} = 0 := by decide"
+        ),
+        f"#print axioms {thm_wit}",
     ])
-    theorems.append(thm_w)
-    axioms.append("LEAN4_WITTEN_SU2_PARITY_ZERO")
+    theorems.extend([thm_cub, thm_grv, thm_wit])
+    axioms.extend([
+        "LEAN4_ALGEBRAIC_CUBIC_GAUGE_ANOMALY_SUM_ZERO",
+        "LEAN4_ALGEBRAIC_MIXED_GRAV_ANOMALY_SUM_ZERO",
+        "LEAN4_WITTEN_SU2_PARITY_SUM_ZERO",
+    ])
+
+    if payload.get("subgroup_cartan") is not None:
+        if "uv_dim" not in payload or payload["uv_dim"] is None:
+            raise ValueError(
+                "ALGEBRAIC_SPEC with subgroup_cartan requires positive integer 'uv_dim' "
+                "to formally verify branching dimension conservation in Lean 4."
+            )
+        uv_dim = _parse_strict_int(payload["uv_dim"], "ALGEBRAIC_SPEC field 'uv_dim'", require_positive=True)
+        dim_sum_expr = " + ".join(f"({_lean_int_lit(m)} * {_lean_int_lit(d)})" for m, d, _, _, _ in parsed_terms)
+        thm_dim = "algebraic_branching_dim_conservation"
+        blocks.extend([
+            f"def algebraic_branching_dim_sum : Int := {dim_sum_expr}",
+            f"theorem {thm_dim} : algebraic_branching_dim_sum = {_lean_int_lit(uv_dim)} ∧ {_lean_int_lit(uv_dim)} > 0 := by decide",
+            f"#print axioms {thm_dim}",
+        ])
+        theorems.append(thm_dim)
+        axioms.append("LEAN4_ALGEBRAIC_BRANCHING_DIM_CONSERVATION")
+
+    return blocks, theorems, axioms
+
+
+def compile_algebraic_spec_obligations(payload: dict[str, Any]) -> LeanObligationBundle:
+    """
+    Translate AlgebraicSpec multiplet anomaly cancellation sums and non-tautological
+    equational invariant_basis identities into Lean 4.
+    Fail-closed: refuses missing anomaly terms, refuses self-declared `0 = 0`,
+    and refuses trivial syntactic/identity tautologies (`x + 0 = x`, `1 * x = x`).
+    """
+    blocks, theorems, axioms = _compile_algebraic_anomaly_sum_blocks(payload)
 
     # 2. Genuine non-tautological equational polynomial obligations in invariant_basis
     inv_basis = payload.get("invariant_basis", [])
@@ -158,8 +275,8 @@ def compile_algebraic_spec_obligations(payload: dict[str, Any]) -> LeanObligatio
             raise ValueError(
                 f"ALGEBRAIC_SPEC invariant_basis[{idx}] contains non-polynomial eq operands; refusing partial FORMALLY_PROVEN."
             )
-        if lhs_ast == rhs_ast:
-            continue  # Syntactic reflexivity is tautological
+        if _is_trivial_identity(lhs_ast, rhs_ast):
+            continue  # Syntactic or 0/1-wrapper reflexivity is tautological
         thm_name = f"algebraic_inv_eq_{idx}"
         blocks.append(emit_lean_expr_identity_obligation(thm_name, lhs_ast, rhs_ast))
         theorems.append(thm_name)
@@ -169,7 +286,7 @@ def compile_algebraic_spec_obligations(payload: dict[str, Any]) -> LeanObligatio
     if n_substantive == 0:
         raise ValueError(
             "ALGEBRAIC_SPEC has no non-tautological polynomial equational obligations "
-            "(refusing to award FORMALLY_PROVEN on self-declared 0=0 or p==canonicalize(p) tautologies)."
+            "(refusing to award FORMALLY_PROVEN on trivial or self-declared tautologies)."
         )
 
     src = LEAN4_CORE_PRELUDE + "\nopen PhysicsBlackboard\n\n" + "\n\n".join(blocks) + "\n"
@@ -212,13 +329,19 @@ def compile_discrete_complex_obligations(payload: dict[str, Any]) -> LeanObligat
         mod2_lit = "true" if mod2 else "false"
         thm_name = f"boundary_sq_zero_d{k - 1}_d{k}"
 
+        mat_a = f"mat_d{k - 1}_{k}_A"
+        mat_b = f"mat_d{k - 1}_{k}_B"
+        n_cols_a = d_prev.shape[1]
+        n_cols_b = d_cur.shape[1]
         blocks.extend([
-            f"def mat_d{k - 1}_{k}_A : Array (List (Nat × Int)) := {_csr_to_lean_array_literal(d_prev)}",
-            f"def mat_d{k - 1}_{k}_B : Array (List (Nat × Int)) := {_csr_to_lean_array_literal(d_cur)}",
+            f"def {mat_a} : Array (List (Nat × Int)) := {_csr_to_lean_array_literal(d_prev)}",
+            f"def {mat_b} : Array (List (Nat × Int)) := {_csr_to_lean_array_literal(d_cur)}",
             (
-                f"theorem {thm_name} : csrProductIsZeroChecked {mod2_lit} "
-                f"{d_prev.shape[1]} {d_cur.shape[1]} "
-                f"mat_d{k - 1}_{k}_A mat_d{k - 1}_{k}_B = true := by decide"
+                f"theorem {thm_name} : {mat_a}.size > 0 ∧ {mat_b}.size > 0 ∧ {n_cols_a} = {mat_b}.size ∧ "
+                f"∀ i j, i < {mat_a}.size → "
+                f"if {mod2_lit} then matMulEntry {n_cols_a} {mat_a} {mat_b} i j % 2 = 0 "
+                f"else matMulEntry {n_cols_a} {mat_a} {mat_b} i j = 0 :=\n"
+                f"  csrProductIsZeroChecked_sound {mod2_lit} {n_cols_a} {n_cols_b} {mat_a} {mat_b} (by decide)"
             ),
             f"#print axioms {thm_name}",
         ])
@@ -272,9 +395,22 @@ def compile_lie_structure_constant_blocks(
     blocks = [
         f"def lie_dim : Nat := {dim}",
         f"def lie_sc_table : Array (List (Nat × Int)) := {table_lit}",
-        "theorem lie_antisymmetry : checkLieAntisym lie_dim lie_sc_table = true := by decide",
+        "private theorem lie_antisym_check : checkLieAntisym lie_dim lie_sc_table = true := by decide",
+        (
+            "theorem lie_antisymmetry :\n"
+            "    lie_dim > 0 ∧ lie_sc_table.size = lie_dim * lie_dim ∧\n"
+            "    (∀ a c, a < lie_dim → scEntry lie_dim lie_sc_table a a c = 0) ∧\n"
+            "    (∀ a b c, a < lie_dim → b < lie_dim →\n"
+            "      scEntry lie_dim lie_sc_table a b c + scEntry lie_dim lie_sc_table b a c = 0) :=\n"
+            "  checkLieAntisym_sound lie_dim lie_sc_table lie_antisym_check"
+        ),
         "#print axioms lie_antisymmetry",
-        "theorem lie_jacobi_identity : checkLieJacobi lie_dim lie_sc_table = true := by decide",
+        (
+            "theorem lie_jacobi_identity :\n"
+            "    ∀ i j k c, i < lie_dim → j < lie_dim → k < lie_dim →\n"
+            "      jacobiSum lie_dim lie_sc_table i j k c = 0 :=\n"
+            "  checkLieJacobi_sound lie_dim lie_sc_table lie_antisym_check (by decide)"
+        ),
         "#print axioms lie_jacobi_identity",
     ]
     return blocks, ["lie_antisymmetry", "lie_jacobi_identity"], [

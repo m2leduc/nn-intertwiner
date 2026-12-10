@@ -50,6 +50,7 @@ class HiggsBreakingReport:
     bridge_hash: str
     accepted: bool
     witten_su2_parity: int = 0
+    schur_completeness_ok: bool = True
 
 def analyze_higgs_breaking_pattern(
     basis: Spin10YukawaBasis,
@@ -182,22 +183,26 @@ def analyze_higgs_breaking_pattern(
         "Weyl16_Irrep_Count": Rat(len(irrep_components)),
     }
     if mass_report is not None:
-        if (
-            mass_report.ratio_nuD_over_u is not None
-            and math.isfinite(mass_report.ratio_nuD_over_u.real)
-            and abs(mass_report.ratio_nuD_over_u.imag) < 1e-7
+        for ratio, key_prefix in (
+            (mass_report.ratio_nuD_over_u, "Mass_Ratio_NuD_Over_u"),
+            (mass_report.ratio_e_over_d, "Mass_Ratio_e_Over_d"),
         ):
-            sym_dict["Mass_Ratio_NuD_Over_u"] = ExprAST(
-                op="rat", value=_snap_rational_clean(mass_report.ratio_nuD_over_u.real)
-            )
-        if (
-            mass_report.ratio_e_over_d is not None
-            and math.isfinite(mass_report.ratio_e_over_d.real)
-            and abs(mass_report.ratio_e_over_d.imag) < 1e-7
-        ):
-            sym_dict["Mass_Ratio_e_Over_d"] = ExprAST(
-                op="rat", value=_snap_rational_clean(mass_report.ratio_e_over_d.real)
-            )
+            if ratio is None or not (math.isfinite(ratio.real) and math.isfinite(ratio.imag)):
+                continue
+            if abs(ratio.imag) < 1e-7:
+                sym_dict[key_prefix] = ExprAST(
+                    op="rat", value=_snap_rational_clean(ratio.real)
+                )
+            else:
+                sym_dict[f"{key_prefix}_Abs"] = ExprAST(
+                    op="rat", value=_snap_rational_clean(abs(ratio))
+                )
+                sym_dict[f"{key_prefix}_Real"] = ExprAST(
+                    op="rat", value=_snap_rational_clean(ratio.real)
+                )
+                sym_dict[f"{key_prefix}_Imag"] = ExprAST(
+                    op="rat", value=_snap_rational_clean(ratio.imag)
+                )
 
     checks = [
         CommutingCheck(
@@ -227,10 +232,19 @@ def analyze_higgs_breaking_pattern(
         CommutingCheck(
             source_op=f"unbroken_witten_su2_anomaly({stage_name})",
             target_op="pi_4(SU(2)) doublet parity = 0 (mod 2)",
-            discrepancy_norm=float(decomp.witten_su2_parity),
+            discrepancy_norm=float(abs(decomp.witten_su2_parity)),
             exact_symbolic_match=(decomp.witten_su2_parity == 0),
         ),
     ]
+    if not decomp.schur_completeness_ok:
+        checks.append(
+            CommutingCheck(
+                source_op=f"unbroken_schur_decomposition({stage_name})",
+                target_op="complete invariant Schur decomposition",
+                discrepancy_norm=max(decomp.schur_invariance_err, 1e-3),
+                exact_symbolic_match=False,
+            )
+        )
 
     bridge = BridgeMorphism(
         source_hash=source_hash,
@@ -238,7 +252,8 @@ def analyze_higgs_breaking_pattern(
         morphism_kind="UV_TO_IR_SYMMETRY_BREAKING",
         symbol_dictionary=sym_dict,
         commuting_checks=checks,
-        validity_constraints=alg.metric_validity_constraints(),
+        validity_constraints=[],
+        metric_axioms=alg.metric_validity_constraints(),
     )
     accepted = all(c.exact_symbolic_match for c in checks)
 
@@ -261,4 +276,5 @@ def analyze_higgs_breaking_pattern(
         bridge_hash=hash_bridge_morphism(bridge),
         accepted=accepted,
         witten_su2_parity=decomp.witten_su2_parity,
+        schur_completeness_ok=decomp.schur_completeness_ok,
     )

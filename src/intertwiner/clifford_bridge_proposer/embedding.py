@@ -88,7 +88,7 @@ def find_clifford_bivector_embedding(
     w_scale = f_max if (f_max > 0.0 and (f_max < 0.5 or f_max > 5.0)) else 1.0
     f_opt_t = f_t / w_scale
     hom_tol_eff = hom_tol * (w_scale * w_scale)
-    min_sv_floor = 0.1 * w_scale
+    min_sv_floor = 1e-3 * w_scale
     rat_zero_tol = rat_tol * min(1.0, w_scale)
     rat_max_den = min(10**6, max(120, int(math.ceil(120.0 / max(w_scale, 1e-4)))))
 

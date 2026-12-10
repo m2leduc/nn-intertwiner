@@ -119,19 +119,68 @@ def _intertwiner_conjugate_nullspace(
         return np.zeros((0, d1, d1), dtype=np.complex128)
     return np.stack([evecs[:, idx].reshape(d1, d1) for idx in null_idx], axis=0)
 
-def _classify_irrep_reality(rho_sub: np.ndarray) -> IrrepReality:
-    """Exact Frobenius-Schur classification via J rho^* = rho J and sign of J J^*."""
+def _find_invertible_intertwiner(
+    null_basis: np.ndarray,
+    dim: int,
+    *,
+    tol: float = 1e-8,
+) -> np.ndarray | None:
+    """
+    Search a nullspace basis of shape (k, dim, dim) for an invertible matrix.
+    Tests individual basis elements first, then deterministic generic complex
+    linear combinations when k > 1 so reducible or multi-copy spaces do not
+    falsely fail on a singular first basis element.
+    """
+    k = int(null_basis.shape[0])
+    if k == 0 or dim <= 0:
+        return None
+    for idx in range(k):
+        cand = np.asarray(null_basis[idx], dtype=np.complex128)
+        svals = np.linalg.svd(cand, compute_uv=False)
+        if svals.size == dim and float(svals[-1]) > tol * max(float(svals[0]), 1.0):
+            return cand
+    if k > 1:
+        rng_j = np.random.default_rng(0)
+        for _ in range(8):
+            weights = rng_j.normal(size=k) + 1.0j * rng_j.normal(size=k)
+            cand = np.asarray(np.tensordot(weights, null_basis, axes=(0, 0)), dtype=np.complex128)
+            svals = np.linalg.svd(cand, compute_uv=False)
+            if svals.size == dim and float(svals[-1]) > tol * max(float(svals[0]), 1.0):
+                return cand
+    return None
+
+
+def _classify_irrep_reality(
+    rho_sub: np.ndarray,
+    *,
+    is_irreducible: bool = True,
+) -> IrrepReality:
+    """
+    Exact Frobenius-Schur classification via J rho^* = rho J and sign of J J^*.
+    Marks non-irreducible blocks explicitly as 'reducible' instead of picking a
+    potentially singular null_J[0] and misclassifying them as 'complex_chiral'.
+    """
+    if not is_irreducible:
+        return "reducible"
+    dim = int(rho_sub.shape[1])
     null_J = _intertwiner_conjugate_nullspace(rho_sub, rho_sub)
     if null_J.shape[0] == 0:
         return "complex_chiral"
-    # Pick first invertible J in nullspace (for an irrep dim == 1)
-    J = null_J[0]
-    if np.linalg.matrix_rank(J) < rho_sub.shape[1]:
-        return "complex_chiral"
+    J = _find_invertible_intertwiner(null_J, dim)
+    if J is None:
+        return "reducible" if null_J.shape[0] > 1 else "complex_chiral"
     JJstar = J @ J.conj()
-    # By Schur's lemma, J J^* = c * I with real nonzero c
-    c_real = float(np.real(np.trace(JJstar)) / rho_sub.shape[1])
-    return "real" if c_real > 0 else "pseudoreal"
+    # By Schur's lemma on an irrep, J J^* = c * I with real nonzero c.
+    # If J J^* is not proportional to I (e.g. a reducible direct sum), return 'reducible'.
+    c_val = complex(np.trace(JJstar) / dim)
+    scale = max(float(np.linalg.norm(JJstar)), 1.0)
+    if (
+        abs(c_val.imag) > 1e-6 * scale
+        or abs(c_val.real) <= 1e-8 * scale
+        or float(np.linalg.norm(JJstar - c_val.real * np.eye(dim, dtype=np.complex128))) > 1e-5 * scale
+    ):
+        return "reducible"
+    return "real" if c_val.real > 0 else "pseudoreal"
 
 
 
@@ -189,7 +238,10 @@ def decompose_and_analyze_spinor_rep(
     D_sym = D_raw + D_raw.transpose(1, 2)
     anom_cubic_max = float(torch.max(torch.abs(D_sym)).item())
 
-    witten_parity = _compute_witten_su2_parity(rho_np, f_np, is_unitary)
+    try:
+        witten_parity = _compute_witten_su2_parity(rho_np, f_np, is_unitary)
+    except ValueError:
+        witten_parity = -1
     is_anom_free = (anom_grav_max < grav_tol) and (anom_cubic_max < cubic_tol) and (witten_parity == 0)
 
     # 2. Basis-independent center detection: solve sum_b f^c_{a b} c_b = 0 for all a, c
@@ -258,11 +310,21 @@ def decompose_and_analyze_spinor_rep(
                 grp = [j for j in range(D_s) if (not used[j]) and abs(evals[j] - evals[i]) < 1e-7 * spread]
                 for j in grp:
                     used[j] = True
-                Q, _ = np.linalg.qr(evecs[:, grp])
-                subspaces.append(Q)
+                U_grp, s_grp, _ = np.linalg.svd(evecs[:, grp], full_matrices=False)
+                s_grp_ref = max(float(s_grp[0]), 1.0) if s_grp.size > 0 else 1.0
+                rk_grp = int(np.sum(s_grp > 1e-7 * s_grp_ref))
+                if rk_grp > 0:
+                    subspaces.append(U_grp[:, :rk_grp])
 
-    # Verify Schur decomposition completeness (sum d_i == D_s) and subspace invariance
+    # Verify Schur decomposition completeness (sum d_i == D_s AND linear independence
+    # across all subspaces so defective non-unitary eigenspaces cannot pass) and invariance.
     total_dim = sum(int(P_i.shape[1]) for P_i in subspaces)
+    full_span_ok = False
+    if total_dim == D_s and subspaces:
+        stacked_basis = np.hstack(subspaces)
+        s_span = np.linalg.svd(stacked_basis, compute_uv=False)
+        s_span_ref = max(float(s_span[0]), 1.0) if s_span.size > 0 else 1.0
+        full_span_ok = (s_span.size == D_s) and (float(s_span[-1]) > 1e-7 * s_span_ref)
     rho_scale = max(float(np.max(np.abs(rho_np))), 1.0)
     max_inv_err = 0.0
     for P_i in subspaces:
@@ -270,11 +332,12 @@ def decompose_and_analyze_spinor_rep(
         I_full = np.eye(D_s, dtype=np.complex128)
         leak = np.einsum("ij,ajk,kl->ail", I_full - proj, rho_np, P_i, optimize=True)
         max_inv_err = max(max_inv_err, float(np.max(np.abs(leak))))
-    schur_complete = (total_dim == D_s) and (max_inv_err < 1e-6 * rho_scale)
+    schur_complete = full_span_ok and (max_inv_err < 1e-6 * rho_scale)
     if not schur_complete:
         # Fall back to unsplit space if non-unitary eigendecomposition was defective
         subspaces = [np.eye(D_s, dtype=np.complex128)]
-        max_inv_err = 0.0
+        if not full_span_ok:
+            max_inv_err = max(max_inv_err, 1.0)
 
     # 4. Characterize each irreducible submodule
     sub_reps: list[np.ndarray] = []
@@ -286,7 +349,7 @@ def decompose_and_analyze_spinor_rep(
         rho_i = np.einsum("ji,ajk,kl->ail", P_i.conj(), rho_np, P_i, optimize=True)
         sub_comm = _commutant_nullspace(rho_i, eig_tol=1e-9)
         is_irred = (sub_comm.shape[0] == 1) and schur_complete
-        reality = _classify_irrep_reality(rho_i)
+        reality = _classify_irrep_reality(rho_i, is_irreducible=is_irred)
 
         # Extract scalar eigenvalues of all central U(1) generators (T_z = -i sum_a c_a rho_i(L_a))
         u1_charges: dict[str, ExactRational] = {}
@@ -331,7 +394,7 @@ def decompose_and_analyze_spinor_rep(
             if raw_meta[i][0] != raw_meta[j][0]:
                 continue
             inter = _intertwiner_conjugate_nullspace(sub_reps[i], sub_reps[j])
-            if inter.shape[0] > 0 and np.linalg.matrix_rank(inter[0]) == raw_meta[i][0]:
+            if _find_invertible_intertwiner(inter, raw_meta[i][0]) is not None:
                 partner[i] = j
                 partner[j] = i
                 break

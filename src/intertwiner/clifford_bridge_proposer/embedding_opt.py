@@ -53,7 +53,7 @@ def _run_bivector_adam_lbfgs(
     # --- Stage 2: L-BFGS Polish to Machine Precision ---
     W_single = nn.Parameter(W_best_init)
     lbfgs = torch.optim.LBFGS(
-        [W_single], lr=1.0, max_iter=lbfgs_steps, tolerance_grad=1e-15, tolerance_change=1e-15,
+        [W_single], lr=1.0, max_iter=lbfgs_steps, tolerance_grad=1e-22, tolerance_change=1e-30,
         line_search_fn="strong_wolfe",
     )
 
@@ -62,8 +62,9 @@ def _run_bivector_adam_lbfgs(
         res = hom_residual_fn(W_single)
         hom_l = torch.sum(res * res)
         sv = torch.linalg.svdvals(W_single)
-        # Keep rank protected without biasing valid embeddings away from zero residual
-        pen = 10.0 * (torch.relu(0.3 - sv[-1]) ** 2)
+        # Keep rank protected with a low singular-value floor so valid
+        # non-orthonormal generator bases are not biased away from zero residual.
+        pen = 10.0 * (torch.relu(0.02 - sv[-1]) ** 2)
         tot = hom_l + pen
         tot.backward()
         return tot
@@ -72,6 +73,47 @@ def _run_bivector_adam_lbfgs(
         lbfgs.step(_lbfgs_closure)
     except RuntimeError:
         pass
+
+    # Phase 2b: Unbiased L-BFGS polish once full-rank basin is established, removing
+    # any residual rank-penalty bias on ill-conditioned but valid generator bases.
+    with torch.no_grad():
+        pre_finite = bool(torch.isfinite(W_single).all().item())
+        pre_hom = (
+            float(torch.sqrt(torch.sum(hom_residual_fn(W_single) ** 2)).item())
+            if pre_finite
+            else float("inf")
+        )
+        pre_sv = float(torch.linalg.svdvals(W_single)[-1].item()) if pre_finite else 0.0
+    if pre_finite and pre_sv > 1e-3 and pre_hom > 1e-13:
+        W_unbiased = nn.Parameter(W_single.detach().clone())
+        lbfgs_pure = torch.optim.LBFGS(
+            [W_unbiased],
+            lr=1.0,
+            max_iter=lbfgs_steps,
+            tolerance_grad=1e-22,
+            tolerance_change=1e-30,
+            line_search_fn="strong_wolfe",
+        )
+
+        scale_pure = min(1e12, 1.0 / max(pre_hom * pre_hom, 1e-24))
+
+        def _pure_lbfgs_closure() -> torch.Tensor:
+            lbfgs_pure.zero_grad(set_to_none=True)
+            res = hom_residual_fn(W_unbiased)
+            hom_l = scale_pure * torch.sum(res * res)
+            hom_l.backward()
+            return hom_l
+
+        try:
+            lbfgs_pure.step(_pure_lbfgs_closure)
+        except RuntimeError:
+            pass
+        with torch.no_grad():
+            if torch.isfinite(W_unbiased).all():
+                post_hom = float(torch.sqrt(torch.sum(hom_residual_fn(W_unbiased) ** 2)).item())
+                post_sv = float(torch.linalg.svdvals(W_unbiased)[-1].item())
+                if math.isfinite(post_hom) and post_sv > 1e-3 and post_hom < pre_hom:
+                    W_single.copy_(W_unbiased)
 
     with torch.no_grad():
         W_polished = W_single.detach().clone()
@@ -107,7 +149,7 @@ def _align_rotor_for_rational_sparsity(
     normalize_free_scales_fn: Any,
 ) -> tuple[torch.Tensor, float, float]:
     # --- Stage 3: Spin(p, q) Rotor Alignment for Canonical Rational Sparsity ---
-    if hom_loss_val < hom_tol and min_sv > 0.1:
+    if hom_loss_val < hom_tol and min_sv > 1e-3:
         free_set = set(free_scale_gens)
         non_free_idx = [k for k in range(d) if k not in free_set]
 
@@ -204,7 +246,7 @@ def _align_rotor_for_rational_sparsity(
                     if (
                         math.isfinite(bal_hom)
                         and bal_hom <= max(hom_tol, 10.0 * hom_loss_val)
-                        and float(bal_svals[-1].item()) > 0.1
+                        and float(bal_svals[-1].item()) > 1e-3
                         and float(bal_svals[0].item()) < 1e3
                     ):
                         W_sparse = W_bal_cand
@@ -239,7 +281,7 @@ def _align_rotor_for_rational_sparsity(
                             )
                         c_hom = float(torch.sqrt(torch.sum(hom_residual_fn(W_c_cand) ** 2)).item())
                         c_svals = torch.linalg.svdvals(W_c_cand)
-                        if math.isfinite(c_hom) and c_hom <= max(hom_tol, 10.0 * hom_loss_val) and float(c_svals[-1].item()) > 0.1:
+                        if math.isfinite(c_hom) and c_hom <= max(hom_tol, 10.0 * hom_loss_val) and float(c_svals[-1].item()) > 1e-3:
                             W_sparse = W_c_cand
 
         with torch.no_grad():
@@ -252,7 +294,7 @@ def _align_rotor_for_rational_sparsity(
                 if (
                     math.isfinite(aligned_hom)
                     and aligned_hom <= max(hom_tol, 10.0 * hom_loss_val)
-                    and aligned_min_sv > 0.1
+                    and aligned_min_sv > 1e-3
                     and aligned_max_sv < 1e3
                 ):
                     W_polished = W_aligned
@@ -260,13 +302,13 @@ def _align_rotor_for_rational_sparsity(
                     min_sv = aligned_min_sv
 
     # Apply exact free-scale normalization on abelian / nilpotent generators before snapping
-    if hom_loss_val < hom_tol and min_sv > 0.1 and free_scale_gens:
+    if hom_loss_val < hom_tol and min_sv > 1e-3 and free_scale_gens:
         W_norm_np = normalize_free_scales_fn(W_polished.cpu().numpy())
         W_norm_t = torch.tensor(W_norm_np, dtype=torch.float64, device=dev)
         with torch.no_grad():
             norm_hom = float(torch.sqrt(torch.sum(hom_residual_fn(W_norm_t) ** 2)).item())
             norm_min_sv = float(torch.linalg.svdvals(W_norm_t)[-1].item())
-            if math.isfinite(norm_hom) and norm_hom <= max(hom_tol, 10.0 * hom_loss_val) and norm_min_sv > 0.1:
+            if math.isfinite(norm_hom) and norm_hom <= max(hom_tol, 10.0 * hom_loss_val) and norm_min_sv > 1e-3:
                 W_polished = W_norm_t
                 hom_loss_val = norm_hom
                 min_sv = norm_min_sv

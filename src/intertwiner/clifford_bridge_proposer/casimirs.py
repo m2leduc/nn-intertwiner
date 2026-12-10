@@ -8,6 +8,7 @@ from typing import Literal
 import numpy as np
 import sympy as sp
 import torch
+from sympy.polys.matrices import DomainMatrix
 
 from intertwiner.blackboard_ast import (
     ExprAST,
@@ -29,6 +30,68 @@ from .models import (
     InvariantBridgeSynthesis,
     hash_bridge_morphism,
 )
+
+_MAX_INTERTWINER_VARS = 400
+
+
+def _solve_intertwiner_nullspace_exact(
+    rho_mats: Sequence[sp.Matrix],
+    ad_mats: Sequence[sp.Matrix],
+    d: int,
+    n_indep: int,
+) -> list[sp.Matrix]:
+    """
+    Solve the exact rational intertwining system
+        (I_d (x) rho_a + ad_a (x) I_{n_indep}) vec(U) = 0   for a = 0..d-1
+    using incremental sparse DomainMatrix nullspace intersection over QQ,
+    avoiding dense (d^2 * n_indep) x (d * n_indep) SymPy matrix blowup.
+    """
+    n_vars = d * n_indep
+    if n_vars == 0 or n_vars > _MAX_INTERTWINER_VARS:
+        return []
+
+    V = DomainMatrix.eye(n_vars, sp.QQ)
+    for a in range(d):
+        if V.shape[1] == 0:
+            return []
+        rho_a = rho_mats[a]
+        ad_a = ad_mats[a]
+        rows_dict: dict[int, dict[int, object]] = {}
+        # Collect sparse non-zero entries of I_d (x) rho_a + ad_a (x) I_{n_indep}
+        for c in range(d):
+            base_r = c * n_indep
+            for r_idx in range(n_indep):
+                row_idx = base_r + r_idx
+                row_map: dict[int, object] = {}
+                for j in range(n_indep):
+                    val_rho = rho_a[r_idx, j]
+                    if val_rho != 0:
+                        col_idx = base_r + j
+                        row_map[col_idx] = sp.QQ(int(val_rho.p), int(val_rho.q))
+                for k in range(d):
+                    val_ad = ad_a[c, k]
+                    if val_ad != 0:
+                        col_idx = k * n_indep + r_idx
+                        prev = row_map.get(col_idx)
+                        q_val = sp.QQ(int(val_ad.p), int(val_ad.q))
+                        updated = q_val if prev is None else prev + q_val
+                        if updated == 0:
+                            row_map.pop(col_idx, None)
+                        else:
+                            row_map[col_idx] = updated
+                if row_map:
+                    rows_dict[row_idx] = row_map
+        if not rows_dict:
+            continue
+        B_a = DomainMatrix(rows_dict, (n_vars, n_vars), sp.QQ)
+        M_a = B_a * V
+        K_a = M_a.nullspace().transpose()
+        V = V * K_a
+
+    if V.shape[1] == 0:
+        return []
+    V_mat = V.to_Matrix()
+    return [V_mat.col(j) for j in range(V_mat.cols)]
 
 
 def _poly_to_monomial_dict(expr: sp.Expr, syms: Sequence[sp.Symbol]) -> dict[tuple[int, ...], Fraction]:
@@ -169,14 +232,7 @@ def synthesize_clifford_casimirs(
 
     # Vectorize U (col-major, length n_indep * d):
     # vec(rho_a U + U ad_a^T) = (I_d (x) rho_a + ad_a (x) I_{n_indep}) vec(U) = 0
-    I_d = sp.eye(d)
-    I_inv = sp.eye(n_indep)
-    eq_blocks = [
-        sp.kronecker_product(I_d, rho_mats[a]) + sp.kronecker_product(ad_mats[a], I_inv)
-        for a in range(d)
-    ]
-    intertwiner_sys = sp.Matrix.vstack(*eq_blocks)
-    null_vecs = intertwiner_sys.nullspace()
+    null_vecs = _solve_intertwiner_nullspace_exact(rho_mats, ad_mats, d, n_indep)
 
     def _unvec(vec: sp.Matrix) -> sp.Matrix:
         return sp.Matrix(n_indep, d, lambda r, c: vec[c * n_indep + r])
@@ -280,7 +336,7 @@ def synthesize_clifford_casimirs(
             exp_q = sp.expand(expr_q)
             if exp_q != 0 and all(_lie_deriv(a, exp_q) == 0 for a in range(d)):
                 quad = alg.four_blades[q_idx]
-                lbl = "Cl_Pf4_" + "".join(str(x + 1) for x in quad)
+                lbl = "Cl_Pf4_" + "_".join(str(x + 1) for x in quad)
                 pf_ast, _ = hash_expr_ast(sympy_to_ast(exp_q), make_monic=True)
                 pfaffian_asts[lbl] = pf_ast
 
@@ -315,14 +371,18 @@ def propose_clifford_bridge_morphism(
     src_h = source_hash or hash_dynamical_spec(dynamical_spec)
     tgt_h = target_algebraic_hash or f"cl_{p}_{q}_0_spin"
 
-    if not dynamical_spec.structure_constants:
-        raise ValueError("DynamicalInvariantSpec.structure_constants is empty or None.")
+    if dynamical_spec.structure_constants is None:
+        raise ValueError("DynamicalInvariantSpec.structure_constants is None.")
 
     gen_names_opt = (
         [g.name for g in dynamical_spec.symmetry_generators]
         if dynamical_spec.symmetry_generators
         else None
     )
+    if not dynamical_spec.structure_constants and not gen_names_opt:
+        raise ValueError(
+            "DynamicalInvariantSpec.structure_constants is empty and no symmetry_generators are declared."
+        )
     gen_names, tensor_1b, antisym_witness = normalize_structure_constants(
         dynamical_spec.structure_constants, generator_names=gen_names_opt
     )
@@ -369,7 +429,8 @@ def propose_clifford_bridge_morphism(
         morphism_kind=kind,
         symbol_dictionary=sym_dict,
         commuting_checks=all_checks,
-        validity_constraints=alg.metric_validity_constraints(),
+        validity_constraints=[],
+        metric_axioms=alg.metric_validity_constraints(),
     )
     accepted = emb.exact_symbolic_verified and all(c.exact_symbolic_match for c in all_checks)
     return BridgeProposalReport(

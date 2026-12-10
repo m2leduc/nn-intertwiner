@@ -16,6 +16,7 @@ from intertwiner.lean4_verifier_plugin import (
     _p_add,
     _p_const,
     _p_mul,
+    _p_pow,
     _p_var,
 )
 
@@ -54,10 +55,15 @@ def _p_mul_clean(a: _LeanPExprTree, b: _LeanPExprTree) -> _LeanPExprTree:
 
 def _charge_pexpr_budget(tree: _LeanPExprTree, budget: list[int], denom: int = 1) -> _LeanPExprTree:
     budget[0] += 1
-    if budget[0] > MAX_PEXPR_NODES or len(tree.pexpr_src) > MAX_PEXPR_SRC_LEN:
+    if (
+        budget[0] > MAX_PEXPR_NODES
+        or len(tree.pexpr_src) > MAX_PEXPR_SRC_LEN
+        or len(tree.int_src) > MAX_PEXPR_SRC_LEN
+    ):
         raise ValueError(
             f"PExpr size budget exceeded (nodes={budget[0]}/{MAX_PEXPR_NODES}, "
-            f"chars={len(tree.pexpr_src)}/{MAX_PEXPR_SRC_LEN}); refusing exponential expansion."
+            f"pexpr_chars={len(tree.pexpr_src)}/{MAX_PEXPR_SRC_LEN}, "
+            f"int_chars={len(tree.int_src)}/{MAX_PEXPR_SRC_LEN}); refusing exponential expansion."
         )
     if abs(denom).bit_length() > MAX_INT_BITS:
         raise ValueError(f"Cleared integer denominator exceeds {MAX_INT_BITS}-bit cap.")
@@ -68,12 +74,11 @@ def _p_pow_clean(base: _LeanPExprTree, exp: int, budget: list[int]) -> _LeanPExp
         raise ValueError(
             f"Exponent {exp} outside allowed Laurent PExpr range [0, {MAX_PEXPR_EXPONENT}]."
         )
-    if exp == 0:
+    if exp == 0 or _p_is_one(base):
         return _p_const(1)
-    acc = base
-    for _ in range(exp - 1):
-        acc = _charge_pexpr_budget(_p_mul_clean(acc, base), budget)
-    return acc
+    if exp == 1:
+        return base
+    return _charge_pexpr_budget(_p_pow(base, exp), budget)
 
 def _compile_laurent_ast_structural(
     node: ExprAST,
@@ -198,7 +203,11 @@ def _compile_vector_field_common_denom(
         if not _is_poly_expr_ast(ast_i):
             raise ValueError(f"Vector field component F[{sym!r}] must be polynomial for Lean 4 PExpr reflection.")
         tree_i, d_i = _compile_ast_structural(ast_i, var_index)
-        if len(tree_i.pexpr_src) > MAX_PEXPR_SRC_LEN or abs(d_i).bit_length() > MAX_INT_BITS:
+        if (
+            len(tree_i.pexpr_src) > MAX_PEXPR_SRC_LEN
+            or len(tree_i.int_src) > MAX_PEXPR_SRC_LEN
+            or abs(d_i).bit_length() > MAX_INT_BITS
+        ):
             raise ValueError(f"Vector field component F[{sym!r}] exceeds Lean 4 PExpr size/bit budget.")
         raw_compiled.append((tree_i, d_i))
 
@@ -208,9 +217,14 @@ def _compile_vector_field_common_denom(
         if D_F.bit_length() > MAX_INT_BITS:
             raise ValueError(f"Vector field common denominator exceeds {MAX_INT_BITS}-bit cap.")
 
-    scaled = [
-        _p_mul_clean(_p_const(D_F // d_i), tree_i) for tree_i, d_i in raw_compiled
-    ]
+    scaled: list[_LeanPExprTree] = []
+    for sym, (tree_i, d_i) in zip(ordered_syms, raw_compiled, strict=True):
+        s_tree = _p_mul_clean(_p_const(D_F // d_i), tree_i)
+        if len(s_tree.pexpr_src) > MAX_PEXPR_SRC_LEN or len(s_tree.int_src) > MAX_PEXPR_SRC_LEN:
+            raise ValueError(
+                f"Vector field component F[{sym!r}] exceeds Lean 4 PExpr source budget after denominator clearing."
+            )
+        scaled.append(s_tree)
     return scaled, D_F
 
 def _env_expr_lean(

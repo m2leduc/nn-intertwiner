@@ -129,6 +129,7 @@ def propose_chiral_clifford_bridge(
         symbol_dictionary=sym_dict,
         commuting_checks=list(biv_rep.bridge.commuting_checks) + list(spinor_report.checks),
         validity_constraints=list(biv_rep.bridge.validity_constraints),
+        metric_axioms=list(biv_rep.bridge.metric_axioms),
     )
 
     structural_ops = {f"spinor_{sector}_homomorphism", f"weyl_chirality_commutator_{sector}"}

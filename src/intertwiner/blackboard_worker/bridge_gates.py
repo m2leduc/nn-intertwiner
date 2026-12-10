@@ -220,6 +220,12 @@ class _BridgeAndComplexGateMixin:
             except (ValidationError, ValueError, TypeError, RecursionError) as exc:
                 failures.append({"violation": "INVALID_VALIDITY_CONSTRAINT_AST", "index": c_idx, "error": str(exc)})
 
+        for m_idx, m_ast in enumerate(bridge.metric_axioms):
+            try:
+                canonicalize_ast(m_ast, make_monic=False)
+            except (ValidationError, ValueError, TypeError, RecursionError) as exc:
+                failures.append({"violation": "INVALID_METRIC_AXIOM_AST", "index": m_idx, "error": str(exc)})
+
         # 5. Inspect actual payload symbols for Spin(10) / Clifford / Yukawa invariants
         #    (never trigger via naive hash substrings or check only a verifier-local singleton).
         engine: VerifierEngine = "SYMPY"

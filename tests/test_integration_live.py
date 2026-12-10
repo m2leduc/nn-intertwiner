@@ -221,6 +221,137 @@ def test_live_lean4_rejects_vacuous_zero_denom_and_passes_harmonic_oscillator() 
     assert not bad_rep.ok, "Lean 4 must reject vacuous (x - x)^-1 denominator conservation proof"
 
 
+@pytest.mark.lean4
+def test_live_lean4_soundness_theorems_independence_and_scoped_specs(tmp_path: Path) -> None:
+    from intertwiner.blackboard_ast import ExactRational, Op, Rat, Sym, sympy_to_ast
+    from intertwiner.clifford_bridge_proposer import BridgeMorphism, CommutingCheck
+    from intertwiner.jet_sindy_poincare import DynamicalInvariantSpec, SymbolDecl
+    from intertwiner.lean4_sindy_conservation import (
+        Lean4ConservationPlugin,
+        compile_sindy_conservation_bundle,
+    )
+    from intertwiner.lean4_verifier_plugin import (
+        Lean4VerifierPlugin,
+        compile_dynamical_invariant_obligations,
+        prepare_cached_lean_source,
+    )
+
+    plugin = Lean4ConservationPlugin()
+
+    # 1. Lie antisymmetry + full Jacobi identity soundness theorems on su(2)
+    su2_payload = DynamicalInvariantSpec(
+        source_complex_hash="b" * 64,
+        phase_symbols=[SymbolDecl(name="x")],
+        jet_order=1,
+        ambient_dim=1,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=0,
+        noise_scale_plateau=(0.01, 0.1),
+        structure_constants={
+            "T1,T2->T3": ExactRational(p=1, q=1),
+            "T2,T3->T1": ExactRational(p=1, q=1),
+            "T3,T1->T2": ExactRational(p=1, q=1),
+        },
+    ).model_dump(mode="json")
+    lie_res = plugin.verify_artifact(
+        canonical_hash="b" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=su2_payload
+    )
+    assert lie_res.verdict == "PASS" and lie_res.granted_state == "FORMALLY_PROVEN"
+
+    # 2. Precompiled .olean prelude cache rewrites source cleanly
+    su2_bundle = compile_dynamical_invariant_obligations(su2_payload)
+    rewritten, cache_root = prepare_cached_lean_source(
+        su2_bundle.lean_source, lean_exe="lean", cache_base_dir=tmp_path
+    )
+    assert cache_root is not None
+    assert rewritten.startswith("import PhysicsBlackboard.Core\n")
+    assert (cache_root / "PhysicsBlackboard" / "Core.olean").is_file()
+
+    # 3. ALGEBRAIC_SPEC actual anomaly-cancellation sums + branching dim conservation
+    x, y = sp.symbols("x y")
+    sm_terms = [
+        {"multiplicity": 1, "dim": 6, "cubic_gauge": {"p": 1, "q": 36}, "mixed_grav": {"p": 1, "q": 1}, "witten_2t": 3},
+        {"multiplicity": 1, "dim": 3, "cubic_gauge": {"p": -8, "q": 9}, "mixed_grav": {"p": -2, "q": 1}, "witten_2t": 0},
+        {"multiplicity": 1, "dim": 3, "cubic_gauge": {"p": 1, "q": 9}, "mixed_grav": {"p": 1, "q": 1}, "witten_2t": 0},
+        {"multiplicity": 1, "dim": 2, "cubic_gauge": {"p": -1, "q": 4}, "mixed_grav": {"p": -1, "q": 1}, "witten_2t": 1},
+        {"multiplicity": 1, "dim": 1, "cubic_gauge": {"p": 1, "q": 1}, "mixed_grav": {"p": 1, "q": 1}, "witten_2t": 0},
+        {"multiplicity": 1, "dim": 1, "cubic_gauge": {"p": 0, "q": 1}, "mixed_grav": {"p": 0, "q": 1}, "witten_2t": 0},
+    ]
+    alg_ok = {
+        "clifford_signature": [10, 0, 0],
+        "cartan_type": "D5",
+        "subgroup_cartan": "A2 + A1 + U1",
+        "uv_dim": 16,
+        "symbols": [{"name": "x", "domain": "real"}, {"name": "y", "domain": "real"}],
+        "invariant_basis": [
+            {
+                "label": "sq_id",
+                "grade": 0,
+                "degree": 2,
+                "expr": Op("eq", sympy_to_ast((x + y) ** 2), sympy_to_ast(x**2 + 2 * x * y + y**2)).model_dump(mode="json"),
+            }
+        ],
+        "anomaly_cubic_gauge": {"p": 0, "q": 1},
+        "anomaly_mixed_grav": {"p": 0, "q": 1},
+        "witten_su2_parity": 0,
+        "chiral_anomaly_terms": sm_terms,
+    }
+    res_alg = Lean4VerifierPlugin().verify_artifact(
+        canonical_hash="c" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=alg_ok
+    )
+    assert res_alg.verdict == "PASS" and res_alg.granted_state == "FORMALLY_PROVEN"
+
+    # Tampered spectrum (sum != 0) rejected by Lean 4
+    alg_bad = {**alg_ok, "chiral_anomaly_terms": sm_terms[:-2]}
+    res_alg_bad = Lean4VerifierPlugin().verify_artifact(
+        canonical_hash="d" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=alg_bad
+    )
+    assert res_alg_bad.verdict == "FAIL"
+
+    # 4. BRIDGE_MORPHISM with bound symbol_dictionary and formal_equation passes; false binding fails
+    ok_bridge = BridgeMorphism(
+        source_hash="e" * 64,
+        target_hash="f" * 64,
+        morphism_kind="DUALITY_INTERTWINER",
+        symbol_dictionary={"a": Op("add", Sym("t"), Rat(1)), "b": Op("add", Sym("t"), Rat(-1))},
+        commuting_checks=[
+            CommutingCheck(
+                source_op="a*b",
+                target_op="t^2 - 1",
+                discrepancy_norm=0.0,
+                exact_symbolic_match=True,
+                formal_equation=Op("eq", Op("mul", Sym("a"), Sym("b")), Op("add", Op("pow", Sym("t"), Rat(2)), Rat(-1))),
+            )
+        ],
+    ).model_dump(mode="json")
+    res_br = plugin.verify_artifact(
+        canonical_hash="e" * 64, artifact_kind="BRIDGE_MORPHISM", payload=ok_bridge
+    )
+    assert res_br.verdict == "PASS" and res_br.granted_state == "FORMALLY_PROVEN"
+
+    bad_bridge = {**ok_bridge, "symbol_dictionary": {"a": Op("add", Sym("t"), Rat(2)), "b": Op("add", Sym("t"), Rat(-1))}}
+    res_br_bad = plugin.verify_artifact(
+        canonical_hash="f" * 64, artifact_kind="BRIDGE_MORPHISM", payload=bad_bridge
+    )
+    assert res_br_bad.verdict == "FAIL"
+
+    # 5. Functional independence: independent pair passes, redundant [H, H^2] fails Lean 4
+    z = sp.Symbol("z")
+    ind_bundle = compile_sindy_conservation_bundle(
+        {"x": sympy_to_ast(y), "y": sympy_to_ast(-x), "z": Rat(0)},
+        [sympy_to_ast(x**2 + y**2), sympy_to_ast(x**2 + y**2 + z**2)],
+        phase_symbol_order=["x", "y", "z"],
+    )
+    assert plugin.run_lean_bundle(ind_bundle).ok
+
+    dep_bundle = compile_sindy_conservation_bundle(
+        {"x": sympy_to_ast(y), "y": sympy_to_ast(-x)},
+        [sympy_to_ast(x**2 + y**2), sympy_to_ast((x**2 + y**2) ** 2)],
+        phase_symbol_order=["x", "y"],
+    )
+    assert not plugin.run_lean_bundle(dep_bundle).ok
+
+
 @pytest.mark.postgres
 def test_live_postgres_nan_rejection_and_init_db_idempotence() -> None:
     import psycopg

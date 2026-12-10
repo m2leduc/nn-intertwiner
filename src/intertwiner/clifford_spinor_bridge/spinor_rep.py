@@ -14,7 +14,7 @@ from intertwiner.clifford_bridge_proposer import (
 )
 
 SpinorSector = Literal["S+", "S-", "Dirac"]
-IrrepReality = Literal["complex_chiral", "real", "pseudoreal"]
+IrrepReality = Literal["complex_chiral", "real", "pseudoreal", "reducible"]
 
 # =============================================================================
 # 1. Exact Brauer-Weyl Cl(p, q) Dirac & Weyl Spinor Representation (complex128)

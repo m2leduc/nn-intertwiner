@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 import torch
 
+import intertwiner.clifford_yukawa_higgs.higgs_breaking as higgs_mod
 from intertwiner.blackboard_controller import CounterexampleRow
 from intertwiner.clifford_spinor_bridge import build_spin10_u5_or_sm_bivectors
 from intertwiner.clifford_yukawa_generator import (
@@ -104,6 +107,46 @@ def test_spin10_higgs_breaking_unbroken_dims_and_hermiticity() -> None:
             basis, stage_name="dl", yukawa_vev_matrices=[1e-10 * analyzer.M_Delta_L_126]
         ).unbroken_dim
         == 24
+    )
+    assert rep_so10.bridge.validity_constraints == []
+    assert len(rep_so10.bridge.metric_axioms) == 10
+
+
+def test_higgs_breaking_schur_fail_closed_and_complex_mass_ratios(monkeypatch: pytest.MonkeyPatch) -> None:
+    basis = Spin10YukawaBasis(device=torch.device("cpu"))
+    analyzer = Spin10SMMassAnalyzer(basis)
+
+    # 1. Complex mass ratios are emitted as _Abs/_Real/_Imag rather than silently omitted
+    m_real = analyzer.extract_fermion_masses(10.0 * analyzer.M_Sigma_u_126 + 2.0 * analyzer.M_Sigma_d_126)
+    m_complex = replace(m_real, ratio_nuD_over_u=complex(-3.0, 0.5), ratio_e_over_d=complex(-3.0, 0.0))
+    rep_cx = analyze_higgs_breaking_pattern(
+        basis,
+        stage_name="scpv_complex",
+        yukawa_vev_matrices=[analyzer.M_Delta_R_126],
+        mass_report=m_complex,
+    )
+    sym_d = rep_cx.bridge.symbol_dictionary
+    assert "Mass_Ratio_e_Over_d" in sym_d
+    assert "Mass_Ratio_NuD_Over_u_Abs" in sym_d
+    assert "Mass_Ratio_NuD_Over_u_Real" in sym_d
+    assert "Mass_Ratio_NuD_Over_u_Imag" in sym_d
+
+    # 2. Failed schur_completeness_ok appends failing check and sets accepted=False
+    orig_decomp = higgs_mod.decompose_and_analyze_spinor_rep
+
+    def _bad_schur(*args: Any, **kwargs: Any) -> Any:
+        res = orig_decomp(*args, **kwargs)
+        return replace(res, schur_completeness_ok=False, schur_invariance_err=0.25)
+
+    monkeypatch.setattr(higgs_mod, "decompose_and_analyze_spinor_rep", _bad_schur)
+    rep_fail = analyze_higgs_breaking_pattern(
+        basis, stage_name="bad_schur", yukawa_vev_matrices=[analyzer.M_Delta_R_126]
+    )
+    assert not rep_fail.schur_completeness_ok
+    assert not rep_fail.accepted
+    assert any(
+        c.source_op == "unbroken_schur_decomposition(bad_schur)" and not c.exact_symbolic_match
+        for c in rep_fail.bridge.commuting_checks
     )
 
 
