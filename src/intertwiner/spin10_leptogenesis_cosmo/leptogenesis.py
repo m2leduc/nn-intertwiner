@@ -353,6 +353,7 @@ def evaluate_flavored_leptogenesis(
             n2_flav = {"e": N2_raw[0], "mu": N2_raw[1], "tau": N2_raw[2]}
 
         # Apply N_1 washout in the M_1 flavor basis (`regime`), preserving orthogonal directions
+        # and applying diagonal flavor-coupling weights |C_{aa}| consistently with N_1/N_2 generation.
         if regime == "1_flavor":
             # In 1-flavor regime for both N_2 and N_1, only the projection p_12 = |<l_1|l_2>|^2
             # is washed out by N_1; the orthogonal (1 - p_12) component is flavor-protected!
@@ -361,7 +362,8 @@ def evaluate_flavored_leptogenesis(
             h2_sq = max(float(np.real(np.vdot(h_mat[:, 1], h_mat[:, 1]))), 1e-300)
             p_12 = min(1.0, (abs(complex(np.vdot(h_mat[:, 0], h_mat[:, 1]))) ** 2) / (h1_sq * h2_sq))
             n2_tot = n2_flav["e"] + n2_flav["mu"] + n2_flav["tau"]
-            atten = math.exp(-min(sep_factor * 3.0 * math.pi * cp.K_1_total / 8.0, 700.0))
+            k1_eff_all = abs(float(C_mat[0, 0])) * cp.K_1_total
+            atten = math.exp(-min(sep_factor * 3.0 * math.pi * k1_eff_all / 8.0, 700.0))
             n2_surv = n2_tot * ((1.0 - p_12) + p_12 * atten)
             eta_B_n2 = float(ETA_B_CONVERSION * n2_surv)
         elif regime == "2_flavor":
@@ -371,16 +373,16 @@ def evaluate_flavored_leptogenesis(
             p_12_emu = min(1.0, (abs(complex(np.vdot(h_emu[:, 0], h_emu[:, 1]))) ** 2) / (h1_emu_sq * h2_emu_sq))
             n2_emu = n2_flav["e"] + n2_flav["mu"]
             n2_tau = n2_flav["tau"]
-            k1_emu = cp.K_1_by_flavor["e"] + cp.K_1_by_flavor["mu"]
-            k1_tau = cp.K_1_by_flavor["tau"]
+            k1_emu = abs(float(C_mat[0, 0])) * (cp.K_1_by_flavor["e"] + cp.K_1_by_flavor["mu"])
+            k1_tau = abs(float(C_mat[1, 1])) * cp.K_1_by_flavor["tau"]
             atten_emu = math.exp(-min(sep_factor * 3.0 * math.pi * k1_emu / 8.0, 700.0))
             surv_emu = n2_emu * ((1.0 - p_12_emu) + p_12_emu * atten_emu)
             surv_tau = n2_tau * math.exp(-min(sep_factor * 3.0 * math.pi * k1_tau / 8.0, 700.0))
             eta_B_n2 = float(ETA_B_CONVERSION * (surv_emu + surv_tau))
         else:
             surv_sum = 0.0
-            for fl in ("e", "mu", "tau"):
-                k1_f = cp.K_1_by_flavor[fl]
+            for a, fl in enumerate(("e", "mu", "tau")):
+                k1_f = abs(float(C_mat[a, a])) * cp.K_1_by_flavor[fl]
                 surv_sum += n2_flav[fl] * math.exp(-min(sep_factor * 3.0 * math.pi * k1_f / 8.0, 700.0))
             eta_B_n2 = float(ETA_B_CONVERSION * surv_sum)
 

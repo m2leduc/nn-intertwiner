@@ -11,10 +11,6 @@ from intertwiner.clifford_bridge_proposer import CommutingCheck
 from intertwiner.rg_gauge_yukawa import CoupledRGResult
 from intertwiner.spin10_yukawa_observables import NeutrinoOrdering
 
-try:
-    from scipy.special import kn as _scipy_kn
-except ImportError:
-    _scipy_kn = None
 from .constants import (
     DESI_DR2_LCDM_SUM_MNU_EV,
     DESI_DR2_LENSING_SUM_MNU_EV,
@@ -287,22 +283,36 @@ def build_leptogenesis_cosmo_bridge_checks(
     )
 
     regime_int = {"1_flavor": 1, "2_flavor": 2, "3_flavor": 3}[lepto.flavor_regime]
-    max_abs_eps1 = max(abs(v) for v in lepto.cp_report.eps_1_by_flavor.values())
+    eps_vals = list(lepto.cp_report.eps_1_by_flavor.values())
+    max_abs_eps1 = (
+        max(abs(v) for v in eps_vals)
+        if eps_vals and all(math.isfinite(v) for v in eps_vals)
+        else float("nan")
+    )
     mr1_raw = lepto.cp_report.m_R_gev[0]
     log10_mr1 = math.log10(max(mr1_raw, 1.0)) if math.isfinite(mr1_raw) else float("nan")
 
     sym_dict: dict[str, ExprAST] = {
         "Lepto_Flavor_Regime": Rat(regime_int),
-        "Lepto_Log10_MR1_GeV": rat_ast_bounded(log10_mr1, max_denom=1000, allow_nonfinite=True),
-        "Lepto_Eta_B_x1e10": rat_ast_bounded(lepto.eta_B_total * 1e10, max_denom=1000, allow_nonfinite=True),
-        "Lepto_Eta_B_N1_x1e10": rat_ast_bounded(lepto.eta_B_n1 * 1e10, max_denom=1000, allow_nonfinite=True),
-        "Lepto_Eta_B_N2_x1e10": rat_ast_bounded(lepto.eta_B_n2_est * 1e10, max_denom=1000, allow_nonfinite=True),
-        "Lepto_Max_Abs_Eps1_x1e6": rat_ast_bounded(max_abs_eps1 * 1e6, max_denom=1000, allow_nonfinite=True),
-        "Lepto_K1_Total": rat_ast_bounded(lepto.cp_report.K_1_total, max_denom=100, allow_nonfinite=True),
-        "Cosmo_Sum_Mnu_meV": rat_ast_bounded(cosmo.sum_m_nu_ev * 1e3, max_denom=1000, allow_nonfinite=True),
-        "Cosmo_M_Lightest_meV": rat_ast_bounded(cosmo.m_lightest_ev * 1e3, max_denom=1000, allow_nonfinite=True),
-        "Cosmo_M_BetaBeta_meV": rat_ast_bounded(cosmo.m_betabeta_mev, max_denom=1000, allow_nonfinite=True),
     }
+    numeric_entries: tuple[tuple[str, float, int], ...] = (
+        ("Lepto_Log10_MR1_GeV", log10_mr1, 1000),
+        ("Lepto_Eta_B_x1e10", lepto.eta_B_total * 1e10, 1000),
+        ("Lepto_Eta_B_N1_x1e10", lepto.eta_B_n1 * 1e10, 1000),
+        ("Lepto_Eta_B_N2_x1e10", lepto.eta_B_n2_est * 1e10, 1000),
+        ("Lepto_Max_Abs_Eps1_x1e6", max_abs_eps1 * 1e6, 1000),
+        ("Lepto_K1_Total", lepto.cp_report.K_1_total, 100),
+        ("Cosmo_Sum_Mnu_meV", cosmo.sum_m_nu_ev * 1e3, 1000),
+        ("Cosmo_M_Lightest_meV", cosmo.m_lightest_ev * 1e3, 1000),
+        ("Cosmo_M_BetaBeta_meV", cosmo.m_betabeta_mev, 1000),
+    )
+    all_finite = True
+    for key, value, max_denom in numeric_entries:
+        if math.isfinite(value):
+            sym_dict[key] = rat_ast_bounded(value, max_denom=max_denom)
+        else:
+            all_finite = False
+    sym_dict["Lepto_Cosmo_All_Finite"] = Rat(1 if all_finite else 0)
     return checks, sym_dict
 
 def evaluate_leptogenesis_and_cosmo(

@@ -265,6 +265,15 @@ def _polish_lbfgs(
 # 4. Physical Viability Gate & Fit-Result Packaging
 # =============================================================================
 
+def _max_propagating_nonfinite(current: float, value: float) -> float:
+    """Return max(current, value) while propagating NaN/Inf instead of silently keeping current."""
+    if math.isnan(current) or math.isnan(value):
+        return float("nan")
+    if not math.isfinite(current) or not math.isfinite(value):
+        return float("inf")
+    return max(current, value)
+
+
 def evaluate_viability(
     masses: ExtractedMassMatrices,
     obs: FlavorObservables,
@@ -280,9 +289,21 @@ def evaluate_viability(
     max_y_spec = 0.0
     for key in ("Y10", "Y126", "Y120"):
         Y = yukawas.get(key)
-        if Y is not None:
-            max_y = max(max_y, float(torch.max(torch.abs(Y[0])).item()))
-            max_y_spec = max(max_y_spec, float(torch.linalg.svdvals(Y[0])[0].item()))
+        if Y is None:
+            continue
+        y0 = Y[0]
+        if not bool(torch.isfinite(y0).all().item()):
+            has_nan = bool(torch.isnan(y0.real).any().item()) or (
+                y0.is_complex() and bool(torch.isnan(y0.imag).any().item())
+            )
+            bad_val = float("nan") if has_nan else float("inf")
+            max_y = _max_propagating_nonfinite(max_y, bad_val)
+            max_y_spec = _max_propagating_nonfinite(max_y_spec, bad_val)
+            continue
+        val_y = float(torch.max(torch.abs(y0)).item())
+        val_spec = float(torch.linalg.svdvals(y0)[0].item())
+        max_y = _max_propagating_nonfinite(max_y, val_y)
+        max_y_spec = _max_propagating_nonfinite(max_y_spec, val_spec)
 
     color_err = float(masses.color_universality_err[0].item())
     mr1 = float(obs.m_R_gev[0, 0].item())
@@ -298,10 +319,21 @@ def evaluate_viability(
 
     # Quick Davidson-Ibarra & washout proxy: M_{R1} >= min_mr1_gev and non-vanishing ||Y_nu||_F
     y_nu_norm = float(torch.linalg.norm(masses.M_nu_D[0] / target.v_ew_gev).item())
-    is_pert = (max_y <= target.max_yukawa_entry) and (max_y_spec <= target.max_yukawa_entry)
-    lepto_ok = (mr1 >= target.min_mr1_gev) and (mr1 <= target.max_mr3_gev) and (y_nu_norm > 1e-6)
-    sub_gut_ok = mr3 <= target.max_mr3_gev
-    color_ok = color_err < 1e-11
+    is_pert = (
+        math.isfinite(max_y)
+        and math.isfinite(max_y_spec)
+        and (max_y <= target.max_yukawa_entry)
+        and (max_y_spec <= target.max_yukawa_entry)
+    )
+    lepto_ok = (
+        math.isfinite(mr1)
+        and math.isfinite(y_nu_norm)
+        and (mr1 >= target.min_mr1_gev)
+        and (mr1 <= target.max_mr3_gev)
+        and (y_nu_norm > 1e-6)
+    )
+    sub_gut_ok = math.isfinite(mr3) and (mr3 <= target.max_mr3_gev)
+    color_ok = math.isfinite(color_err) and (color_err < 1e-11)
 
     return ViabilityReport(
         max_yukawa_abs=max_y,

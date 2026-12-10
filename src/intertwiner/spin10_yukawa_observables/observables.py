@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import torch
@@ -49,6 +50,118 @@ def _svd_ascending(M: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     U, S, _ = torch.linalg.svd(M)
     return U.flip(-1), S.flip(-1)
 
+def _takagi_exact_batch(M_sym: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run exact block-Takagi factorization over arbitrary leading batch dims."""
+    orig_shape = M_sym.shape[:-2]
+    n = M_sym.shape[-1]
+    flat = M_sym.detach().reshape(-1, n, n).cpu().numpy()
+    u_list = []
+    s_list = []
+    for idx in range(flat.shape[0]):
+        u_np, s_np = takagi_factorization(flat[idx])
+        u_list.append(u_np)
+        s_list.append(s_np)
+    u_out = torch.from_numpy(np.stack(u_list, axis=0)).to(
+        dtype=torch.complex128, device=M_sym.device
+    ).reshape(*orig_shape, n, n)
+    s_out = torch.from_numpy(np.stack(s_list, axis=0)).to(
+        dtype=torch.float64, device=M_sym.device
+    ).reshape(*orig_shape, n)
+    return u_out, s_out
+
+
+class _TakagiAutogradFunction(torch.autograd.Function):
+    """
+    Differentiable Autonne-Takagi factorization M_sym = U_tak @ diag(s) @ U_tak.T:
+      - Forward uses vectorized complex SVD + diagonal phase alignment on
+        well-separated matrices and delegates degenerate / off-diagonal residual
+        slices to ``rg_gauge_yukawa.takagi_factorization`` so train and eval match
+        to FP64 precision across arbitrary degeneracies.
+      - Backward uses the exact complex-symmetric implicit Wirtinger derivative
+        dM -> U R U^T with scale-invariant Lorentzian broadening at degeneracies.
+    """
+
+    @staticmethod
+    def forward(ctx: Any, M_sym: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        U, s = _svd_ascending(M_sym)
+        S = torch.matmul(torch.matmul(U.conj().transpose(-1, -2), M_sym), U.conj())
+        diag_S = torch.diagonal(S, dim1=-2, dim2=-1)
+        s_scale = torch.clamp(s[..., -1:], min=1e-300)
+        safe_mask = torch.abs(diag_S) > (1e-30 * s_scale)
+        safe_diag = torch.where(safe_mask, diag_S, torch.ones_like(diag_S))
+        half_phase = 0.5 * torch.angle(safe_diag)
+        phase_factor = torch.where(
+            safe_mask,
+            torch.exp(1j * half_phase.to(torch.complex128)),
+            torch.ones_like(diag_S),
+        )
+        U_tak = U * phase_factor.unsqueeze(-2)
+
+        S_tak = torch.matmul(torch.matmul(U_tak.conj().transpose(-1, -2), M_sym), U_tak.conj())
+        target_diag = torch.diag_embed(s.to(torch.complex128))
+        tak_err = torch.amax(torch.abs(S_tak - target_diag), dim=(-2, -1))
+        s_scale_flat = s_scale.squeeze(-1)
+        if s.shape[-1] > 1:
+            deg_gap = torch.amin(torch.abs(s[..., 1:] - s[..., :-1]), dim=-1)
+            is_near_deg = deg_gap <= (1e-10 * s_scale_flat)
+        else:
+            is_near_deg = torch.zeros_like(s_scale_flat, dtype=torch.bool)
+        m_finite = (
+            torch.isfinite(M_sym.real).all(dim=(-2, -1))
+            & torch.isfinite(M_sym.imag).all(dim=(-2, -1))
+        )
+        needs_exact = ((tak_err > (1e-10 * s_scale_flat)) | is_near_deg | (~torch.isfinite(tak_err))) & m_finite
+        if bool(needs_exact.any().item()):
+            orig_shape = M_sym.shape[:-2]
+            n = M_sym.shape[-1]
+            u_flat = U_tak.reshape(-1, n, n).clone()
+            s_flat = s.reshape(-1, n).clone()
+            m_flat = M_sym.reshape(-1, n, n)
+            exact_idx = torch.nonzero(needs_exact.reshape(-1), as_tuple=False).squeeze(-1)
+            u_repl, s_repl = _takagi_exact_batch(m_flat.index_select(0, exact_idx))
+            u_flat.index_copy_(0, exact_idx, u_repl.to(dtype=U_tak.dtype))
+            s_flat.index_copy_(0, exact_idx, s_repl.to(dtype=s.dtype))
+            U_tak = u_flat.reshape(*orig_shape, n, n)
+            s = s_flat.reshape(*orig_shape, n)
+
+        ctx.save_for_backward(U_tak, s)
+        return U_tak, s
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        grad_U: torch.Tensor | None,
+        grad_s: torch.Tensor | None,
+    ) -> torch.Tensor:
+        U, s = ctx.saved_tensors
+        n = s.shape[-1]
+        s_scale = torch.clamp(s[..., -1:], min=1e-300)
+        s_norm = s / s_scale
+        scale_mat = s_scale.unsqueeze(-1)
+        eps_sq = 1e-24
+
+        if grad_U is not None:
+            A = torch.matmul(U.conj().transpose(-1, -2), grad_U)
+            A_re_skew = 0.5 * (A.real - A.real.transpose(-1, -2))
+            A_im_sym = 0.5 * (A.imag + A.imag.transpose(-1, -2))
+            s_diff = s_norm.unsqueeze(-2) - s_norm.unsqueeze(-1)  # (..., i, j) = (s_j - s_i) / s_scale
+            s_sum = s_norm.unsqueeze(-2) + s_norm.unsqueeze(-1)   # (..., i, j) = (s_j + s_i) / s_scale
+            inv_diff = (s_diff / (s_diff * s_diff + eps_sq)) / scale_mat
+            inv_sum = (s_sum / (s_sum * s_sum + eps_sq)) / scale_mat
+            R_re = A_re_skew * inv_diff
+            R_im = A_im_sym * inv_sum
+        else:
+            R_re = torch.zeros((*s.shape[:-1], n, n), dtype=s.dtype, device=s.device)
+            R_im = torch.zeros_like(R_re)
+
+        if grad_s is not None:
+            R_re = R_re + torch.diag_embed(grad_s)
+
+        R = torch.complex(R_re, R_im)
+        grad_M = torch.matmul(torch.matmul(U, R), U.transpose(-1, -2))
+        return 0.5 * (grad_M + grad_M.transpose(-1, -2))
+
+
 def _takagi_ascending(M: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Scale-invariant Autonne-Takagi factorization M = U_tak @ diag(s) @ U_tak.T
@@ -56,42 +169,17 @@ def _takagi_ascending(M: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
       - When autograd is disabled (evaluation), delegates to the exact block-Takagi
         solver in ``rg_gauge_yukawa.takagi_factorization`` (handles arbitrary
         degeneracies to FP64 machine precision).
-      - When autograd is enabled (differentiable optimization), applies the exact
-        complex-symmetric phase alignment U_tak = U * exp(i * arg(diag(U^H M U^*))/2)
-        on top of differentiable complex SVD.
+      - When autograd is enabled (differentiable optimization), runs
+        ``_TakagiAutogradFunction`` which preserves exact block-Takagi factors
+        even on degenerate/near-degenerate blocks and computes exact complex-symmetric
+        implicit gradients.
     """
     M_sym = 0.5 * (M + M.transpose(-1, -2))
     if not torch.is_grad_enabled() or not M_sym.requires_grad:
-        orig_shape = M_sym.shape[:-2]
-        flat = M_sym.detach().reshape(-1, M_sym.shape[-2], M_sym.shape[-1]).cpu().numpy()
-        u_list = []
-        s_list = []
-        for idx in range(flat.shape[0]):
-            u_np, s_np = takagi_factorization(flat[idx])
-            u_list.append(u_np)
-            s_list.append(s_np)
-        u_out = torch.from_numpy(np.stack(u_list, axis=0)).to(
-            dtype=torch.complex128, device=M_sym.device
-        ).reshape(*orig_shape, M_sym.shape[-2], M_sym.shape[-1])
-        s_out = torch.from_numpy(np.stack(s_list, axis=0)).to(
-            dtype=torch.float64, device=M_sym.device
-        ).reshape(*orig_shape, M_sym.shape[-1])
-        return u_out, s_out
+        return _takagi_exact_batch(M_sym)
 
-    U, s = _svd_ascending(M_sym)
-    S = torch.matmul(torch.matmul(U.conj().transpose(-1, -2), M_sym), U.conj())
-    diag_S = torch.diagonal(S, dim1=-2, dim2=-1)
-    s_scale = torch.clamp(s[..., -1:], min=1e-300)
-    safe_mask = torch.abs(diag_S) > (1e-30 * s_scale)
-    safe_diag = torch.where(safe_mask, diag_S, torch.ones_like(diag_S))
-    half_phase = 0.5 * torch.angle(safe_diag)
-    phase_factor = torch.where(
-        safe_mask,
-        torch.exp(1j * half_phase.to(torch.complex128)),
-        torch.ones_like(diag_S),
-    )
-    U_tak = U * phase_factor.unsqueeze(-2)
-    return U_tak, s
+    u_out, s_out = _TakagiAutogradFunction.apply(M_sym)
+    return u_out, s_out
 
 def _takagi_neutrino_ordered(
     M_nu: torch.Tensor, ordering: NeutrinoOrdering

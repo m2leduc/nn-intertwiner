@@ -97,10 +97,14 @@ def optimize_spin10_yukawa_texture(
                 extractor, mode=config.mode, include_type_ii=config.include_type_ii
             )
             all_theta = torch.cat([codec.pack(m_flow), codec.pack(m_rand)], dim=0)
+            all_y126_signs = torch.cat([m_flow.y126_diag_signs, m_rand.y126_diag_signs], dim=0)
+            all_vl_signs = torch.cat([m_flow.vL_sign, m_rand.vL_sign], dim=0)
             all_chi2 = torch.cat([c_f, c_r], dim=0)
             all_chi2 = torch.where(torch.isfinite(all_chi2), all_chi2, torch.full_like(all_chi2, 1e30))
             _, top_idx = torch.topk(all_chi2, k=config.batch_size, largest=False)
             codec.unpack_into(m_flow, all_theta[top_idx])
+            m_flow.y126_diag_signs.copy_(all_y126_signs[top_idx])
+            m_flow.vL_sign.copy_(all_vl_signs[top_idx])
         batched = m_flow
     else:
         batched = BatchedSpin10YukawaTexture(
@@ -166,11 +170,12 @@ def optimize_spin10_yukawa_texture(
     assert best_model is not None
 
     # --- Stage 3: Basin-Hopping Perturbation + L-BFGS Re-Polish ---
+    hop_lbfgs_steps = 0 if config.lbfgs_steps <= 0 else max(20, config.lbfgs_steps // 2)
     for hop in range(config.basin_hops):
         hop_scale = config.hop_noise_scale * (0.7 ** hop)
         hopped = _perturb_single_model(best_model, hop_scale, gen)
         val = _polish_lbfgs(
-            hopped, target, max_iter=max(20, config.lbfgs_steps // 2), reg_weight=config.reg_weight
+            hopped, target, max_iter=hop_lbfgs_steps, reg_weight=config.reg_weight
         )
         if val < best_loss:
             best_loss = val

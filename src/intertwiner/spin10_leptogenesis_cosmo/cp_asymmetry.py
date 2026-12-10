@@ -64,9 +64,14 @@ def compute_flavored_cp_asymmetries(
     eps_{i, alpha} (including virtual Delta_L triplet loop when M_L_gev != 0)
     and washout parameters K_{i, alpha}.
     """
-    if M_R_gev.shape != (3, 3) or Y_nu.shape != (3, 3):
+    if Y_e.shape != (3, 3) or M_R_gev.shape != (3, 3) or Y_nu.shape != (3, 3):
         raise ValueError(
-            f"Flavored 3-RHN leptogenesis expects (3, 3) Y_nu and M_R, got {Y_nu.shape}, {M_R_gev.shape}."
+            "Flavored 3-RHN leptogenesis expects (3, 3) Y_e, Y_nu, and M_R, "
+            f"got {Y_e.shape}, {Y_nu.shape}, {M_R_gev.shape}."
+        )
+    if M_L_gev is not None and M_L_gev.shape != (3, 3):
+        raise ValueError(
+            f"Flavored 3-RHN leptogenesis expects (3, 3) M_L_gev when provided, got {M_L_gev.shape}."
         )
 
     # 1. Exact charged-lepton left-handed rotation U_e (columns ordered e, mu, tau)

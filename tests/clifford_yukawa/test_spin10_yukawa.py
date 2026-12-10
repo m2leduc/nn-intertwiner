@@ -19,10 +19,18 @@ from intertwiner.spin10_yukawa_observables import (
     BatchedSpin10YukawaTexture,
     DifferentiableSpin10MassExtractor,
     GUTTargetBenchmarks,
+    compute_flavor_observables,
+    compute_gut_chi2_loss,
 )
-from intertwiner.spin10_yukawa_optimizer import OptimizerConfig, optimize_spin10_yukawa_texture
+from intertwiner.spin10_yukawa_observables.observables import _takagi_ascending
+from intertwiner.spin10_yukawa_optimizer import (
+    OptimizerConfig,
+    evaluate_viability,
+    optimize_spin10_yukawa_texture,
+)
 from intertwiner.spin10_yukawa_optimizer.helpers import (
     _clip_grad_per_candidate,
+    _polish_lbfgs,
     _reseed_stalled_candidates,
 )
 
@@ -118,3 +126,213 @@ def test_spin10_yukawa_takagi_m3_signs_and_bridge_packaging() -> None:
         OptimizerConfig(mode="M1_10_126", ordering="NO", batch_size=4, adam_steps=10, top_k_polish=1, lbfgs_steps=5, basin_hops=0),
     )
     assert package_yukawa_fit_as_bridge(ex, fit).higgs_report.unbroken_dim == 9
+
+
+def test_flow_prior_m3_preserves_sign_buffers_and_stage3_respects_lbfgs_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    basis = Spin10YukawaBasis(device=torch.device("cpu"))
+    extractor = DifferentiableSpin10MassExtractor(basis)
+    target = GUTTargetBenchmarks.nufit60("NO")
+
+    # Build a deterministic m_flow with all-positive signs and very poor chi2,
+    # while m_rand slot 15 carries sign sector (-1, -1, -1) and vL_sign = -1.
+    def _bad_flow(
+        _fp: object,
+        ext: DifferentiableSpin10MassExtractor,
+        _tgt: GUTTargetBenchmarks,
+        *,
+        batch_size: int,
+        mode: str,
+        include_type_ii: bool,
+        flow_fraction: float,
+        seed: int,
+    ) -> BatchedSpin10YukawaTexture:
+        m = BatchedSpin10YukawaTexture(
+            ext,
+            batch_size=batch_size,
+            mode=mode,  # type: ignore[arg-type]
+            include_type_ii=include_type_ii,
+            v_ew_gev=_tgt.v_ew_gev,
+            seed=seed,
+        )
+        with torch.no_grad():
+            m.y126_diag_signs.fill_(1.0)
+            m.vL_sign.fill_(1.0)
+            m.y10_re.fill_(1e4)
+        return m
+
+    monkeypatch.setattr(opt_mod, "warm_start_batched_texture", _bad_flow)
+
+    seed = 23
+    m_rand_ref = BatchedSpin10YukawaTexture(
+        extractor,
+        batch_size=16,
+        mode="M3_10_126_120_scpv",
+        include_type_ii=True,
+        v_ew_gev=target.v_ew_gev,
+        seed=seed + 313,
+    )
+    # Pick the actual best candidate among m_rand_ref's 16 sign sectors, and ensure
+    # its sign sector differs from (+1, +1, +1) / +1 by forcing all other slots high.
+    orig_cls = opt_mod.BatchedSpin10YukawaTexture
+
+    class _RiggedBatched(orig_cls):  # type: ignore[valid-type, misc]
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            if kwargs.get("batch_size") == 16 and kwargs.get("seed") == seed + 313:
+                with torch.no_grad():
+                    self.y10_re[:15].fill_(1e4)
+
+    monkeypatch.setattr(opt_mod, "BatchedSpin10YukawaTexture", _RiggedBatched)
+
+    with torch.no_grad():
+        m_rand_ref.y10_re[:15].fill_(1e4)
+        masses_ref, d_ref = m_rand_ref.forward_with_yukawas()
+        _, brk_ref = compute_gut_chi2_loss(
+            compute_flavor_observables(masses_ref, ordering="NO"),
+            target,
+            yukawas=d_ref,
+            reg_weight=10.0,
+        )
+        expected_chi2 = float(brk_ref["chi2_total"][15].item())
+        expected_y126_signs = m_rand_ref.y126_diag_signs[15:16].clone()
+        expected_vl_sign = m_rand_ref.vL_sign[15:16].clone()
+
+    torch.testing.assert_close(expected_y126_signs, torch.tensor([[-1.0, -1.0, -1.0]], dtype=torch.float64))
+    torch.testing.assert_close(expected_vl_sign, torch.tensor([-1.0], dtype=torch.float64))
+
+    cfg = OptimizerConfig(
+        mode="M3_10_126_120_scpv",
+        ordering="NO",
+        include_type_ii=True,
+        batch_size=16,
+        adam_steps=0,
+        top_k_polish=1,
+        lbfgs_steps=0,
+        basin_hops=0,
+        seed=seed,
+    )
+    fit = optimize_spin10_yukawa_texture(extractor, cfg, base_target=target, flow_prior=object())
+    torch.testing.assert_close(fit.state_dict["y126_diag_signs"], expected_y126_signs)
+    torch.testing.assert_close(fit.state_dict["vL_sign"], expected_vl_sign)
+    assert fit.chi2_total == pytest.approx(expected_chi2, rel=1e-12, abs=1e-12)
+
+    # Verify Stage 3 respects lbfgs_steps=0 and scales max_iter properly when > 0
+    monkeypatch.setattr(opt_mod, "BatchedSpin10YukawaTexture", orig_cls)
+    recorded_iters: list[int] = []
+
+    def _spy_polish(
+        single: BatchedSpin10YukawaTexture,
+        tgt: GUTTargetBenchmarks,
+        *,
+        max_iter: int = 80,
+        reg_weight: float = 10.0,
+    ) -> float:
+        recorded_iters.append(max_iter)
+        return _polish_lbfgs(single, tgt, max_iter=0, reg_weight=reg_weight)
+
+    monkeypatch.setattr(opt_mod, "_polish_lbfgs", _spy_polish)
+
+    optimize_spin10_yukawa_texture(
+        extractor,
+        OptimizerConfig(
+            mode="M1_10_126", ordering="NO", batch_size=2, adam_steps=0, top_k_polish=1, lbfgs_steps=0, basin_hops=2
+        ),
+        base_target=target,
+    )
+    assert recorded_iters == [0, 0, 0]
+
+    recorded_iters.clear()
+    optimize_spin10_yukawa_texture(
+        extractor,
+        OptimizerConfig(
+            mode="M1_10_126", ordering="NO", batch_size=2, adam_steps=0, top_k_polish=1, lbfgs_steps=10, basin_hops=1
+        ),
+        base_target=target,
+    )
+    assert recorded_iters == [10, 20]
+
+    recorded_iters.clear()
+    optimize_spin10_yukawa_texture(
+        extractor,
+        OptimizerConfig(
+            mode="M1_10_126", ordering="NO", batch_size=2, adam_steps=0, top_k_polish=1, lbfgs_steps=60, basin_hops=1
+        ),
+        base_target=target,
+    )
+    assert recorded_iters == [60, 30]
+
+
+def test_differentiable_takagi_gradcheck_and_degenerate_train_eval_parity() -> None:
+    rng = np.random.default_rng(77)
+    A = rng.normal(size=(2, 3, 3)) + 1j * rng.normal(size=(2, 3, 3))
+    M_gen = torch.tensor(0.5 * (A + np.swapaxes(A, -1, -2)), dtype=torch.complex128, requires_grad=True)
+    w_re = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], dtype=torch.float64)
+    w_im = torch.tensor([[0.5, -1.0, 0.2], [1.3, 0.7, -0.4], [-0.6, 0.8, 1.1]], dtype=torch.float64)
+
+    def _loss_fn(x: torch.Tensor) -> torch.Tensor:
+        u, s = _takagi_ascending(x)
+        u_sq = u * u
+        return torch.sum(s ** 2) + torch.sum(u_sq.real * w_re) + torch.sum(u_sq.imag * w_im)
+
+    assert torch.autograd.gradcheck(_loss_fn, (M_gen,), eps=1e-6, atol=1e-6, rtol=1e-5)
+
+    # Degenerate off-diagonal block (diag(U^H M U^*) can vanish) and complex rotated IO degeneracy
+    Q = np.linalg.qr(rng.normal(size=(3, 3)) + 1j * rng.normal(size=(3, 3)))[0]
+    M_io_deg = Q @ np.diag([0.001, 0.05, 0.05]) @ Q.T
+    M_swap = np.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 2.0]], dtype=np.complex128)
+    M_zero = np.zeros((3, 3), dtype=np.complex128)
+    M_batch = torch.tensor(
+        np.stack([M_swap, M_io_deg, M_zero], axis=0),
+        dtype=torch.complex128,
+        requires_grad=True,
+    )
+
+    u_tr, s_tr = _takagi_ascending(M_batch)
+    with torch.no_grad():
+        u_ev, s_ev = _takagi_ascending(M_batch)
+
+    recon_tr = torch.matmul(torch.matmul(u_tr, torch.diag_embed(s_tr.to(torch.complex128))), u_tr.transpose(-1, -2))
+    torch.testing.assert_close(recon_tr, M_batch, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(u_tr, u_ev, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(s_tr, s_ev, rtol=1e-12, atol=1e-12)
+
+    _loss_fn(M_batch).backward()
+    assert M_batch.grad is not None and torch.isfinite(M_batch.grad).all()
+
+
+def test_evaluate_viability_rejects_nan_and_inf_yukawas() -> None:
+    basis = Spin10YukawaBasis(device=torch.device("cpu"))
+    extractor = DifferentiableSpin10MassExtractor(basis)
+    target = GUTTargetBenchmarks.nufit60("NO")
+    model = BatchedSpin10YukawaTexture(extractor, batch_size=1, mode="M1_10_126", seed=5)
+    with torch.no_grad():
+        masses, yukawas = model.forward_with_yukawas()
+        obs = compute_flavor_observables(masses, ordering="NO")
+
+    # 1. NaN inside Y120 (even when Y10, Y126 are finite and v120 is None)
+    y120_nan = torch.zeros((1, 3, 3), dtype=torch.complex128)
+    y120_nan[0, 0, 1] = complex(float("nan"), 0.0)
+    rep_nan_y120 = evaluate_viability(masses, obs, {**yukawas, "Y120": y120_nan}, target)
+    assert math.isnan(rep_nan_y120.max_yukawa_abs)
+    assert math.isnan(rep_nan_y120.max_yukawa_spec)
+    assert not rep_nan_y120.is_perturbative
+    assert not rep_nan_y120.all_gates_passed
+
+    # 2. NaN inside Y10 followed by finite Y126 must stay NaN (never overwritten by max(nan, val))
+    y10_nan = yukawas["Y10"].clone()  # type: ignore[union-attr]
+    y10_nan[0, 1, 2] = complex(0.0, float("nan"))
+    rep_nan_y10 = evaluate_viability(masses, obs, {**yukawas, "Y10": y10_nan}, target)
+    assert math.isnan(rep_nan_y10.max_yukawa_abs)
+    assert math.isnan(rep_nan_y10.max_yukawa_spec)
+    assert not rep_nan_y10.is_perturbative
+
+    # 3. Inf inside Y126 fails perturbativity cleanly without crashing svdvals
+    y126_inf = yukawas["Y126"].clone()  # type: ignore[union-attr]
+    y126_inf[0, 0, 0] = complex(float("inf"), 0.0)
+    rep_inf_y126 = evaluate_viability(masses, obs, {**yukawas, "Y126": y126_inf}, target)
+    assert math.isinf(rep_inf_y126.max_yukawa_abs)
+    assert math.isinf(rep_inf_y126.max_yukawa_spec)
+    assert not rep_inf_y126.is_perturbative
+    assert not rep_inf_y126.all_gates_passed
