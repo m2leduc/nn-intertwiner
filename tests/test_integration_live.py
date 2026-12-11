@@ -392,12 +392,12 @@ def test_live_lean4_soundness_theorems_independence_and_scoped_specs(tmp_path: P
     )
     assert plugin.run_lean_bundle(ind_bundle).ok
 
-    dep_bundle = compile_sindy_conservation_bundle(
-        {"x": sympy_to_ast(y), "y": sympy_to_ast(-x)},
-        [sympy_to_ast(x**2 + y**2), sympy_to_ast((x**2 + y**2) ** 2)],
-        phase_symbol_order=["x", "y"],
-    )
-    assert not plugin.run_lean_bundle(dep_bundle).ok
+    with pytest.raises(ValueError, match="functional-independence witness"):
+        compile_sindy_conservation_bundle(
+            {"x": sympy_to_ast(y), "y": sympy_to_ast(-x)},
+            [sympy_to_ast(x**2 + y**2), sympy_to_ast((x**2 + y**2) ** 2)],
+            phase_symbol_order=["x", "y"],
+        )
 
 
 @pytest.mark.postgres

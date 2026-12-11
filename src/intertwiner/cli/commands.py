@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 from collections.abc import Sequence
 from importlib import resources
@@ -176,6 +177,40 @@ def _cmd_dashboard(args: argparse.Namespace) -> None:
 
     asyncio.run(run_dashboard_cli(args))
 
+def _cmd_export_lean(args: argparse.Namespace) -> None:
+    from intertwiner.lean4_sindy_conservation.plugin import Lean4ConservationPlugin
+    from intertwiner.lean4_sindy_conservation.prelude import LEAN4_CONSERVATION_PRELUDE
+    from intertwiner.lean4_verifier_plugin.dispatcher import export_formally_proven_to_lake
+
+    report = asyncio.run(
+        export_formally_proven_to_lake(
+            dsn=args.dsn,
+            out_dir=args.out_dir,
+            lean_binary=args.lean_bin,
+            toolchain=args.toolchain,
+            limit=args.limit,
+            verify=args.verify,
+            plugin=Lean4ConservationPlugin(lean_binary=args.lean_bin),
+            conservation_prelude=LEAN4_CONSERVATION_PRELUDE,
+        )
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
+    else:
+        print(
+            f"Exported {report['exported_count']} FORMALLY_PROVEN artifact(s) to {report['out_dir']} "
+            f"(toolchain={report['toolchain']})"
+        )
+        for mod in report["modules"]:
+            print(f"  - {mod['module_name']} ({mod['artifact_kind']}, theorems={len(mod['theorems'])})")
+        if args.verify:
+            print(
+                f"lake build: ok={report['lake_build_ok']} "
+                f"(verified_theorems={report['verified_theorems_count']})"
+            )
+    if args.verify and not report.get("lake_build_ok", False):
+        raise SystemExit(1)
+
 def main(argv: Sequence[str] | None = None) -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -183,7 +218,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command in ("init-db", "worker") and not args.dsn:
+    if args.command in ("init-db", "worker", "export-lean") and not args.dsn:
         parser.error("--dsn is required (or set INTERTWINER_DSN / DATABASE_URL)")
     try:
         if args.command == "init-db":
@@ -196,6 +231,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             _cmd_dashboard(args)
         elif args.command == "train":
             _cmd_train(args)
+        elif args.command == "export-lean":
+            _cmd_export_lean(args)
     except KeyboardInterrupt:
         logger.info("Interrupted by user; shutting down cleanly.")
         raise SystemExit(130) from None

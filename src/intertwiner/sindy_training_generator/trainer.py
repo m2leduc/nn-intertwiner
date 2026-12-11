@@ -133,12 +133,13 @@ def _run_sindy_training_loop(
                 inv_labels.append(1.0 if item.is_exact else 0.0)
                 is_2l_neg = (not item.is_exact) and ("2loop" in item.cegar_tag)
                 inv_is_2loop_cegar.append(is_2l_neg)
+                hi_noise_scale = 1.35 if tr.noise_level >= 1e-3 else 1.0
                 if item.is_exact and "laurent" in item.cegar_tag:
-                    inv_weights.append(1.15 * cegar_neg_weight)
+                    inv_weights.append(1.15 * hi_noise_scale * cegar_neg_weight)
                 elif item.is_exact:
                     inv_weights.append(1.8)
                 elif is_2l_neg:
-                    inv_weights.append(cegar_neg_weight)
+                    inv_weights.append((1.75 if tr.noise_level >= 1e-3 else 1.0) * cegar_neg_weight)
                 else:
                     inv_weights.append(1.0)
             for t_it in tr.term_items:
@@ -176,7 +177,7 @@ def _run_sindy_training_loop(
             f_t = torch.tensor(np.stack(term_feats, axis=0), dtype=torch.float64, device=dev)
             y_t = torch.tensor(term_labels, dtype=torch.float64, device=dev)
             logits_t = s_net.term_logits(f_t)
-            pos_w = torch.tensor(2.0, dtype=torch.float64, device=dev)
+            pos_w = torch.tensor(1.15, dtype=torch.float64, device=dev)
             loss_s = loss_s + term_loss_weight * F_nn.binary_cross_entropy_with_logits(
                 logits_t, y_t, pos_weight=pos_w
             )

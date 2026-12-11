@@ -89,7 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--device", default="auto", type=_device_arg)
     p_search.add_argument("--batch-size", type=_positive_int, default=64)
     p_search.add_argument("--adam-steps", type=_non_negative_int, default=600)
-    p_search.add_argument("--shooting-rounds", type=_positive_int, default=2)
+    p_search.add_argument("--shooting-rounds", type=_positive_int, default=3)
     p_search.add_argument("--max-chi2", type=_positive_float, default=25.0)
     p_search.add_argument("--max-mz-chi2", type=_positive_float, default=35.0)
     p_search.add_argument(
@@ -154,5 +154,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Background trainer sleep seconds (0 = one-shot)",
     )
     p_train.add_argument("--json", action="store_true", help="Emit JSON report")
+
+    p_export = sub.add_parser(
+        "export-lean",
+        help="Export FORMALLY_PROVEN artifacts into a standalone Lean 4 Lake project",
+    )
+    p_export.add_argument(
+        "--dsn",
+        default=default_dsn,
+        help="PostgreSQL DSN (defaults to INTERTWINER_DSN or DATABASE_URL)",
+    )
+    p_export.add_argument("--out-dir", default="./lean4_exported_proofs", help="Target Lake project directory")
+    p_export.add_argument("--lean-bin", default="lean", help="Path to Lean 4 binary")
+    p_export.add_argument(
+        "--toolchain",
+        default=None,
+        help="Explicit lean-toolchain string (auto-detected from lean --version if omitted)",
+    )
+    p_export.add_argument("--limit", type=_positive_int, default=500, help="Max FORMALLY_PROVEN artifacts to export")
+    p_export.add_argument("--verify", action="store_true", help="Run `lake build` and audit `#print axioms`")
+    p_export.add_argument("--json", action="store_true", help="Emit JSON export report")
 
     return parser

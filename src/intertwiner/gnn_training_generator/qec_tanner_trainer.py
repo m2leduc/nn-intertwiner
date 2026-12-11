@@ -153,7 +153,7 @@ def train_equivariant_tanner_bp(
     resumed = decoder is not None
     bp = (decoder or EquivariantTannerNeuralBP(n_iters=n_iters)).to(dev)
     bp.train()
-    effective_lr = lr * 0.25 if resumed else lr
+    effective_lr = lr * 0.10 if resumed else lr
     opt = torch.optim.AdamW(bp.parameters(), lr=effective_lr, weight_decay=0.0)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt, T_max=max(1, steps), eta_min=effective_lr * 0.02
@@ -161,6 +161,9 @@ def train_equivariant_tanner_bp(
 
     loss_hist: list[float] = []
     mined_total = 0
+    ema_loss: float | None = None
+    best_ema = float("inf")
+    best_state: dict[str, torch.Tensor] | None = None
 
     for step in range(1, steps + 1):
         if mine_every > 0 and (step == 1 or step % mine_every == 0):
@@ -172,7 +175,7 @@ def train_equivariant_tanner_bp(
             generator.replay.num_negatives,
             max(
                 1 if generator.replay.num_negatives > 0 else 0,
-                int(round(codes_per_step * generator.shots_per_batch * 0.25)),
+                int(round(codes_per_step * generator.shots_per_batch * 0.15)),
             ),
         )
         neg_samples = generator.replay.sample_negatives(n_neg_shots)
@@ -196,7 +199,7 @@ def train_equivariant_tanner_bp(
 
         mean_loss = total_loss / max(1.0, total_shot_weight)
         mean_loss.backward()
-        torch.nn.utils.clip_grad_norm_(bp.parameters(), max_norm=5.0)
+        torch.nn.utils.clip_grad_norm_(bp.parameters(), max_norm=2.0)
         opt.step()
         sched.step()
 
@@ -209,8 +212,14 @@ def train_equivariant_tanner_bp(
 
         l_val = float(mean_loss.item())
         loss_hist.append(l_val)
+        ema_loss = l_val if ema_loss is None else (0.85 * ema_loss + 0.15 * l_val)
+        if step >= max(1, steps // 4) and ema_loss < best_ema:
+            best_ema = ema_loss
+            best_state = {k: v.detach().clone() for k, v in bp.state_dict().items()}
         generator.curriculum.update(loss=l_val, pass_rate=1.0 - float(np.mean(syn_vals)))
 
+    if best_state is not None:
+        bp.load_state_dict(best_state)
     bp.eval()
     # Plain undamped BP baseline (alpha=1, beta=1, gamma=1, damp=sigmoid(20)~1.0)
     plain_bp = EquivariantTannerNeuralBP(n_iters=bp.n_iters).to(dev)
@@ -251,11 +260,12 @@ def train_equivariant_tanner_bp(
             )
 
     mean_damp = float(torch.sigmoid(bp.logit_damp).mean().item())
+    final_loss_val = best_ema if best_state is not None else (loss_hist[-1] if loss_hist else 0.0)
     manifest: CheckpointManifest | None = None
     if checkpoint_store is not None and steps > 0:
         flat_metrics = {
             "initial_loss": loss_hist[0] if loss_hist else 0.0,
-            "final_loss": loss_hist[-1] if loss_hist else 0.0,
+            "final_loss": final_loss_val,
             "mined_stalled_syndromes": float(mined_total),
             "mean_damp_alpha": mean_damp,
         }
@@ -282,7 +292,7 @@ def train_equivariant_tanner_bp(
 
     return bp, {
         "initial_loss": loss_hist[0] if loss_hist else 0.0,
-        "final_loss": loss_hist[-1] if loss_hist else 0.0,
+        "final_loss": final_loss_val,
         "mined_stalled_syndromes": mined_total,
         "mean_damp_alpha": mean_damp,
         "ood_metrics": ood_metrics,

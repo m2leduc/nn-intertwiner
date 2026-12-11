@@ -73,9 +73,14 @@ class YukawaOuterSearchController(OuterSearchController):
         seed: int = 42,
         device: torch.device | None = None,
     ) -> None:
-        super().__init__(store, exploration_c=exploration_c, seed=seed, device=device)
+        super().__init__(
+            store,
+            exploration_c=exploration_c,
+            seed=seed,
+            device=device,
+            ckpt_root_dir=ckpt_root_dir,
+        )
         self.memory.arms["yukawa_fit"] = ArmStats()
-        self.ckpt_root_dir = Path(ckpt_root_dir) if ckpt_root_dir is not None else None
         self.yukawa_addon = YukawaProposalAddon(
             hyperparams=yukawa_hyperparams,
             ckpt_root_dir=self.ckpt_root_dir,
@@ -132,6 +137,10 @@ class YukawaOuterSearchController(OuterSearchController):
                     patch_hint["include_type_ii"] = True
                 elif "TYPEI_" in tag_u or "|TYPEI|" in tag_u:
                     patch_hint["include_type_ii"] = False
+                if "JCP" in tag_u:
+                    patch_hint["weight_pmns_J"] = 1.0
+                elif "DELTA_PRED" in tag_u:
+                    patch_hint["weight_pmns_J"] = 0.0
             return RepairTicket(
                 source_feedback_id=fb.feedback_id,
                 failed_hash=fb.target_hash,
@@ -165,6 +174,29 @@ class YukawaOuterSearchController(OuterSearchController):
             self._pending_round_signals = None
             return cached
         verified, n_fb, n_matches = await super().ingest_blackboard_signals()
+        # Deduplicate repair tickets by (arm, violation, config) and cap queue depth so
+        # repeated NO failures cannot starve IO or other search arms.
+        if len(self.memory.repair_queue) > 1:
+            seen_keys: set[tuple[Any, ...]] = set()
+            deduped: list[RepairTicket] = []
+            for tkt in self.memory.repair_queue:
+                h = tkt.patch_hint
+                sig: tuple[Any, ...] = (
+                    (tkt.target_arm, h.get("mode"), h.get("ordering"), h.get("include_type_ii"))
+                    if tkt.target_arm == "yukawa_fit"
+                    else (
+                        tkt.target_arm,
+                        tkt.violation_code,
+                        h.get("mode"),
+                        h.get("ordering"),
+                        h.get("include_type_ii"),
+                    )
+                )
+                if sig not in seen_keys:
+                    seen_keys.add(sig)
+                    deduped.append(tkt)
+            self.memory.repair_queue.clear()
+            self.memory.repair_queue.extend(deduped[-4:])
         by_hash = getattr(self, "_last_by_hash", {})
         verified_hashes = {r.canonical_hash for r in verified} | {
             h

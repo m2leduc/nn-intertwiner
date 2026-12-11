@@ -310,9 +310,6 @@ def train_yukawa_flow_prior(
     else:
         flow = flow.to(dev)
 
-    effective_neg_margin = (
-        -1.0 * float(flow.theta_dim) if neg_logp_margin is None else float(neg_logp_margin)
-    )
     effective_lr = lr * 0.25 if resumed else lr
     opt = torch.optim.AdamW(flow.parameters(), lr=effective_lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -320,6 +317,7 @@ def train_yukawa_flow_prior(
     )
     t_gen = torch.Generator(device=dev).manual_seed(generator.seed + 505)
     nll_history: list[float] = []
+    neg_pen_history: list[float] = []
     last_neg_pen = 0.0
 
     flow.train()
@@ -335,19 +333,12 @@ def train_yukawa_flow_prior(
         )
 
         # Gaussian dequantization jitter on replayed positive blobs prevents RealNVP delta collapse
-        if replay_jitter_std > 0.0 and len(mb.verified_positives) > 0:
-            jitter = (
-                replay_jitter_std
-                * flow.theta_std.unsqueeze(0)
-                * torch.randn(
-                    (len(mb.verified_positives), flow.theta_dim),
-                    dtype=torch.float64,
-                    device=dev,
-                    generator=t_gen,
-                )
+        if replay_jitter_std > 0.0 and mb.verified_positives:
+            eps = torch.randn(
+                (len(mb.verified_positives), flow.theta_dim), dtype=torch.float64, device=dev, generator=t_gen
             )
             t_pos = t_pos.clone()
-            t_pos[n_syn:] = t_pos[n_syn:] + jitter
+            t_pos[n_syn:] += replay_jitter_std * flow.theta_std.unsqueeze(0) * eps
 
         opt.zero_grad(set_to_none=True)
         logp_pos = flow.log_prob(t_pos, c_pos)
@@ -357,16 +348,20 @@ def train_yukawa_flow_prior(
         if mb.counterexamples:
             t_neg = torch.tensor(
                 np.stack([np.asarray(n.payload["theta"], dtype=np.float64) for n in mb.counterexamples]),
-                dtype=torch.float64,
-                device=dev,
+                dtype=torch.float64, device=dev,
             )
             c_neg = torch.tensor(
                 np.stack([np.asarray(n.payload["condition"], dtype=np.float64) for n in mb.counterexamples]),
-                dtype=torch.float64,
-                device=dev,
+                dtype=torch.float64, device=dev,
+            )
+            effective_neg_margin = (
+                float(logp_pos.detach().mean().item()) - 0.75 * float(flow.theta_dim)
+                if neg_logp_margin is None
+                else float(neg_logp_margin)
             )
             logp_neg = flow.log_prob(t_neg, c_neg)
             loss_neg = torch.mean(F_nn.relu(logp_neg - effective_neg_margin))
+            neg_pen_history.append(float(loss_neg.item()))
 
         loss = loss_nll + neg_margin_weight * loss_neg
         loss.backward()
@@ -381,6 +376,7 @@ def train_yukawa_flow_prior(
 
     initial_nll = float(np.mean(nll_history[: min(5, len(nll_history))])) if nll_history else 0.0
     final_nll = float(np.mean(nll_history[-min(10, len(nll_history)) :])) if nll_history else 0.0
+    mean_neg_pen = float(np.mean(neg_pen_history[-10:])) if neg_pen_history else last_neg_pen
 
     # Post-training warm-start validation across NO & IO targets vs random initialization
     flow.eval()
@@ -394,7 +390,7 @@ def train_yukawa_flow_prior(
         save_metrics: dict[str, float] = {
             "initial_nll": initial_nll,
             "final_nll": final_nll,
-            "neg_margin_loss": last_neg_pen,
+            "neg_margin_loss": mean_neg_pen,
             "skipped_mode_blobs": float(skipped_mode_blobs),
             "skipped_high_chi2_blobs": float(skipped_high_chi2_blobs),
         }
@@ -430,7 +426,7 @@ def train_yukawa_flow_prior(
     return flow, {
         "initial_nll": initial_nll,
         "final_nll": final_nll,
-        "neg_margin_loss": last_neg_pen,
+        "neg_margin_loss": mean_neg_pen,
         "skipped_mode_blobs": skipped_mode_blobs,
         "skipped_high_chi2_blobs": skipped_high_chi2_blobs,
         "warm_start_validation": warm_val,

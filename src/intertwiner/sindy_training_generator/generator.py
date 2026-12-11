@@ -190,8 +190,13 @@ class SINDyTrajectoryGenerator(_FamilyGeneratorMixin, BaseTrainingGenerator[SIND
         while len(chosen) < batch_size:
             chosen.append(self.families[int(self.rng.integers(0, len(self.families)))])
 
-        for fam in chosen:
-            nl = 10.0 ** float(self.rng.uniform(lo_log, eff_hi))
+        hi_noise_hi = min(hi_log, max(eff_hi, -2.0))
+        hi_noise_lo = min(hi_noise_hi, max(lo_log, -2.7))
+        for idx_c, fam in enumerate(chosen):
+            if ("1loop" in fam or "2loop" in fam) and (idx_c % 2 == 0) and hi_noise_lo < hi_noise_hi:
+                nl = 10.0 ** float(self.rng.uniform(hi_noise_lo, hi_noise_hi))
+            else:
+                nl = 10.0 ** float(self.rng.uniform(lo_log, eff_hi))
             out.append(self.generate_family_sample(fam, noise_level=nl))
         return out
 

@@ -62,6 +62,18 @@ def _validate_csr_matrix(mat: SparseMatrixCSR, label: str) -> None:
             if abs(v).bit_length() > MAX_INT_BITS:
                 raise ValueError(f"CSR matrix {label} value exceeds {MAX_INT_BITS}-bit cap.")
 
+def _lean_chunked_array_literal(items: Sequence[str], chunk_size: int = 128) -> str:
+    """Emit a Lean 4 Array literal with O(log N) elaboration depth via balanced chunk trees."""
+    if not items:
+        return "#[]"
+    chunks = ["#[\n  " + ",\n  ".join(items[i : i + chunk_size]) + "\n]" for i in range(0, len(items), chunk_size)]
+    def _tree(lo: int, hi: int) -> str:
+        if hi - lo == 1:
+            return chunks[lo]
+        mid = (lo + hi) // 2
+        return f"(Array.append {_tree(lo, mid)} {_tree(mid, hi)})"
+    return _tree(0, len(chunks))
+
 def _csr_to_lean_array_literal(mat: SparseMatrixCSR) -> str:
     rows: list[str] = []
     for r in range(mat.shape[0]):
@@ -72,13 +84,24 @@ def _csr_to_lean_array_literal(mat: SparseMatrixCSR) -> str:
             v_str = f"({v})" if v < 0 else str(v)
             entries.append(f"({c}, {v_str})")
         rows.append("[" + ", ".join(entries) + "]")
-    return "#[\n  " + ",\n  ".join(rows) + "\n]"
+    return _lean_chunked_array_literal(rows)
 
 @dataclass(frozen=True)
 class LeanObligationBundle:
     lean_source: str
     theorem_names: tuple[str, ...]
     checked_axioms: tuple[str, ...]
+
+def _build_core_bundle(
+    blocks: Sequence[str], theorems: Sequence[str], axioms: Sequence[str]
+) -> LeanObligationBundle:
+    src = (
+        LEAN4_CORE_PRELUDE
+        + "\nopen PhysicsBlackboard\n\nset_option maxRecDepth 8192\nset_option maxHeartbeats 1000000\n\n"
+        + "\n\n".join(blocks)
+        + "\n"
+    )
+    return LeanObligationBundle(src, tuple(theorems), tuple(axioms))
 
 _MAX_ANOMALY_TERMS = 256
 
@@ -289,13 +312,7 @@ def compile_algebraic_spec_obligations(payload: dict[str, Any]) -> LeanObligatio
             "(refusing to award FORMALLY_PROVEN on trivial or self-declared tautologies)."
         )
 
-    src = (
-        LEAN4_CORE_PRELUDE
-        + "\nopen PhysicsBlackboard\n\nset_option maxRecDepth 8192\n\n"
-        + "\n\n".join(blocks)
-        + "\n"
-    )
-    return LeanObligationBundle(src, tuple(theorems), tuple(axioms))
+    return _build_core_bundle(blocks, theorems, axioms)
 
 def compile_discrete_complex_obligations(payload: dict[str, Any]) -> LeanObligationBundle:
     """Translate DiscreteComplexSpec boundary_ops into Lean 4 d_{k-1} * d_k == 0 proofs."""
@@ -356,13 +373,7 @@ def compile_discrete_complex_obligations(payload: dict[str, Any]) -> LeanObligat
     if not theorems:
         raise ValueError("DiscreteComplexSpec has no consecutive boundary_ops pairs to verify.")
 
-    src = (
-        LEAN4_CORE_PRELUDE
-        + "\nopen PhysicsBlackboard\n\nset_option maxRecDepth 8192\n\n"
-        + "\n\n".join(blocks)
-        + "\n"
-    )
-    return LeanObligationBundle(src, tuple(theorems), tuple(axioms))
+    return _build_core_bundle(blocks, theorems, axioms)
 
 def compile_lie_structure_constant_blocks(
     spec: DynamicalInvariantSpec,
@@ -403,7 +414,7 @@ def compile_lie_structure_constant_blocks(
             v_str = f"({ival})" if ival < 0 else str(ival)
             buckets[(a1 - 1) * dim + (b1 - 1)].append(f"({c1 - 1}, {v_str})")
 
-    table_lit = "#[\n  " + ",\n  ".join("[" + ", ".join(b) + "]" for b in buckets) + "\n]"
+    table_lit = _lean_chunked_array_literal(["[" + ", ".join(b) + "]" for b in buckets])
     blocks = [
         f"def lie_dim : Nat := {dim}",
         f"def lie_sc_table : Array (List (Nat × Int)) := {table_lit}",
@@ -453,13 +464,7 @@ def compile_dynamical_invariant_obligations(payload: dict[str, Any]) -> LeanObli
             "refusing tautological canonicalization certification."
         )
 
-    src = (
-        LEAN4_CORE_PRELUDE
-        + "\nopen PhysicsBlackboard\n\nset_option maxRecDepth 8192\n\n"
-        + "\n\n".join(blocks)
-        + "\n"
-    )
-    return LeanObligationBundle(src, tuple(theorems), tuple(axioms))
+    return _build_core_bundle(blocks, theorems, axioms)
 
 def compile_expr_identities_bundle(
     identities: Sequence[tuple[str, ExprAST, ExprAST]]
@@ -485,10 +490,4 @@ def compile_expr_identities_bundle(
         theorems.append(safe_thm)
         axioms.append(f"LEAN4_{safe_thm.upper()}")
 
-    src = (
-        LEAN4_CORE_PRELUDE
-        + "\nopen PhysicsBlackboard\n\nset_option maxRecDepth 8192\n\n"
-        + "\n\n".join(blocks)
-        + "\n"
-    )
-    return LeanObligationBundle(src, tuple(theorems), tuple(axioms))
+    return _build_core_bundle(blocks, theorems, axioms)

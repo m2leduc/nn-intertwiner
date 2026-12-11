@@ -254,7 +254,13 @@ class OuterSearchController:
                 },
             )
 
-        if code in {"INVARIANT_DRIFT_EXCEEDED", "JACOBI_IDENTITY_FAILED", "NON_COMPACT_REAL_FORM"}:
+        if code in {
+            "INVARIANT_DRIFT_EXCEEDED",
+            "JACOBI_IDENTITY_FAILED",
+            "NON_COMPACT_REAL_FORM",
+            "LEAN4_PROOF_REJECTED",
+            "EMPTY_DYNAMICAL_INVARIANT",
+        }:
             return RepairTicket(
                 source_feedback_id=fb.feedback_id,
                 failed_hash=fb.target_hash,

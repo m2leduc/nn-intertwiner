@@ -69,17 +69,17 @@ logger = logging.getLogger(__name__)
 @dataclass
 class YukawaAdaptiveHyperparams:
     """Adaptive optimizer, UV-IR shooting, and gate parameters refined by counterexamples."""
-    batch_size: int = 32
-    adam_steps: int = 400
+    batch_size: int = 48
+    adam_steps: int = 600
     adam_lr: float = 2.5e-2
-    top_k_polish: int = 3
-    lbfgs_steps: int = 60
+    top_k_polish: int = 4
+    lbfgs_steps: int = 80
     basin_hops: int = 2
     reg_weight: float = 10.0
     max_chi2_accept: float = 25.0
     yukawa_safety_margin: float = 0.0
     # 2-loop UV-to-IR target shooting & two-stage unification settings
-    shooting_rounds: int = 2
+    shooting_rounds: int = 3
     shooting_damping: float = 0.6
     rg_loop_order: Literal[1, 2] = 2
     rg_points_per_segment: int = 40
@@ -137,6 +137,8 @@ class YukawaProposalAddon:
             )
         ]
         self._cursor = 0
+        self._seed_step = 0
+        self._repairs_by_config: dict[ConfigGridKey, int] = {}
 
         # Per-configuration refined GUT targets persisted across shooting iterations
         self.targets_by_config: dict[ConfigGridKey, GUTTargetBenchmarks] = {}
@@ -208,6 +210,14 @@ class YukawaProposalAddon:
             key: ConfigGridKey = (mode, ordering, use_t2, w_cp)
             cfg_hp = self.get_config_hp(key)
             code = repair.violation_code
+            if self._repairs_by_config.get(key, 0) >= 2:
+                mode, ordering, use_t2, w_cp = self._grid[self._cursor % len(self._grid)]
+                key = (mode, ordering, use_t2, w_cp)
+                cfg_hp = self.get_config_hp(key)
+                self._cursor += 1
+                code = ""
+            else:
+                self._repairs_by_config[key] = self._repairs_by_config.get(key, 0) + 1
 
             if code in {"NON_PERTURBATIVE_YUKAWA", "RG_LANDAU_POLE_HIT"}:
                 cfg_hp.reg_weight = min(200.0, cfg_hp.reg_weight * 2.5)
@@ -250,8 +260,9 @@ class YukawaProposalAddon:
             mode, ordering, use_t2, w_cp = self._grid[self._cursor % len(self._grid)]
             key = (mode, ordering, use_t2, w_cp)
             cfg_hp = self.get_config_hp(key)
+            self._cursor += 1
 
-        self._cursor += 1
+        self._seed_step += 1
         self._last_config_key = key
         cfg = OptimizerConfig(
             mode=mode,
@@ -265,7 +276,7 @@ class YukawaProposalAddon:
             lbfgs_steps=cfg_hp.lbfgs_steps,
             basin_hops=cfg_hp.basin_hops,
             reg_weight=cfg_hp.reg_weight,
-            seed=self.seed + 53 * self._cursor,
+            seed=self.seed + 53 * self._seed_step,
         )
         gates = YukawaAcceptanceGates(max_chi2_accept=cfg_hp.max_chi2_accept)
         return cfg, key, gates
@@ -428,6 +439,30 @@ class YukawaProposalAddon:
 
         assert best_tuple is not None
         best_pkg, best_fit, best_rt = best_tuple
+
+        if best_rt.chi2_mz_total > cfg_hp.max_mz_chi2_accept:
+            failing_checks = sorted(
+                (c for c in best_rt.bridge.commuting_checks if not c.exact_symbolic_match),
+                key=lambda c: c.discrepancy_norm,
+                reverse=True,
+            )[:3]
+            detail = ", ".join(f"{c.source_op}={c.discrepancy_norm:.2f}" for c in failing_checks)
+            brk = getattr(best_rt, "chi2_mz_breakdown", None)
+            brk_detail = (
+                ", ".join(
+                    f"{k}={v:.1f}"
+                    for k, v in sorted(brk.items(), key=lambda kv: kv[1], reverse=True)[:4]
+                )
+                if isinstance(brk, dict) and brk
+                else "n/a"
+            )
+            logger.info(
+                "Yukawa M_Z fit %s stalled at chi2_mz=%.2f (sectors: %s | checks: %s)",
+                best_fit.config.label,
+                best_rt.chi2_mz_total,
+                brk_detail,
+                detail or "none",
+            )
 
         tag = f"yukawa_{best_fit.config.label.replace('|', '_')}_shoot{len(chi2_mz_hist)}"
         if repair is not None:

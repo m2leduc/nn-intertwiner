@@ -24,12 +24,12 @@ def jacobiSum (dim : Nat) (table : Array (List (Nat × Int))) (i j k c : Nat) : 
 def lieTableBoundsOk (dim : Nat) (table : Array (List (Nat × Int))) : Bool :=
   dim > 0
   && table.size == dim * dim
-  && table.toList.all (fun row => row.all (fun p => p.1 < dim))
+  && csrBoundsOk dim table
 
 def checkLieAntisym (dim : Nat) (table : Array (List (Nat × Int))) : Bool :=
   lieTableBoundsOk dim table &&
-  (List.range dim).all fun a =>
-    (List.range dim).all fun b =>
+  allRange dim fun a =>
+    allRange dim fun b =>
       if a == b then
         ((scRow dim table a a).foldl (fun acc p => addAssoc p.1 p.2 acc) []).isEmpty
       else if a < b then
@@ -60,11 +60,11 @@ theorem checkLieAntisym_sound (dim : Nat) (table : Array (List (Nat × Int)))
     (∀ a b c, a < dim → b < dim →
       scEntry dim table a b c + scEntry dim table b a c = 0) := by
   simp only [checkLieAntisym, lieTableBoundsOk, Bool.and_eq_true, decide_eq_true_eq,
-             beq_iff_eq, List.all_eq_true, List.mem_range] at h
+             beq_iff_eq] at h
   rcases h with ⟨⟨⟨hdim, hsz⟩, _⟩, hall⟩
   have hdiag : ∀ a c, a < dim → scEntry dim table a a c = 0 := by
     intro a c ha
-    have h1 := hall a ha a ha
+    have h1 := allRange_sound dim _ (allRange_sound dim _ hall a ha) a ha
     simp only [↓reduceIte] at h1
     have h0 := rowEntry_eq_zero_of_isEmpty c _ h1
     rw [rowEntry_foldl_addAssoc, rowEntry, Int.add_zero] at h0
@@ -73,7 +73,7 @@ theorem checkLieAntisym_sound (dim : Nat) (table : Array (List (Nat × Int)))
       scEntry dim table a b c + scEntry dim table b a c = 0 := by
     intro a b c ha hb
     rcases Nat.lt_trichotomy a b with hlt | heq | hgt
-    · have h1 := hall a ha b hb
+    · have h1 := allRange_sound dim _ (allRange_sound dim _ hall a ha) b hb
       simp only [Nat.ne_of_lt hlt, ↓reduceIte, hlt] at h1
       have h0 := rowEntry_eq_zero_of_isEmpty c _ h1
       rw [rowEntry_foldl_addAssoc, rowEntry_foldl_addAssoc, rowEntry, Int.add_zero] at h0
@@ -82,7 +82,7 @@ theorem checkLieAntisym_sound (dim : Nat) (table : Array (List (Nat × Int)))
     · subst heq
       rw [hdiag a c ha]
       decide
-    · have h1 := hall b hb a ha
+    · have h1 := allRange_sound dim _ (allRange_sound dim _ hall b hb) a ha
       simp only [Nat.ne_of_lt hgt, ↓reduceIte, hgt] at h1
       have h0 := rowEntry_eq_zero_of_isEmpty c _ h1
       rw [rowEntry_foldl_addAssoc, rowEntry_foldl_addAssoc, rowEntry, Int.add_zero] at h0
@@ -144,17 +144,17 @@ def jacobiSparseOk (dim : Nat) (table : Array (List (Nat × Int))) (i j k : Nat)
 
 def checkLieJacobi (dim : Nat) (table : Array (List (Nat × Int))) : Bool :=
   lieTableBoundsOk dim table &&
-  (List.range dim).all fun i =>
-    (List.range dim).all fun j =>
+  allRange dim fun i =>
+    allRange dim fun j =>
       if i < j then
-        (List.range dim).all fun k =>
+        allRange dim fun k =>
           if j < k then jacobiSparseOk dim table i j k else true
       else true
 
 theorem scRow_bounds_of_lieTableBoundsOk (dim : Nat) (table : Array (List (Nat × Int)))
     (hb : lieTableBoundsOk dim table = true) (a b : Nat) (ha : a < dim) (hb' : b < dim) :
     csrRowBoundsOk dim (scRow dim table a b) = true := by
-  simp only [lieTableBoundsOk, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, List.all_eq_true] at hb
+  simp only [lieTableBoundsOk, csrBoundsOk, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hb
   rcases hb with ⟨⟨_, hsz⟩, hall⟩
   have hidx : a * dim + b < table.size := by
     rw [hsz]
@@ -162,9 +162,7 @@ theorem scRow_bounds_of_lieTableBoundsOk (dim : Nat) (table : Array (List (Nat �
     have h2 : a * dim + b < a * dim + dim := Nat.add_lt_add_left hb' (a * dim)
     rw [Nat.add_mul, Nat.one_mul] at h1
     exact Nat.lt_of_lt_of_le h2 h1
-  have hmem : scRow dim table a b ∈ table.toList := array_getD_mem_toList table (a * dim + b) [] hidx
-  simp only [csrRowBoundsOk, List.all_eq_true, decide_eq_true_eq]
-  exact hall _ hmem
+  exact allRange_sound table.size _ hall (a * dim + b) hidx
 
 theorem jacobiSum_of_sparseOk (dim : Nat) (table : Array (List (Nat × Int)))
     (hb : lieTableBoundsOk dim table = true)
@@ -237,14 +235,14 @@ theorem checkLieJacobi_sound (dim : Nat) (table : Array (List (Nat × Int)))
     ∀ i j k c, i < dim → j < dim → k < dim →
       jacobiSum dim table i j k c = 0 := by
   have ⟨_, _, hdiag, hanti⟩ := checkLieAntisym_sound dim table hAnti
-  simp only [checkLieJacobi, Bool.and_eq_true, List.all_eq_true, List.mem_range] at hJac
+  simp only [checkLieJacobi, Bool.and_eq_true] at hJac
   rcases hJac with ⟨hb, hall⟩
   have hord : ∀ a b d c, a < dim → b < dim → d < dim → a < b → b < d →
       jacobiSum dim table a b d c = 0 := by
     intro a b d c ha hb' hd hab hbd
-    have h1 := hall a ha b hb'
-    simp only [hab, ↓reduceIte, List.all_eq_true, List.mem_range] at h1
-    have h2 := h1 d hd
+    have h1 := allRange_sound dim _ (allRange_sound dim _ hall a ha) b hb'
+    simp only [hab, ↓reduceIte] at h1
+    have h2 := allRange_sound dim _ h1 d hd
     simp only [hbd, ↓reduceIte] at h2
     exact jacobiSum_of_sparseOk dim table hb a b d c ha hb' hd h2
   intro i j k c hi hj hk
