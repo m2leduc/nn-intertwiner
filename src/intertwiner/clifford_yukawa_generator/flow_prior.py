@@ -391,6 +391,7 @@ def train_yukawa_flow_prior(
             "initial_nll": initial_nll,
             "final_nll": final_nll,
             "neg_margin_loss": mean_neg_pen,
+            "num_positive_replays": float(generator.replay.num_positives),
             "skipped_mode_blobs": float(skipped_mode_blobs),
             "skipped_high_chi2_blobs": float(skipped_high_chi2_blobs),
         }
@@ -398,6 +399,8 @@ def train_yukawa_flow_prior(
             for suffix, key in (
                 ("best_chi2", "best_chi2_gut"),
                 ("median_chi2", "median_chi2_gut"),
+                ("random_best_chi2", "random_best_chi2_gut"),
+                ("random_median_chi2", "random_median_chi2_gut"),
                 ("hybrid_best_chi2", "hybrid_best_chi2_gut"),
                 ("hybrid_median_chi2", "hybrid_median_chi2_gut"),
                 ("pert_frac", "perturbative_frac"),

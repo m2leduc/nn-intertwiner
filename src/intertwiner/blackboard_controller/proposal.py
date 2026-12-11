@@ -197,6 +197,7 @@ class ProposalEngine(_RgAndSindyProposalMixin):
             arch = meta.get("arch_config", {})
             layer = GaugeEquivariantSimplicialLayer(hidden_dim=int(arch.get("hidden_dim", 16)))
             man = cstore.load_into(layer, latest_h, device=self.device, verify_hash=True)
+            layer.eval()
             return layer, man.model_version_tag
         except CheckpointIntegrityError:
             raise
@@ -217,6 +218,7 @@ class ProposalEngine(_RgAndSindyProposalMixin):
             arch = meta.get("arch_config", {})
             bp = EquivariantTannerNeuralBP(n_iters=int(arch.get("n_iters", 8)))
             man = cstore.load_into(bp, latest_h, device=self.device, verify_hash=True)
+            bp.eval()
             return bp, man.model_version_tag
         except CheckpointIntegrityError:
             raise
@@ -348,7 +350,12 @@ class ProposalEngine(_RgAndSindyProposalMixin):
         combined_ew = torch.zeros((16, 16), dtype=torch.complex128, device=self.device)
         for y_name in tpl["yuk"]:
             # Assign realistic hierarchical scales so mass ratios & seesaw remain well-conditioned
-            scale = 1e14 if y_name == "Delta_R_126" else float(self.np_rng.uniform(1.0, 175.0))
+            if y_name == "Delta_R_126":
+                scale = 1e14
+            elif y_name == "Delta_L_126":
+                scale = float(10.0 ** float(self.np_rng.uniform(-11.5, -9.5)))
+            else:
+                scale = float(self.np_rng.uniform(1.0, 175.0))
             mat = scale * yuk_map[y_name]
             yuk_mats.append(mat)
             combined_ew = combined_ew + mat
@@ -356,14 +363,22 @@ class ProposalEngine(_RgAndSindyProposalMixin):
         adj_vevs = [adj_lib[a_name] for a_name in tpl["adj"]]
         mass_rep = sm_ana.extract_fermion_masses(combined_ew) if yuk_mats else None
 
-        # Anchor provenance to a verified AlgebraicSpec parent if available
-        alg_parents = [
-            p.canonical_hash
+        # Anchor provenance to a verified Spin(10) (D5) AlgebraicSpec parent when available
+        alg_parent_rows = [
+            p
             for p in verified_parents
             if p.artifact_kind in ("ALGEBRAIC_SPEC", "SYMMETRY_CHAIN")
             and p.canonical_hash not in memory.refuted_hashes
         ]
-        src_hash = alg_parents[0] if alg_parents else "uv_spin10_cl10_0"
+        d5_parent = next(
+            (
+                p.canonical_hash
+                for p in alg_parent_rows
+                if p.payload.get("cartan_type") == "D5" or p.payload.get("uv_cartan_type") == "D5"
+            ),
+            None,
+        )
+        src_hash = d5_parent or (alg_parent_rows[0].canonical_hash if alg_parent_rows else "uv_spin10_cl10_0")
 
         stage_name = str(tpl["name"])
         higgs_rep = analyze_higgs_breaking_pattern(
@@ -381,5 +396,5 @@ class ProposalEngine(_RgAndSindyProposalMixin):
             higgs_rep.u1_center_dim,
             higgs_rep.is_net_chiral,
         )
-        parent_hashes = [src_hash] if alg_parents else []
+        parent_hashes = [src_hash] if alg_parent_rows else []
         return higgs_rep.bridge.model_dump(mode="json"), parent_hashes, f"higgs_{stage_name}", niche

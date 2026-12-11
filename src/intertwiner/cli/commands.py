@@ -167,6 +167,7 @@ def _cmd_search(args: argparse.Namespace) -> None:
         blob_root_dir=args.blob_dir,
         ckpt_root_dir=args.ckpt_dir,
         yukawa_hyperparams=hp,
+        seed=getattr(args, "seed", 42),
         device=device,
     )
     max_r = None if args.rounds <= 0 else args.rounds

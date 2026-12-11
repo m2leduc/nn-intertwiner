@@ -87,6 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--rounds", type=_non_negative_int, default=0, help="0 = infinite in PG mode")
     p_search.add_argument("--sleep", type=_non_negative_float, default=2.0)
     p_search.add_argument("--device", default="auto", type=_device_arg)
+    p_search.add_argument("--seed", type=int, default=42)
     p_search.add_argument("--batch-size", type=_positive_int, default=64)
     p_search.add_argument("--adam-steps", type=_non_negative_int, default=600)
     p_search.add_argument("--shooting-rounds", type=_positive_int, default=8)
@@ -144,7 +145,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Spin(10) Yukawa texture mode (for target=yukawa|all)",
     )
     p_train.add_argument("--type-ii", action="store_true", help="Include Type-II seesaw in Yukawa flow prior")
-    p_train.add_argument("--qec-iters", type=_positive_int, default=8, help="BP iterations for QEC Tanner Neural BP")
+    p_train.add_argument(
+        "--qec-iters",
+        type=_positive_int,
+        default=None,
+        help="BP iterations for QEC Tanner Neural BP (default: adopt checkpoint on --resume, else 8)",
+    )
     p_train.add_argument("--feedback-limit", type=_positive_int, default=64, help="Max counterexample rows per cycle")
     p_train.add_argument("--resume", action="store_true", help="Resume from latest checkpoint when available")
     p_train.add_argument(

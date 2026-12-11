@@ -42,7 +42,7 @@ async def run_training_targets(
     include_type_ii: bool = False,
     feedback_limit: int = 64,
     resume: bool = False,
-    qec_iters: int = 8,
+    qec_iters: int | None = None,
     feedback_cursors: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """

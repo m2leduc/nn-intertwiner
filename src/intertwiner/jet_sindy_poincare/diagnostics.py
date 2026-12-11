@@ -70,44 +70,82 @@ def estimate_lyapunov_spectrum(
         if abs(dt) < 1e-15:
             continue
         J0, J1 = J_seq[k], J_seq[k + 1]
+        if not (np.all(np.isfinite(J0)) and np.all(np.isfinite(J1))):
+            continue
         j_norm = max(float(np.linalg.norm(J0, ord=2)), float(np.linalg.norm(J1, ord=2)))
         stiffness = abs(dt) * j_norm
+        if not math.isfinite(stiffness):
+            continue
         if stiffness <= 0.5:
             # Fast midpoint RK2 tangent propagator for dQ/dt = J(t) Q
             Q_mid = Q + 0.5 * dt * (J0 @ Q)
             Q_next = Q + dt * (0.5 * (J0 + J1) @ Q_mid)
-        elif _scipy_expm is not None:
-            # A-stable sub-stepped matrix exponential on stiff segments
-            n_sub = min(32, max(2, int(math.ceil(stiffness))))
+            if not np.all(np.isfinite(Q_next)):
+                continue
+            Q, R = np.linalg.qr(Q_next)
+            diag = np.maximum(np.abs(np.diag(R)), 1e-300)
+            log_sum += np.log(diag)
+            total_time += abs(dt)
+        elif _scipy_expm is not None and stiffness <= 512.0:
+            # A-stable sub-stepped matrix exponential with per-substep QR re-orthonormalization
+            n_sub = min(64, max(2, int(math.ceil(stiffness / 8.0))))
             h_sub = dt / float(n_sub)
-            Q_next = Q
+            step_ok = True
+            Q_cur = Q
+            sub_log = np.zeros(N, dtype=np.float64)
             for s in range(n_sub):
                 alpha = (s + 0.5) / float(n_sub)
                 J_sub = (1.0 - alpha) * J0 + alpha * J1
-                Q_next = np.asarray(_scipy_expm(h_sub * J_sub), dtype=np.float64) @ Q_next
+                M_sub = np.asarray(_scipy_expm(h_sub * J_sub), dtype=np.float64)
+                if not np.all(np.isfinite(M_sub)):
+                    step_ok = False
+                    break
+                Q_next = M_sub @ Q_cur
+                if not np.all(np.isfinite(Q_next)):
+                    step_ok = False
+                    break
+                Q_cur, R = np.linalg.qr(Q_next)
+                sub_log += np.log(np.maximum(np.abs(np.diag(R)), 1e-300))
+            if step_ok and np.all(np.isfinite(sub_log)):
+                Q = Q_cur
+                log_sum += sub_log
+                total_time += abs(dt)
+        elif stiffness > 512.0:
+            # Extreme stiffness fallback (avoids float64 overflow in expm(h * J))
+            J_mid = 0.5 * (J0 + J1)
+            eigs_re = np.sort(np.linalg.eigvals(dt * J_mid).real)[::-1]
+            if np.all(np.isfinite(eigs_re)):
+                log_sum += np.clip(eigs_re, -1e6, 1e6)
+                total_time += abs(dt)
         else:
-            n_sub = max(2, int(math.ceil(stiffness / 0.25)))
+            n_sub = min(256, max(2, int(math.ceil(stiffness / 0.25))))
             h_sub = dt / float(n_sub)
-            Q_next = Q
+            step_ok = True
+            Q_cur = Q
+            sub_log = np.zeros(N, dtype=np.float64)
             for s in range(n_sub):
                 a0 = s / float(n_sub)
                 a1 = (s + 1) / float(n_sub)
                 Ja = (1.0 - a0) * J0 + a0 * J1
                 Jb = (1.0 - a1) * J0 + a1 * J1
-                Q_mid = Q_next + 0.5 * h_sub * (Ja @ Q_next)
-                Q_next = Q_next + h_sub * (0.5 * (Ja + Jb) @ Q_mid)
-        Q, R = np.linalg.qr(Q_next)
-        diag = np.abs(np.diag(R))
-        diag = np.maximum(diag, 1e-300)
-        log_sum += np.log(diag)
-        total_time += abs(dt)
+                Q_mid = Q_cur + 0.5 * h_sub * (Ja @ Q_cur)
+                Q_next = Q_cur + h_sub * (0.5 * (Ja + Jb) @ Q_mid)
+                if not np.all(np.isfinite(Q_next)):
+                    step_ok = False
+                    break
+                Q_cur, R = np.linalg.qr(Q_next)
+                sub_log += np.log(np.maximum(np.abs(np.diag(R)), 1e-300))
+            if step_ok and np.all(np.isfinite(sub_log)):
+                Q = Q_cur
+                log_sum += sub_log
+                total_time += abs(dt)
 
-    if total_time < 1e-12:
+    if total_time < 1e-12 or not np.all(np.isfinite(log_sum)):
         return [0.0] * N
     # Sign follows flow direction (t_end - t_start)
     direction = 1.0 if (t_arr[-1] >= t_arr[0]) else -1.0
     spec = sorted((direction * log_sum / total_time).tolist(), reverse=True)
-    return [float(v) for v in spec]
+    return [float(v) if math.isfinite(v) else 0.0 for v in spec]
 
 def estimate_koopman_eigenvalues_edmd(
     t_arr: np.ndarray,
@@ -182,6 +220,8 @@ def estimate_koopman_eigenvalues_edmd(
             continue
         # Signed dt_mean preserves continuous-time eigenvalue sign on backward-time RG flows
         lam = np.log(complex(mu_k)) / dt_mean
+        if not (math.isfinite(lam.real) and math.isfinite(lam.imag)):
+            continue
         re_val = 0.0 if abs(lam.real) < 1e-10 else float(lam.real)
         im_val = 0.0 if abs(lam.imag) < 1e-10 else float(lam.imag)
         cont.append((re_val, im_val))

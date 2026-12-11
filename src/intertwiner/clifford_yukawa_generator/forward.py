@@ -218,12 +218,24 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
         ingested = 0
         skipped_mode = 0
         skipped_chi2 = 0
+        cand_records: list[tuple[float, str, Any]] = []
         for h in blob_store.list_blob_hashes():
-            if ingested >= limit:
-                break
             rec = blob_store.get_record(h)
             if rec.blob_kind != "GUT_YUKAWA_BOUNDARY":
                 continue
+            raw_c2 = rec.metadata.get("chi2_mz")
+            sort_key = (
+                float(raw_c2)
+                if isinstance(raw_c2, (int, float))
+                and not isinstance(raw_c2, bool)
+                and math.isfinite(float(raw_c2))
+                else float("inf")
+            )
+            cand_records.append((sort_key, h, rec))
+        cand_records.sort(key=lambda item: (item[0], item[1]))
+        for _, h, rec in cand_records:
+            if ingested >= limit:
+                break
             theta_t, b = self._recover_theta_from_record(blob_store, h)
             if theta_t is None or b is None:
                 skipped_mode += 1
@@ -238,6 +250,42 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
                 v_ew_gev=b.v_ew_gev,
             ).to(self.device)
             self.codec.unpack_into(single, theta_t.unsqueeze(0))
+            raw_signs = rec.metadata.get("y126_diag_signs")
+            if (
+                isinstance(raw_signs, list)
+                and len(raw_signs) == 3
+                and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in raw_signs)
+            ):
+                single.y126_diag_signs.copy_(
+                    torch.tensor(
+                        [[1.0 if float(v) >= 0.0 else -1.0 for v in raw_signs]],
+                        dtype=torch.float64,
+                        device=self.device,
+                    )
+                )
+            elif self.mode == "M3_10_126_120_scpv":
+                n_sec = 16 if self.include_type_ii else 8
+                probe = BatchedSpin10YukawaTexture(
+                    self.extractor,
+                    batch_size=n_sec,
+                    mode=self.mode,
+                    include_type_ii=self.include_type_ii,
+                    v_ew_gev=b.v_ew_gev,
+                ).to(self.device)
+                self.codec.unpack_into(probe, theta_t.unsqueeze(0).expand(n_sec, -1))
+                with torch.no_grad():
+                    m_probe = probe()
+                    ref_d = torch.tensor(b.Y_d * b.v_ew_gev, dtype=torch.complex128, device=self.device)
+                    ref_e = torch.tensor(b.Y_e * b.v_ew_gev, dtype=torch.complex128, device=self.device)
+                    err = torch.sum(torch.abs(m_probe.M_d - ref_d.unsqueeze(0)), dim=(-2, -1)) + torch.sum(
+                        torch.abs(m_probe.M_e - ref_e.unsqueeze(0)), dim=(-2, -1)
+                    )
+                    best_sec = int(torch.argmin(err).item())
+                single.y126_diag_signs.copy_(probe.y126_diag_signs[best_sec : best_sec + 1])
+                single.vL_sign.copy_(probe.vL_sign[best_sec : best_sec + 1])
+            raw_vl_sign = rec.metadata.get("vL_sign")
+            if isinstance(raw_vl_sign, (int, float)) and not isinstance(raw_vl_sign, bool):
+                single.vL_sign.fill_(1.0 if float(raw_vl_sign) >= 0.0 else -1.0)
             with torch.no_grad():
                 masses_b, d = single.forward_with_yukawas()
                 obs = compute_flavor_observables(masses_b, ordering=ordering)
@@ -253,12 +301,21 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
                     max_y_t = torch.maximum(max_y_t, torch.max(torch.abs(y120)))
                 max_y = float(max_y_t.item())
                 if chi2_cap is not None:
-                    tgt = GUTTargetBenchmarks.nufit60(ordering)
-                    chi2_v, _ = compute_gut_chi2_loss(obs, tgt, yukawas=d, reg_weight=0.0)
-                    chi2_scalar = float(chi2_v[0].item())
+                    meta_chi2_mz = rec.metadata.get("chi2_mz")
+                    if isinstance(meta_chi2_mz, (int, float)) and not isinstance(meta_chi2_mz, bool):
+                        chi2_scalar = float(meta_chi2_mz)
+                    else:
+                        tgt = GUTTargetBenchmarks.nufit60(ordering)
+                        chi2_v, _ = compute_gut_chi2_loss(obs, tgt, yukawas=d, reg_weight=0.0)
+                        chi2_scalar = float(chi2_v[0].item())
                     sum_mnu_ev = float(torch.sum(obs.m_nu_ev[0]).item())
                     floor_ev = 0.097 if ordering == "IO" else 0.057
-                    if (not math.isfinite(chi2_scalar)) or chi2_scalar > chi2_cap or sum_mnu_ev < floor_ev:
+                    if (
+                        (not math.isfinite(chi2_scalar))
+                        or chi2_scalar > chi2_cap
+                        or max_y > math.sqrt(4.0 * math.pi)
+                        or sum_mnu_ev < floor_ev
+                    ):
                         skipped_chi2 += 1
                         continue
 

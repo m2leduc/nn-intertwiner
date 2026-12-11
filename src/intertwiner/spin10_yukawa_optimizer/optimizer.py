@@ -4,7 +4,7 @@ import dataclasses
 import itertools
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -44,6 +44,7 @@ def optimize_spin10_yukawa_texture(
     base_target: GUTTargetBenchmarks | None = None,
     flow_prior: Any | None = None,
     init_state_dict: dict[str, torch.Tensor] | None = None,
+    candidate_ranker: Callable[[BatchedSpin10YukawaTexture, float], tuple[Any, ...]] | None = None,
 ) -> YukawaFitResult:
     """
     Fit one Spin(10) Yukawa configuration in 3 stages on GPU/CPU:
@@ -99,16 +100,26 @@ def optimize_spin10_yukawa_texture(
             codec = TextureParameterCodec(
                 extractor, mode=config.mode, include_type_ii=config.include_type_ii
             )
-            all_theta = torch.cat([codec.pack(m_flow), codec.pack(m_rand)], dim=0)
-            all_y126_signs = torch.cat([m_flow.y126_diag_signs, m_rand.y126_diag_signs], dim=0)
-            all_vl_signs = torch.cat([m_flow.vL_sign, m_rand.vL_sign], dim=0)
-            all_chi2 = torch.cat([c_f, c_r], dim=0)
-            all_chi2 = torch.where(torch.isfinite(all_chi2), all_chi2, torch.full_like(all_chi2, 1e30))
-            _, top_idx = torch.topk(all_chi2, k=config.batch_size, largest=False)
-            codec.unpack_into(m_flow, all_theta[top_idx])
-            m_flow.y126_diag_signs.copy_(all_y126_signs[top_idx])
-            m_flow.vL_sign.copy_(all_vl_signs[top_idx])
-        batched = m_flow
+            # Reserve >=50% (75% on M3 to preserve Sylvester sign sectors) for top fresh random seeds
+            max_flow_frac = 0.25 if config.mode == "M3_10_126_120_scpv" else 0.50
+            n_flow_keep = min(config.batch_size, int(round(config.batch_size * max_flow_frac)))
+            n_rand_keep = config.batch_size - n_flow_keep
+            if n_flow_keep > 0:
+                c_f_safe = torch.where(torch.isfinite(c_f), c_f, torch.full_like(c_f, 1e30))
+                c_r_safe = torch.where(torch.isfinite(c_r), c_r, torch.full_like(c_r, 1e30))
+                _, f_idx = torch.topk(c_f_safe, k=n_flow_keep, largest=False)
+                _, r_idx = torch.topk(c_r_safe, k=n_rand_keep, largest=False)
+                theta_keep = torch.cat(
+                    [codec.pack(m_rand)[r_idx], codec.pack(m_flow)[f_idx]], dim=0
+                )
+                y126_keep = torch.cat(
+                    [m_rand.y126_diag_signs[r_idx], m_flow.y126_diag_signs[f_idx]], dim=0
+                )
+                vl_keep = torch.cat([m_rand.vL_sign[r_idx], m_flow.vL_sign[f_idx]], dim=0)
+                codec.unpack_into(m_rand, theta_keep)
+                m_rand.y126_diag_signs.copy_(y126_keep)
+                m_rand.vL_sign.copy_(vl_keep)
+        batched = m_rand
     else:
         batched = BatchedSpin10YukawaTexture(
             extractor,
@@ -173,10 +184,12 @@ def optimize_spin10_yukawa_texture(
     # --- Stage 2: Top-K High-Precision L-BFGS Polish ---
     best_model: BatchedSpin10YukawaTexture | None = None
     best_loss = float("inf")
+    polished_survivors: list[tuple[float, BatchedSpin10YukawaTexture]] = []
 
     for idx in top_indices:
         cand = _extract_single_candidate(batched, int(idx))
         val = _polish_lbfgs(cand, target, max_iter=config.lbfgs_steps, reg_weight=config.reg_weight)
+        polished_survivors.append((val, cand))
         if val < best_loss or best_model is None:
             best_loss = val
             best_model = cand
@@ -184,6 +197,7 @@ def optimize_spin10_yukawa_texture(
     if single_warm is not None and (config.adam_steps > 0 or config.batch_size > 1):
         warm_cand = _extract_single_candidate(single_warm, 0)
         val_w = _polish_lbfgs(warm_cand, target, max_iter=config.lbfgs_steps, reg_weight=config.reg_weight)
+        polished_survivors.append((val_w, warm_cand))
         if val_w < best_loss or best_model is None:
             best_loss = val_w
             best_model = warm_cand
@@ -198,9 +212,16 @@ def optimize_spin10_yukawa_texture(
         val = _polish_lbfgs(
             hopped, target, max_iter=hop_lbfgs_steps, reg_weight=config.reg_weight
         )
+        polished_survivors.append((val, hopped))
         if val < best_loss:
             best_loss = val
             best_model = hopped
+
+    if candidate_ranker is not None and polished_survivors:
+        _, best_model = min(
+            polished_survivors,
+            key=lambda item: candidate_ranker(item[1], item[0]),
+        )
 
     elapsed = time.perf_counter() - t0
     return _package_fit_result(best_model, config, target, elapsed)

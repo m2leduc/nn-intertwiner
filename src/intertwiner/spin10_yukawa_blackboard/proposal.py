@@ -35,9 +35,11 @@ from intertwiner.rg_gauge_yukawa_blackboard import (
 )
 from intertwiner.spin10_leptogenesis_cosmo import (
     LeptogenesisCosmoGateConfig,
+    evaluate_flavored_leptogenesis,
     evaluate_leptogenesis_and_cosmo,
 )
 from intertwiner.spin10_yukawa_observables import (
+    BatchedSpin10YukawaTexture,
     DifferentiableSpin10MassExtractor,
     GUTTargetBenchmarks,
     NeutrinoOrdering,
@@ -144,6 +146,8 @@ class YukawaProposalAddon:
         # Per-configuration refined GUT targets persisted across shooting iterations
         self.targets_by_config: dict[ConfigGridKey, GUTTargetBenchmarks] = {}
         self.lam_gut_by_config: dict[ConfigGridKey, float] = {}
+        self.best_chi2_mz_by_config: dict[ConfigGridKey, float] = {}
+        self.best_state_by_config: dict[ConfigGridKey, dict[str, torch.Tensor]] = {}
         self.config_by_hash: dict[str, OptimizerConfig] = {}
         self.last_boundary_exports: dict[str, GUTYukawaBoundaryExport] = {}
 
@@ -212,7 +216,8 @@ class YukawaProposalAddon:
             key: ConfigGridKey = (mode, ordering, use_t2, w_cp)
             cfg_hp = self.get_config_hp(key)
             code = repair.violation_code
-            if self._repairs_by_config.get(key, 0) >= 2:
+            max_repairs = 3 if self.best_chi2_mz_by_config.get(key, float("inf")) <= 100.0 else 2
+            if self._repairs_by_config.get(key, 0) >= max_repairs:
                 mode, ordering, use_t2, w_cp = self._grid[self._cursor % len(self._grid)]
                 key = (mode, ordering, use_t2, w_cp)
                 cfg_hp = self.get_config_hp(key)
@@ -227,6 +232,10 @@ class YukawaProposalAddon:
                 cfg_hp.yukawa_safety_margin = min(0.6, cfg_hp.yukawa_safety_margin + 0.15)
             elif code == "RG_HIGGS_INSTABILITY":
                 cfg_hp.lam_gut = min(0.30, cfg_hp.lam_gut + 0.03)
+                if key in self.lam_gut_by_config:
+                    self.lam_gut_by_config[key] = min(
+                        0.30, max(self.lam_gut_by_config[key] + 0.03, cfg_hp.lam_gut)
+                    )
             elif code in {"LEPTOGENESIS_SCALE_TOO_LOW", "SUB_GUT_MR_EXCEEDED"}:
                 cfg_hp.reg_weight = min(200.0, cfg_hp.reg_weight * 2.0)
                 cfg_hp.basin_hops = min(5, cfg_hp.basin_hops + 1)
@@ -235,14 +244,10 @@ class YukawaProposalAddon:
                 cfg_hp.lbfgs_steps = min(140, int(cfg_hp.lbfgs_steps * 1.35))
                 cfg_hp.shooting_rounds = min(10, cfg_hp.shooting_rounds + 1)
             elif code in {
-                "COSMO_DESI_SUM_MNU_EXCEEDED",
-                "COSMO_PLANCK_SUM_MNU_EXCEEDED",
-                "COSMO_KAMLAND_ZEN_MBB_EXCLUDED",
-                "COSMO_LEGEND_200_MBB_EXCLUDED",
+                "COSMO_DESI_SUM_MNU_EXCEEDED", "COSMO_PLANCK_SUM_MNU_EXCEEDED",
+                "COSMO_KAMLAND_ZEN_MBB_EXCLUDED", "COSMO_LEGEND_200_MBB_EXCLUDED",
+                "LEPTOGENESIS_WRONG_BARYON_SIGN", "LEPTOGENESIS_INSUFFICIENT_ETA_B",
             }:
-                cfg_hp.basin_hops = min(5, cfg_hp.basin_hops + 1)
-                cfg_hp.batch_size = min(128, int(cfg_hp.batch_size * 1.5))
-            elif code in {"LEPTOGENESIS_WRONG_BARYON_SIGN", "LEPTOGENESIS_INSUFFICIENT_ETA_B"}:
                 cfg_hp.basin_hops = min(5, cfg_hp.basin_hops + 1)
                 cfg_hp.batch_size = min(128, int(cfg_hp.batch_size * 1.5))
             elif code in {
@@ -337,13 +342,27 @@ class YukawaProposalAddon:
                     )
                     meta = cstore.load_metadata(latest_h)
                     arch = meta.get("arch_config", {})
+                    ckpt_metrics = meta.get("metrics", {})
                     ckpt_theta_dim = int(arch.get("theta_dim", codec.dim))
+                    pos_replays = float(ckpt_metrics.get("num_positive_replays", 0.0))
+                    val_flow_best = ckpt_metrics.get(f"val_{cfg.ordering}_best_chi2")
+                    val_rand_best = ckpt_metrics.get(f"val_{cfg.ordering}_random_best_chi2")
+                    flow_worse_than_rand = (
+                        isinstance(val_flow_best, (int, float))
+                        and isinstance(val_rand_best, (int, float))
+                        and float(val_flow_best) > float(val_rand_best)
+                    )
                     if ckpt_theta_dim != codec.dim:
                         logger.warning(
                             "Skipping flow prior %s: theta_dim=%d != codec.dim=%d.",
                             latest_h[:12],
                             ckpt_theta_dim,
                             codec.dim,
+                        )
+                    elif (cfg.mode == "M3_10_126_120_scpv" and pos_replays <= 0.0) or flow_worse_than_rand:
+                        logger.info(
+                            "Skipping flow prior %s for %s|%s (pos=%.0f, flow=%s, rand=%s).",
+                            latest_h[:12], cfg.mode, cfg.ordering, pos_replays, val_flow_best, val_rand_best,
                         )
                     else:
                         flow_prior = ConditionalYukawaFlowPrior(
@@ -363,8 +382,44 @@ class YukawaProposalAddon:
                 flow_prior = None
                 self._last_flow_version_tag = None
 
-        prev_fit_state: dict[str, torch.Tensor] | None = None
+        escape_basin_codes = {
+            "LEPTOGENESIS_WRONG_BARYON_SIGN", "LEPTOGENESIS_INSUFFICIENT_ETA_B",
+            "LEPTOGENESIS_SCALE_TOO_LOW", "SUB_GUT_MR_EXCEEDED",
+            "COSMO_DESI_SUM_MNU_EXCEEDED", "COSMO_PLANCK_SUM_MNU_EXCEEDED",
+            "COSMO_KAMLAND_ZEN_MBB_EXCLUDED", "COSMO_LEGEND_200_MBB_EXCLUDED",
+        }
+        prev_best_mz = self.best_chi2_mz_by_config.get(key, float("inf"))
+        reuse_prior_basin = prev_best_mz <= 2.0 * cfg_hp.max_mz_chi2_accept and (
+            repair is None or repair.violation_code not in escape_basin_codes
+        )
+        prev_fit_state = self.best_state_by_config.get(key) if reuse_prior_basin else None
         prev_chi2_gut = float("inf")
+        best_next_target, best_next_lam = cur_target, cur_lam_gut
+
+        def _lepto_ranker(cand: BatchedSpin10YukawaTexture, loss_val: float) -> tuple[int, float]:
+            if (not cfg_hp.enforce_leptogenesis) or (not math.isfinite(loss_val)):
+                return (0, loss_val)
+            if loss_val > max(cfg_hp.max_chi2_accept * 1.6, 40.0):
+                return (2, loss_val)
+            with torch.no_grad():
+                m_c, v_ew_c = cand(), float(cand.v_ew_gev)
+                mats = [
+                    t[0].detach().cpu().numpy()
+                    for t in (m_c.M_u, m_c.M_d, m_c.M_e, m_c.M_nu_D, m_c.M_R, m_c.M_L, m_c.M_nu_light_ev)
+                ]
+                b_c = GUTYukawaBoundaryExport(
+                    bridge_hash="rank_lepto", config_label="rank_lepto", v_ew_gev=v_ew_c,
+                    Y_u=mats[0] / v_ew_c, Y_d=mats[1] / v_ew_c, Y_e=mats[2] / v_ew_c,
+                    Y_nu=mats[3] / v_ew_c, M_R_gev=mats[4], M_L_gev=mats[5], M_nu_light_ev=mats[6],
+                )
+            eta = float(evaluate_flavored_leptogenesis(
+                b_c, solver_mode="analytic_bdp", include_n2_contribution=False
+            ).eta_B_n1)
+            if not math.isfinite(eta) or eta <= 0.0:
+                return (2, loss_val)
+            ratio = eta / 6.12e-10
+            return (0 if cfg_hp.eta_b_min_ratio <= ratio <= cfg_hp.eta_b_max_ratio else 1, loss_val)
+
         for s_idx in range(n_shoot):
             is_local = (
                 prev_fit_state is not None
@@ -389,6 +444,7 @@ class YukawaProposalAddon:
                 base_target=cur_target,
                 flow_prior=flow_prior if s_idx == 0 else None,
                 init_state_dict=prev_fit_state,
+                candidate_ranker=None if is_local else _lepto_ranker,
             )
             if math.isfinite(fit.chi2_total):
                 prev_fit_state = fit.state_dict
@@ -447,9 +503,12 @@ class YukawaProposalAddon:
             # Rank by (UV+IR acceptance, finite non-Landau, lowest M_Z chi2)
             rank_tier = 0 if (pkg.accepted and rt.accepted) else (1 if not rt.rg_result.hit_landau_pole else 2)
             score = (rank_tier, rt.chi2_mz_total if math.isfinite(rt.chi2_mz_total) else 1e30)
-            if score < best_score or best_tuple is None:
+            is_new_best = score < best_score or best_tuple is None
+            if is_new_best:
                 best_score = score
                 best_tuple = (pkg, fit, rt)
+                best_next_target = cur_target
+                best_next_lam = cur_lam_gut
 
             # Stop early if Landau pole hit or already tightly converged at M_Z
             if rt.rg_result.hit_landau_pole:
@@ -458,24 +517,36 @@ class YukawaProposalAddon:
                 break
 
             # Shooting update: refine GUT targets using exact 2-loop UV->IR running factors
+            next_target = refine_gut_targets_from_ir(
+                cur_target,
+                pkg.boundary_export,
+                rt,
+                damping=cfg_hp.shooting_damping,
+            )
+            ir_lam = float(rt.rg_result.final_observables.get("lam", cur_lam_gut))
+            if math.isfinite(ir_lam):
+                lam_floor = cfg_hp.min_higgs_lambda_bound + 0.005
+                next_lam = min(0.5, max(lam_floor, cur_lam_gut + 0.7 * (mz_tgt.lam_mz - ir_lam)))
+            else:
+                next_lam = cur_lam_gut
+            if is_new_best:
+                best_next_target = next_target
+                best_next_lam = next_lam
             if s_idx + 1 < n_shoot:
-                cur_target = refine_gut_targets_from_ir(
-                    cur_target,
-                    pkg.boundary_export,
-                    rt,
-                    damping=cfg_hp.shooting_damping,
-                )
-                self.targets_by_config[key] = cur_target
-                ir_lam = float(rt.rg_result.final_observables.get("lam", cur_lam_gut))
-                if math.isfinite(ir_lam):
-                    lam_floor = cfg_hp.min_higgs_lambda_bound + 0.005
-                    cur_lam_gut = min(0.5, max(lam_floor, cur_lam_gut + 0.7 * (mz_tgt.lam_mz - ir_lam)))
-                    self.lam_gut_by_config[key] = cur_lam_gut
+                cur_target = next_target
+                cur_lam_gut = next_lam
 
         assert best_tuple is not None
         best_pkg, best_fit, best_rt = best_tuple
+        best_mz = best_rt.chi2_mz_total if math.isfinite(best_rt.chi2_mz_total) else float("inf")
+        if best_mz < 500.0 and best_mz < self.best_chi2_mz_by_config.get(key, float("inf")):
+            self.best_chi2_mz_by_config[key] = best_mz
+            self.targets_by_config[key] = best_next_target
+            self.lam_gut_by_config[key] = best_next_lam
+            if math.isfinite(best_fit.chi2_total):
+                self.best_state_by_config[key] = best_fit.state_dict
 
-        if best_rt.chi2_mz_total > cfg_hp.max_mz_chi2_accept:
+        if (not math.isfinite(best_rt.chi2_mz_total)) or best_rt.chi2_mz_total > cfg_hp.max_mz_chi2_accept:
             failing_checks = sorted(
                 (c for c in best_rt.bridge.commuting_checks if not c.exact_symbolic_match),
                 key=lambda c: c.discrepancy_norm,

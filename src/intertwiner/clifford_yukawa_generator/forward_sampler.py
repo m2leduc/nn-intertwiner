@@ -135,7 +135,10 @@ class _YukawaForwardSamplerMixin:
             model.v10_u_scale.copy_(ew_u[:, 0])
             model.v10_d_scale.copy_(ew_u[:, 1])
             model.v126_u_scale.copy_(ew_u[:, 2])
-            model.v126_d_scale.copy_(torch.abs(ew_u[:, 3]))
+            if model.v126_d_phase.requires_grad:
+                model.v126_d_scale.copy_(torch.abs(ew_u[:, 3]))
+            else:
+                model.v126_d_scale.copy_(ew_u[:, 3])
             col_off = 4
             if model.v120_re.requires_grad:
                 model.v120_re.copy_(ew_u[:, col_off : col_off + 4])
@@ -205,7 +208,22 @@ class _YukawaForwardSamplerMixin:
                             for p_cp in (model.y10_im, model.y120_im):
                                 if p_cp.requires_grad:
                                     p_cp.data[b_i].add_(0.05)
-                            rep_chk = evaluate_flavored_leptogenesis(b_chk, solver_mode="analytic_bdp", include_n2_contribution=False)
+                            masses_nudged = model()
+                            b_chk = GUTYukawaBoundaryExport(
+                                bridge_hash="neg_sign_chk",
+                                config_label="neg_sign_chk",
+                                v_ew_gev=v_ew_chk,
+                                Y_u=masses_nudged.M_u[b_i].cpu().numpy() / v_ew_chk,
+                                Y_d=masses_nudged.M_d[b_i].cpu().numpy() / v_ew_chk,
+                                Y_e=masses_nudged.M_e[b_i].cpu().numpy() / v_ew_chk,
+                                Y_nu=masses_nudged.M_nu_D[b_i].cpu().numpy() / v_ew_chk,
+                                M_R_gev=masses_nudged.M_R[b_i].cpu().numpy(),
+                                M_L_gev=masses_nudged.M_L[b_i].cpu().numpy(),
+                                M_nu_light_ev=masses_nudged.M_nu_light_ev[b_i].cpu().numpy(),
+                            )
+                            rep_chk = evaluate_flavored_leptogenesis(
+                                b_chk, solver_mode="analytic_bdp", include_n2_contribution=False
+                            )
                         if rep_chk.eta_B_n1 >= 0.0:
                             for p_cp in (
                                 model.y10_im,

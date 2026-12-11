@@ -272,6 +272,10 @@ class YukawaOuterSearchController(OuterSearchController):
                 "texture_mode": fit.config.mode,
                 "include_type_ii": bool(fit.config.include_type_ii),
             }
+            if math.isfinite(fit.chi2_total):
+                extra_meta["chi2_gut"] = float(fit.chi2_total)
+            if math.isfinite(rt.chi2_mz_total):
+                extra_meta["chi2_mz"] = float(rt.chi2_mz_total)
             try:
                 extractor = self.yukawa_addon._ensure_engine()
                 single_tex = BatchedSpin10YukawaTexture(
@@ -289,6 +293,10 @@ class YukawaOuterSearchController(OuterSearchController):
                     theta_np = codec.pack(single_tex)[0].detach().cpu().numpy()
                 if np.all(np.isfinite(theta_np)):
                     extra_meta["theta"] = [float(x) for x in theta_np.tolist()]
+                extra_meta["y126_diag_signs"] = [
+                    float(x) for x in single_tex.y126_diag_signs[0].detach().cpu().tolist()
+                ]
+                extra_meta["vL_sign"] = float(single_tex.vL_sign[0].detach().cpu().item())
             except (RuntimeError, KeyError, ValueError) as exc:
                 logger.warning("Skipping raw theta sidecar metadata on GUT boundary blob: %s", exc)
 

@@ -274,6 +274,11 @@ class BatchedSpin10YukawaTexture(nn.Module):
         def _randn(*shape: int) -> torch.Tensor:
             return torch.randn(shape, dtype=torch.float64, generator=g).to(dev)
 
+        def _randsign(*shape: int) -> torch.Tensor:
+            return torch.where(
+                torch.rand(shape, dtype=torch.float64, generator=g) < 0.5, -1.0, 1.0
+            ).to(dev)
+
         # In M3_10_126_120_scpv, real O(3) flavor rotations preserve the Sylvester inertia
         # (signs) of real symmetric Y126 and real v_L; cover all sign sectors across batch slots.
         if mode == "M3_10_126_120_scpv":
@@ -311,23 +316,38 @@ class BatchedSpin10YukawaTexture(nn.Module):
         )
 
         # Y120 antisymmetric 3 independent entries: (01, 02, 12)
-        self.y120_re = nn.Parameter(1e-2 * _randn(batch_size, 3))
-        self.y120_im = nn.Parameter(1e-2 * _randn(batch_size, 3))
+        y120_init = torch.tensor([1e-3, 3e-3, 2e-2], dtype=torch.float64, device=dev).unsqueeze(0)
+        self.y120_re = nn.Parameter(y120_init * _randn(batch_size, 3))
+        self.y120_im = nn.Parameter(y120_init * _randn(batch_size, 3))
 
         # Neutral Higgs VEV coordinates (in units of v_EW = 174.1 GeV, except log10_vR)
-        self.v10_u_scale = nn.Parameter(torch.ones(batch_size, dtype=torch.float64, device=dev))
-        self.v10_d_scale = nn.Parameter(torch.full((batch_size,), 0.05, dtype=torch.float64, device=dev))
-        self.v126_u_scale = nn.Parameter(torch.full((batch_size,), 0.25, dtype=torch.float64, device=dev))
-        self.v126_d_scale = nn.Parameter(torch.full((batch_size,), 0.03, dtype=torch.float64, device=dev))
-        self.v126_d_phase = nn.Parameter(_randn(batch_size) * 0.8)
+        self.v10_u_scale = nn.Parameter(torch.clamp(1.0 + 0.15 * _randn(batch_size), min=0.25))
+        self.v10_d_scale = nn.Parameter(
+            0.05 * _randsign(batch_size) * torch.exp(0.35 * _randn(batch_size))
+        )
+        self.v126_u_scale = nn.Parameter(
+            0.25 * _randsign(batch_size) * torch.exp(0.35 * _randn(batch_size))
+        )
+        v126_d_sign = (
+            _randsign(batch_size)
+            if mode == "M3_10_126_120_scpv"
+            else torch.ones(batch_size, dtype=torch.float64, device=dev)
+        )
+        self.v126_d_scale = nn.Parameter(
+            0.03 * v126_d_sign * torch.exp(0.35 * _randn(batch_size))
+        )
+        self.v126_d_phase = nn.Parameter(_randn(batch_size) * 1.2)
         # Right-handed seesaw scale log10(v_R / GeV) ~ 13.5
         self.log10_vR = nn.Parameter(
             torch.full((batch_size,), 13.5, dtype=torch.float64, device=dev)
             + 0.4 * _randn(batch_size)
         )
         # Optional Type-II left-handed triplet VEV log10(|v_L| / GeV) ~ -10
-        self.log10_vL = nn.Parameter(torch.full((batch_size,), -10.5, dtype=torch.float64, device=dev))
-        self.vL_phase = nn.Parameter(torch.zeros(batch_size, dtype=torch.float64, device=dev))
+        self.log10_vL = nn.Parameter(
+            torch.full((batch_size,), -10.5, dtype=torch.float64, device=dev)
+            + 0.8 * _randn(batch_size)
+        )
+        self.vL_phase = nn.Parameter(_randn(batch_size) * 1.2)
 
         # 4 neutral complex doublets inside 120_A
         self.v120_re = nn.Parameter(0.05 * _randn(batch_size, 4))

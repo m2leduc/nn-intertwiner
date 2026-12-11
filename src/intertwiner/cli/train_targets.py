@@ -294,7 +294,7 @@ async def _train_qec_bp_target(
     device: torch.device | None,
     feedback_limit: int,
     resume: bool,
-    qec_iters: int,
+    qec_iters: int | None,
     fam_cursor: int,
 ) -> tuple[dict[str, Any], int]:
     from intertwiner.equivariant_simplicial_gnn import EquivariantTannerNeuralBP
@@ -311,22 +311,27 @@ async def _train_qec_bp_target(
         gen_qec, dsn=dsn, blob_store=blob_store, limit=feedback_limit, after_id=fam_cursor
     )
     decoder = None
-    n_iters = qec_iters
+    n_iters = qec_iters if qec_iters is not None else 8
+    resolved_iters = [n_iters]
     if resume:
 
         def _build_qec(
-            arch_q: dict[str, Any], n_iters: int = n_iters
+            arch_q: dict[str, Any],
+            requested_iters: int | None = qec_iters,
+            res_box: list[int] = resolved_iters,
         ) -> EquivariantTannerNeuralBP | None:
-            saved_iters = int(arch_q.get("n_iters", n_iters))
-            if saved_iters != n_iters:
+            saved_iters = int(arch_q.get("n_iters", res_box[0]))
+            if requested_iters is not None and saved_iters != requested_iters:
                 return None
-            return EquivariantTannerNeuralBP(n_iters=n_iters)
+            res_box[0] = saved_iters
+            return EquivariantTannerNeuralBP(n_iters=saved_iters)
 
         decoder, man_q = _try_load_resume_checkpoint(
             ckpt_store, gen_qec.model_family, _build_qec, device=device
         )
         if man_q is not None:
             gen_qec.curriculum.restore_from_dict(man_q.curriculum)
+            n_iters = resolved_iters[0]
 
     _, stats = await asyncio.to_thread(
         train_equivariant_tanner_bp,

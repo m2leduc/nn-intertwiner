@@ -201,7 +201,18 @@ class _RgAndSindyProposalMixin:
             parent_hashes = []
 
         assert last_art is not None
-        poly_deg = max(3, memory.sindy_poly_degree) if mode == "exact_rg_2loop" else memory.sindy_poly_degree
+        if mode in ("coupled_rg_1loop_7d", "exact_rg_1loop", "henon_heiles_4d"):
+            poly_deg = 2
+            eff_thresh = max(1e-3, memory.sindy_threshold)
+            min_invs = 1 if mode == "henon_heiles_4d" else 2
+        elif mode == "exact_rg_2loop":
+            poly_deg = max(3, memory.sindy_poly_degree)
+            eff_thresh = max(1e-3, memory.sindy_threshold)
+            min_invs = 2
+        else:
+            poly_deg = memory.sindy_poly_degree
+            eff_thresh = memory.sindy_threshold
+            min_invs = 0
         inv_deg = 3 if mode == "henon_heiles_4d" else 2
         use_inv = mode not in ("henon_heiles_4d", "qec_z2")
         dyn_art = analyze_jet_trajectories(
@@ -210,9 +221,10 @@ class _RgAndSindyProposalMixin:
             symbol_order=sym_order,
             manifold_traj_index=0,
             sindy_poly_degree=poly_deg,
-            sindy_threshold=memory.sindy_threshold,
+            sindy_threshold=eff_thresh,
             invariant_poly_degree=inv_deg,
             include_inverse_invariants=use_inv,
+            min_invariants=min_invs,
             sym_poly_degree=1,
             ai_poincare_steps=600,
             seed=self.rng.randint(1, 50_000),
