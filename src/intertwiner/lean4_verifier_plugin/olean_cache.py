@@ -46,11 +46,20 @@ def classify_lean_resource_exhaustion(
     Returns (verdict, violation_code, matched_reason) or None if the failure is
     a genuine mathematical/proof rejection (or forbidden axiom violation).
     """
-    if forbidden_axioms_found:
-        return None
-
     diag_text = "\n".join(str(d.get("message", "")) for d in diagnostics)
+    err_diag_text = "\n".join(
+        str(d.get("message", "")) for d in diagnostics if d.get("severity") == "error"
+    ).lower()
     combined = f"{diag_text}\n{stdout}\n{stderr}".lower()
+
+    # Genuine untrusted axioms (e.g. Lean.ofReduceBool, custom axioms, or explicit sorry) must FAIL.
+    # Only allow resource-exhaustion classification when returncode != 0, the sole reported axiom
+    # is compiler-synthesized `sorryAx`, AND a structured Lean error diagnostic reports exhaustion.
+    if forbidden_axioms_found:
+        all_axioms = {ax for axs in forbidden_axioms_found.values() for ax in axs}
+        has_err_exhaust = any(tok in err_diag_text for tok in (*_HEARTBEAT_TOKENS, *_RESOURCE_TOKENS))
+        if returncode == 0 or not all_axioms.issubset({"sorryAx"}) or not has_err_exhaust:
+            return None
 
     for tok in _HEARTBEAT_TOKENS:
         if tok in combined:

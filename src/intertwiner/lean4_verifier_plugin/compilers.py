@@ -289,7 +289,12 @@ def compile_algebraic_spec_obligations(payload: dict[str, Any]) -> LeanObligatio
             "(refusing to award FORMALLY_PROVEN on trivial or self-declared tautologies)."
         )
 
-    src = LEAN4_CORE_PRELUDE + "\nopen PhysicsBlackboard\n\n" + "\n\n".join(blocks) + "\n"
+    src = (
+        LEAN4_CORE_PRELUDE
+        + "\nopen PhysicsBlackboard\n\nset_option maxRecDepth 8192\n\n"
+        + "\n\n".join(blocks)
+        + "\n"
+    )
     return LeanObligationBundle(src, tuple(theorems), tuple(axioms))
 
 def compile_discrete_complex_obligations(payload: dict[str, Any]) -> LeanObligationBundle:
@@ -351,7 +356,12 @@ def compile_discrete_complex_obligations(payload: dict[str, Any]) -> LeanObligat
     if not theorems:
         raise ValueError("DiscreteComplexSpec has no consecutive boundary_ops pairs to verify.")
 
-    src = LEAN4_CORE_PRELUDE + "\nopen PhysicsBlackboard\n\n" + "\n\n".join(blocks) + "\n"
+    src = (
+        LEAN4_CORE_PRELUDE
+        + "\nopen PhysicsBlackboard\n\nset_option maxRecDepth 8192\n\n"
+        + "\n\n".join(blocks)
+        + "\n"
+    )
     return LeanObligationBundle(src, tuple(theorems), tuple(axioms))
 
 def compile_lie_structure_constant_blocks(
@@ -443,7 +453,12 @@ def compile_dynamical_invariant_obligations(payload: dict[str, Any]) -> LeanObli
             "refusing tautological canonicalization certification."
         )
 
-    src = LEAN4_CORE_PRELUDE + "\nopen PhysicsBlackboard\n\n" + "\n\n".join(blocks) + "\n"
+    src = (
+        LEAN4_CORE_PRELUDE
+        + "\nopen PhysicsBlackboard\n\nset_option maxRecDepth 8192\n\n"
+        + "\n\n".join(blocks)
+        + "\n"
+    )
     return LeanObligationBundle(src, tuple(theorems), tuple(axioms))
 
 def compile_expr_identities_bundle(
@@ -470,5 +485,10 @@ def compile_expr_identities_bundle(
         theorems.append(safe_thm)
         axioms.append(f"LEAN4_{safe_thm.upper()}")
 
-    src = LEAN4_CORE_PRELUDE + "\nopen PhysicsBlackboard\n\n" + "\n\n".join(blocks) + "\n"
+    src = (
+        LEAN4_CORE_PRELUDE
+        + "\nopen PhysicsBlackboard\n\nset_option maxRecDepth 8192\n\n"
+        + "\n\n".join(blocks)
+        + "\n"
+    )
     return LeanObligationBundle(src, tuple(theorems), tuple(axioms))

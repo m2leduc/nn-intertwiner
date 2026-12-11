@@ -638,3 +638,24 @@ def test_lean4_soundness_theorem_emission_and_sindy_guards() -> None:
     assert res_zero.verdict == "UNDECIDED"
     assert res_zero.counterexample_witness is not None
     assert res_zero.counterexample_witness["violation"] == "LEAN4_UNFORMALIZABLE"
+
+    # Lean resource exhaustion (maxRecDepth) with compiler-synthesized sorryAx -> UNDECIDED, not FAIL
+    from intertwiner.lean4_verifier_plugin.olean_cache import classify_lean_resource_exhaustion
+
+    assert classify_lean_resource_exhaustion(
+        returncode=1,
+        stdout="",
+        stderr="",
+        diagnostics=[{"severity": "error", "message": "maximum recursion depth has been reached"}],
+        forbidden_axioms_found={"boundary_sq_zero_d1_d2": ["sorryAx"]},
+    ) == ("UNDECIDED", "LEAN4_RESOURCE_EXHAUSTED", "maximum recursion depth")
+    assert (
+        classify_lean_resource_exhaustion(
+            returncode=1,
+            stdout="",
+            stderr="",
+            diagnostics=[{"severity": "error", "message": "maximum recursion depth has been reached"}],
+            forbidden_axioms_found={"boundary_sq_zero_d1_d2": ["Lean.ofReduceBool"]},
+        )
+        is None
+    )

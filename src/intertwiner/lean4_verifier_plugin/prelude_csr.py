@@ -194,11 +194,47 @@ theorem sumRowMul_eq_sumRange (numColsA : Nat) (matB : Array (List (Nat × Int))
     rw [hsplit, sumRange_add, sumRange_ite_eq numColsA p.1 (p.2 * csrEntry matB p.1 j) hb.1]
     rw [sumRowMul_eq_sumRange numColsA matB j rest hb.2]
 
+def allRangeAux (fuel lo hi : Nat) (p : Nat → Bool) : Bool :=
+  match fuel with
+  | 0 => false
+  | fuel' + 1 =>
+    if lo >= hi then true
+    else if lo + 1 == hi then p lo
+    else
+      let mid := (lo + hi) / 2
+      allRangeAux fuel' lo mid p && allRangeAux fuel' mid hi p
+
+def allRange (n : Nat) (p : Nat → Bool) : Bool :=
+  allRangeAux (n + 1) 0 n p
+
+theorem allRangeAux_sound (fuel lo hi : Nat) (p : Nat → Bool)
+    (h : allRangeAux fuel lo hi p = true) :
+    ∀ i, lo ≤ i → i < hi → p i = true := by
+  induction fuel generalizing lo hi with
+  | zero => simp [allRangeAux] at h
+  | succ fuel' ih =>
+    intro i hlo hhi
+    simp only [allRangeAux] at h
+    split at h
+    · omega
+    · split at h
+      · have heq : i = lo := by simp only [beq_iff_eq] at *; omega
+        subst heq; exact h
+      · simp only [Bool.and_eq_true] at h
+        by_cases hlt : i < (lo + hi) / 2
+        · exact ih lo ((lo + hi) / 2) h.1 i hlo hlt
+        · exact ih ((lo + hi) / 2) hi h.2 i (Nat.le_of_not_lt hlt) hhi
+
+theorem allRange_sound (n : Nat) (p : Nat → Bool)
+    (h : allRange n p = true) :
+    ∀ i, i < n → p i = true :=
+  fun i hi => allRangeAux_sound (n + 1) 0 n p h i (Nat.zero_le i) hi
+
 def csrBoundsOk (numCols : Nat) (mat : Array (List (Nat × Int))) : Bool :=
-  mat.toList.all (csrRowBoundsOk numCols)
+  allRange mat.size (fun i => csrRowBoundsOk numCols (mat.getD i []))
 
 def csrProductIsZero (mod2 : Bool) (matA matB : Array (List (Nat × Int))) : Bool :=
-  matA.toList.all (fun rowA => rowIsZero mod2 (multiplyRow rowA matB))
+  allRange matA.size (fun i => rowIsZero mod2 (multiplyRow (matA.getD i []) matB))
 
 def csrProductIsZeroChecked (mod2 : Bool) (numColsA numColsB : Nat)
     (matA matB : Array (List (Nat × Int))) : Bool :=
@@ -226,13 +262,10 @@ theorem csrProductIsZeroChecked_sound (mod2 : Bool) (numColsA numColsB : Nat)
   rcases h with ⟨⟨⟨⟨⟨hApos, hBpos⟩, hCols⟩, hBndA⟩, _⟩, hProd⟩
   refine ⟨hApos, hBpos, hCols, ?_⟩
   intro i j hi
-  have hmem : matA.getD i [] ∈ matA.toList := array_getD_mem_toList matA i [] hi
-  have hrowBnd : csrRowBoundsOk numColsA (matA.getD i []) = true := by
-    simp only [csrBoundsOk, List.all_eq_true] at hBndA
-    exact hBndA _ hmem
-  have hrowZero : rowIsZero mod2 (multiplyRow (matA.getD i []) matB) = true := by
-    simp only [csrProductIsZero, List.all_eq_true] at hProd
-    exact hProd _ hmem
+  have hrowBnd : csrRowBoundsOk numColsA (matA.getD i []) = true :=
+    allRange_sound matA.size _ hBndA i hi
+  have hrowZero : rowIsZero mod2 (multiplyRow (matA.getD i []) matB) = true :=
+    allRange_sound matA.size _ hProd i hi
   have heq : matMulEntry numColsA matA matB i j = rowEntry j (multiplyRow (matA.getD i []) matB) := by
     change sumRange numColsA (fun k => rowEntry k (matA.getD i []) * csrEntry matB k j) = _
     rw [sumRowMul_eq_sumRange numColsA matB j (matA.getD i []) hrowBnd]
