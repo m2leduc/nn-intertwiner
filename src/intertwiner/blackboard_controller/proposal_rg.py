@@ -28,6 +28,7 @@ class _RgAndSindyProposalMixin:
     seed: int
     ckpt_root_dir: Path | None
     _last_rg_model_version: str
+    _rg_mode_cursor: int = 0
 
     def _load_trained_su2_layer(self) -> tuple[Any | None, str]:
         raise NotImplementedError
@@ -50,7 +51,6 @@ class _RgAndSindyProposalMixin:
         on verified AlgebraicSpec parents, then pass trajectories straight into
         jet_sindy_poincare.analyze_jet_trajectories.
         """
-        forced_mode: str | None = None
         if repair is not None:
             if repair.violation_code == "INVARIANT_DRIFT_EXCEEDED":
                 memory.rg_flow_dt = max(0.08, memory.rg_flow_dt * 0.65)
@@ -65,11 +65,9 @@ class _RgAndSindyProposalMixin:
                 memory.sindy_threshold = max(1e-4, memory.sindy_threshold * 0.5)
             elif repair.violation_code == "EMPTY_DYNAMICAL_INVARIANT":
                 memory.sindy_threshold = max(1e-4, memory.sindy_threshold * 0.5)
-                forced_mode = "exact_rg_1loop"
             elif repair.violation_code == "LEAN4_PROOF_REJECTED":
                 memory.sindy_threshold = min(5e-2, memory.sindy_threshold * 1.5)
                 memory.sindy_poly_degree = min(3, memory.sindy_poly_degree + 1)
-                forced_mode = "exact_rg_1loop"
 
         # Look for a verified A1 (SU(2)) AlgebraicSpec on the blackboard
         a1_parent = next(
@@ -86,16 +84,31 @@ class _RgAndSindyProposalMixin:
             None,
         )
 
-        mode_cycle = ("exact_rg_1loop", "su2", "exact_rg_2loop", "qec_z2")
-        mode = forced_mode or mode_cycle[memory.arms["rg_sindy"].pulls % len(mode_cycle)]
+        mode_cycle = (
+            "coupled_rg_1loop_7d",
+            "qec_z2",
+            "exact_rg_2loop",
+            "henon_heiles_4d",
+            "su2",
+            "exact_rg_1loop",
+        )
+        mode = mode_cycle[self._rg_mode_cursor % len(mode_cycle)]
+        self._rg_mode_cursor += 1
         L_val = memory.rg_lattice_L
 
-        if mode in ("exact_rg_1loop", "exact_rg_2loop"):
+        exact_family_map: dict[
+            str,
+            Literal["sm_rg_1loop_3d", "sm_rg_2loop_3d", "coupled_sm_rg_1loop_7d", "henon_heiles_4d"],
+        ] = {
+            "exact_rg_1loop": "sm_rg_1loop_3d",
+            "exact_rg_2loop": "sm_rg_2loop_3d",
+            "coupled_rg_1loop_7d": "coupled_sm_rg_1loop_7d",
+            "henon_heiles_4d": "henon_heiles_4d",
+        }
+        if mode in exact_family_map:
             from intertwiner.sindy_training_generator import SINDyTrajectoryGenerator
 
-            rg_family: Literal["sm_rg_1loop_3d", "sm_rg_2loop_3d"] = (
-                "sm_rg_1loop_3d" if mode == "exact_rg_1loop" else "sm_rg_2loop_3d"
-            )
+            rg_family = exact_family_map[mode]
             alg_ref = AlgebraicSpecRef(canonical_hash="alg_a1_compact", cartan_type="A1")
             trained_layer, su2_ver = self._load_trained_su2_layer()
             self._last_rg_model_version = su2_ver
@@ -121,9 +134,10 @@ class _RgAndSindyProposalMixin:
                 seed=self.rng.randint(1, 50_000),
                 device=self.device,
             )
+            n_exact_trajs = 12 if mode == "coupled_rg_1loop_7d" else 3
             jet_trajs = []
             sym_order: list[str] = []
-            for _ in range(3):
+            for _ in range(n_exact_trajs):
                 tr = sindy_gen.generate_family_sample(rg_family, noise_level=0.0)
                 sym_order = list(tr.symbol_names)
                 traj_samples = []
@@ -187,15 +201,18 @@ class _RgAndSindyProposalMixin:
             parent_hashes = []
 
         assert last_art is not None
+        poly_deg = max(3, memory.sindy_poly_degree) if mode == "exact_rg_2loop" else memory.sindy_poly_degree
+        inv_deg = 3 if mode == "henon_heiles_4d" else 2
+        use_inv = mode not in ("henon_heiles_4d", "qec_z2")
         dyn_art = analyze_jet_trajectories(
             jet_trajs,
             source_complex_hash=last_art.canonical_hash,
             symbol_order=sym_order,
             manifold_traj_index=0,
-            sindy_poly_degree=memory.sindy_poly_degree,
+            sindy_poly_degree=poly_deg,
             sindy_threshold=memory.sindy_threshold,
-            invariant_poly_degree=2,
-            include_inverse_invariants=True,
+            invariant_poly_degree=inv_deg,
+            include_inverse_invariants=use_inv,
             sym_poly_degree=1,
             ai_poincare_steps=600,
             seed=self.rng.randint(1, 50_000),

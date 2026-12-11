@@ -89,7 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--device", default="auto", type=_device_arg)
     p_search.add_argument("--batch-size", type=_positive_int, default=64)
     p_search.add_argument("--adam-steps", type=_non_negative_int, default=600)
-    p_search.add_argument("--shooting-rounds", type=_positive_int, default=3)
+    p_search.add_argument("--shooting-rounds", type=_positive_int, default=8)
     p_search.add_argument("--max-chi2", type=_positive_float, default=25.0)
     p_search.add_argument("--max-mz-chi2", type=_positive_float, default=35.0)
     p_search.add_argument(

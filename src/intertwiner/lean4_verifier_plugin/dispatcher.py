@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -211,6 +212,7 @@ async def export_formally_proven_to_lake(
     timeout_sec: float = 180.0,
     plugin: Lean4VerifierPlugin | None = None,
     conservation_prelude: str | None = None,
+    dedupe: bool = True,
 ) -> dict[str, Any]:
     """
     Export all FORMALLY_PROVEN blackboard artifacts from PostgreSQL into a standalone
@@ -241,6 +243,8 @@ async def export_formally_proven_to_lake(
     out_path = Path(out_dir).resolve()
     lib_dir = out_path / "IntertwinerProofs"
     lib_dir.mkdir(parents=True, exist_ok=True)
+    for stale in lib_dir.glob("Proof_*.lean"):
+        stale.unlink()
 
     resolved_tc = toolchain or _detect_lean_toolchain(lean_binary)
     (out_path / "lean-toolchain").write_text(resolved_tc + "\n", encoding="utf-8")
@@ -254,6 +258,8 @@ async def export_formally_proven_to_lake(
 
     any_conservation = False
     modules_meta: list[dict[str, Any]] = []
+    seen_body_to_idx: dict[str, int] = {}
+    duplicate_count = 0
     root_imports = ["import IntertwinerProofs.Prelude"]
     expected_qualified_theorems: list[str] = []
 
@@ -266,6 +272,14 @@ async def export_formally_proven_to_lake(
         if cons_stripped is not None and body.startswith(cons_stripped):
             body = body[len(cons_stripped) :].strip()
             uses_conservation = True
+
+        body_sig = hashlib.sha256(f"{kind}\n{body}".encode()).hexdigest()
+        if dedupe and body_sig in seen_body_to_idx:
+            modules_meta[seen_body_to_idx[body_sig]]["duplicate_hashes"].append(c_hash)
+            duplicate_count += 1
+            continue
+
+        if uses_conservation:
             any_conservation = True
 
         mod_stem = f"Proof_{kind.lower()}_{c_hash[:12]}"
@@ -288,8 +302,11 @@ async def export_formally_proven_to_lake(
         mod_name = f"IntertwinerProofs.{mod_stem}"
         root_imports.append(f"import {mod_name}")
         expected_qualified_theorems.extend(f"{ns_name}.{t}" for t in bundle.theorem_names)
+        seen_body_to_idx[body_sig] = len(modules_meta)
         modules_meta.append({
             "canonical_hash": c_hash,
+            "duplicate_hashes": [],
+            "statement_sha256": body_sig,
             "artifact_kind": kind,
             "producer_module": prod,
             "ood_regime_tag": ood_tag,
@@ -318,6 +335,8 @@ async def export_formally_proven_to_lake(
         "out_dir": str(out_path),
         "toolchain": resolved_tc,
         "exported_count": len(modules_meta),
+        "total_proven_artifacts": len(rows),
+        "deduplicated_count": duplicate_count,
         "modules": modules_meta,
     }
 

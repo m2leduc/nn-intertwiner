@@ -378,7 +378,9 @@ def refine_gut_targets_from_ir(
         M_L_gev=None,
     )
 
-    def _damped_scale(cur_tgt: float, uv_val: float, ir_pred: float, ir_tgt: float) -> float:
+    def _damped_scale(
+        cur_tgt: float, uv_val: float, ir_pred: float, ir_tgt: float, *, damp: float | None = None
+    ) -> float:
         """
         Infer the UV target implied by the RG running factor R = ir_pred / uv_val:
             uv_implied = ir_tgt * (uv_val / ir_pred)
@@ -399,7 +401,7 @@ def refine_gut_targets_from_ir(
         uv_implied = uv_val * (ir_tgt / ir_pred)
         step_ratio = uv_implied / cur_tgt
         clamped = min(max_step_ratio, max(1.0 / max_step_ratio, step_ratio))
-        return float(cur_tgt * (clamped ** damping))
+        return float(cur_tgt * (clamped ** (damping if damp is None else damp)))
 
     base_t = current_gut_targets.with_ordering(ordering)
     yu_uv = np.linalg.svd(boundary.Y_u, compute_uv=False)[::-1]
@@ -448,7 +450,10 @@ def refine_gut_targets_from_ir(
         ckm_s23=min(0.99, _damped_scale(base_t.ckm_s23, obs_uv["ckm_s23"], obs_ir["ckm_s23"], tgt_mz.ckm_s23)),
         ckm_s13=min(0.99, _damped_scale(base_t.ckm_s13, obs_uv["ckm_s13"], obs_ir["ckm_s13"], tgt_mz.ckm_s13)),
         ckm_J=ckm_j_new,
-        dm21_sq_ev2=_damped_scale(base_t.dm21_sq_ev2, obs_uv["dm21_sq_ev2"], obs_ir["dm21_sq_ev2"], tgt_mz.dm21_sq_ev2),
+        dm21_sq_ev2=_damped_scale(
+            base_t.dm21_sq_ev2, obs_uv["dm21_sq_ev2"], obs_ir["dm21_sq_ev2"], tgt_mz.dm21_sq_ev2,
+            damp=min(damping, 0.45),
+        ),
         dm3l_sq_ev2=dm3l_signed_new,
         pmns_sin2_12=min(0.95, _damped_scale(base_t.pmns_sin2_12, obs_uv["pmns_sin2_12"], obs_ir["pmns_sin2_12"], tgt_mz.pmns_sin2_12)),
         pmns_sin2_23=min(0.95, _damped_scale(base_t.pmns_sin2_23, obs_uv["pmns_sin2_23"], obs_ir["pmns_sin2_23"], tgt_mz.pmns_sin2_23)),

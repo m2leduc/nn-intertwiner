@@ -245,29 +245,43 @@ def discover_unnamed_invariants(
     D_raw = np.einsum("mpj,mj->mp", dPhi_eff, Xdot)
     D_norm = D_raw / scales
 
-    # Use full_matrices=True so the right nullspace is never truncated when M < P_eff
-    _, svals, Vt = np.linalg.svd(D_norm, full_matrices=True)
-    P_eff = D_norm.shape[1]
-    svals_full = np.zeros(P_eff, dtype=np.float64)
-    svals_full[: len(svals)] = svals
-    s_ref = max(float(svals_full[0]), 1e-15) if P_eff > 0 else 1e-15
-    null_mask = svals_full < (null_sv_tol * s_ref)
-    if not np.any(null_mask):
-        return []
+    inv_cols = [i for i, t in enumerate(terms_eff) if any(e < 0 for e in t.exponents)]
+    poly_cols = [i for i, t in enumerate(terms_eff) if all(e >= 0 for e in t.exponents)]
+    all_cols = list(range(len(terms_eff)))
+    tier_col_sets: list[list[int]] = [inv_cols, poly_cols, all_cols] if (inv_cols and poly_cols) else [all_cols]
 
-    V_null_norm = Vt[null_mask]  # (r, P_eff)
-    # Sparsify via RREF strictly in normalized space BEFORE unscaling so multi-scale
-    # terms (e.g. x1 + 1e8 x2 = 0) are never zeroed by unscaled magnitude ratios.
-    sparse_norm_rows = rref_sparsify(V_null_norm, tol=1e-7)
+    def _tier_null_rows(col_idx: list[int]) -> list[tuple[list[int], np.ndarray]]:
+        D_sub = D_norm[:, col_idx]
+        # Use full_matrices=True so the right nullspace is never truncated when M < P_sub
+        _, svals, Vt = np.linalg.svd(D_sub, full_matrices=True)
+        p_sub = D_sub.shape[1]
+        svals_full = np.zeros(p_sub, dtype=np.float64)
+        svals_full[: len(svals)] = svals
+        s_ref = max(float(svals_full[0]), 1e-15) if p_sub > 0 else 1e-15
+        null_mask = svals_full < (null_sv_tol * s_ref)
+        if not np.any(null_mask):
+            return []
 
-    # Sort candidates by number of nonzero terms, then maximum term degree (simplest first)
-    def _row_complexity(norm_row: np.ndarray) -> tuple[int, int]:
-        r_max = max(float(np.max(np.abs(norm_row))), 1e-15)
-        nz = [i for i, v in enumerate(norm_row) if abs(v) > 1e-7 * r_max]
-        max_d = max((terms_eff[i].total_degree for i in nz), default=0)
-        return (len(nz), max_d)
+        # RREF exact nullspace (<1e-10) separately before looser vectors so approximate
+        # collinearities never contaminate exact sparse invariants.
+        exact_mask = svals_full < (min(1e-10, null_sv_tol) * s_ref)
+        row_groups = []
+        if np.any(exact_mask):
+            row_groups.append(rref_sparsify(Vt[exact_mask], tol=1e-7))
+        if int(np.sum(null_mask)) > int(np.sum(exact_mask)):
+            row_groups.append(rref_sparsify(Vt[null_mask], tol=1e-7))
 
-    ordered_norm_rows = sorted(sparse_norm_rows, key=_row_complexity)
+        def _row_complexity(norm_row: np.ndarray) -> tuple[int, int]:
+            r_max = max(float(np.max(np.abs(norm_row))), 1e-15)
+            nz = [i for i, v in enumerate(norm_row) if abs(v) > 1e-7 * r_max]
+            max_d = max((terms_eff[col_idx[i]].total_degree for i in nz), default=0)
+            return (len(nz), max_d)
+
+        out_rows: list[tuple[list[int], np.ndarray]] = []
+        for grp in row_groups:
+            for row_n in sorted(grp, key=_row_complexity):
+                out_rows.append((col_idx, row_n))
+        return out_rows
 
     # Filter for functional independence via gradient Jacobian at sampled anchor points
     probe_idx = np.linspace(0, X.shape[0] - 1, min(24, X.shape[0]), dtype=int)
@@ -277,77 +291,81 @@ def discover_unnamed_invariants(
 
     X_eval, Xdot_eval = eval_trajectories_xdot if eval_trajectories_xdot is not None else (X, Xdot)
 
-    for norm_row in ordered_norm_rows:
+    for col_idx in tier_col_sets:
         if max_invariants is not None and len(candidates) >= max_invariants:
             break
+        for sub_cols, norm_row in _tier_null_rows(col_idx):
+            if max_invariants is not None and len(candidates) >= max_invariants:
+                break
 
-        n_max = max(float(np.max(np.abs(norm_row))), 1e-15)
-        nz_idx = [i for i, v in enumerate(norm_row) if abs(v) > 1e-7 * n_max]
-        if not nz_idx:
-            continue
-        row = np.zeros_like(norm_row)
-        row[nz_idx] = norm_row[nz_idx] / scales[nz_idx]
+            n_max = max(float(np.max(np.abs(norm_row))), 1e-15)
+            nz_sub = [i for i, v in enumerate(norm_row) if abs(v) > 1e-7 * n_max]
+            if not nz_sub:
+                continue
+            nz_idx = [sub_cols[i] for i in nz_sub]
+            row = np.zeros(len(terms_eff), dtype=np.float64)
+            for i_sub, i_full in zip(nz_sub, nz_idx, strict=True):
+                row[i_full] = norm_row[i_sub] / scales[i_full]
 
-        # Rescale active entries by min(|row[nz]|) so every active term has |c| >= 1.0
-        # before rational snapping with make_monic=False (preventing multi-scale terms like 1e-8 from being dropped),
-        # then let canonicalize_ast(..., make_monic=True) divide by the exact grlex-leading term.
-        min_active = min(abs(float(row[i])) for i in nz_idx)
-        if min_active <= 0.0:
-            continue
-        row_prescaled = np.zeros_like(row)
-        row_prescaled[nz_idx] = row[nz_idx] / min_active
+            # Rescale active entries by min(|row[nz]|) so every active term has |c| >= 1.0
+            # before rational snapping with make_monic=False, then divide by grlex-leading term.
+            min_active = min(abs(float(row[i])) for i in nz_idx)
+            if min_active <= 0.0:
+                continue
+            row_prescaled = np.zeros_like(row)
+            row_prescaled[nz_idx] = row[nz_idx] / min_active
 
-        raw_expr_ast, _ = linear_combo_to_ast(
-            row_prescaled, terms_eff, dataset.symbol_names, make_monic=False, coeff_tol=1e-7
-        )
-        expr_ast = canonicalize_ast(raw_expr_ast, make_monic=True)
-        n_nodes = _count_ast_nodes(expr_ast)
-        if expr_ast.op == "rat":
-            continue
-
-        # Evaluate drift AND gradient strictly on the emitted rational-snapped canonical ExprAST
-        _, grad_ast = _eval_ast_and_grad(expr_ast, dataset.symbol_names, X_eval)
-        dh_dt = np.sum(grad_ast * Xdot_eval, axis=-1)
-        max_drift = float(np.max(np.abs(dh_dt)))
-        term_scale = np.sum(np.abs(grad_ast * Xdot_eval), axis=-1)
-        max_term_scale = float(np.max(term_scale)) if term_scale.size else 0.0
-        rel_drift = (max_drift / max_term_scale) if max_term_scale > 1e-15 else 0.0
-        if not math.isfinite(max_drift) or rel_drift > max_rel_drift_tol:
-            continue
-
-        # Functional independence check strictly on the snapped AST gradient at probe_idx
-        if eval_trajectories_xdot is None:
-            grad_probe = grad_ast[probe_idx]
-        else:
-            _, grad_probe = _eval_ast_and_grad(expr_ast, dataset.symbol_names, X[probe_idx])
-        grad_norm = np.linalg.norm(grad_probe, axis=1, keepdims=True)
-        if not np.all(np.isfinite(grad_probe)) or float(np.median(grad_norm)) < 1e-12:
-            continue
-
-        if accepted_grads:
-            is_indep = False
-            for m_idx in range(grad_probe.shape[0]):
-                G_prev = np.stack([g[m_idx] for g in accepted_grads], axis=1)  # (N, k)
-                g_cur = grad_probe[m_idx]
-                g_c_norm = float(np.linalg.norm(g_cur))
-                if g_c_norm < 1e-12:
-                    continue
-                proj_coef, _, _, _ = np.linalg.lstsq(G_prev, g_cur, rcond=None)
-                resid = float(np.linalg.norm(g_cur - G_prev @ proj_coef))
-                if resid > 1e-4 * g_c_norm:
-                    is_indep = True
-                    break
-            if not is_indep:
+            raw_expr_ast, _ = linear_combo_to_ast(
+                [float(v) for v in row_prescaled], terms_eff, dataset.symbol_names, make_monic=False, coeff_tol=1e-7
+            )
+            expr_ast = canonicalize_ast(raw_expr_ast, make_monic=True)
+            n_nodes = _count_ast_nodes(expr_ast)
+            if expr_ast.op == "rat":
                 continue
 
-        accepted_grads.append(grad_probe)
-        candidates.append(
-            CandidateInvariant(
-                expr=expr_ast,
-                complexity_nodes=n_nodes,
-                max_drift_dh_dt=max_drift,
-                is_hilbert_weyl_basis=all(e >= 0 for i in nz_idx for e in terms_eff[i].exponents),
+            # Evaluate drift AND gradient strictly on the emitted rational-snapped canonical ExprAST
+            _, grad_ast = _eval_ast_and_grad(expr_ast, dataset.symbol_names, X_eval)
+            dh_dt = np.sum(grad_ast * Xdot_eval, axis=-1)
+            max_drift = float(np.max(np.abs(dh_dt)))
+            term_scale = np.sum(np.abs(grad_ast * Xdot_eval), axis=-1)
+            max_term_scale = float(np.max(term_scale)) if term_scale.size else 0.0
+            rel_drift = (max_drift / max_term_scale) if max_term_scale > 1e-15 else 0.0
+            if not math.isfinite(max_drift) or rel_drift > max_rel_drift_tol:
+                continue
+
+            # Functional independence check strictly on the snapped AST gradient at probe_idx
+            if eval_trajectories_xdot is None:
+                grad_probe = grad_ast[probe_idx]
+            else:
+                _, grad_probe = _eval_ast_and_grad(expr_ast, dataset.symbol_names, X[probe_idx])
+            grad_norm = np.linalg.norm(grad_probe, axis=1, keepdims=True)
+            if not np.all(np.isfinite(grad_probe)) or float(np.median(grad_norm)) < 1e-12:
+                continue
+
+            if accepted_grads:
+                is_indep = False
+                for m_idx in range(grad_probe.shape[0]):
+                    G_prev = np.stack([g[m_idx] for g in accepted_grads], axis=1)  # (N, k)
+                    g_cur = grad_probe[m_idx]
+                    g_c_norm = float(np.linalg.norm(g_cur))
+                    if g_c_norm < 1e-12:
+                        continue
+                    proj_coef, _, _, _ = np.linalg.lstsq(G_prev, g_cur, rcond=None)
+                    resid = float(np.linalg.norm(g_cur - G_prev @ proj_coef))
+                    if resid > 1e-4 * g_c_norm:
+                        is_indep = True
+                        break
+                if not is_indep:
+                    continue
+
+            accepted_grads.append(grad_probe)
+            candidates.append(
+                CandidateInvariant(
+                    expr=expr_ast,
+                    complexity_nodes=n_nodes,
+                    max_drift_dh_dt=max_drift,
+                    is_hilbert_weyl_basis=all(e >= 0 for i in nz_idx for e in terms_eff[i].exponents),
+                )
             )
-        )
 
     return candidates

@@ -3,7 +3,9 @@ from __future__ import annotations
 import logging
 import math
 
+import numpy as np
 import torch
+from scipy.optimize import minimize as scipy_minimize
 
 from intertwiner.spin10_yukawa_observables import (
     BatchedSpin10YukawaTexture,
@@ -22,35 +24,105 @@ logger = logging.getLogger(__name__)
 # 2. Per-Candidate Gradient Clipping, Reseeding & State Utilities
 # =============================================================================
 
+def _param_step_scales(model: BatchedSpin10YukawaTexture) -> dict[str, torch.Tensor]:
+    """Per-coordinate physical step scales so Stage-1 Adam resolves 5-decade Yukawa hierarchies."""
+    dev = model.extractor.device
+    dt = torch.float64
+    y10_s = torch.tensor([1e-3, 1e-2, 0.35, 3e-3, 1e-2, 5e-2], dtype=dt, device=dev).unsqueeze(0)
+    off3_s = torch.tensor([2e-3, 5e-3, 3e-2], dtype=dt, device=dev).unsqueeze(0)
+    table: dict[str, torch.Tensor] = {
+        "y10_re": y10_s,
+        "y10_im": y10_s,
+        "y120_re": off3_s,
+        "y120_im": off3_s,
+        "y126_off_re": off3_s,
+        "y126_off_im": off3_s,
+        "v10_u_scale": torch.tensor(1.0, dtype=dt, device=dev),
+        "v126_u_scale": torch.tensor(0.25, dtype=dt, device=dev),
+        "v10_d_scale": torch.tensor(0.05, dtype=dt, device=dev),
+        "v126_d_scale": torch.tensor(0.05, dtype=dt, device=dev),
+        "v120_re": torch.tensor(0.05, dtype=dt, device=dev),
+        "v120_im": torch.tensor(0.05, dtype=dt, device=dev),
+        "log_y126_diag": torch.tensor(1.0, dtype=dt, device=dev),
+        "log10_vR": torch.tensor(0.5, dtype=dt, device=dev),
+        "log10_vL": torch.tensor(0.5, dtype=dt, device=dev),
+        "v126_d_phase": torch.tensor(1.0, dtype=dt, device=dev),
+        "vL_phase": torch.tensor(1.0, dtype=dt, device=dev),
+    }
+    return {
+        name: table.get(name, torch.tensor(1.0, dtype=dt, device=dev))
+        for name, _ in model.named_parameters()
+    }
+
+class _ScaledBatchAdam:
+    """Coordinate-preconditioned Adam in dimensionless z = p / scale space (state_dict-preserving)."""
+
+    def __init__(self, model: BatchedSpin10YukawaTexture) -> None:
+        self.params: list[tuple[str, torch.nn.Parameter]] = [
+            (n, p) for n, p in model.named_parameters() if p.requires_grad
+        ]
+        self.scales = _param_step_scales(model)
+        self.step_num = 0
+        self.state: dict[torch.nn.Parameter, dict[str, torch.Tensor]] = {
+            p: {"exp_avg": torch.zeros_like(p.data), "exp_avg_sq": torch.zeros_like(p.data)}
+            for _, p in self.params
+        }
+
+    def zero_grad(self) -> None:
+        for _, p in self.params:
+            p.grad = None
+
+    def step(self, lr: float) -> None:
+        self.step_num += 1
+        b1, b2, eps = 0.9, 0.999, 1e-8
+        bc1 = 1.0 - (b1 ** self.step_num)
+        bc2 = 1.0 - (b2 ** self.step_num)
+        with torch.no_grad():
+            for name, p in self.params:
+                if p.grad is None:
+                    continue
+                sc = self.scales[name]
+                g_z = p.grad * sc
+                st = self.state[p]
+                m = st["exp_avg"]
+                v = st["exp_avg_sq"]
+                m.mul_(b1).add_(g_z, alpha=1.0 - b1)
+                v.mul_(b2).addcmul_(g_z, g_z, value=1.0 - b2)
+                denom = (v / bc2).sqrt_().add_(eps)
+                p.data.add_(sc * ((m / bc1) / denom), alpha=-lr)
+
 def _clip_grad_per_candidate(
-    model: BatchedSpin10YukawaTexture, max_norm: float
+    model: BatchedSpin10YukawaTexture,
+    max_norm: float,
+    scales: dict[str, torch.Tensor] | None = None,
 ) -> None:
     """Sanitize NaNs and clip L2 grad norm independently for each batch candidate."""
     B = model.batch_size
-    active_params = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
+    active_params = [(n, p) for n, p in model.named_parameters() if p.requires_grad and p.grad is not None]
     if not active_params:
         return
 
-    dev = active_params[0].device
+    dev = active_params[0][1].device
     norm_sq = torch.zeros(B, dtype=torch.float64, device=dev)
-    for p in active_params:
+    for name, p in active_params:
         grad = p.grad
         assert grad is not None
         grad.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
-        flat = grad.reshape(B, -1)
+        eff = grad * scales[name] if scales is not None and name in scales else grad
+        flat = eff.reshape(B, -1)
         norm_sq = norm_sq + torch.sum(flat * flat, dim=-1)
 
     norms = torch.sqrt(norm_sq + 1e-30)
-    scales = torch.clamp(max_norm / norms, max=1.0)
-    for p in active_params:
+    clip_scales = torch.clamp(max_norm / norms, max=1.0)
+    for _, p in active_params:
         grad = p.grad
         assert grad is not None
         view_shape = (B,) + (1,) * (grad.ndim - 1)
-        grad.mul_(scales.view(view_shape))
+        grad.mul_(clip_scales.view(view_shape))
 
 def _reseed_stalled_candidates(
     model: BatchedSpin10YukawaTexture,
-    opt: torch.optim.AdamW,
+    opt: torch.optim.AdamW | _ScaledBatchAdam,
     loss_vec: torch.Tensor,
     *,
     noise_scale: float,
@@ -186,6 +258,33 @@ def _perturb_single_model(
                 p.data.add_(noise_scale * scale * torch.randn(p.shape, dtype=p.dtype, device=dev, generator=gen))
     return dst
 
+def _seed_warm_slots(
+    batched: BatchedSpin10YukawaTexture,
+    single_warm: BatchedSpin10YukawaTexture,
+    n_warm: int,
+    gen: torch.Generator,
+    *,
+    noise_scale: float = 0.08,
+) -> None:
+    """Inject `single_warm` into slot 0 and local perturbations into slots 1..n_warm-1."""
+    k = max(1, min(n_warm, batched.batch_size))
+    dev = batched.extractor.device
+    with torch.no_grad():
+        batched.y126_diag_signs[:k] = single_warm.y126_diag_signs[0:1].expand(k, -1)
+        batched.vL_sign[:k] = single_warm.vL_sign[0:1].expand(k)
+        for name, p_dst in batched.named_parameters():
+            p_src = dict(single_warm.named_parameters())[name]
+            base = p_src.data[0:1].expand((k,) + p_dst.shape[1:]).clone()
+            if k > 1 and p_dst.requires_grad:
+                if "phase" in name:
+                    base[1:].add_(noise_scale * math.pi * torch.randn(base[1:].shape, dtype=p_dst.dtype, device=dev, generator=gen))
+                elif "log" in name:
+                    base[1:].add_(noise_scale * torch.randn(base[1:].shape, dtype=p_dst.dtype, device=dev, generator=gen))
+                else:
+                    sc = torch.clamp(torch.abs(base[1:]), min=1e-4)
+                    base[1:].add_(noise_scale * sc * torch.randn(base[1:].shape, dtype=p_dst.dtype, device=dev, generator=gen))
+            p_dst.data[:k].copy_(base)
+
 # =============================================================================
 # 3. Single-Candidate L-BFGS Polish (With NaN-Safe Rollback)
 # =============================================================================
@@ -197,8 +296,8 @@ def _polish_lbfgs(
     max_iter: int = 80,
     reg_weight: float = 10.0,
 ) -> float:
-    """Polish a batch_size=1 texture via strong-Wolfe L-BFGS in FP64 with best-state retention."""
-    active_params = [p for p in single.parameters() if p.requires_grad]
+    """Polish a batch_size=1 texture via 2-pass locally preconditioned L-BFGS-B in FP64."""
+    active_named = [(n, p) for n, p in single.named_parameters() if p.requires_grad]
     best_state = {k: v.detach().clone() for k, v in single.state_dict().items()}
 
     with torch.no_grad():
@@ -211,52 +310,75 @@ def _polish_lbfgs(
         )
         best_val = float(init_loss[0].item()) if torch.isfinite(init_loss[0]) else float("inf")
 
-    if max_iter <= 0 or not active_params:
+    if max_iter <= 0 or not active_named:
         return best_val
 
-    opt = torch.optim.LBFGS(
-        active_params,
-        lr=1.0,
-        max_iter=max_iter,
-        history_size=30,
-        tolerance_grad=1e-11,
-        tolerance_change=1e-12,
-        line_search_fn="strong_wolfe",
-    )
+    dev = single.extractor.device
+    pass_plan = [(max_iter // 2, 1e-4), (max_iter - max_iter // 2, 1e-6)] if max_iter >= 20 else [(max_iter, 1e-5)]
+    total_dim = sum(p.numel() for _, p in active_named)
 
-    def _closure() -> torch.Tensor:
-        nonlocal best_val, best_state
-        opt.zero_grad(set_to_none=True)
-        masses, d = single.forward_with_yukawas()
-        obs = compute_flavor_observables(masses, ordering=target.ordering)
-        loss_vec, _ = compute_gut_chi2_loss(obs, target, yukawas=d, reg_weight=reg_weight)
-        loss = loss_vec[0]
+    for n_it, min_lin in pass_plan:
+        single.load_state_dict(best_state)
+        p0_list = [p.detach().clone() for _, p in active_named]
+        scale_list = [
+            torch.full_like(p0, 0.5)
+            if ("phase" in name or "log" in name)
+            else torch.clamp(torch.abs(p0), min=min_lin, max=1.0)
+            for (name, _), p0 in zip(active_named, p0_list, strict=True)
+        ]
+        z0 = np.zeros(total_dim, dtype=np.float64)
 
-        if not torch.isfinite(loss):
-            # Abort L-BFGS immediately rather than returning a detached constant
-            # without backward(), which would leave zero grads and corrupt curvature pairs.
-            raise _NonFiniteLossError("Non-finite loss encountered during L-BFGS line search.")
+        def _fun_and_grad(
+            z_np: np.ndarray,
+            _p0: list[torch.Tensor] = p0_list,
+            _sc: list[torch.Tensor] = scale_list,
+        ) -> tuple[float, np.ndarray]:
+            nonlocal best_val, best_state
+            with torch.no_grad():
+                offset = 0
+                for (_, p), p0, sc in zip(active_named, _p0, _sc, strict=True):
+                    n_el = p.numel()
+                    z_t = torch.tensor(z_np[offset : offset + n_el], dtype=p.dtype, device=dev).reshape(p.shape)
+                    p.data.copy_(p0 + sc * z_t)
+                    offset += n_el
+            for _, p in active_named:
+                p.grad = None
+            masses, d = single.forward_with_yukawas()
+            obs = compute_flavor_observables(masses, ordering=target.ordering)
+            loss_vec, _ = compute_gut_chi2_loss(obs, target, yukawas=d, reg_weight=reg_weight)
+            loss = loss_vec[0]
+            if not torch.isfinite(loss):
+                return 1e30, np.zeros_like(z_np)
+            loss.backward()
+            g_parts = [
+                np.zeros(p.numel(), dtype=np.float64)
+                if p.grad is None
+                else (p.grad.nan_to_num(nan=0.0, posinf=0.0, neginf=0.0) * sc).detach().cpu().numpy().reshape(-1)
+                for (_, p), sc in zip(active_named, _sc, strict=True)
+            ]
+            grad_np = np.concatenate(g_parts).astype(np.float64, copy=False)
+            if not np.all(np.isfinite(grad_np)):
+                return 1e30, np.zeros_like(z_np)
+            val = float(loss.item())
+            if val < best_val:
+                best_val = val
+                best_state = {k: v.detach().clone() for k, v in single.state_dict().items()}
+            return val, grad_np
 
-        loss.backward()
-        for p in active_params:
-            if p.grad is not None:
-                p.grad.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
-
-        val = float(loss.item())
-        if val < best_val:
-            best_val = val
-            best_state = {k: v.detach().clone() for k, v in single.state_dict().items()}
-        return loss
-
-    try:
-        opt.step(_closure)
-    except _NonFiniteLossError:
-        pass
-    except RuntimeError as exc:
-        # Never swallow CUDA OOM or device memory exhaustion
-        if "out of memory" in str(exc).lower():
-            raise
-        logger.debug("L-BFGS aborted with numerical RuntimeError: %s", exc)
+        try:
+            scipy_minimize(
+                _fun_and_grad,
+                z0,
+                method="L-BFGS-B",
+                jac=True,
+                options={"maxiter": n_it, "maxfun": max(4 * n_it, 60), "maxcor": 30, "ftol": 1e-13, "gtol": 1e-9},
+            )
+        except (_NonFiniteLossError, ValueError):
+            pass
+        except RuntimeError as exc:
+            if "out of memory" in str(exc).lower():
+                raise
+            logger.debug("L-BFGS-B aborted with numerical RuntimeError: %s", exc)
 
     single.load_state_dict(best_state)
     return best_val

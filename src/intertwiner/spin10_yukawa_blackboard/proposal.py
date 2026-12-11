@@ -29,6 +29,7 @@ from intertwiner.clifford_yukawa_higgs import (
     Spin10YukawaBasis,
 )
 from intertwiner.rg_gauge_yukawa_blackboard import (
+    LowEnergyMZBenchmarks,
     refine_gut_targets_from_ir,
     verify_gut_boundary_at_mz,
 )
@@ -79,8 +80,8 @@ class YukawaAdaptiveHyperparams:
     max_chi2_accept: float = 25.0
     yukawa_safety_margin: float = 0.0
     # 2-loop UV-to-IR target shooting & two-stage unification settings
-    shooting_rounds: int = 3
-    shooting_damping: float = 0.6
+    shooting_rounds: int = 8
+    shooting_damping: float = 0.75
     rg_loop_order: Literal[1, 2] = 2
     rg_points_per_segment: int = 40
     intermediate_chain: Literal["PS_422", "PS_422D", "LR_3221", "LR_3221D"] | None = "PS_422"
@@ -125,15 +126,15 @@ class YukawaProposalAddon:
         self._last_flow_version_tag: str | None = None
 
         # Full 16-configuration NO/IO sweep grid (interleave NO and IO from the first pulls)
-        modes_grid: tuple[TextureMode, ...] = ("M1_10_126", "M3_10_126_120_scpv")
+        modes_grid: tuple[TextureMode, ...] = ("M3_10_126_120_scpv", "M1_10_126")
         ords_grid: tuple[NeutrinoOrdering, ...] = ("NO", "IO")
         self._grid: list[ConfigGridKey] = [
             (mode, ordering, use_t2, w_cp)
-            for use_t2, w_cp, mode, ordering in itertools.product(
-                (False, True),
+            for w_cp, use_t2, ordering, mode in itertools.product(
                 (0.0, 1.0),
-                modes_grid,
+                (False, True),
                 ords_grid,
+                modes_grid,
             )
         ]
         self._cursor = 0
@@ -142,6 +143,7 @@ class YukawaProposalAddon:
 
         # Per-configuration refined GUT targets persisted across shooting iterations
         self.targets_by_config: dict[ConfigGridKey, GUTTargetBenchmarks] = {}
+        self.lam_gut_by_config: dict[ConfigGridKey, float] = {}
         self.config_by_hash: dict[str, OptimizerConfig] = {}
         self.last_boundary_exports: dict[str, GUTYukawaBoundaryExport] = {}
 
@@ -231,7 +233,7 @@ class YukawaProposalAddon:
             elif code in {"HIGH_CHI2_FIT", "RG_MZ_CHI2_TOO_HIGH", "RG_ORDERING_SIGN_FLIP"}:
                 cfg_hp.adam_steps = min(1200, int(cfg_hp.adam_steps * 1.35))
                 cfg_hp.lbfgs_steps = min(140, int(cfg_hp.lbfgs_steps * 1.35))
-                cfg_hp.shooting_rounds = min(4, cfg_hp.shooting_rounds + 1)
+                cfg_hp.shooting_rounds = min(10, cfg_hp.shooting_rounds + 1)
             elif code in {
                 "COSMO_DESI_SUM_MNU_EXCEEDED",
                 "COSMO_PLANCK_SUM_MNU_EXCEEDED",
@@ -312,6 +314,9 @@ class YukawaProposalAddon:
 
         n_shoot = max(1, cfg_hp.shooting_rounds)
         cur_target = self._get_or_init_target(key)
+        cur_lam_gut = self.lam_gut_by_config.get(key, cfg_hp.lam_gut)
+        mz_tgt = LowEnergyMZBenchmarks.nufit60(cfg.ordering)
+        n_global = max(1, n_shoot - 4) if n_shoot >= 6 else max(1, (n_shoot + 1) // 2)
 
         best_tuple: tuple[YukawaBridgePackage, YukawaFitResult, Any] | None = None
         best_score = (9, float("inf"))
@@ -358,11 +363,36 @@ class YukawaProposalAddon:
                 flow_prior = None
                 self._last_flow_version_tag = None
 
+        prev_fit_state: dict[str, torch.Tensor] | None = None
+        prev_chi2_gut = float("inf")
         for s_idx in range(n_shoot):
-            iter_cfg = dataclasses.replace(cfg, seed=cfg.seed + 13 * s_idx)
-            fit = optimize_spin10_yukawa_texture(
-                extractor, iter_cfg, base_target=cur_target, flow_prior=flow_prior
+            is_local = (
+                prev_fit_state is not None
+                and (s_idx >= n_global or (s_idx >= 2 and prev_chi2_gut <= cfg_hp.max_chi2_accept))
             )
+            if is_local:
+                iter_cfg = dataclasses.replace(
+                    cfg,
+                    batch_size=1,
+                    adam_steps=0,
+                    top_k_polish=1,
+                    lbfgs_steps=max(140, cfg.lbfgs_steps),
+                    basin_hops=0,
+                    seed=cfg.seed + 13 * s_idx,
+                )
+            else:
+                iter_adam = cfg.adam_steps if s_idx == 0 else max(200, cfg.adam_steps // 2)
+                iter_cfg = dataclasses.replace(cfg, seed=cfg.seed + 13 * s_idx, adam_steps=iter_adam)
+            fit = optimize_spin10_yukawa_texture(
+                extractor,
+                iter_cfg,
+                base_target=cur_target,
+                flow_prior=flow_prior if s_idx == 0 else None,
+                init_state_dict=prev_fit_state,
+            )
+            if math.isfinite(fit.chi2_total):
+                prev_fit_state = fit.state_dict
+                prev_chi2_gut = fit.chi2_total
             pkg = package_yukawa_fit_as_bridge(
                 extractor,
                 fit,
@@ -374,7 +404,7 @@ class YukawaProposalAddon:
                 pkg.boundary_export,
                 ordering=iter_cfg.ordering,
                 g_gut=cfg_hp.g_gut,
-                lam_gut=cfg_hp.lam_gut,
+                lam_gut=cur_lam_gut,
                 loop_order=cfg_hp.rg_loop_order,
                 points_per_segment=cfg_hp.rg_points_per_segment,
                 jet_subset="full_flavor_invariants",
@@ -436,6 +466,11 @@ class YukawaProposalAddon:
                     damping=cfg_hp.shooting_damping,
                 )
                 self.targets_by_config[key] = cur_target
+                ir_lam = float(rt.rg_result.final_observables.get("lam", cur_lam_gut))
+                if math.isfinite(ir_lam):
+                    lam_floor = cfg_hp.min_higgs_lambda_bound + 0.005
+                    cur_lam_gut = min(0.5, max(lam_floor, cur_lam_gut + 0.7 * (mz_tgt.lam_mz - ir_lam)))
+                    self.lam_gut_by_config[key] = cur_lam_gut
 
         assert best_tuple is not None
         best_pkg, best_fit, best_rt = best_tuple

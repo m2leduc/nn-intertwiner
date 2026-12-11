@@ -28,6 +28,8 @@ from .helpers import (
     _perturb_single_model,
     _polish_lbfgs,
     _reseed_stalled_candidates,
+    _ScaledBatchAdam,
+    _seed_warm_slots,
 )
 from .models import OptimizerConfig, YukawaFitResult
 
@@ -41,6 +43,7 @@ def optimize_spin10_yukawa_texture(
     *,
     base_target: GUTTargetBenchmarks | None = None,
     flow_prior: Any | None = None,
+    init_state_dict: dict[str, torch.Tensor] | None = None,
 ) -> YukawaFitResult:
     """
     Fit one Spin(10) Yukawa configuration in 3 stages on GPU/CPU:
@@ -116,16 +119,25 @@ def optimize_spin10_yukawa_texture(
             seed=config.seed,
         ).to(dev)
 
-    active_params = [p for p in batched.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(active_params, lr=config.adam_lr, weight_decay=0.0)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-        opt, T_max=max(1, config.adam_steps), eta_min=config.adam_lr * 0.05
-    )
+    single_warm: BatchedSpin10YukawaTexture | None = None
+    if init_state_dict is not None:
+        single_warm = BatchedSpin10YukawaTexture(
+            extractor,
+            batch_size=1,
+            mode=config.mode,
+            include_type_ii=config.include_type_ii,
+            v_ew_gev=target.v_ew_gev,
+            seed=config.seed,
+        ).to(dev)
+        single_warm.load_state_dict(init_state_dict, strict=True)
+        _seed_warm_slots(batched, single_warm, max(1, config.batch_size // 2), gen)
 
+    opt = _ScaledBatchAdam(batched)
+    eta_min = config.adam_lr * 1e-3
     last_loss_vec = torch.full((config.batch_size,), float("inf"), dtype=torch.float64, device=dev)
 
     for step in range(1, config.adam_steps + 1):
-        opt.zero_grad(set_to_none=True)
+        opt.zero_grad()
         masses, d = batched.forward_with_yukawas()
         obs = compute_flavor_observables(masses, ordering=target.ordering)
         # Mild regularizer ramp during first 20% of Adam lets hierarchy align first
@@ -137,9 +149,11 @@ def optimize_spin10_yukawa_texture(
 
         safe_loss = torch.where(torch.isfinite(loss_vec), loss_vec, torch.zeros_like(loss_vec))
         safe_loss.sum().backward()
-        _clip_grad_per_candidate(batched, config.max_grad_norm)
-        opt.step()
-        sched.step()
+        _clip_grad_per_candidate(batched, config.max_grad_norm, scales=opt.scales)
+        lr_t = eta_min + 0.5 * (config.adam_lr - eta_min) * (
+            1.0 + math.cos(math.pi * (step - 1) / max(1, config.adam_steps))
+        )
+        opt.step(lr_t)
 
         if config.reseed_every > 0 and (step % config.reseed_every == 0) and step < config.adam_steps:
             _reseed_stalled_candidates(
@@ -166,6 +180,13 @@ def optimize_spin10_yukawa_texture(
         if val < best_loss or best_model is None:
             best_loss = val
             best_model = cand
+
+    if single_warm is not None and (config.adam_steps > 0 or config.batch_size > 1):
+        warm_cand = _extract_single_candidate(single_warm, 0)
+        val_w = _polish_lbfgs(warm_cand, target, max_iter=config.lbfgs_steps, reg_weight=config.reg_weight)
+        if val_w < best_loss or best_model is None:
+            best_loss = val_w
+            best_model = warm_cand
 
     assert best_model is not None
 
