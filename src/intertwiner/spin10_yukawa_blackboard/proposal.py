@@ -359,7 +359,7 @@ class YukawaProposalAddon:
                             ckpt_theta_dim,
                             codec.dim,
                         )
-                    elif (cfg.mode == "M3_10_126_120_scpv" and pos_replays <= 0.0) or flow_worse_than_rand:
+                    elif pos_replays <= 0.0 or flow_worse_than_rand:
                         logger.info(
                             "Skipping flow prior %s for %s|%s (pos=%.0f, flow=%s, rand=%s).",
                             latest_h[:12], cfg.mode, cfg.ordering, pos_replays, val_flow_best, val_rand_best,
@@ -399,8 +399,9 @@ class YukawaProposalAddon:
         def _lepto_ranker(cand: BatchedSpin10YukawaTexture, loss_val: float) -> tuple[int, float]:
             if (not cfg_hp.enforce_leptogenesis) or (not math.isfinite(loss_val)):
                 return (0, loss_val)
-            if loss_val > max(cfg_hp.max_chi2_accept * 1.6, 40.0):
-                return (2, loss_val)
+            tight_cut, broad_cut = max(cfg_hp.max_chi2_accept * 1.6, 40.0), max(cfg_hp.max_chi2_accept * 6.0, 150.0)
+            if loss_val > broad_cut:
+                return (4, loss_val)
             with torch.no_grad():
                 m_c, v_ew_c = cand(), float(cand.v_ew_gev)
                 mats = [
@@ -412,13 +413,17 @@ class YukawaProposalAddon:
                     Y_u=mats[0] / v_ew_c, Y_d=mats[1] / v_ew_c, Y_e=mats[2] / v_ew_c,
                     Y_nu=mats[3] / v_ew_c, M_R_gev=mats[4], M_L_gev=mats[5], M_nu_light_ev=mats[6],
                 )
-            eta = float(evaluate_flavored_leptogenesis(
-                b_c, solver_mode="analytic_bdp", include_n2_contribution=False
-            ).eta_B_n1)
+            try:
+                eta = float(evaluate_flavored_leptogenesis(
+                    b_c, solver_mode="analytic_bdp", include_n2_contribution=True
+                ).eta_B_total)
+            except ValueError:
+                return (4, loss_val)
             if not math.isfinite(eta) or eta <= 0.0:
-                return (2, loss_val)
-            ratio = eta / 6.12e-10
-            return (0 if cfg_hp.eta_b_min_ratio <= ratio <= cfg_hp.eta_b_max_ratio else 1, loss_val)
+                return (4, loss_val)
+            in_win = cfg_hp.eta_b_min_ratio <= (eta / 6.12e-10) <= cfg_hp.eta_b_max_ratio
+            tier = (0 if loss_val <= tight_cut else 1) if in_win else (2 if loss_val <= tight_cut else 3)
+            return (tier, loss_val)
 
         for s_idx in range(n_shoot):
             is_local = (
@@ -444,7 +449,7 @@ class YukawaProposalAddon:
                 base_target=cur_target,
                 flow_prior=flow_prior if s_idx == 0 else None,
                 init_state_dict=prev_fit_state,
-                candidate_ranker=None if is_local else _lepto_ranker,
+                candidate_ranker=_lepto_ranker,
             )
             if math.isfinite(fit.chi2_total):
                 prev_fit_state = fit.state_dict
@@ -500,8 +505,11 @@ class YukawaProposalAddon:
                 )
             chi2_mz_hist.append(rt.chi2_mz_total)
 
-            # Rank by (UV+IR acceptance, finite non-Landau, lowest M_Z chi2)
-            rank_tier = 0 if (pkg.accepted and rt.accepted) else (1 if not rt.rg_result.hit_landau_pole else 2)
+            # Rank by (UV+IR acceptance, IR acceptance, finite non-Landau, lowest M_Z chi2)
+            rank_tier = (
+                0 if (pkg.accepted and rt.accepted)
+                else (1 if rt.accepted else (2 if not rt.rg_result.hit_landau_pole else 3))
+            )
             score = (rank_tier, rt.chi2_mz_total if math.isfinite(rt.chi2_mz_total) else 1e30)
             is_new_best = score < best_score or best_tuple is None
             if is_new_best:
@@ -545,6 +553,8 @@ class YukawaProposalAddon:
             self.lam_gut_by_config[key] = best_next_lam
             if math.isfinite(best_fit.chi2_total):
                 self.best_state_by_config[key] = best_fit.state_dict
+        elif reuse_prior_basin and best_mz >= prev_best_mz - 0.5:
+            self.best_state_by_config.pop(key, None)
 
         if (not math.isfinite(best_rt.chi2_mz_total)) or best_rt.chi2_mz_total > cfg_hp.max_mz_chi2_accept:
             failing_checks = sorted(

@@ -146,6 +146,7 @@ def optimize_spin10_yukawa_texture(
     opt = _ScaledBatchAdam(batched)
     eta_min = config.adam_lr * 1e-3
     last_loss_vec = torch.full((config.batch_size,), float("inf"), dtype=torch.float64, device=dev)
+    allow_global_reseed = config.mode != "M3_10_126_120_scpv"
 
     for step in range(1, config.adam_steps + 1):
         opt.zero_grad()
@@ -166,7 +167,12 @@ def optimize_spin10_yukawa_texture(
         )
         opt.step(lr_t)
 
-        if config.reseed_every > 0 and (step % config.reseed_every == 0) and step < config.adam_steps:
+        if (
+            allow_global_reseed
+            and config.reseed_every > 0
+            and (step % config.reseed_every == 0)
+            and step < config.adam_steps
+        ):
             _reseed_stalled_candidates(
                 batched, opt, last_loss_vec, noise_scale=config.reseed_noise_scale, gen=gen
             )
@@ -179,7 +185,37 @@ def optimize_spin10_yukawa_texture(
             obs_fin, target, yukawas=d_fin, reg_weight=config.reg_weight
         )
         ranking_vals = torch.where(torch.isfinite(final_vec), final_vec, torch.full_like(final_vec, 1e30))
-        top_indices = torch.argsort(ranking_vals)[: max(1, min(config.top_k_polish, config.batch_size))].tolist()
+        order = torch.argsort(ranking_vals).tolist()
+        k_polish = max(1, min(config.top_k_polish, config.batch_size))
+        if config.mode == "M3_10_126_120_scpv" and config.batch_size > 1:
+            k_target = (
+                max(k_polish, min(8, config.batch_size))
+                if (candidate_ranker is not None and init_state_dict is None)
+                else k_polish
+            )
+            y126_s = batched.y126_diag_signs.detach().cpu().tolist()
+            vl_s = batched.vL_sign.detach().cpu().tolist()
+            seen_sectors: set[tuple[int, int, int, int]] = set()
+            top_indices: list[int] = []
+            for idx_i in order:
+                sec = (
+                    1 if y126_s[idx_i][0] >= 0.0 else -1,
+                    1 if y126_s[idx_i][1] >= 0.0 else -1,
+                    1 if y126_s[idx_i][2] >= 0.0 else -1,
+                    1 if vl_s[idx_i] >= 0.0 else -1,
+                )
+                if sec not in seen_sectors:
+                    seen_sectors.add(sec)
+                    top_indices.append(int(idx_i))
+                    if len(top_indices) >= k_target:
+                        break
+            for idx_i in order:
+                if len(top_indices) >= k_target:
+                    break
+                if int(idx_i) not in top_indices:
+                    top_indices.append(int(idx_i))
+        else:
+            top_indices = [int(i) for i in order[:k_polish]]
 
     # --- Stage 2: Top-K High-Precision L-BFGS Polish ---
     best_model: BatchedSpin10YukawaTexture | None = None
@@ -204,6 +240,14 @@ def optimize_spin10_yukawa_texture(
 
     assert best_model is not None
 
+    best_rank: tuple[Any, ...] | None = None
+    if candidate_ranker is not None and polished_survivors:
+        best_loss, best_model = min(
+            polished_survivors,
+            key=lambda item: candidate_ranker(item[1], item[0]),
+        )
+        best_rank = candidate_ranker(best_model, best_loss)
+
     # --- Stage 3: Basin-Hopping Perturbation + L-BFGS Re-Polish ---
     hop_lbfgs_steps = 0 if config.lbfgs_steps <= 0 else max(20, config.lbfgs_steps // 2)
     for hop in range(config.basin_hops):
@@ -213,15 +257,15 @@ def optimize_spin10_yukawa_texture(
             hopped, target, max_iter=hop_lbfgs_steps, reg_weight=config.reg_weight
         )
         polished_survivors.append((val, hopped))
-        if val < best_loss:
+        if candidate_ranker is not None and best_rank is not None:
+            hop_rank = candidate_ranker(hopped, val)
+            if hop_rank < best_rank:
+                best_rank = hop_rank
+                best_loss = val
+                best_model = hopped
+        elif val < best_loss:
             best_loss = val
             best_model = hopped
-
-    if candidate_ranker is not None and polished_survivors:
-        _, best_model = min(
-            polished_survivors,
-            key=lambda item: candidate_ranker(item[1], item[0]),
-        )
 
     elapsed = time.perf_counter() - t0
     return _package_fit_result(best_model, config, target, elapsed)
