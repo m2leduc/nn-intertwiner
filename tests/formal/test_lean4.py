@@ -244,7 +244,6 @@ def test_lean4_identifier_and_generator_sanitization() -> None:
     [
         ({"anomaly_cubic_gauge": {"p": 0.9, "q": 1}}, "UNDECIDED", "LEAN4_UNFORMALIZABLE"),
         ({"anomaly_cubic_gauge": {"p": False, "q": 1}}, "UNDECIDED", "LEAN4_UNFORMALIZABLE"),
-        ({"witten_su2_parity": -2}, "FAIL", "UNTRUSTED_AXIOM_DETECTED"),
         (
             {
                 "invariant_basis": [
@@ -280,6 +279,42 @@ def test_lean4_rejects_malformed_or_false_algebraic_patches(
     assert res.verdict == expected_verdict, (patch, res)
     assert res.counterexample_witness is not None
     assert res.counterexample_witness["violation"] == expected_violation
+
+
+def test_lean4_false_witten_parity_offline_handling(monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin = Lean4VerifierPlugin()
+    false_payload = {**_base_algebraic_payload(), "witten_su2_parity": -2}
+    bundle = plugin.compile_artifact_bundle("ALGEBRAIC_SPEC", false_payload)
+    assert "algebraic_witten_su2_parity_zero" in bundle.theorem_names
+
+    monkeypatch.setattr(plugin, "is_available", lambda: False)
+    res_missing = plugin.verify_artifact(
+        canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=false_payload
+    )
+    assert res_missing.verdict == "UNDECIDED"
+    assert res_missing.counterexample_witness is not None
+    assert res_missing.counterexample_witness["violation"] == "LEAN4_BINARY_NOT_FOUND"
+
+    monkeypatch.setattr(plugin, "is_available", lambda: True)
+    fake_fail = LeanRunReport(
+        ok=False,
+        timed_out=False,
+        returncode=1,
+        theorem_axioms={"algebraic_witten_su2_parity_zero": frozenset({"sorryAx"})},
+        forbidden_axioms_found={"algebraic_witten_su2_parity_zero": ["sorryAx"]},
+        missing_theorems=(),
+        diagnostics=[{"line": 1, "col": 1, "severity": "error", "message": "tactic 'decide' failed"}],
+        stdout="",
+        stderr="",
+        proof_log_hash="1" * 64,
+    )
+    monkeypatch.setattr(plugin, "run_lean_bundle", lambda _b: fake_fail)
+    res_fail = plugin.verify_artifact(
+        canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=false_payload
+    )
+    assert res_fail.verdict == "FAIL"
+    assert res_fail.counterexample_witness is not None
+    assert res_fail.counterexample_witness["violation"] == "UNTRUSTED_AXIOM_DETECTED"
 
 
 def test_lean4_rejects_bad_jacobi_and_nested_pow_dos() -> None:

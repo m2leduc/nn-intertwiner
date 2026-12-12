@@ -75,6 +75,7 @@ jobs:
     env:
       BLACKBOARD_TEST_DSN: postgresql://blackboard:blackboard_ci@127.0.0.1:5432/physics_blackboard_test
       SLA_VERSION: "1.6.2"
+      QUAGROUP_VERSION: "1.8.4"
 
     steps:
       - uses: actions/checkout@v4
@@ -88,7 +89,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gap gap-core gap-gapdoc gap-libs postgresql-client
-          sudo mkdir -p /usr/share/gap/pkg/sla
+          sudo mkdir -p /usr/share/gap/pkg/quagroup /usr/share/gap/pkg/sla
+          curl -fsSL "https://github.com/gap-packages/quagroup/releases/download/v${QUAGROUP_VERSION}/quagroup-${QUAGROUP_VERSION}.tar.gz" \
+            | sudo tar -xz --strip-components=1 -C /usr/share/gap/pkg/quagroup
           curl -fsSL "https://github.com/gap-packages/sla/releases/download/v${SLA_VERSION}/sla-${SLA_VERSION}.tar.gz" \
             | sudo tar -xz --strip-components=1 -C /usr/share/gap/pkg/sla
           gap -q -b --norepl -c 'if LoadPackage("sla") <> true then QuitGap(1); fi; QuitGap(0);'

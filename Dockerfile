@@ -2,6 +2,7 @@ FROM python:3.12-slim-bookworm
 
 ARG LEAN_TOOLCHAIN="leanprover/lean4:stable"
 ARG SLA_VERSION="1.6.2"
+ARG QUAGROUP_VERSION="1.8.4"
 ARG TORCH_INDEX_URL="https://download.pytorch.org/whl/cpu"
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -22,8 +23,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq5 \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. Install GAP SLA (Simple Lie Algebras) package & verify LoadPackage("sla")
-RUN mkdir -p /usr/share/gap/pkg/sla \
+# 2. Install GAP QuaGroup + SLA (Simple Lie Algebras) packages & verify LoadPackage("sla")
+RUN mkdir -p /usr/share/gap/pkg/quagroup /usr/share/gap/pkg/sla \
+    && curl -fsSL "https://github.com/gap-packages/quagroup/releases/download/v${QUAGROUP_VERSION}/quagroup-${QUAGROUP_VERSION}.tar.gz" \
+       | tar -xz --strip-components=1 -C /usr/share/gap/pkg/quagroup \
     && curl -fsSL "https://github.com/gap-packages/sla/releases/download/v${SLA_VERSION}/sla-${SLA_VERSION}.tar.gz" \
        | tar -xz --strip-components=1 -C /usr/share/gap/pkg/sla \
     && gap -q -b --norepl -c 'if LoadPackage("sla") <> true then QuitGap(1); fi; QuitGap(0);'

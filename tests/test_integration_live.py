@@ -175,6 +175,31 @@ def test_live_lean4_formal_proof_upgrades_and_rejection() -> None:
     bad_bundle = compile_sindy_conservation_bundle(vf, [sympy_to_ast(a1 + a2)], phase_symbol_order=["a1", "a2"])
     assert not dispatcher.lean_plugin.run_lean_bundle(bad_bundle).ok
 
+    # 3. False algebraic witten_su2_parity rejected by live Lean 4
+    from intertwiner.blackboard_ast import Op
+
+    x, y = sp.symbols("x y")
+    eq_ok = Op("eq", sympy_to_ast((x + y) ** 2), sympy_to_ast(x**2 + 2 * x * y + y**2)).model_dump(mode="json")
+    false_alg = {
+        "clifford_signature": [3, 0, 0],
+        "cartan_type": "A1",
+        "subgroup_cartan": None,
+        "symbols": [{"name": "x", "domain": "real"}, {"name": "y", "domain": "real"}],
+        "anomaly_cubic_gauge": {"p": 0, "q": 1},
+        "anomaly_mixed_grav": {"p": 0, "q": 1},
+        "witten_su2_parity": -2,
+        "chiral_anomaly_terms": [
+            {"multiplicity": 1, "dim": 5, "cubic_gauge": {"p": 0, "q": 1}, "mixed_grav": {"p": 0, "q": 1}, "witten_2t": 0}
+        ],
+        "invariant_basis": [{"label": "id", "grade": 0, "degree": 2, "expr": eq_ok}],
+    }
+    r_false_alg = dispatcher.lean_plugin.verify_artifact(
+        canonical_hash="d" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=false_alg
+    )
+    assert r_false_alg.verdict == "FAIL"
+    assert r_false_alg.counterexample_witness is not None
+    assert r_false_alg.counterexample_witness["violation"] == "UNTRUSTED_AXIOM_DETECTED"
+
 @pytest.mark.postgres
 def test_live_postgres_two_stage_worker_and_blob_registration(tmp_path: Path) -> None:
     import psycopg
