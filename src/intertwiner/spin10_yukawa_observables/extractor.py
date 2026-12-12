@@ -7,7 +7,7 @@ import torch.nn as nn
 
 from intertwiner.clifford_yukawa_higgs import Spin10SMMassAnalyzer, Spin10YukawaBasis
 
-from .benchmarks import ExtractedMassMatrices, TextureMode
+from .benchmarks import ExtractedMassMatrices, NeutrinoOrdering, TextureMode
 
 
 class DifferentiableSpin10MassExtractor(nn.Module):
@@ -254,6 +254,7 @@ class BatchedSpin10YukawaTexture(nn.Module):
         *,
         batch_size: int = 1,
         mode: TextureMode = "M1_10_126",
+        ordering: NeutrinoOrdering = "NO",
         include_type_ii: bool = False,
         v_ew_gev: float = 174.104,
         seed: int = 42,
@@ -264,6 +265,7 @@ class BatchedSpin10YukawaTexture(nn.Module):
         object.__setattr__(self, "extractor", extractor)
         self.batch_size = batch_size
         self.mode = mode
+        self.ordering: NeutrinoOrdering = ordering
         self.include_type_ii = include_type_ii
         self.v_ew_gev = v_ew_gev
         dev = extractor.device
@@ -293,13 +295,27 @@ class BatchedSpin10YukawaTexture(nn.Module):
         self.register_buffer("y126_diag_signs", torch.tensor(sign_rows, dtype=torch.float64, device=dev))
         self.register_buffer("vL_sign", torch.tensor(vl_signs, dtype=torch.float64, device=dev))
 
-        # Y126 diagonal log-magnitudes (always positive in canonical M1/M3 basis)
-        self.log_y126_diag = nn.Parameter(
-            torch.tensor([-5.5, -3.5, -1.5], dtype=torch.float64, device=dev)
-            .unsqueeze(0)
-            .repeat(batch_size, 1)
-            + 0.4 * _randn(batch_size, 3)
-        )
+        # Y126 diagonal log-magnitudes (always positive in canonical M1/M3 basis).
+        # For IO (m_1 ~ m_2 ~ 0.05 eV >> m_3), seed quasi-degenerate pairs so both
+        # Type-I and Type-I+II start inside inverted-ordering basins.
+        if ordering == "IO":
+            if batch_size > 1:
+                half = batch_size // 2
+                t_a = torch.tensor([-4.3, -4.1, -1.7], dtype=torch.float64, device=dev).unsqueeze(0).repeat(half, 1)
+                t_b_vals = [-2.6, -2.4, -4.5] if include_type_ii else [-3.8, -3.6, -2.0]
+                t_b = torch.tensor(t_b_vals, dtype=torch.float64, device=dev).unsqueeze(0).repeat(batch_size - half, 1)
+                y126_center = torch.cat([t_a, t_b], dim=0)
+            else:
+                y126_center = torch.tensor([-4.3, -4.1, -1.7], dtype=torch.float64, device=dev).unsqueeze(0)
+            y126_sigma = 0.55
+        else:
+            y126_center = (
+                torch.tensor([-5.5, -3.5, -1.5], dtype=torch.float64, device=dev)
+                .unsqueeze(0)
+                .repeat(batch_size, 1)
+            )
+            y126_sigma = 0.4
+        self.log_y126_diag = nn.Parameter(y126_center + y126_sigma * _randn(batch_size, 3))
         # Optional off-diagonal Y126 (active only in full_10_126_120)
         self.y126_off_re = nn.Parameter(torch.zeros(batch_size, 3, dtype=torch.float64, device=dev))
         self.y126_off_im = nn.Parameter(torch.zeros(batch_size, 3, dtype=torch.float64, device=dev))
@@ -342,9 +358,10 @@ class BatchedSpin10YukawaTexture(nn.Module):
             torch.full((batch_size,), 13.5, dtype=torch.float64, device=dev)
             + 0.4 * _randn(batch_size)
         )
-        # Optional Type-II left-handed triplet VEV log10(|v_L| / GeV) ~ -10
+        # Optional Type-II left-handed triplet VEV log10(|v_L| / GeV)
+        vl_center = -9.2 if (ordering == "IO" and include_type_ii) else -10.5
         self.log10_vL = nn.Parameter(
-            torch.full((batch_size,), -10.5, dtype=torch.float64, device=dev)
+            torch.full((batch_size,), vl_center, dtype=torch.float64, device=dev)
             + 0.8 * _randn(batch_size)
         )
         self.vL_phase = nn.Parameter(_randn(batch_size) * 1.2)

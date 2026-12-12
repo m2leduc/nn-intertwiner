@@ -146,6 +146,7 @@ def _reseed_stalled_candidates(
                 model.extractor,
                 batch_size=B,
                 mode=model.mode,
+                ordering=model.ordering,
                 include_type_ii=model.include_type_ii,
                 v_ew_gev=model.v_ew_gev,
                 seed=fresh_seed,
@@ -228,6 +229,7 @@ def _extract_single_candidate(
         batched.extractor,
         batch_size=1,
         mode=batched.mode,
+        ordering=batched.ordering,
         include_type_ii=batched.include_type_ii,
         v_ew_gev=batched.v_ew_gev,
     ).to(batched.extractor.device)

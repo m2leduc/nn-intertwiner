@@ -132,11 +132,11 @@ class YukawaProposalAddon:
         ords_grid: tuple[NeutrinoOrdering, ...] = ("NO", "IO")
         self._grid: list[ConfigGridKey] = [
             (mode, ordering, use_t2, w_cp)
-            for w_cp, use_t2, ordering, mode in itertools.product(
+            for w_cp, mode, ordering, use_t2 in itertools.product(
                 (0.0, 1.0),
-                (False, True),
-                ords_grid,
                 modes_grid,
+                ords_grid,
+                (False, True),
             )
         ]
         self._cursor = 0
@@ -352,6 +352,11 @@ class YukawaProposalAddon:
                         and isinstance(val_rand_best, (int, float))
                         and float(val_flow_best) > float(val_rand_best)
                     )
+                    io_unvalidated_flow = cfg.ordering == "IO" and not (
+                        isinstance(val_flow_best, (int, float))
+                        and isinstance(val_rand_best, (int, float))
+                        and float(val_flow_best) <= 0.90 * float(val_rand_best)
+                    )
                     if ckpt_theta_dim != codec.dim:
                         logger.warning(
                             "Skipping flow prior %s: theta_dim=%d != codec.dim=%d.",
@@ -359,7 +364,7 @@ class YukawaProposalAddon:
                             ckpt_theta_dim,
                             codec.dim,
                         )
-                    elif pos_replays <= 0.0 or flow_worse_than_rand:
+                    elif pos_replays <= 0.0 or flow_worse_than_rand or io_unvalidated_flow:
                         logger.info(
                             "Skipping flow prior %s for %s|%s (pos=%.0f, flow=%s, rand=%s).",
                             latest_h[:12], cfg.mode, cfg.ordering, pos_replays, val_flow_best, val_rand_best,
@@ -422,12 +427,13 @@ class YukawaProposalAddon:
             if not math.isfinite(eta) or eta <= 0.0:
                 return (4, loss_val)
             in_win = cfg_hp.eta_b_min_ratio <= (eta / 6.12e-10) <= cfg_hp.eta_b_max_ratio
-            tier = (0 if loss_val <= tight_cut else 1) if in_win else (2 if loss_val <= tight_cut else 3)
+            tier = (0 if loss_val <= tight_cut else 1) if in_win else (2 if loss_val <= tight_cut else 4)
             return (tier, loss_val)
 
         for s_idx in range(n_shoot):
             is_local = (
                 prev_fit_state is not None
+                and prev_chi2_gut <= max(cfg_hp.max_chi2_accept * 4.0, 120.0)
                 and (s_idx >= n_global or (s_idx >= 2 and prev_chi2_gut <= cfg_hp.max_chi2_accept))
             )
             if is_local:

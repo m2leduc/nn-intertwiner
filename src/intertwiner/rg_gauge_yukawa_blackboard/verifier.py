@@ -379,7 +379,13 @@ def refine_gut_targets_from_ir(
     )
 
     def _damped_scale(
-        cur_tgt: float, uv_val: float, ir_pred: float, ir_tgt: float, *, damp: float | None = None
+        cur_tgt: float,
+        uv_val: float,
+        ir_pred: float,
+        ir_tgt: float,
+        *,
+        damp: float | None = None,
+        max_step: float | None = None,
     ) -> float:
         """
         Infer the UV target implied by the RG running factor R = ir_pred / uv_val:
@@ -400,7 +406,8 @@ def refine_gut_targets_from_ir(
             return cur_tgt
         uv_implied = uv_val * (ir_tgt / ir_pred)
         step_ratio = uv_implied / cur_tgt
-        clamped = min(max_step_ratio, max(1.0 / max_step_ratio, step_ratio))
+        lim = max_step_ratio if max_step is None else max_step
+        clamped = min(lim, max(1.0 / lim, step_ratio))
         return float(cur_tgt * (clamped ** (damping if damp is None else damp)))
 
     base_t = current_gut_targets.with_ordering(ordering)
@@ -424,13 +431,35 @@ def refine_gut_targets_from_ir(
         _damped_scale(base_t.y_e[2], float(ye_uv[2]), float(obs_ir["m_e_gev"][2]), tgt_mz.m_e_mz_gev[2]),
     )
 
-    dm3l_mag_new = _damped_scale(
-        abs(base_t.dm3l_sq_ev2),
-        abs(float(obs_uv["dm3l_sq_ev2"])),
-        abs(float(obs_ir["dm3l_sq_ev2"])),
-        abs(tgt_mz.dm3l_sq_ev2),
-    )
-    dm3l_signed_new = dm3l_mag_new if ordering == "NO" else -dm3l_mag_new
+    m_ir_raw = [float(x) for x in obs_ir.get("m_nu_ev", ())]
+    ir_ord_ok = False
+    if len(m_ir_raw) == 3 and all(math.isfinite(x) for x in m_ir_raw):
+        m_ir_asc = sorted(m_ir_raw)
+        gap_lo = m_ir_asc[1] ** 2 - m_ir_asc[0] ** 2
+        gap_hi = m_ir_asc[2] ** 2 - m_ir_asc[1] ** 2
+        ir_ord_ok = (gap_hi > gap_lo > 0.0) if ordering == "NO" else (gap_lo > gap_hi > 0.0)
+
+    if not ir_ord_ok:
+        # Avoid scaling neutrino targets from flipped/mis-labeled IR mass eigenstates.
+        ref_t = GUTTargetBenchmarks.nufit60(ordering)
+        dm21_new = math.sqrt(max(base_t.dm21_sq_ev2, 1e-20) * ref_t.dm21_sq_ev2)
+        dm3l_mag_new = math.sqrt(max(abs(base_t.dm3l_sq_ev2), 1e-20) * abs(ref_t.dm3l_sq_ev2))
+        dm3l_signed_new = dm3l_mag_new if ordering == "NO" else -dm3l_mag_new
+        p12_new = 0.5 * (base_t.pmns_sin2_12 + ref_t.pmns_sin2_12)
+        p23_new = 0.5 * (base_t.pmns_sin2_23 + ref_t.pmns_sin2_23)
+        p13_new = 0.5 * (base_t.pmns_sin2_13 + ref_t.pmns_sin2_13)
+    else:
+        # IO quasi-degenerate (m1 ~ m2 ~ 0.05 eV) amplifies RG sensitivity in dm21 & theta12.
+        nu_d1 = min(damping, 0.30) if ordering == "IO" else min(damping, 0.45)
+        nu_d2 = min(damping, 0.45) if ordering == "IO" else damping
+        nu_s1 = min(max_step_ratio, 1.45) if ordering == "IO" else max_step_ratio
+        nu_s2 = min(max_step_ratio, 1.60) if ordering == "IO" else max_step_ratio
+        dm21_new = _damped_scale(base_t.dm21_sq_ev2, obs_uv["dm21_sq_ev2"], obs_ir["dm21_sq_ev2"], tgt_mz.dm21_sq_ev2, damp=nu_d1, max_step=nu_s1)
+        dm3l_mag_new = _damped_scale(abs(base_t.dm3l_sq_ev2), abs(float(obs_uv["dm3l_sq_ev2"])), abs(float(obs_ir["dm3l_sq_ev2"])), abs(tgt_mz.dm3l_sq_ev2), damp=nu_d2, max_step=nu_s2)
+        dm3l_signed_new = dm3l_mag_new if ordering == "NO" else -dm3l_mag_new
+        p12_new = min(0.95, _damped_scale(base_t.pmns_sin2_12, obs_uv["pmns_sin2_12"], obs_ir["pmns_sin2_12"], tgt_mz.pmns_sin2_12, damp=nu_d1, max_step=nu_s1))
+        p23_new = min(0.95, _damped_scale(base_t.pmns_sin2_23, obs_uv["pmns_sin2_23"], obs_ir["pmns_sin2_23"], tgt_mz.pmns_sin2_23, damp=nu_d2, max_step=nu_s2))
+        p13_new = min(0.50, _damped_scale(base_t.pmns_sin2_13, obs_uv["pmns_sin2_13"], obs_ir["pmns_sin2_13"], tgt_mz.pmns_sin2_13, damp=nu_d2, max_step=nu_s2))
 
     j_sign = 1.0 if tgt_mz.ckm_J >= 0.0 else -1.0
     uv_j_mag = abs(float(obs_uv["ckm_J"]))
@@ -450,12 +479,9 @@ def refine_gut_targets_from_ir(
         ckm_s23=min(0.99, _damped_scale(base_t.ckm_s23, obs_uv["ckm_s23"], obs_ir["ckm_s23"], tgt_mz.ckm_s23)),
         ckm_s13=min(0.99, _damped_scale(base_t.ckm_s13, obs_uv["ckm_s13"], obs_ir["ckm_s13"], tgt_mz.ckm_s13)),
         ckm_J=ckm_j_new,
-        dm21_sq_ev2=_damped_scale(
-            base_t.dm21_sq_ev2, obs_uv["dm21_sq_ev2"], obs_ir["dm21_sq_ev2"], tgt_mz.dm21_sq_ev2,
-            damp=min(damping, 0.45),
-        ),
+        dm21_sq_ev2=dm21_new,
         dm3l_sq_ev2=dm3l_signed_new,
-        pmns_sin2_12=min(0.95, _damped_scale(base_t.pmns_sin2_12, obs_uv["pmns_sin2_12"], obs_ir["pmns_sin2_12"], tgt_mz.pmns_sin2_12)),
-        pmns_sin2_23=min(0.95, _damped_scale(base_t.pmns_sin2_23, obs_uv["pmns_sin2_23"], obs_ir["pmns_sin2_23"], tgt_mz.pmns_sin2_23)),
-        pmns_sin2_13=min(0.50, _damped_scale(base_t.pmns_sin2_13, obs_uv["pmns_sin2_13"], obs_ir["pmns_sin2_13"], tgt_mz.pmns_sin2_13)),
+        pmns_sin2_12=p12_new,
+        pmns_sin2_23=p23_new,
+        pmns_sin2_13=p13_new,
     )
