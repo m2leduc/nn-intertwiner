@@ -461,3 +461,29 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
             ordering=p["ordering"],
             max_abs_y=float(p.get("max_abs_y", 1.0)),
         )
+
+    def positive_replay_counts_by_ordering(self) -> dict[str, int]:
+        """Count persisted + newly ingested positive replays separately for NO and IO."""
+        counts: dict[str, int] = {"NO": 0, "IO": 0}
+        raw_items: Any = None
+        to_dict = getattr(self.replay, "to_dict", None)
+        if callable(to_dict):
+            d = to_dict()
+            if isinstance(d, dict):
+                raw_items = d.get("positives")
+        if not isinstance(raw_items, (list, dict)):
+            raw_items = getattr(self.replay, "_positives", None)
+        if isinstance(raw_items, dict):
+            raw_items = list(raw_items.values())
+        if isinstance(raw_items, list):
+            for item in raw_items:
+                payload = (
+                    item.get("payload", item)
+                    if isinstance(item, dict)
+                    else getattr(item, "payload", None)
+                )
+                if isinstance(payload, dict):
+                    ord_val = payload.get("ordering")
+                    if ord_val in counts:
+                        counts[str(ord_val)] += 1
+        return counts

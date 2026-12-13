@@ -217,11 +217,12 @@ def _validate_yukawa_flow_warm_starts(
                 max_y_f = torch.maximum(max_y_f, torch.amax(torch.abs(y120_f), dim=(-2, -1)))
             theta_f = generator.codec.pack(m_flow)
             pdist = torch.pdist(theta_f)
-            # Random baseline with identical batch size
+            # Random baseline with identical batch size and matching neutrino ordering
             m_rand = BatchedSpin10YukawaTexture(
                 generator.extractor,
                 batch_size=n_val_samples,
                 mode=generator.mode,
+                ordering=ord_name,
                 include_type_ii=generator.include_type_ii,
                 v_ew_gev=tgt.v_ew_gev,
                 seed=generator.seed + (71 if ord_name == "NO" else 89),
@@ -387,11 +388,14 @@ def train_yukawa_flow_prior(
     skipped_high_chi2_blobs = int(getattr(generator, "last_skipped_high_chi2_blobs", 0))
     manifest: CheckpointManifest | None = None
     if checkpoint_store is not None and steps > 0:
+        pos_by_ord = generator.positive_replay_counts_by_ordering()
         save_metrics: dict[str, float] = {
             "initial_nll": initial_nll,
             "final_nll": final_nll,
             "neg_margin_loss": mean_neg_pen,
             "num_positive_replays": float(generator.replay.num_positives),
+            "num_positive_replays_NO": float(pos_by_ord.get("NO", 0)),
+            "num_positive_replays_IO": float(pos_by_ord.get("IO", 0)),
             "skipped_mode_blobs": float(skipped_mode_blobs),
             "skipped_high_chi2_blobs": float(skipped_high_chi2_blobs),
         }
@@ -464,6 +468,7 @@ def warm_start_batched_texture(
         extractor,
         batch_size=batch_size,
         mode=mode,
+        ordering=target.ordering,
         include_type_ii=include_type_ii,
         v_ew_gev=target.v_ew_gev,
         seed=seed,

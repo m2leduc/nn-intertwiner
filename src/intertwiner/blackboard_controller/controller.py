@@ -49,6 +49,7 @@ class OuterSearchController:
         self.memory = SearchMemory()
         self.ckpt_root_dir: Path | None = Path(ckpt_root_dir) if ckpt_root_dir is not None else None
         self._cursor_loaded_from: Path | None = None
+        self._dup_streak_by_arm: dict[str, int] = {}
         self.proposer = ProposalEngine(seed=seed, device=device, ckpt_root_dir=self.ckpt_root_dir)
         self._sync_ckpt_root_dir()
 
@@ -290,7 +291,10 @@ class OuterSearchController:
         total = self.memory.total_pulls
         best_arm = max(
             self.memory.arms.keys(),
-            key=lambda a: self.memory.arms[a].ucb1_score(total, self.exploration_c),
+            key=lambda a: (
+                self.memory.arms[a].ucb1_score(total, self.exploration_c)
+                - 0.5 * self._dup_streak_by_arm.get(a, 0)
+            ),
         )
         return best_arm, None
 
@@ -388,6 +392,9 @@ class OuterSearchController:
         # Avoid diluting UCB1 pull average on any duplicate-hash submission
         if any(h not in prior_submitted for h in submitted):
             self.memory.arms[arm_name].pulls += 1
+            self._dup_streak_by_arm[arm_name] = 0
+        elif submitted:
+            self._dup_streak_by_arm[arm_name] = self._dup_streak_by_arm.get(arm_name, 0) + 1
 
         return ControllerRoundSummary(
             round_index=round_index,

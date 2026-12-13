@@ -108,8 +108,42 @@ def optimize_spin10_yukawa_texture(
             if n_flow_keep > 0:
                 c_f_safe = torch.where(torch.isfinite(c_f), c_f, torch.full_like(c_f, 1e30))
                 c_r_safe = torch.where(torch.isfinite(c_r), c_r, torch.full_like(c_r, 1e30))
-                _, f_idx = torch.topk(c_f_safe, k=n_flow_keep, largest=False)
-                _, r_idx = torch.topk(c_r_safe, k=n_rand_keep, largest=False)
+
+                def _select_indices(
+                    scores: torch.Tensor, mdl: BatchedSpin10YukawaTexture, k: int
+                ) -> torch.Tensor:
+                    if config.mode != "M3_10_126_120_scpv" or k >= scores.numel():
+                        return torch.topk(scores, k=k, largest=False).indices
+                    order_s = torch.argsort(scores).tolist()
+                    ys = mdl.y126_diag_signs.detach().cpu().tolist()
+                    vs = mdl.vL_sign.detach().cpu().tolist()
+                    buckets: dict[tuple[int, int, int, int], list[int]] = {}
+                    for i_s in order_s:
+                        sec = (
+                            1 if ys[i_s][0] >= 0.0 else -1,
+                            1 if ys[i_s][1] >= 0.0 else -1,
+                            1 if ys[i_s][2] >= 0.0 else -1,
+                            1 if vs[i_s] >= 0.0 else -1,
+                        )
+                        buckets.setdefault(sec, []).append(int(i_s))
+                    picked: list[int] = []
+                    sec_keys = list(buckets.keys())
+                    depth = 0
+                    while len(picked) < k:
+                        progressed = False
+                        for sk in sec_keys:
+                            if depth < len(buckets[sk]):
+                                picked.append(buckets[sk][depth])
+                                progressed = True
+                                if len(picked) >= k:
+                                    break
+                        if not progressed:
+                            break
+                        depth += 1
+                    return torch.tensor(picked, dtype=torch.long, device=scores.device)
+
+                f_idx = _select_indices(c_f_safe, m_flow, n_flow_keep)
+                r_idx = _select_indices(c_r_safe, m_rand, n_rand_keep)
                 theta_keep = torch.cat(
                     [codec.pack(m_rand)[r_idx], codec.pack(m_flow)[f_idx]], dim=0
                 )

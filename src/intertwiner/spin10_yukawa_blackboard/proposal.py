@@ -344,37 +344,35 @@ class YukawaProposalAddon:
                     arch = meta.get("arch_config", {})
                     ckpt_metrics = meta.get("metrics", {})
                     ckpt_theta_dim = int(arch.get("theta_dim", codec.dim))
-                    pos_replays = float(ckpt_metrics.get("num_positive_replays", 0.0))
-                    val_flow_best = ckpt_metrics.get(f"val_{cfg.ordering}_best_chi2")
-                    val_rand_best = ckpt_metrics.get(f"val_{cfg.ordering}_random_best_chi2")
-                    flow_worse_than_rand = (
-                        isinstance(val_flow_best, (int, float))
-                        and isinstance(val_rand_best, (int, float))
-                        and float(val_flow_best) > float(val_rand_best)
+                    cm = ckpt_metrics
+                    pos_ord = cm.get(f"num_positive_replays_{cfg.ordering}")
+                    pos_replays = float(
+                        pos_ord if isinstance(pos_ord, (int, float)) else cm.get("num_positive_replays", 0.0)
                     )
-                    io_unvalidated_flow = cfg.ordering == "IO" and not (
-                        isinstance(val_flow_best, (int, float))
-                        and isinstance(val_rand_best, (int, float))
-                        and float(val_flow_best) <= 0.90 * float(val_rand_best)
+                    op = f"val_{cfg.ordering}"
+                    vf_b, vr_b = cm.get(f"{op}_best_chi2"), cm.get(f"{op}_random_best_chi2")
+                    vf_m, vr_m = cm.get(f"{op}_median_chi2"), cm.get(f"{op}_random_median_chi2")
+                    ok_b = isinstance(vf_b, (int, float)) and isinstance(vr_b, (int, float))
+                    ok_m = isinstance(vf_m, (int, float)) and isinstance(vr_m, (int, float))
+                    flow_worse = ok_b and float(vf_b) > float(vr_b)
+                    io_collapsed = (
+                        cfg.ordering == "IO" and not isinstance(pos_ord, (int, float))
+                        and not (ok_m and float(vf_m) <= 0.85 * float(vr_m))
+                    )
+                    unvalidated = (cfg.ordering == "IO" or cfg.mode == "M1_10_126") and (
+                        not (ok_b and float(vf_b) <= 0.80 * float(vr_b)) or io_collapsed
                     )
                     if ckpt_theta_dim != codec.dim:
-                        logger.warning(
-                            "Skipping flow prior %s: theta_dim=%d != codec.dim=%d.",
-                            latest_h[:12],
-                            ckpt_theta_dim,
-                            codec.dim,
-                        )
-                    elif pos_replays <= 0.0 or flow_worse_than_rand or io_unvalidated_flow:
+                        logger.warning("Skip flow %s: dim %d != %d.", latest_h[:12], ckpt_theta_dim, codec.dim)
+                    elif pos_replays <= 0.0 or flow_worse or unvalidated:
                         logger.info(
-                            "Skipping flow prior %s for %s|%s (pos=%.0f, flow=%s, rand=%s).",
-                            latest_h[:12], cfg.mode, cfg.ordering, pos_replays, val_flow_best, val_rand_best,
+                            "Skip flow %s (%s|%s): pos=%.0f best=%s/%s med=%s/%s.",
+                            latest_h[:12], cfg.mode, cfg.ordering, pos_replays, vf_b, vr_b, vf_m, vr_m,
                         )
                     else:
                         flow_prior = ConditionalYukawaFlowPrior(
-                            theta_dim=ckpt_theta_dim,
-                            cond_dim=int(arch.get("cond_dim", CONDITION_DIM)),
-                            hidden_dim=int(arch.get("hidden_dim", 96)),
-                            n_layers=int(arch.get("n_layers", 6)),
+                            theta_dim=ckpt_theta_dim, cond_dim=int(arch.get("cond_dim", CONDITION_DIM)),
+                            hidden_dim=int(arch.get("hidden_dim", 96)), n_layers=int(arch.get("n_layers", 6)),
                         )
                         man = cstore.load_into(flow_prior, latest_h, device=self.device, verify_hash=True)
                         self._last_flow_version_tag = man.model_version_tag

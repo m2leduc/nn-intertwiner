@@ -302,7 +302,7 @@ class BatchedSpin10YukawaTexture(nn.Module):
             if batch_size > 1:
                 half = batch_size // 2
                 t_a = torch.tensor([-4.3, -4.1, -1.7], dtype=torch.float64, device=dev).unsqueeze(0).repeat(half, 1)
-                t_b_vals = [-2.6, -2.4, -4.5] if include_type_ii else [-3.8, -3.6, -2.0]
+                t_b_vals = [-4.0, -3.8, -1.9] if include_type_ii else [-3.8, -3.6, -2.0]
                 t_b = torch.tensor(t_b_vals, dtype=torch.float64, device=dev).unsqueeze(0).repeat(batch_size - half, 1)
                 y126_center = torch.cat([t_a, t_b], dim=0)
             else:
@@ -359,7 +359,7 @@ class BatchedSpin10YukawaTexture(nn.Module):
             + 0.4 * _randn(batch_size)
         )
         # Optional Type-II left-handed triplet VEV log10(|v_L| / GeV)
-        vl_center = -9.2 if (ordering == "IO" and include_type_ii) else -10.5
+        vl_center = -10.0 if (ordering == "IO" and include_type_ii) else -10.5
         self.log10_vL = nn.Parameter(
             torch.full((batch_size,), vl_center, dtype=torch.float64, device=dev)
             + 0.8 * _randn(batch_size)
