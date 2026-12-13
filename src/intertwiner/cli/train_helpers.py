@@ -245,6 +245,20 @@ async def _ack_feedback_watermarks(
     timestamps = _load_feedback_cursor_timestamps(ckpt_dir) if ckpt_dir is not None else {}
     now_ts = time.time() if now is None else float(now)
 
+    # Seed any legacy cursor keys missing from timestamps to now_ts so they expire after TTL
+    missing_keys = [k for k in cursors if k not in timestamps]
+    if missing_keys:
+        for k in missing_keys:
+            timestamps[k] = now_ts
+        if ckpt_dir is not None:
+            ts_path = Path(ckpt_dir) / _FEEDBACK_CURSOR_TS_FILENAME
+            try:
+                atomic_write_text(
+                    ts_path, json.dumps(timestamps, indent=2, sort_keys=True, allow_nan=False) + "\n"
+                )
+            except OSError as exc:
+                logger.warning("Failed to persist seeded cursor timestamps to %s: %s", ts_path, exc)
+
     def _is_stale(key: str) -> bool:
         if active_set is not None and key in active_set:
             return False

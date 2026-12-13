@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
-from intertwiner._shared import sanitize_json
+from intertwiner._shared import open_async_pg_connection, sanitize_json
 from intertwiner.blackboard_ast import ExprAST, ast_to_gap
 from intertwiner.spin10_yukawa_observables import NeutrinoOrdering
 
@@ -249,16 +251,27 @@ async def _fetch_cross_model_matches(cur: Any, *, top_k: int) -> list[dict[str, 
         })
     return cross_matches
 
+@contextlib.asynccontextmanager
+async def _acquire_dashboard_conn(dsn: str, pool: Any = None) -> AsyncIterator[Any]:
+    if pool is not None:
+        async with pool.connection() as conn:
+            yield conn
+        return
+    async with await open_async_pg_connection(psycopg, dsn) as conn:
+        yield conn
+
+
 async def collect_postgres_snapshot(
     dsn: str,
     *,
     top_k: int = 10,
     include_refuted: bool = False,
+    pool: Any = None,
 ) -> DashboardSnapshot:
     if psycopg is None or dict_row is None:
         raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL mode.")
 
-    async with await psycopg.AsyncConnection.connect(dsn) as conn:
+    async with _acquire_dashboard_conn(dsn, pool=pool) as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
             # 1. Artifact epistemic matrix
             await cur.execute(

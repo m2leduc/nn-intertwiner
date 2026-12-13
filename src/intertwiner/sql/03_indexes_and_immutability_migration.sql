@@ -32,7 +32,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_running_locked
     WHERE status = 'RUNNING';
 
 CREATE INDEX IF NOT EXISTS idx_certs_formal_created
-    ON verification_certificates ((granted_state = 'FORMALLY_PROVEN') DESC, created_at DESC);
+    ON verification_certificates ((granted_state = 'FORMALLY_PROVEN') DESC NULLS LAST, created_at DESC);
 
 -- 4. Guard counterexample_feedback immutability (forbid DELETE and witness mutation)
 CREATE OR REPLACE FUNCTION trg_guard_counterexample_feedback_immutability()
@@ -98,5 +98,97 @@ WHERE a.epistemic_state IN ('NUMERICAL_PASS', 'SYMBOLIC_PASS', 'FORMALLY_PROVEN'
   AND a.invariance_class <> 'GAUGE_FIXED_REP'
 GROUP BY e.expr_hash
 HAVING COUNT(DISTINCT a.producer_module) >= 2;
+
+-- 8. Upgrade FK constraints on blackboard_artifacts / verification_certificates to ON DELETE RESTRICT
+DO $$
+DECLARE
+    rec RECORD;
+BEGIN
+    FOR rec IN
+        SELECT con.conname,
+               rel.relname AS table_name,
+               att.attname AS col_name,
+               ref_rel.relname AS ref_table,
+               ref_att.attname AS ref_col
+          FROM pg_constraint con
+          JOIN pg_class rel ON rel.oid = con.conrelid
+          JOIN pg_class ref_rel ON ref_rel.oid = con.confrelid
+          JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = con.conkey[1]
+          JOIN pg_attribute ref_att ON ref_att.attrelid = con.confrelid AND ref_att.attnum = con.confkey[1]
+         WHERE con.contype = 'f'
+           AND con.confdeltype <> 'r'
+           AND rel.relnamespace = 'public'::regnamespace
+           AND rel.relname IN (
+               'artifact_provenance',
+               'expr_ast_index',
+               'verification_certificates',
+               'verification_jobs',
+               'counterexample_feedback'
+           )
+    LOOP
+        EXECUTE format(
+            'ALTER TABLE %I DROP CONSTRAINT %I, ADD CONSTRAINT %I FOREIGN KEY (%I) REFERENCES %I(%I) ON DELETE RESTRICT',
+            rec.table_name, rec.conname, rec.conname, rec.col_name, rec.ref_table, rec.ref_col
+        );
+    END LOOP;
+END;
+$$;
+
+-- 9. Ensure t_guard_artifact_immutability covers INSERT as well as UPDATE/DELETE (with ERRCODE P0002)
+CREATE OR REPLACE FUNCTION trg_guard_artifact_immutability()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.epistemic_state <> 'CONJECTURED' THEN
+            RAISE EXCEPTION 'All artifacts must be inserted in CONJECTURED state (got %)', NEW.epistemic_state;
+        END IF;
+        RETURN NEW;
+    END IF;
+
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'blackboard_artifacts is strictly append-only (DELETE forbidden).';
+    END IF;
+
+    IF NEW.artifact_id IS DISTINCT FROM OLD.artifact_id
+       OR NEW.canonical_hash IS DISTINCT FROM OLD.canonical_hash
+       OR NEW.artifact_kind IS DISTINCT FROM OLD.artifact_kind
+       OR NEW.producer_module IS DISTINCT FROM OLD.producer_module
+       OR NEW.model_version IS DISTINCT FROM OLD.model_version
+       OR NEW.precision_mode IS DISTINCT FROM OLD.precision_mode
+       OR NEW.ood_regime_tag IS DISTINCT FROM OLD.ood_regime_tag
+       OR NEW.invariance_class IS DISTINCT FROM OLD.invariance_class
+       OR NEW.residual_l2 IS DISTINCT FROM OLD.residual_l2
+       OR NEW.precision_floor IS DISTINCT FROM OLD.precision_floor
+       OR NEW.payload IS DISTINCT FROM OLD.payload
+       OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+        RAISE EXCEPTION 'blackboard_artifacts payloads and envelope metadata are strictly immutable.';
+    END IF;
+
+    IF current_setting('blackboard.internal_gate', true) IS DISTINCT FROM 'on'
+       OR pg_trigger_depth() <= 1 THEN
+        RAISE EXCEPTION 'blackboard_artifacts can only be updated via inserting a verification_certificates record.';
+    END IF;
+
+    IF NEW.epistemic_state <> OLD.epistemic_state THEN
+        IF OLD.epistemic_state IN ('FORMALLY_PROVEN', 'REFUTED') THEN
+            RAISE EXCEPTION 'Terminal epistemic_state % cannot transition to %.', OLD.epistemic_state, NEW.epistemic_state
+                USING ERRCODE = 'P0002';
+        END IF;
+
+        IF NEW.epistemic_state <> 'REFUTED'
+           AND epistemic_state_rank(NEW.epistemic_state) <= epistemic_state_rank(OLD.epistemic_state) THEN
+            RAISE EXCEPTION 'Invalid epistemic_state downgrade from % to %.', OLD.epistemic_state, NEW.epistemic_state;
+        END IF;
+    END IF;
+
+    NEW.updated_at := now();
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS t_guard_artifact_immutability ON blackboard_artifacts;
+CREATE TRIGGER t_guard_artifact_immutability
+    BEFORE INSERT OR UPDATE OR DELETE ON blackboard_artifacts
+    FOR EACH ROW EXECUTE FUNCTION trg_guard_artifact_immutability();
 
 COMMIT;

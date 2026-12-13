@@ -44,6 +44,7 @@ def test_cli_init_db_migrations_and_sqlstate_handling(monkeypatch: pytest.Monkey
                 ("01_blackboard_schema.sql",),
                 ("02_artifact_blobs_migration.sql",),
                 ("03_indexes_and_immutability_migration.sql",),
+                ("04_schema_parity_and_index_alignment.sql",),
             ]
 
         def fetchone(self) -> tuple[str | None]:

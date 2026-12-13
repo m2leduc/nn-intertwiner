@@ -15,7 +15,7 @@ import socket
 import subprocess
 import tempfile
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
@@ -37,6 +37,7 @@ __all__ = [
     "non_negative_float",
     "non_negative_int",
     "open_async_pg_connection",
+    "open_async_pg_pool",
     "positive_float",
     "positive_int",
     "run_gap_json_script",
@@ -167,6 +168,49 @@ async def open_async_pg_connection(
     except (TypeError, ValueError):
         pass
     return await connect_fn(dsn, **kwargs)
+
+
+@contextlib.asynccontextmanager
+async def open_async_pg_pool(
+    dsn: str,
+    *,
+    min_size: int = 1,
+    max_size: int = 4,
+    connect_timeout: int = 10,
+    statement_timeout_ms: int | None = None,
+) -> AsyncIterator[Any]:
+    """
+    Open an async psycopg_pool.AsyncConnectionPool when `psycopg_pool` is installed,
+    yielding `None` otherwise so callers can fall back to `open_async_pg_connection`.
+    """
+    try:
+        from psycopg_pool import AsyncConnectionPool
+    except ImportError:
+        yield None
+        return
+
+    conn_kwargs: dict[str, Any] = {
+        "connect_timeout": int(connect_timeout),
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 3,
+    }
+    if statement_timeout_ms is not None and statement_timeout_ms > 0:
+        conn_kwargs["options"] = f"-c statement_timeout={int(statement_timeout_ms)}"
+
+    pool = AsyncConnectionPool(
+        conninfo=dsn,
+        min_size=min_size,
+        max_size=max_size,
+        open=False,
+        kwargs=conn_kwargs,
+    )
+    await pool.open()
+    try:
+        yield pool
+    finally:
+        await pool.close()
 
 
 def _canonical_json_default(obj: Any) -> str:

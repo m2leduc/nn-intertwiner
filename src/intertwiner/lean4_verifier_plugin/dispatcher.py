@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from intertwiner._shared import open_async_pg_connection
 from intertwiner.blackboard_worker import (
     ArtifactKind,
     GateEvaluationResult,
@@ -128,7 +129,7 @@ async def enqueue_lean4_promotions(dsn: str, *, limit: int = 25) -> int:
     if psycopg is None:
         raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) to enqueue PostgreSQL jobs.")
 
-    async with await psycopg.AsyncConnection.connect(dsn) as conn:
+    async with await open_async_pg_connection(psycopg, dsn) as conn:
         async with conn.transaction():
             async with conn.cursor() as cur:
                 await cur.execute(
@@ -224,7 +225,7 @@ async def export_formally_proven_to_lake(
     active_plugin = plugin or Lean4VerifierPlugin(lean_binary=lean_binary)
 
     rows: list[tuple[str, ArtifactKind, str, str, dict[str, Any]]] = []
-    async with await psycopg.AsyncConnection.connect(dsn) as conn:
+    async with await open_async_pg_connection(psycopg, dsn) as conn:
         async with conn.cursor() as cur:
             await cur.execute(
                 """

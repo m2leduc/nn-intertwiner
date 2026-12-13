@@ -6,6 +6,7 @@ import json
 import logging
 from collections.abc import Sequence
 from importlib import resources
+from typing import Any
 
 from .args import _resolve_device, build_parser
 from .train import _cmd_train
@@ -29,6 +30,10 @@ _MIGRATION_SENTINELS: dict[str, tuple[str, ...]] = {
         "idx_artifacts_symbolic_pass_updated",
         "idx_feedback_unconsumed",
     ),
+    "04_schema_parity_and_index_alignment.sql": (
+        "idx_certs_formal_created",
+        "verification_jobs",
+    ),
 }
 
 _MIGRATION_ADVISORY_LOCK_KEY = "intertwiner_schema_migrations"
@@ -36,11 +41,23 @@ _MIGRATION_ADVISORY_LOCK_KEY = "intertwiner_schema_migrations"
 def _cmd_init_db(dsn: str) -> None:
     if not dsn:
         raise ValueError("PostgreSQL DSN is required (--dsn or INTERTWINER_DSN / DATABASE_URL).")
+    import inspect
+
     import psycopg
 
     sql_pkg = resources.files("intertwiner.sql")
     scripts = sorted((p for p in sql_pkg.iterdir() if p.name.endswith(".sql")), key=lambda p: p.name)
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    connect_kwargs: dict[str, Any] = {"autocommit": True}
+    try:
+        sig = inspect.signature(psycopg.connect)
+        if "connect_timeout" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            connect_kwargs["connect_timeout"] = 10
+            connect_kwargs["options"] = "-c statement_timeout=60000"
+    except (TypeError, ValueError):
+        pass
+    with psycopg.connect(dsn, **connect_kwargs) as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_lock(hashtext(%s))", (_MIGRATION_ADVISORY_LOCK_KEY,))
             try:
@@ -150,7 +167,8 @@ def _cmd_search(args: argparse.Namespace) -> None:
         asyncio.run(_run_full_shooting_and_blob_test(rounds=demo_rounds))
         return
 
-    store = PostgresBlackboardStore(args.dsn)
+    from intertwiner._shared import open_async_pg_pool
+
     device = _resolve_device(args.device)
     hp = YukawaAdaptiveHyperparams(
         batch_size=args.batch_size,
@@ -162,16 +180,22 @@ def _cmd_search(args: argparse.Namespace) -> None:
         sum_mnu_policy=args.sum_mnu_policy,
         sum_mnu_policy_io=args.sum_mnu_policy_io,
     )
-    ctrl = YukawaOuterSearchController(
-        store,
-        blob_root_dir=args.blob_dir,
-        ckpt_root_dir=args.ckpt_dir,
-        yukawa_hyperparams=hp,
-        seed=getattr(args, "seed", 42),
-        device=device,
-    )
     max_r = None if args.rounds <= 0 else args.rounds
-    asyncio.run(ctrl.run(max_rounds=max_r, sleep_sec=args.sleep))
+
+    async def _run_with_pool() -> None:
+        async with open_async_pg_pool(args.dsn) as pool:
+            store = PostgresBlackboardStore(args.dsn, pool=pool)
+            ctrl = YukawaOuterSearchController(
+                store,
+                blob_root_dir=args.blob_dir,
+                ckpt_root_dir=args.ckpt_dir,
+                yukawa_hyperparams=hp,
+                seed=getattr(args, "seed", 42),
+                device=device,
+            )
+            await ctrl.run(max_rounds=max_r, sleep_sec=args.sleep)
+
+    asyncio.run(_run_with_pool())
 
 def _cmd_dashboard(args: argparse.Namespace) -> None:
     from intertwiner.blackboard_dashboard import run_dashboard_cli

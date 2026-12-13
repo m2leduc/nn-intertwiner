@@ -8,6 +8,7 @@ from typing import Any, Literal
 import numpy as np
 import torch
 
+from intertwiner._shared import canonical_sha256
 from intertwiner.equivariant_simplicial_gnn import (
     run_qec_tanner_rg_experiment,
     run_su2_simplicial_rg_experiment,
@@ -109,7 +110,7 @@ class _RgAndSindyProposalMixin:
             from intertwiner.sindy_training_generator import SINDyTrajectoryGenerator
 
             rg_family = exact_family_map[mode]
-            alg_ref = AlgebraicSpecRef(canonical_hash="alg_a1_compact", cartan_type="A1")
+            alg_ref = AlgebraicSpecRef(canonical_hash=canonical_sha256("alg_a1_compact"), cartan_type="A1")
             trained_layer, su2_ver = self._load_trained_su2_layer()
             self._last_rg_model_version = su2_ver
             last_art = run_su2_simplicial_rg_experiment(
@@ -156,7 +157,7 @@ class _RgAndSindyProposalMixin:
             ood_tag = f"{mode}_L{L_val}"
             parent_hashes: list[str] = []
         elif mode == "su2":
-            alg_hash = a1_parent.canonical_hash if a1_parent is not None else "alg_a1_compact"
+            alg_hash = a1_parent.canonical_hash if a1_parent is not None else canonical_sha256("alg_a1_compact")
             alg_ref = AlgebraicSpecRef(canonical_hash=alg_hash, cartan_type="A1")
             trained_layer, su2_ver = self._load_trained_su2_layer()
             self._last_rg_model_version = su2_ver
@@ -183,7 +184,7 @@ class _RgAndSindyProposalMixin:
             ood_tag = f"su2_L{L_val}_dt{memory.rg_flow_dt:.2f}"
             parent_hashes = [a1_parent.canonical_hash] if a1_parent is not None else []
         else:
-            alg_ref = AlgebraicSpecRef(canonical_hash="alg_z2_toric", cartan_type="U1")
+            alg_ref = AlgebraicSpecRef(canonical_hash=canonical_sha256("alg_z2_toric"), cartan_type="U1")
             trained_decoder, qec_ver = self._load_trained_qec_decoder()
             self._last_rg_model_version = qec_ver
             qec_art = run_qec_tanner_rg_experiment(

@@ -378,7 +378,7 @@ class ProposalEngine(_RgAndSindyProposalMixin):
             ),
             None,
         )
-        src_hash = d5_parent or (alg_parent_rows[0].canonical_hash if alg_parent_rows else "uv_spin10_cl10_0")
+        src_hash = d5_parent or (alg_parent_rows[0].canonical_hash if alg_parent_rows else None)
 
         stage_name = str(tpl["name"])
         higgs_rep = analyze_higgs_breaking_pattern(
@@ -387,6 +387,7 @@ class ProposalEngine(_RgAndSindyProposalMixin):
             yukawa_vev_matrices=yuk_mats,
             adjoint_45_vevs=adj_vevs,
             source_hash=src_hash,
+            source_label="uv_spin10_cl10_0" if src_hash is None else None,
             mass_report=mass_rep,
             seed=self.rng.randint(1, 10_000),
         )
@@ -396,5 +397,5 @@ class ProposalEngine(_RgAndSindyProposalMixin):
             higgs_rep.u1_center_dim,
             higgs_rep.is_net_chiral,
         )
-        parent_hashes = [src_hash] if alg_parent_rows else []
+        parent_hashes = [src_hash] if src_hash is not None else []
         return higgs_rep.bridge.model_dump(mode="json"), parent_hashes, f"higgs_{stage_name}", niche

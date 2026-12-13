@@ -25,8 +25,8 @@ class CommutingCheck(BaseModel):
     formal_equation: ExprAST | None = None
 
 class BridgeMorphism(BaseModel):
-    source_hash: str
-    target_hash: str
+    source_hash: str | None = None
+    target_hash: str | None = None
     source_label: str | None = None
     target_label: str | None = None
     morphism_kind: Literal[

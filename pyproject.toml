@@ -20,6 +20,7 @@ dependencies = [
 [project.optional-dependencies]
 postgres = [
     "psycopg[binary]>=3.2",
+    "psycopg-pool>=3.2",
 ]
 parquet = [
     "pyarrow>=16.0",
@@ -46,9 +47,6 @@ intertwiner = "intertwiner.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/intertwiner"]
-
-[tool.hatch.build.targets.wheel.force-include]
-"src/intertwiner/sql" = "intertwiner/sql"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

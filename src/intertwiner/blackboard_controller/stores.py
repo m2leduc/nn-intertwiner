@@ -402,6 +402,10 @@ class InMemoryBlackboardStore:
         if c_hash in self.artifacts:
             return c_hash
 
+        unknown_parents = [p for p in parent_hashes if p not in self.artifacts]
+        if unknown_parents:
+            raise ValueError(f"Unknown parent_hashes: {unknown_parents!r}")
+
         row = BlackboardArtifactRow(
             canonical_hash=c_hash,
             artifact_kind=artifact_kind,
@@ -411,7 +415,7 @@ class InMemoryBlackboardStore:
             payload=payload,
         )
         self.artifacts[c_hash] = row
-        self.parents[c_hash] = [p for p in parent_hashes if p in self.artifacts]
+        self.parents[c_hash] = list(parent_hashes)
 
         if invariance_class != "GAUGE_FIXED_REP":
             for expr in extract_indexed_exprs(artifact_kind, payload):
@@ -430,20 +434,14 @@ class InMemoryBlackboardStore:
             seen_p = {p["canonical_hash"] for p in parent_dicts}
             for ep_key in ("source_hash", "target_hash"):
                 ep_h = payload.get(ep_key)
-                if (
-                    isinstance(ep_h, str)
-                    and ep_h.strip() in self.artifacts
-                    and ep_h.strip() not in seen_p
-                ):
+                if isinstance(ep_h, str) and ep_h.strip() in self.artifacts and ep_h.strip() not in seen_p:
                     ep_row = self.artifacts[ep_h.strip()]
-                    parent_dicts.append(
-                        {
-                            "canonical_hash": ep_row.canonical_hash,
-                            "artifact_kind": ep_row.artifact_kind,
-                            "epistemic_state": ep_row.epistemic_state,
-                            "payload": ep_row.payload,
-                        }
-                    )
+                    parent_dicts.append({
+                        "canonical_hash": ep_row.canonical_hash,
+                        "artifact_kind": ep_row.artifact_kind,
+                        "epistemic_state": ep_row.epistemic_state,
+                        "payload": ep_row.payload,
+                    })
                     seen_p.add(ep_row.canonical_hash)
 
         gate_res: GateEvaluationResult = await asyncio.to_thread(
@@ -466,8 +464,9 @@ class InMemoryBlackboardStore:
                 payload=payload,
             )
             # Attribute derived_exprs to the artifact's actual producer_module (matching Postgres view)
-            for expr in gate_res.derived_exprs:
-                self.expr_index.setdefault(expr.expr_hash, []).append((c_hash, producer_module))
+            if invariance_class != "GAUGE_FIXED_REP":
+                for expr in gate_res.derived_exprs:
+                    self.expr_index.setdefault(expr.expr_hash, []).append((c_hash, producer_module))
         elif gate_res.verdict == "FAIL" and gate_res.counterexample_witness is not None:
             self.artifacts[c_hash] = BlackboardArtifactRow(
                 canonical_hash=c_hash,

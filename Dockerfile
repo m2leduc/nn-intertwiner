@@ -38,7 +38,7 @@ RUN curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-ini
 
 # 4. Install Python package (switch TORCH_INDEX_URL to cu124/cu128 for GPU builds)
 WORKDIR /app
-COPY pyproject.toml README.md* ./
+COPY pyproject.toml README* ./
 COPY src ./src
 
 RUN pip install --no-cache-dir --upgrade pip \

@@ -240,7 +240,7 @@ def estimate_betti_numbers(
     """
     Compute Betti numbers ``[beta_0, ..., beta_{max_dim}]`` (default ``[beta_0, beta_1]``,
     length 2 across all backends for deterministic content hashing) on standardized
-    manifold points.
+    manifold points. ``backend="numpy"`` is canonical for content-hashed artifacts.
     """
     if max_dim < 0:
         raise ValueError(f"max_dim must be >= 0, got {max_dim}.")
@@ -426,7 +426,7 @@ def analyze_jet_trajectories(
     traj_idx = manifold_traj_index if manifold_traj_index is not None else 0
     lyap = estimate_lyapunov_spectrum(dataset.t_list[traj_idx], dataset.x_list[traj_idx], sindy_field)
     koop = estimate_koopman_eigenvalues_edmd(dataset.t_list[traj_idx], dataset.x_list[traj_idx])
-    betti = estimate_betti_numbers(X_manifold)
+    betti = estimate_betti_numbers(X_manifold, backend="numpy")
 
     spec = DynamicalInvariantSpec(
         source_complex_hash=source_complex_hash,

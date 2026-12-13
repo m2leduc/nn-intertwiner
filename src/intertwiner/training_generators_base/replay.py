@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import random
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -251,6 +252,26 @@ class CounterexampleReplayBuffer:
             return {"negatives_loaded": 0, "positives_loaded": 0}
         return self.load_from_dict(raw)
 
+@contextlib.asynccontextmanager
+async def _acquire_replay_conn(
+    dsn: str,
+    *,
+    conn: Any = None,
+    pool: Any = None,
+) -> AsyncIterator[Any]:
+    if conn is not None:
+        yield conn
+        return
+    if pool is not None:
+        async with pool.connection() as pooled_conn:
+            yield pooled_conn
+        return
+    if psycopg is None or dict_row is None:
+        raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL replay.")
+    async with await open_async_pg_connection(psycopg, dsn) as new_conn:
+        yield new_conn
+
+
 async def claim_feedback_from_postgres(
     dsn: str,
     *,
@@ -259,6 +280,8 @@ async def claim_feedback_from_postgres(
     after_id: int = 0,
     mark_consumed: bool = True,
     only_unconsumed: bool = True,
+    conn: Any = None,
+    pool: Any = None,
 ) -> list[CounterexampleRow]:
     """
     Fetch counterexample_feedback rows for background training.
@@ -268,12 +291,12 @@ async def claim_feedback_from_postgres(
         so multiple model families with overlapping `producers` do not starve each other
         (filtering `NOT consumed_by_training` by default so restarts never stall on old acked rows).
     """
-    if psycopg is None or dict_row is None:
+    if conn is None and pool is None and (psycopg is None or dict_row is None):
         raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL replay.")
 
-    async with await open_async_pg_connection(psycopg, dsn) as conn:
-        async with conn.transaction():
-            async with conn.cursor(row_factory=dict_row) as cur:
+    async with _acquire_replay_conn(dsn, conn=conn, pool=pool) as active_conn:
+        async with active_conn.transaction():
+            async with active_conn.cursor(row_factory=dict_row) as cur:
                 if mark_consumed:
                     await cur.execute(
                         """
@@ -326,16 +349,20 @@ async def claim_feedback_from_postgres(
     ]
 
 
-async def ack_feedback_in_postgres(dsn: str, feedback_ids: Sequence[int]) -> int:
+async def ack_feedback_in_postgres(
+    dsn: str,
+    feedback_ids: Sequence[int],
+    *,
+    conn: Any = None,
+    pool: Any = None,
+) -> int:
     """Explicitly mark processed counterexample_feedback IDs as consumed after training."""
     ids = [int(fid) for fid in feedback_ids]
     if not ids:
         return 0
-    if psycopg is None:
-        raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL replay.")
-    async with await open_async_pg_connection(psycopg, dsn) as conn:
-        async with conn.transaction():
-            async with conn.cursor() as cur:
+    async with _acquire_replay_conn(dsn, conn=conn, pool=pool) as active_conn:
+        async with active_conn.transaction():
+            async with active_conn.cursor() as cur:
                 await cur.execute(
                     """
                     UPDATE counterexample_feedback
@@ -349,7 +376,11 @@ async def ack_feedback_in_postgres(dsn: str, feedback_ids: Sequence[int]) -> int
                 return int(cur.rowcount or 0)
 
 async def ack_feedback_watermark_in_postgres(
-    dsn: str, producer_watermarks: dict[ProducerName, int]
+    dsn: str,
+    producer_watermarks: dict[ProducerName, int],
+    *,
+    conn: Any = None,
+    pool: Any = None,
 ) -> int:
     """
     Mark unconsumed counterexample_feedback rows at or below each producer's
@@ -358,14 +389,12 @@ async def ack_feedback_watermark_in_postgres(
     active = {prod: int(wm) for prod, wm in producer_watermarks.items() if int(wm) > 0}
     if not active:
         return 0
-    if psycopg is None:
-        raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL replay.")
 
     prods = list(active.keys())
     wms = [active[p] for p in prods]
-    async with await open_async_pg_connection(psycopg, dsn) as conn:
-        async with conn.transaction():
-            async with conn.cursor() as cur:
+    async with _acquire_replay_conn(dsn, conn=conn, pool=pool) as active_conn:
+        async with active_conn.transaction():
+            async with active_conn.cursor() as cur:
                 await cur.execute(
                     """
                     UPDATE counterexample_feedback f

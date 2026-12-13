@@ -237,7 +237,7 @@ class SINDyTrajectoryGenerator(_FamilyGeneratorMixin, BaseTrainingGenerator[SIND
                 raw_dim_val = rec.metadata.get("true_intrinsic_dim")
                 true_dim = (
                     max(1, min(len(syms), int(raw_dim_val)))
-                    if isinstance(raw_dim_val, (int, float))
+                    if isinstance(raw_dim_val, (int, float)) and not isinstance(raw_dim_val, bool)
                     else 0
                 )
                 self.replay.add_positive(

@@ -12,6 +12,9 @@ from dataclasses import asdict
 import numpy as np
 
 from intertwiner._shared import (
+    open_async_pg_pool,
+)
+from intertwiner._shared import (
     sanitize_json as _sanitize_json,
 )
 from intertwiner.off_blackboard_store import LocalArtifactStore
@@ -242,41 +245,49 @@ async def run_dashboard_cli(args: argparse.Namespace) -> None:
         except (NotImplementedError, RuntimeError):
             pass
 
-    while not stop_event.is_set():
-        try:
-            if args.dsn:
-                snap = await collect_postgres_snapshot(
-                    args.dsn, top_k=args.top, include_refuted=args.include_refuted
-                )
-            else:
-                snap = await asyncio.to_thread(
-                    collect_offline_blob_snapshot,
-                    args.blob_dir,
-                    top_k=args.top,
-                    verify_blobs=args.verify_blobs,
-                    default_chain=args.chain,
-                )
+    import contextlib
 
-            if args.watch > 0 and not args.json:
-                sys.stdout.write("\033[2J\033[H")
-            if args.json:
-                print(json.dumps(_sanitize_json(asdict(snap)), indent=2, default=str, allow_nan=False))
-            else:
-                print(render_dashboard_text(snap))
-            sys.stdout.flush()
-        except asyncio.CancelledError:
-            break
-        except Exception as exc:
+    async with contextlib.AsyncExitStack() as stack:
+        pool = (
+            await stack.enter_async_context(open_async_pg_pool(args.dsn, min_size=1, max_size=2))
+            if (args.dsn and args.watch > 0)
+            else None
+        )
+        while not stop_event.is_set():
+            try:
+                if args.dsn:
+                    snap = await collect_postgres_snapshot(
+                        args.dsn, top_k=args.top, include_refuted=args.include_refuted, pool=pool
+                    )
+                else:
+                    snap = await asyncio.to_thread(
+                        collect_offline_blob_snapshot,
+                        args.blob_dir,
+                        top_k=args.top,
+                        verify_blobs=args.verify_blobs,
+                        default_chain=args.chain,
+                    )
+
+                if args.watch > 0 and not args.json:
+                    sys.stdout.write("\033[2J\033[H")
+                if args.json:
+                    print(json.dumps(_sanitize_json(asdict(snap)), indent=2, default=str, allow_nan=False))
+                else:
+                    print(render_dashboard_text(snap))
+                sys.stdout.flush()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                if args.watch <= 0:
+                    raise
+                print(f"[WARN] Dashboard refresh failed: {exc}", file=sys.stderr)
+
             if args.watch <= 0:
-                raise
-            print(f"[WARN] Dashboard refresh failed: {exc}", file=sys.stderr)
-
-        if args.watch <= 0:
-            break
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=args.watch)
-        except TimeoutError:
-            pass
+                break
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=args.watch)
+            except TimeoutError:
+                pass
 
 
 _run_cli = run_dashboard_cli

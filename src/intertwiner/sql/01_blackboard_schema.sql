@@ -268,7 +268,7 @@ CREATE TABLE verification_jobs (
     target_hash    CHAR(64)  NOT NULL
         REFERENCES blackboard_artifacts(canonical_hash) ON DELETE RESTRICT,
     requested_gate TEXT      NOT NULL DEFAULT 'AUTO'
-        CHECK (requested_gate IN ('AUTO', 'LEAN4')),
+        CONSTRAINT chk_verification_jobs_requested_gate CHECK (requested_gate IN ('AUTO', 'LEAN4')),
     status         TEXT      NOT NULL DEFAULT 'PENDING'
         CHECK (status IN ('PENDING', 'RUNNING', 'DONE', 'FAILED')),
     priority       SMALLINT  NOT NULL DEFAULT 50,
@@ -372,7 +372,7 @@ CREATE INDEX idx_certs_target_time
     ON verification_certificates (target_hash, created_at DESC);
 
 CREATE INDEX idx_certs_formal_created
-    ON verification_certificates ((granted_state = 'FORMALLY_PROVEN') DESC, created_at DESC);
+    ON verification_certificates ((granted_state = 'FORMALLY_PROVEN') DESC NULLS LAST, created_at DESC);
 
 CREATE INDEX idx_jobs_claimable
     ON verification_jobs (priority DESC, available_at ASC)

@@ -186,20 +186,7 @@ class _BridgeAndComplexGateMixin:
         if not bridge.commuting_checks:
             failures.append({"violation": "MISSING_COMMUTING_CHECKS"})
 
-        # 3. Validate every commuting_check (guard NaN/Inf and negative norms)
-        for chk in bridge.commuting_checks:
-            norm_ok = math.isfinite(chk.discrepancy_norm) and 0.0 <= chk.discrepancy_norm <= 1e-7
-            if (not chk.exact_symbolic_match) or (not norm_ok):
-                failures.append({
-                    "violation": "COMMUTING_DIAGRAM_DISCREPANCY",
-                    "source_op": chk.source_op,
-                    "target_op": chk.target_op,
-                    "discrepancy_norm": chk.discrepancy_norm
-                    if math.isfinite(chk.discrepancy_norm)
-                    else str(chk.discrepancy_norm),
-                })
-
-        # 4. Canonicalize and validate all symbol_dictionary & validity_constraints ASTs
+        # 3. Canonicalize and validate all symbol_dictionary & validity_constraints ASTs
         rational_vals: dict[str, float] = {}
         sym_subs: dict[sp.Symbol, sp.Basic] = {}
         for lbl, ast_obj in bridge.symbol_dictionary.items():
@@ -218,6 +205,48 @@ class _BridgeAndComplexGateMixin:
                             sym_subs[sp.Symbol(lbl)] = sp.Rational(canon.value.p, q_val)
             except (ValidationError, ValueError, TypeError, OverflowError, RecursionError) as exc:
                 failures.append({"violation": "INVALID_BRIDGE_SYMBOL_AST", "symbol": lbl, "error": str(exc)})
+
+        # 4. Validate every commuting_check (guard NaN/Inf, negative norms, and formal_equation)
+        for chk_idx, chk in enumerate(bridge.commuting_checks):
+            norm_ok = math.isfinite(chk.discrepancy_norm) and 0.0 <= chk.discrepancy_norm <= 1e-7
+            if (not chk.exact_symbolic_match) or (not norm_ok):
+                failures.append({
+                    "violation": "COMMUTING_DIAGRAM_DISCREPANCY",
+                    "source_op": chk.source_op,
+                    "target_op": chk.target_op,
+                    "discrepancy_norm": chk.discrepancy_norm
+                    if math.isfinite(chk.discrepancy_norm)
+                    else str(chk.discrepancy_norm),
+                })
+            if chk.formal_equation is not None:
+                try:
+                    canon_fe = canonicalize_ast(chk.formal_equation, make_monic=False)
+                    if canon_fe.op != "eq" or len(canon_fe.args) != 2:
+                        if chk.exact_symbolic_match:
+                            failures.append({
+                                "violation": "INVALID_COMMUTING_FORMAL_EQUATION",
+                                "index": chk_idx,
+                                "error": f"Expected 'eq' AST with 2 args, got {canon_fe.op!r}.",
+                            })
+                    else:
+                        fe_lhs = ast_to_sympy(canon_fe.args[0]).subs(sym_subs)
+                        fe_rhs = ast_to_sympy(canon_fe.args[1]).subs(sym_subs)
+                        fe_diff = sp.expand(fe_lhs - fe_rhs)
+                        if not _is_sympy_zero(fe_diff) and chk.exact_symbolic_match:
+                            failures.append({
+                                "violation": "COMMUTING_FORMAL_EQUATION_CONTRADICTION",
+                                "index": chk_idx,
+                                "source_op": chk.source_op,
+                                "target_op": chk.target_op,
+                                "residual": str(fe_diff),
+                            })
+                except (ValidationError, ValueError, TypeError, ArithmeticError, RecursionError) as exc:
+                    if chk.exact_symbolic_match:
+                        failures.append({
+                            "violation": "INVALID_COMMUTING_FORMAL_EQUATION",
+                            "index": chk_idx,
+                            "error": str(exc),
+                        })
 
         all_vc_eq_proven = bool(bridge.validity_constraints)
         for c_idx, c_ast in enumerate(bridge.validity_constraints):

@@ -58,8 +58,10 @@ def analyze_higgs_breaking_pattern(
     stage_name: str,
     yukawa_vev_matrices: Sequence[torch.Tensor] = (),
     adjoint_45_vevs: Sequence[torch.Tensor | np.ndarray | Sequence[Fraction]] = (),
-    source_hash: str = "uv_spin10_cl10_0",
+    source_hash: str | None = None,
     target_hash: str | None = None,
+    source_label: str | None = None,
+    target_label: str | None = None,
     mass_report: FermionMassSectorReport | None = None,
     tol: float = 1e-8,
     seed: int = 42,
@@ -248,7 +250,9 @@ def analyze_higgs_breaking_pattern(
 
     bridge = BridgeMorphism(
         source_hash=source_hash,
-        target_hash=target_hash or f"higgs_broken_{stage_name}_dim{d_unb}",
+        target_hash=target_hash,
+        source_label=source_label or ("uv_spin10_cl10_0" if source_hash is None else None),
+        target_label=target_label or f"higgs_broken_{stage_name}_dim{d_unb}",
         morphism_kind="UV_TO_IR_SYMMETRY_BREAKING",
         symbol_dictionary=sym_dict,
         commuting_checks=checks,
