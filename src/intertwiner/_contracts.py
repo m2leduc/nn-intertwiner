@@ -6,7 +6,7 @@ import hashlib
 import math
 import struct
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, NotRequired, TypedDict
 
 import numpy as np
 
@@ -71,8 +71,69 @@ class GUTYukawaBoundaryExport:
         return h.hexdigest()
 
 
+class BlobSidecarMetaDict(TypedDict):
+    """Typed contract for off-blackboard `.meta.json` blob sidecar files."""
+
+    schema_version: int
+    blob_hash: str
+    blob_kind: str
+    storage_format: str
+    rel_path: str
+    byte_size: int
+    metadata: dict[str, Any]
+
+
+class CheckpointMetaDict(TypedDict):
+    """Typed contract for content-addressed checkpoint `.meta.json` sidecar files."""
+
+    checkpoint_hash: str
+    model_family: str
+    producer_module: ProducerName
+    model_version_tag: str
+    step: int
+    metrics: dict[str, float]
+    curriculum: dict[str, Any]
+    arch_config: dict[str, Any]
+    rel_path: str
+    byte_size: int
+    already_existed: bool
+
+
+class TrainBufferSizesDict(TypedDict, total=False):
+    """Replay buffer sizes reported by `intertwiner train`."""
+
+    positives: int
+    negatives: int
+
+
+class TrainTargetResultDict(TypedDict):
+    """Per-family result dictionary returned by `_train_*_target`."""
+
+    ingested: dict[str, int]
+    metrics: dict[str, Any]
+    manifests: dict[str, dict[str, Any]]
+    elapsed_sec: float
+    buffer_sizes: NotRequired[TrainBufferSizesDict]
+
+
+class TrainReportDict(TypedDict):
+    """Top-level report dictionary returned by `run_training_targets`."""
+
+    target: str
+    device: str
+    ckpt_dir: str
+    blob_dir: str | None
+    total_elapsed_sec: float
+    results: dict[str, TrainTargetResultDict]
+
+
 __all__ = [
+    "BlobSidecarMetaDict",
+    "CheckpointMetaDict",
     "CounterexampleRow",
     "GUTYukawaBoundaryExport",
     "ProducerName",
+    "TrainBufferSizesDict",
+    "TrainReportDict",
+    "TrainTargetResultDict",
 ]

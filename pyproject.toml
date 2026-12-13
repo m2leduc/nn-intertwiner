@@ -56,6 +56,11 @@ markers = [
     "gap: requires live GAP + SLA binary on PATH",
     "lean4: requires live Lean 4 binary on PATH",
     "postgres: requires BLACKBOARD_TEST_DSN and psycopg v3",
+    "slow: slow integration or sweep test",
+    "gpu: requires CUDA GPU device",
+    "live_pg: requires live PostgreSQL instance",
+    "live_lean4: requires live Lean 4 toolchain",
+    "live_gap: requires live GAP + SLA binary",
 ]
 
 [tool.ruff]

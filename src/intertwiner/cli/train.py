@@ -8,8 +8,9 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
+from intertwiner._contracts import TrainReportDict, TrainTargetResultDict
 from intertwiner._shared import sanitize_json as _sanitize_json
 
 from .args import ALL_TRAIN_TARGETS, SingleTrainTarget, TrainTarget, _resolve_device
@@ -44,7 +45,7 @@ async def run_training_targets(
     resume: bool = False,
     qec_iters: int | None = None,
     feedback_cursors: dict[str, int] | None = None,
-) -> dict[str, Any]:
+) -> TrainReportDict:
     """
     Execute one training + checkpointing pass for a single model family or `all`.
     Uses non-destructive per-family feedback cursors (`mark_consumed=False`, `after_id`)
@@ -70,7 +71,7 @@ async def run_training_targets(
     else:
         cursors = {}
     targets: tuple[SingleTrainTarget, ...] = ALL_TRAIN_TARGETS if target == "all" else (target,)
-    results: dict[str, Any] = {}
+    results: dict[str, TrainTargetResultDict] = {}
     t_start = time.perf_counter()
     yukawa_cursor_key = f"yukawa_flow_{yukawa_mode}_{'t2' if include_type_ii else 't1'}"
 
@@ -130,7 +131,7 @@ async def run_training_targets(
         "results": results,
     }
 
-def _render_train_summary(report: dict[str, Any]) -> str:
+def _render_train_summary(report: TrainReportDict) -> str:
     lines = [
         "=" * 92,
         f" INTERTWINER TRAINING REPORT  |  target={report['target']}  |  device={report['device']}",

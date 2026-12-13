@@ -60,16 +60,27 @@ def load_gated_flow_prior(
         op = f"val_{cfg.ordering}"
         vf_b, vr_b = cm.get(f"{op}_best_chi2"), cm.get(f"{op}_random_best_chi2")
         vf_m, vr_m = cm.get(f"{op}_median_chi2"), cm.get(f"{op}_random_median_chi2")
-        ok_b = isinstance(vf_b, (int, float)) and isinstance(vr_b, (int, float))
-        ok_m = isinstance(vf_m, (int, float)) and isinstance(vr_m, (int, float))
-        flow_worse = ok_b and float(vf_b) > float(vr_b)
+        flow_worse = (
+            isinstance(vf_b, (int, float))
+            and isinstance(vr_b, (int, float))
+            and float(vf_b) > float(vr_b)
+        )
         io_collapsed = (
             cfg.ordering == "IO"
             and not isinstance(pos_ord, (int, float))
-            and not (ok_m and float(vf_m) <= 0.85 * float(vr_m))
+            and not (
+                isinstance(vf_m, (int, float))
+                and isinstance(vr_m, (int, float))
+                and float(vf_m) <= 0.85 * float(vr_m)
+            )
         )
         unvalidated = (cfg.ordering == "IO" or cfg.mode == "M1_10_126") and (
-            not (ok_b and float(vf_b) <= 0.80 * float(vr_b)) or io_collapsed
+            not (
+                isinstance(vf_b, (int, float))
+                and isinstance(vr_b, (int, float))
+                and float(vf_b) <= 0.80 * float(vr_b)
+            )
+            or io_collapsed
         )
         if ckpt_theta_dim != codec.dim:
             logger.warning("Skip flow %s: dim %d != %d.", latest_h[:12], ckpt_theta_dim, codec.dim)

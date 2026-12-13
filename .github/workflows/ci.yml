@@ -34,7 +34,7 @@ jobs:
           pip install --extra-index-url https://download.pytorch.org/whl/cpu -e ".[parquet,dev]"
 
       - name: Ruff lint check
-        run: ruff check src tests
+        run: ruff check src tests scripts
 
       - name: Mypy type check
         run: mypy src/intertwiner

@@ -8,6 +8,7 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+from intertwiner._contracts import BlobSidecarMetaDict
 from intertwiner._shared import (
     canonical_json_bytes as _canonical_json_bytes,
 )
@@ -120,7 +121,7 @@ class LocalArtifactStore(_DomainArtifactStoreMixin):
     ) -> BlobRecord:
         rel_path = data_path.relative_to(self.root).as_posix()
         byte_size = data_path.stat().st_size
-        sidecar = {
+        sidecar: BlobSidecarMetaDict = {
             "schema_version": 1,
             "blob_hash": blob_hash,
             "blob_kind": blob_kind,

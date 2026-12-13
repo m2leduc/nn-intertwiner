@@ -17,6 +17,7 @@ from .train_helpers import (
 if TYPE_CHECKING:
     import torch
 
+    from intertwiner._contracts import TrainTargetResultDict
     from intertwiner.off_blackboard_store import LocalArtifactStore
     from intertwiner.training_generators_base import ContentAddressedCheckpointStore
 
@@ -35,7 +36,7 @@ async def _train_clifford_target(
     feedback_limit: int,
     resume: bool,
     fam_cursor: int,
-) -> tuple[dict[str, Any], int]:
+) -> tuple[TrainTargetResultDict, int]:
     from intertwiner.clifford_bridge_proposer import SpinEquivariantBivectorLayer
     from intertwiner.clifford_yukawa_generator import (
         CliffordRealFormGenerator,
@@ -125,7 +126,7 @@ async def _train_yukawa_target(
     feedback_limit: int,
     resume: bool,
     yk_after: int,
-) -> tuple[dict[str, Any], int]:
+) -> tuple[TrainTargetResultDict, int]:
     from intertwiner.clifford_yukawa_generator import (
         CONDITION_DIM,
         ConditionalYukawaFlowPrior,
@@ -219,7 +220,7 @@ async def _train_su2_gnn_target(
     feedback_limit: int,
     resume: bool,
     fam_cursor: int,
-) -> tuple[dict[str, Any], int]:
+) -> tuple[TrainTargetResultDict, int]:
     from intertwiner.equivariant_simplicial_gnn import GaugeEquivariantSimplicialLayer
     from intertwiner.gnn_training_generator import (
         SU2LatticeRGGenerator,
@@ -296,7 +297,7 @@ async def _train_qec_bp_target(
     resume: bool,
     qec_iters: int | None,
     fam_cursor: int,
-) -> tuple[dict[str, Any], int]:
+) -> tuple[TrainTargetResultDict, int]:
     from intertwiner.equivariant_simplicial_gnn import EquivariantTannerNeuralBP
     from intertwiner.gnn_training_generator import (
         QECTannerTrainingGenerator,
@@ -374,7 +375,7 @@ async def _train_sindy_target(
     feedback_limit: int,
     resume: bool,
     fam_cursor: int,
-) -> tuple[dict[str, Any], int]:
+) -> tuple[TrainTargetResultDict, int]:
     from intertwiner.sindy_training_generator import (
         INVARIANT_FEATURE_DIM,
         MAX_AMBIENT_DIM,

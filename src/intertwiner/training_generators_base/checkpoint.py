@@ -14,7 +14,7 @@ from typing import Any, Generic
 import torch
 import torch.nn as nn
 
-from intertwiner._contracts import CounterexampleRow, ProducerName
+from intertwiner._contracts import CheckpointMetaDict, CounterexampleRow, ProducerName
 from intertwiner._shared import (
     atomic_write_binary as _atomic_write_binary,
 )
@@ -128,12 +128,12 @@ class ContentAddressedCheckpointStore:
         model_family = _validate_model_family(model_family)
         return self._ensure_within_root(self.ckpt_dir / f"latest_{model_family}.json")
 
-    def load_metadata(self, checkpoint_hash: str) -> dict[str, Any]:
+    def load_metadata(self, checkpoint_hash: str) -> CheckpointMetaDict:
         """Load the JSON metadata sidecar for `checkpoint_hash`."""
         meta_path = self._meta_path(checkpoint_hash)
         if not meta_path.is_file():
             raise FileNotFoundError(f"Checkpoint metadata {checkpoint_hash} not found in {self.ckpt_dir}")
-        data: dict[str, Any] = _load_json_file(meta_path)
+        data: CheckpointMetaDict = _load_json_file(meta_path)
         return data
 
     def save(
