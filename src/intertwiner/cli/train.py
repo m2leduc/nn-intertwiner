@@ -140,9 +140,13 @@ def _render_train_summary(report: dict[str, Any]) -> str:
     for fam, info in report["results"].items():
         ing = info["ingested"]
         tags = ", ".join(m["model_version_tag"] for m in info["manifests"].values())
+        buf = info.get("buffer_sizes", {})
+        buf_pos = buf.get("positives", 0)
+        buf_neg = buf.get("negatives", 0)
         lines.append(
             f"  [{fam:8s}] time={info['elapsed_sec']:.2f}s | "
-            f"replay(pos={ing['positives_ingested']}, neg={ing['negatives_ingested']}) | ckpt={tags}"
+            f"replay(new=+{ing['positives_ingested']}/-{ing['negatives_ingested']}, "
+            f"buf={buf_pos}/{buf_neg}) | ckpt={tags}"
         )
         m_items = [
             f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}"

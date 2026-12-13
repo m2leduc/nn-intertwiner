@@ -247,7 +247,7 @@ def collect_offline_blob_snapshot(
                 if any(not math.isfinite(s.lam) for s in rg.states):
                     min_lam: float | None = None
                 else:
-                    min_lam = min((s.lam for s in rg.states), default=None)
+                    min_lam = min((s.lam for s in rg.states if math.isfinite(s.lam)), default=None)
 
                 m_nu_raw = obs.get("m_nu_ev")
                 sum_mnu_mev_rg: float | None = (

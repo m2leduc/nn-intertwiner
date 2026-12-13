@@ -24,7 +24,6 @@ from intertwiner.spin10_yukawa_observables import (
 from .helpers import (
     _clip_grad_per_candidate,
     _extract_single_candidate,
-    _package_fit_result,
     _perturb_single_model,
     _polish_lbfgs,
     _reseed_stalled_candidates,
@@ -32,6 +31,7 @@ from .helpers import (
     _seed_warm_slots,
 )
 from .models import OptimizerConfig, YukawaFitResult
+from .packaging import _package_fit_result
 
 # =============================================================================
 # 5. Main 3-Stage Single-GPU Optimizer & Multi-Config Sweep Driver

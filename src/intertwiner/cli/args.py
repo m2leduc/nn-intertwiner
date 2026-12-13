@@ -111,7 +111,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_dash = sub.add_parser("dashboard", help="Inspect PostgreSQL blackboard or offline blobs")
-    p_dash.add_argument("--dsn", default=None)
+    p_dash.add_argument(
+        "--dsn",
+        default=default_dsn,
+        help="PostgreSQL DSN (defaults to INTERTWINER_DSN or DATABASE_URL)",
+    )
     p_dash.add_argument("--blob-dir", default=None)
     p_dash.add_argument("--chain", default="PS_422", choices=["PS_422", "PS_422D", "LR_3221", "LR_3221D"])
     p_dash.add_argument("--top", type=_positive_int, default=10)

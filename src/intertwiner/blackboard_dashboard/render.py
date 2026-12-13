@@ -69,7 +69,7 @@ def render_dashboard_text(snap: DashboardSnapshot) -> str:
         f"(NO best={_fmt_num(v['best_no_chi2'])}, IO best={_fmt_num(v['best_io_chi2'])})"
     )
     out.append(
-        f"  Gates  : NO [SK={r_no.get('super_k_pass', 0)}/{r_no.get('proton_evaluated', r_no.get('total', 0))}, "
+        f"  Gates (top-N sample): NO [SK={r_no.get('super_k_pass', 0)}/{r_no.get('proton_evaluated', r_no.get('total', 0))}, "
         f"etaB>0={r_no.get('eta_b_pos', 0)}, DESI={r_no.get('desi_dr2_pass', 0)}, KLZ={r_no.get('klz_pass', 0)}]  |  "
         f"IO [SK={r_io.get('super_k_pass', 0)}/{r_io.get('proton_evaluated', r_io.get('total', 0))}, "
         f"etaB>0={r_io.get('eta_b_pos', 0)}, DESI={r_io.get('desi_dr2_pass', 0)}, KLZ={r_io.get('klz_pass', 0)}, "

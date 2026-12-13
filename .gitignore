@@ -2,6 +2,7 @@
 # Python & Packaging (Hatchling / pip / venv)
 # =============================================================================
 __pycache__/
+*.egg
 *.py[cod]
 *$py.class
 *.so
@@ -12,6 +13,7 @@ dist/
 downloads/
 eggs/
 .eggs/
+*.egg-info/
 lib/
 lib64/
 parts/
@@ -19,9 +21,7 @@ sdist/
 var/
 wheels/
 share/python-wheels/
-*.egg-info/
 .installed.cfg
-*.egg
 MANIFEST
 
 # Virtual environments
@@ -33,18 +33,18 @@ ENV/
 # =============================================================================
 # Testing, Linting & Type Checking (pytest, ruff, mypy, coverage)
 # =============================================================================
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-.dmypy.json
-dmypy.json
 .coverage
 .coverage.*
-htmlcov/
 coverage.xml
-.tox/
-.nox/
+.dmypy.json
+dmypy.json
+htmlcov/
 .hypothesis/
+.mypy_cache/
+.nox/
+.pytest_cache/
+.ruff_cache/
+.tox/
 
 # =============================================================================
 # PyTorch, Scientific Data, Off-Blackboard Blobs & Checkpoints
@@ -52,27 +52,27 @@ coverage.xml
 blackboard_blobs/
 blackboard_checkpoints/
 checkpoints/
+*.ckpt
+*.h5
+*.hdf5
 *.pt
 *.pth
-*.ckpt
-*.safetensors
 *.onnx
 *.parquet
 *.npz
 *.npy
-*.h5
-*.hdf5
+*.safetensors
+mlruns/
 runs/
 wandb/
-mlruns/
 
 # =============================================================================
 # Lean 4 / Lake Build Artifacts
 # =============================================================================
 .lake/
 lake-packages/
-*.olean
 *.ilean
+*.olean
 *.trace
 
 # =============================================================================
@@ -82,10 +82,10 @@ lake-packages/
 .env.*
 !.env.example
 pg_data/
-*.sqlite
-*.sqlite3
 *.db
 *.dump
+*.sqlite
+*.sqlite3
 docker-compose.override.yml
 
 # =============================================================================
@@ -98,12 +98,18 @@ docker-compose.override.yml
 # =============================================================================
 # Editors, OS & Logs
 # =============================================================================
-.vscode/
 .idea/
+.vscode/
+logs/
+*.log
+*.patch
 *.swp
 *.swo
 *~
 .DS_Store
 Thumbs.db
-*.log
-logs/
+
+# =============================================================================
+# Exports
+# =============================================================================
+lean4_exported_proofs/

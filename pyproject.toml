@@ -24,6 +24,12 @@ postgres = [
 parquet = [
     "pyarrow>=16.0",
 ]
+sindy = [
+    "pysindy>=1.7",
+]
+topology = [
+    "ripser>=0.6",
+]
 dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.24",
