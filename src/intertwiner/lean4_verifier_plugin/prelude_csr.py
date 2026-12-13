@@ -272,4 +272,15 @@ theorem csrProductIsZeroChecked_sound (mod2 : Bool) (numColsA numColsB : Nat)
     rw [rowEntry_multiplyRow]
   rw [heq]
   exact rowEntry_of_rowIsZero mod2 _ hrowZero j
+
+-- Positive and negative #guard suite for CSR bounds and product reflection checkers
+#guard csrBoundsOk 2 #[[(0, 1), (1, -1)], [(1, 2)]] == true
+#guard csrBoundsOk 2 #[[(2, 1)]] == false
+#guard csrProductIsZeroChecked false 2 2 #[[(0, 1), (1, -1)]] #[[(0, 3)], [(0, 3)]] == true
+#guard csrProductIsZeroChecked true 2 2 #[[(0, 1), (1, 1)]] #[[(0, 1)], [(0, 1)]] == true
+#guard csrProductIsZeroChecked false 2 2 #[[(0, 1), (1, 1)]] #[[(0, 1)], [(0, 1)]] == false
+#guard csrProductIsZeroChecked false 2 2 #[[(0, 1)]] #[[(0, 1)], [(0, 1)]] == false
+#guard csrProductIsZeroChecked false 3 2 #[[(0, 1)]] #[[(0, 1)], [(0, 1)]] == false
+#guard csrProductIsZeroChecked false 2 2 #[] #[[(0, 1)], [(0, 1)]] == false
+#guard csrProductIsZeroChecked false 2 2 #[[(2, 1)]] #[[(0, 1)], [(0, 1)]] == false
 """

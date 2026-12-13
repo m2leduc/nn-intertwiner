@@ -150,6 +150,75 @@ theorem lie_bracket_closure_of_norm (scale : Int) (vfA vfB : List (Nat × PExpr)
     hnorm env
   simpa only [PExpr.eval, PExpr.lieDeriv_eval] using heq
 
+-- Polymorphic commutative-ring Lie derivative and conservation soundness
+-- (holds universally over any commutative ring α, including Int, Rat, Real, Complex)
+def evalLieDerivRing {α : Type} [CommRingLaw α] (env : Nat → α) : List (Nat × PExpr) → PExpr → α
+  | [], _ => CommRingLaw.zero
+  | (i, fi) :: rest, h =>
+    CommRingLaw.add
+      (CommRingLaw.mul ((h.deriv i).evalRing env) (fi.evalRing env))
+      (evalLieDerivRing env rest h)
+
+theorem PExpr.lieDeriv_evalRing {α : Type} [CommRingLaw α] (env : Nat → α) (h : PExpr) :
+    ∀ vf, (PExpr.lieDeriv vf h).evalRing env = evalLieDerivRing env vf h
+  | [] => CommRingLaw.ofInt_zero
+  | (_, _) :: rest => by
+    simp only [PExpr.lieDeriv, PExpr.evalRing, evalLieDerivRing]
+    rw [PExpr.lieDeriv_evalRing env h rest]
+
+theorem conservation_of_norm_ring {α : Type} [CommRingLaw α] (vf : List (Nat × PExpr)) (h : PExpr)
+    (hnorm : (PExpr.lieDeriv vf h).norm = []) :
+    ∀ env : Nat → α, evalLieDerivRing env vf h = CommRingLaw.zero := fun env => by
+  have h0 : (PExpr.c 0).norm = [] := rfl
+  have heq := peq_of_norm_ring (α := α) (PExpr.lieDeriv vf h) (.c 0) (hnorm.trans h0.symm) env
+  rw [PExpr.lieDeriv_evalRing env h vf, PExpr.evalRing, CommRingLaw.ofInt_zero] at heq
+  exact heq
+
+theorem quot_conservation_of_norm_ring {α : Type} [CommRingLaw α]
+    (vf : List (Nat × PExpr)) (num den : PExpr)
+    (hnorm : (PExpr.quotLieDerivLhs vf num den).norm = (PExpr.quotLieDerivRhs vf num den).norm) :
+    ∀ env : Nat → α,
+      CommRingLaw.mul (den.evalRing env) (evalLieDerivRing env vf num)
+      = CommRingLaw.mul (num.evalRing env) (evalLieDerivRing env vf den) := fun env => by
+  have heq := peq_of_norm_ring (α := α)
+    (PExpr.quotLieDerivLhs vf num den) (PExpr.quotLieDerivRhs vf num den) hnorm env
+  simpa only [PExpr.quotLieDerivLhs, PExpr.quotLieDerivRhs, PExpr.evalRing, PExpr.lieDeriv_evalRing] using heq
+
+theorem symmetry_commutator_of_norm_ring {α : Type} [CommRingLaw α]
+    (vfL vfF : List (Nat × PExpr)) (compL compF : PExpr)
+    (hnorm : (PExpr.lieDeriv vfL compF).norm = (PExpr.lieDeriv vfF compL).norm) :
+    ∀ env : Nat → α, evalLieDerivRing env vfL compF = evalLieDerivRing env vfF compL := fun env => by
+  have heq := peq_of_norm_ring (α := α)
+    (PExpr.lieDeriv vfL compF) (PExpr.lieDeriv vfF compL) hnorm env
+  simpa only [PExpr.lieDeriv_evalRing] using heq
+
+theorem lie_bracket_closure_of_norm_ring {α : Type} [CommRingLaw α]
+    (scale : Int) (vfA vfB : List (Nat × PExpr))
+    (compA compB rhs : PExpr)
+    (hnorm : (PExpr.mul (.c scale) (PExpr.lieDeriv vfA compB)).norm
+           = (PExpr.add (PExpr.mul (.c scale) (PExpr.lieDeriv vfB compA)) rhs).norm) :
+    ∀ env : Nat → α,
+      CommRingLaw.mul (CommRingLaw.ofInt scale) (evalLieDerivRing env vfA compB)
+      = CommRingLaw.add
+          (CommRingLaw.mul (CommRingLaw.ofInt scale) (evalLieDerivRing env vfB compA))
+          (rhs.evalRing env) := fun env => by
+  have heq := peq_of_norm_ring (α := α)
+    (PExpr.mul (.c scale) (PExpr.lieDeriv vfA compB))
+    (PExpr.add (PExpr.mul (.c scale) (PExpr.lieDeriv vfB compA)) rhs)
+    hnorm env
+  simpa only [PExpr.evalRing, PExpr.lieDeriv_evalRing] using heq
+
+-- Positive and negative #guard suite for conservation / non-vacuity checkers
+#guard PExpr.isNonZero (.add (.pow (.v 0) 2) (.c 1)) == true
+#guard PExpr.isNonZero (.add (.v 0) (.mul (.c (-1)) (.v 0))) == false
+#guard PExpr.isNonConstant 2 (.add (.pow (.v 0) 2) (.pow (.v 1) 2)) == true
+#guard PExpr.isNonConstant 2 (.c 5) == false
+#guard PExpr.isNonConstant 2 (.add (.v 0) (.mul (.c (-1)) (.v 0))) == false
+#guard PExpr.quotIsNonConstant 2 (.v 0) (.v 1) == true
+#guard PExpr.quotIsNonConstant 2 (.mul (.c 2) (.v 0)) (.v 0) == false
+#guard PExpr.vfIsNonZero [(0, .v 1), (1, .mul (.c (-1)) (.v 0))] == true
+#guard PExpr.vfIsNonZero [(0, .c 0), (1, .add (.v 0) (.mul (.c (-1)) (.v 0)))] == false
+
 end PhysicsBlackboard
 """
 

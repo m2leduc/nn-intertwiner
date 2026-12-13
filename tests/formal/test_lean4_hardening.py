@@ -1,0 +1,476 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+import sympy as sp
+
+import intertwiner.lean4_verifier_plugin.dispatcher as lean_disp_mod
+import intertwiner.lean4_verifier_plugin.lake_verify as lake_verify_mod
+from intertwiner._shared import SubprocessExecutionResult
+from intertwiner.blackboard_ast import ExactRational, Op, Rat, Sym, sympy_to_ast
+from intertwiner.cli import build_parser
+from intertwiner.cli import main as cli_main
+from intertwiner.clifford_bridge_proposer import BridgeMorphism, CommutingCheck
+from intertwiner.equivariant_simplicial_gnn import DiscreteComplexSpec, TorusCellComplex2D
+from intertwiner.jet_sindy_poincare import (
+    DynamicalInvariantSpec,
+    SymbolDecl,
+    SymmetryGenerator,
+)
+from intertwiner.lean4_sindy_conservation import (
+    Lean4ConservationPlugin,
+    compile_sindy_conservation_bundle,
+)
+from intertwiner.lean4_verifier_plugin import (
+    APPROVED_MAX_HEARTBEATS,
+    APPROVED_MAX_REC_DEPTH,
+    LEAN4_CORE_PRELUDE,
+    LEAN4_PUBLICATION_AUDITOR_SOURCE,
+    LEAN_TOOLCHAIN,
+    Lean4VerifierPlugin,
+    LeanObligationBundle,
+    LeanRunReport,
+    _detect_lean_toolchain,
+    compile_algebraic_spec_obligations,
+    compile_discrete_complex_obligations,
+    compile_dynamical_invariant_obligations,
+    export_formally_proven_to_lake,
+    render_lakefile_toml,
+    scan_lean_source_static,
+    strip_lean_comments_and_strings,
+    validate_artifact_kind,
+    validate_canonical_hash,
+    validate_lean_header_field,
+    validate_lean_toolchain,
+    verify_lake_project,
+    verify_umbrella_imports,
+)
+
+
+def test_lean_header_and_metadata_anti_injection_validators(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert validate_canonical_hash("0123456789abcdef" * 4) == "0123456789abcdef" * 4
+    assert validate_artifact_kind("DISCRETE_COMPLEX") == "DISCRETE_COMPLEX"
+    assert validate_lean_header_field("henon_heiles_4d_L8", "ood_regime_tag") == "henon_heiles_4d_L8"
+    assert validate_lean_toolchain(LEAN_TOOLCHAIN) == LEAN_TOOLCHAIN
+
+    with pytest.raises(ValueError, match="canonical_hash"):
+        validate_canonical_hash("not-a-hash")
+    with pytest.raises(ValueError, match="artifact_kind"):
+        validate_artifact_kind("BAD KIND\n#eval 1")
+    with pytest.raises(ValueError, match="ood_regime_tag"):
+        validate_lean_header_field('ok\n#eval IO.println "pwn"', "ood_regime_tag")
+    with pytest.raises(ValueError, match="producer_module"):
+        validate_lean_header_field("jet sindy", "producer_module")
+    with pytest.raises(ValueError, match="toolchain"):
+        validate_lean_toolchain("leanprover/lean4:v4.35.0\n#eval 1")
+
+    # End-to-end export fails closed on injected ood_regime_tag and writes ZERO .lean files
+    class _InjectCur:
+        async def __aenter__(self) -> _InjectCur:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        async def execute(self, _sql: str, _params: Any = None) -> None:
+            return None
+
+        async def fetchall(self) -> list[Any]:
+            return [
+                (
+                    "a" * 64,
+                    "DISCRETE_COMPLEX",
+                    "equivariant_gnn",
+                    'L4\n#eval IO.println "injected"',
+                    {},
+                )
+            ]
+
+    class _InjectConn:
+        async def __aenter__(self) -> _InjectConn:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        def cursor(self) -> _InjectCur:
+            return _InjectCur()
+
+    async def _fake_open(_pg: Any, _dsn: str) -> _InjectConn:
+        return _InjectConn()
+
+    monkeypatch.setattr(lean_disp_mod, "psycopg", object())
+    monkeypatch.setattr(lean_disp_mod, "open_async_pg_connection", _fake_open)
+    out_dir = tmp_path / "injected_export"
+    with pytest.raises(ValueError, match="ood_regime_tag"):
+        asyncio.run(
+            export_formally_proven_to_lake(
+                dsn="postgresql://fake/db",
+                out_dir=out_dir,
+                toolchain=LEAN_TOOLCHAIN,
+                verify=False,
+            )
+        )
+    assert list(out_dir.rglob("*.lean")) == []
+
+
+def test_toolchain_pin_and_strict_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert LEAN_TOOLCHAIN == "leanprover/lean4:v4.35.0"
+
+    monkeypatch.setattr(
+        lake_verify_mod,
+        "run_sandboxed_subprocess",
+        lambda *_a, **_kw: SubprocessExecutionResult(returncode=1, stdout="", stderr="missing", timed_out=False),
+    )
+    assert _detect_lean_toolchain("lean", strict=False) == LEAN_TOOLCHAIN
+    with pytest.raises(ValueError, match="Unable to detect local Lean 4 toolchain"):
+        _detect_lean_toolchain("lean", strict=True)
+
+    monkeypatch.setattr(
+        lake_verify_mod,
+        "run_sandboxed_subprocess",
+        lambda *_a, **_kw: SubprocessExecutionResult(
+            returncode=0, stdout="Lean (version 4.12.0, x86_64-unknown-linux-gnu)\n", stderr="", timed_out=False
+        ),
+    )
+    assert _detect_lean_toolchain("lean", strict=False) == "leanprover/lean4:v4.12.0"
+    with pytest.raises(ValueError, match="does not match pinned"):
+        _detect_lean_toolchain("lean", strict=True)
+
+
+def test_render_lakefile_toml_strict_options_and_auditor() -> None:
+    toml = render_lakefile_toml()
+    assert 'defaultTargets = ["IntertwinerProofs"]' in toml
+    assert "autoImplicit = false" in toml
+    assert "relaxedAutoImplicit = false" in toml
+    assert "linter.unusedVariables = true" in toml
+    assert 'name = "publication_audit"' in toml
+    assert 'root = "Audit.PublicationAudit"' in toml
+    assert "supportInterpreter = true" in toml
+
+
+@pytest.mark.parametrize(
+    ("snippet", "expected_token"),
+    [
+        ("theorem t : True := by sorry", "sorry"),
+        ("theorem t : True := sorryAx True false", "sorryAx"),
+        ("theorem t : 1 = 1 := by native_decide", "native_decide"),
+        ("unsafe def bad : Nat := 0", "unsafe"),
+        ("@[implemented_by foo] def bar : Nat := 0", "implemented_by"),
+        ('@[extern "c_fn"] opaque foo : Nat', "extern"),
+        ("axiom backdoor : False", "axiom"),
+        ("def x := Lean.trustCompiler", "Lean.trustCompiler"),
+        ("def x := Lean.ofReduceBool", "Lean.ofReduceBool"),
+        ("#eval 1 + 1", "#eval"),
+        ("set_option maxHeartbeats 2000000", "set_option maxHeartbeats 2000000"),
+        ("set_option maxHeartbeats 0", "set_option maxHeartbeats 0"),
+        ("set_option maxRecDepth 16384", "set_option maxRecDepth 16384"),
+        ("set_option\n  maxHeartbeats\n  999999", "set_option maxHeartbeats 999999"),
+        ("set_option autoImplicit true", "set_option autoImplicit true"),
+        ("set_option relaxedAutoImplicit true", "set_option relaxedAutoImplicit true"),
+        ("set_option linter.unusedVariables false", "set_option linter.unusedVariables false"),
+        ("set_option warningAsError false", "set_option warningAsError false"),
+    ],
+)
+def test_gate1_static_scanner_rejects_forbidden_tokens(snippet: str, expected_token: str) -> None:
+    viols = scan_lean_source_static(snippet, file_label="Bad.lean")
+    assert len(viols) >= 1
+    assert any(v["token"] == expected_token for v in viols)
+    assert all(v["file"] == "Bad.lean" and v["line"] >= 1 for v in viols)
+
+
+def test_gate1_static_scanner_ignores_comments_strings_and_allows_approved_limits() -> None:
+    clean_src = (
+        "-- sorry native_decide unsafe axiom #eval\n"
+        "/- outer /- nested sorry axiom -/ implemented_by extern -/\n"
+        'def label : String := "sorry native_decide axiom #eval"\n'
+        "def ch : Char := 'a'\n"
+        "def x' : Nat := 1\n"
+        f"set_option maxRecDepth {APPROVED_MAX_REC_DEPTH} in\n"
+        f"set_option maxHeartbeats {APPROVED_MAX_HEARTBEATS} in\n"
+        "theorem ok : 1 + 1 = 2 := by decide\n"
+        "#print axioms ok\n"
+    )
+    stripped = strip_lean_comments_and_strings(clean_src)
+    assert len(stripped.splitlines()) == len(clean_src.splitlines())
+    assert scan_lean_source_static(clean_src, allow_approved_limits=True) == []
+    # When approved limits are disallowed, those two set_options are flagged
+    strict_viols = scan_lean_source_static(clean_src, allow_approved_limits=False)
+    assert {v["token"] for v in strict_viols} == {
+        f"set_option maxRecDepth {APPROVED_MAX_REC_DEPTH}",
+        f"set_option maxHeartbeats {APPROVED_MAX_HEARTBEATS}",
+    }
+
+
+def test_plugin_rejects_static_violation_and_warning_without_granting_proof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin = Lean4VerifierPlugin()
+    monkeypatch.setattr(plugin, "is_available", lambda: True)
+
+    # Gate 1 must reject BEFORE spawning Lean
+    bad_bundle = LeanObligationBundle(
+        lean_source="theorem t : False := by sorry\n#print axioms t\n",
+        theorem_names=("t",),
+        checked_axioms=("AX",),
+    )
+    rep_static = plugin.run_lean_bundle(bad_bundle)
+    assert rep_static.ok is False
+    assert len(rep_static.static_violations) == 1
+    assert rep_static.static_violations[0]["token"] == "sorry"
+
+    monkeypatch.setattr(plugin, "compile_artifact_bundle", lambda *_a: bad_bundle)
+    res_static = plugin.verify_artifact(
+        canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload={}
+    )
+    assert res_static.verdict == "FAIL"
+    assert res_static.granted_state is None
+    assert res_static.counterexample_witness is not None
+    assert res_static.counterexample_witness["violation"] == "LEAN4_FORBIDDEN_TOKEN"
+
+    # Warning diagnostic triggers LEAN4_WARNING_REJECTED
+    warn_report = LeanRunReport(
+        ok=False,
+        timed_out=False,
+        returncode=1,
+        theorem_axioms={},
+        forbidden_axioms_found={},
+        missing_theorems=("t",),
+        diagnostics=[
+            {"line": 3, "col": 7, "severity": "warning", "message": "Variable name `x` is not explicitly referenced."}
+        ],
+        stdout="",
+        stderr="",
+        proof_log_hash="1" * 64,
+    )
+    monkeypatch.setattr(plugin, "run_lean_bundle", lambda _b: warn_report)
+    res_warn = plugin.verify_artifact(
+        canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload={}
+    )
+    assert res_warn.verdict == "FAIL"
+    assert res_warn.granted_state is None
+    assert res_warn.counterexample_witness is not None
+    assert res_warn.counterexample_witness["violation"] == "LEAN4_WARNING_REJECTED"
+
+
+def _create_minimal_lake_dir(root: Path, *, include_proof_import: bool = True, inject_sorry: bool = False) -> Path:
+    (root / "IntertwinerProofs").mkdir(parents=True)
+    (root / "Audit").mkdir(parents=True)
+    (root / "lean-toolchain").write_text(LEAN_TOOLCHAIN + "\n", encoding="utf-8")
+    (root / "lakefile.toml").write_text(render_lakefile_toml(), encoding="utf-8")
+    (root / "Audit" / "PublicationAudit.lean").write_text(LEAN4_PUBLICATION_AUDITOR_SOURCE, encoding="utf-8")
+    (root / "IntertwinerProofs" / "Prelude.lean").write_text("namespace PhysicsBlackboard\nend PhysicsBlackboard\n", encoding="utf-8")
+    proof_body = "theorem t : True := by sorry\n" if inject_sorry else "theorem t : 1 + 1 = 2 := by decide\n"
+    (root / "IntertwinerProofs" / "Proof_sample.lean").write_text(
+        f"import IntertwinerProofs.Prelude\nnamespace IntertwinerProof_sample\n{proof_body}end IntertwinerProof_sample\n",
+        encoding="utf-8",
+    )
+    imports = ["import IntertwinerProofs.Prelude"]
+    if include_proof_import:
+        imports.append("import IntertwinerProofs.Proof_sample")
+    (root / "IntertwinerProofs.lean").write_text("\n".join(imports) + "\n", encoding="utf-8")
+    (root / "AuditAxioms.lean").write_text(
+        "import IntertwinerProofs\n#print axioms IntertwinerProof_sample.t\n", encoding="utf-8"
+    )
+    return root
+
+
+def test_umbrella_sync_and_verify_lake_project_offline_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Missing umbrella import detected in Gate 1
+    bad_umb = _create_minimal_lake_dir(tmp_path / "missing_umb", include_proof_import=False)
+    assert verify_umbrella_imports(bad_umb) == ["IntertwinerProofs.Proof_sample"]
+    r_umb = verify_lake_project(bad_umb, paranoid=True)
+    assert r_umb["ok"] is False
+    assert r_umb["gates"]["gate1_static"]["missing_umbrella_imports"] == ["IntertwinerProofs.Proof_sample"]
+
+    # Gate 1 static scan failure short-circuits before Lake
+    bad_src = _create_minimal_lake_dir(tmp_path / "bad_src", inject_sorry=True)
+    r_src = verify_lake_project(bad_src, paranoid=True)
+    assert r_src["ok"] is False
+    assert r_src["gates"]["gate1_static"]["static_violations"][0]["token"] == "sorry"
+
+    # Mocked 4-gate pipeline: bwrap blocked -> UNDECIDED_SANDBOX_UNAVAILABLE; allow_no_sandbox -> PASS
+    good_dir = _create_minimal_lake_dir(tmp_path / "good_proj")
+    monkeypatch.setattr(lake_verify_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def _mock_subproc(cmd: list[str], **_kw: Any) -> SubprocessExecutionResult:
+        if cmd[1] == "--version":
+            return SubprocessExecutionResult(0, "Lean (version 4.35.0)\n", "", False)
+        if cmd[1:3] == ["exe", "publication_audit"]:
+            return SubprocessExecutionResult(
+                0,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "root": "IntertwinerProofs",
+                        "strict_guards": True,
+                        "checked_declarations": 1,
+                        "checked_theorems": 1,
+                        "axioms_used": [],
+                        "forbidden_axioms": {},
+                        "junk_value_findings": [],
+                    },
+                    allow_nan=False,
+                )
+                + "\n",
+                "",
+                False,
+            )
+        if cmd[1:3] == ["env", "lean"]:
+            return SubprocessExecutionResult(0, "'IntertwinerProof_sample.t' does not depend on any axioms\n", "", False)
+        if cmd[1:3] == ["check", "--paranoid"]:
+            if "--inadvisably-no-sandbox" in cmd:
+                return SubprocessExecutionResult(0, "leanchecker-paranoid OK\nlean4lean OK\n", "", False)
+            return SubprocessExecutionResult(
+                1, "", "bwrap: No permissions to create new namespace\nerror: Child exited with 1\n", False
+            )
+        return SubprocessExecutionResult(0, "", "", False)
+
+    monkeypatch.setattr(lake_verify_mod, "run_sandboxed_subprocess", _mock_subproc)
+
+    r_blocked = verify_lake_project(good_dir, paranoid=True, allow_no_sandbox=False)
+    assert r_blocked["ok"] is False
+    assert r_blocked["gates"]["gate4_paranoid"]["status"] == "UNDECIDED_SANDBOX_UNAVAILABLE"
+    assert r_blocked["sandbox_disabled"] is False
+
+    r_nosandbox = verify_lake_project(good_dir, paranoid=True, allow_no_sandbox=True)
+    assert r_nosandbox["ok"] is True
+    assert r_nosandbox["gates"]["gate4_paranoid"]["status"] == "PASS"
+    assert r_nosandbox["sandbox_disabled"] is True
+
+    r_noparanoid = verify_lake_project(good_dir, paranoid=False)
+    assert r_noparanoid["ok"] is True
+    assert r_noparanoid["gates"]["gate4_paranoid"]["status"] == "SKIPPED"
+
+    # CLI parser & verify-lean command dispatch
+    parser = build_parser()
+    ns = parser.parse_args(["verify-lean", str(good_dir), "--no-paranoid", "--json"])
+    assert ns.command == "verify-lean"
+    assert ns.no_paranoid is True
+    cli_main(["verify-lean", str(good_dir), "--no-paranoid", "--json"])
+
+
+def test_statement_fidelity_no_tautologies_and_polymorphic_commring() -> None:
+    # 1. SINDy polynomial + Laurent + symmetry: no closed-numeral denom_pos, polymorphic CommRingLaw, joint domain
+    a1, a2 = sp.symbols("a1 a2")
+    vf = {"a1": sympy_to_ast(-14 * a1**2), "a2": sympy_to_ast(sp.Rational(-19, 3) * a2**2)}
+    laurent_b = compile_sindy_conservation_bundle(
+        vf,
+        [sympy_to_ast(a1**(-1) - sp.Rational(42, 19) * a2**(-1))],
+        phase_symbol_order=["a1", "a2"],
+    )
+    assert "sindy_vf_common_denom_pos" not in laurent_b.theorem_names
+    assert "LEAN4_ALGEBRAIC_Z_VF_DENOM_POS" not in laurent_b.checked_axioms
+    assert laurent_b.theorem_names == (
+        "sindy_vf_nonzero",
+        "sindy_inv_0_subden_0_nonzero",
+        "sindy_inv_0_subden_1_nonzero",
+        "sindy_inv_0_den_nonzero",
+        "sindy_inv_0_nonconstant",
+        "sindy_inv_0_domain_nonempty",
+        "sindy_quot_conservation_inv_0",
+    )
+    assert "theorem sindy_quot_conservation_inv_0 {α : Type} [CommRingLaw α]" in laurent_b.lean_source
+    assert "quot_conservation_of_norm_ring" in laurent_b.lean_source
+    assert "allDensNonZero" in laurent_b.lean_source
+
+    x, y = sp.symbols("x y")
+    gen = SymmetryGenerator(
+        name="Rot",
+        vector_field_ast={"x": sympy_to_ast(y), "y": sympy_to_ast(-x)},
+        commutator_residual_inf=0.0,
+    )
+    poly_b = compile_sindy_conservation_bundle(
+        {"x": sympy_to_ast(y), "y": sympy_to_ast(-x)},
+        [sympy_to_ast(x**2 + y**2)],
+        phase_symbol_order=["x", "y"],
+        symmetry_generators=[gen],
+        structure_constants={},
+    )
+    assert not any(t.endswith("_denom_pos") for t in poly_b.theorem_names)
+    assert "theorem sindy_conservation_inv_0 {α : Type} [CommRingLaw α]" in poly_b.lean_source
+    assert "conservation_of_norm_ring" in poly_b.lean_source
+    assert "symmetry_commutator_of_norm_ring" in poly_b.lean_source
+
+    # 2. DISCRETE_COMPLEX binds payload's exact CSR matrix dimensions and scoped approved limits
+    cplx = TorusCellComplex2D(3)
+    disc_payload = DiscreteComplexSpec(
+        complex_type="CELL_GAUGE_COMPLEX",
+        canonical_graph_hash=cplx.canonical_graph_hash,
+        max_dim=2,
+        boundary_ops={1: cplx.d1_z, 2: cplx.d2_z},
+    ).model_dump(mode="json")
+    disc_b = compile_discrete_complex_obligations(disc_payload)
+    assert f"set_option maxRecDepth {APPROVED_MAX_REC_DEPTH} in" in disc_b.lean_source
+    assert f"set_option maxHeartbeats {APPROVED_MAX_HEARTBEATS} in" in disc_b.lean_source
+    assert f"{cplx.d1_z.shape[1]} = mat_d1_2_B.size" in disc_b.lean_source
+    assert scan_lean_source_static(disc_b.lean_source) == []
+
+    # 3. ALGEBRAIC_SPEC runs at default limits (no raised heartbeat/rec-depth) and binds multiplet terms
+    eq_ok = Op("eq", sympy_to_ast((x + y) ** 2), sympy_to_ast(x**2 + 2 * x * y + y**2)).model_dump(mode="json")
+    alg_payload = {
+        "clifford_signature": [3, 0, 0],
+        "cartan_type": "A1",
+        "subgroup_cartan": None,
+        "symbols": [{"name": "x", "domain": "real"}, {"name": "y", "domain": "real"}],
+        "invariant_basis": [{"label": "id", "grade": 0, "degree": 2, "expr": eq_ok}],
+        "anomaly_cubic_gauge": {"p": 0, "q": 1},
+        "anomaly_mixed_grav": {"p": 0, "q": 1},
+        "witten_su2_parity": 0,
+        "chiral_anomaly_terms": [
+            {"multiplicity": 1, "dim": 2, "cubic_gauge": {"p": 1, "q": 2}, "mixed_grav": {"p": 1, "q": 1}, "witten_2t": 1},
+            {"multiplicity": 1, "dim": 2, "cubic_gauge": {"p": -1, "q": 2}, "mixed_grav": {"p": -1, "q": 1}, "witten_2t": 1},
+        ],
+    }
+    alg_b = compile_algebraic_spec_obligations(alg_payload)
+    assert scan_lean_source_static(alg_b.lean_source, allow_approved_limits=False) == []
+    assert "def algebraic_cubic_sum : Int := ((1 : Int) * (1 : Int) * (1 : Int)) + ((1 : Int) * (-1 : Int) * (1 : Int))" in alg_b.lean_source
+
+    # 4. Lie structure constants bind exact dim=3 table and scoped limits
+    lie_payload = DynamicalInvariantSpec(
+        source_complex_hash="b" * 64,
+        phase_symbols=[SymbolDecl(name="x")],
+        jet_order=1,
+        ambient_dim=1,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=0,
+        noise_scale_plateau=(0.01, 0.1),
+        structure_constants={
+            "T1,T2->T3": ExactRational(p=1, q=1),
+            "T2,T3->T1": ExactRational(p=1, q=1),
+            "T3,T1->T2": ExactRational(p=1, q=1),
+        },
+    ).model_dump(mode="json")
+    lie_b = compile_dynamical_invariant_obligations(lie_payload)
+    assert "def lie_dim : Nat := 3" in lie_b.lean_source
+    assert scan_lean_source_static(lie_b.lean_source) == []
+
+    # 5. BRIDGE_MORPHISM substitutes exact symbol_dictionary definitions into theorem
+    bridge_payload = BridgeMorphism(
+        source_hash="e" * 64,
+        target_hash="f" * 64,
+        morphism_kind="DUALITY_INTERTWINER",
+        symbol_dictionary={"a": Op("add", Sym("t"), Rat(1)), "b": Op("add", Sym("t"), Rat(-1))},
+        commuting_checks=[
+            CommutingCheck(
+                source_op="a*b",
+                target_op="t^2 - 1",
+                discrepancy_norm=0.0,
+                exact_symbolic_match=True,
+                formal_equation=Op("eq", Op("mul", Sym("a"), Sym("b")), Op("add", Op("pow", Sym("t"), Rat(2)), Rat(-1))),
+            )
+        ],
+    ).model_dump(mode="json")
+    br_b = Lean4ConservationPlugin().compile_artifact_bundle("BRIDGE_MORPHISM", bridge_payload)
+    assert "((v_t + (1 : Int)) * (v_t + (-1 : Int))) = ((v_t ^ 2) + (-1 : Int))" in br_b.lean_source
+    assert scan_lean_source_static(br_b.lean_source, allow_approved_limits=False) == []
+    assert "#guard csrProductIsZeroChecked" in LEAN4_CORE_PRELUDE
+    assert "#guard checkLieJacobi" in LEAN4_CORE_PRELUDE

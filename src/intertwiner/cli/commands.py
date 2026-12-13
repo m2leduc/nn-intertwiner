@@ -215,6 +215,11 @@ def _cmd_export_lean(args: argparse.Namespace) -> None:
             toolchain=args.toolchain,
             limit=args.limit,
             verify=args.verify,
+            paranoid=not getattr(args, "no_paranoid", False),
+            allow_no_sandbox=getattr(args, "allow_no_sandbox", False),
+            strict_guards=not getattr(args, "no_strict_guards", False),
+            strict_toolchain=getattr(args, "strict_toolchain", False),
+            timeout_sec=getattr(args, "timeout", 180.0),
             plugin=Lean4ConservationPlugin(lean_binary=args.lean_bin),
             conservation_prelude=LEAN4_CONSERVATION_PRELUDE,
         )
@@ -230,10 +235,34 @@ def _cmd_export_lean(args: argparse.Namespace) -> None:
             print(f"  - {mod['module_name']} ({mod['artifact_kind']}, theorems={len(mod['theorems'])})")
         if args.verify:
             print(
-                f"lake build: ok={report['lake_build_ok']} "
+                f"4-gate verify: ok={report['lake_build_ok']} "
                 f"(verified_theorems={report['verified_theorems_count']})"
             )
     if args.verify and not report.get("lake_build_ok", False):
+        raise SystemExit(1)
+
+
+def _cmd_verify_lean(args: argparse.Namespace) -> None:
+    from intertwiner.lean4_verifier_plugin.lake_verify import verify_lake_project
+
+    report = verify_lake_project(
+        args.lake_dir,
+        paranoid=not args.no_paranoid,
+        allow_no_sandbox=args.allow_no_sandbox,
+        strict_guards=not args.no_strict_guards,
+        strict_toolchain=args.strict_toolchain,
+        lean_binary=args.lean_bin,
+        timeout_sec=args.timeout,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
+    else:
+        g4_status = report.get("gates", {}).get("gate4_paranoid", {}).get("status", "NOT_RUN")
+        print(
+            f"Lean 4 verification ({report['lake_dir']}): ok={report['ok']} "
+            f"(theorems={report.get('verified_theorems_count', 0)}, paranoid={g4_status})"
+        )
+    if not report.get("ok", False):
         raise SystemExit(1)
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -258,6 +287,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             _cmd_train(args)
         elif args.command == "export-lean":
             _cmd_export_lean(args)
+        elif args.command == "verify-lean":
+            _cmd_verify_lean(args)
     except KeyboardInterrupt:
         logger.info("Interrupted by user; shutting down cleanly.")
         raise SystemExit(130) from None

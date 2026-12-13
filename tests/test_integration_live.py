@@ -425,6 +425,128 @@ def test_live_lean4_soundness_theorems_independence_and_scoped_specs(tmp_path: P
         )
 
 
+@pytest.mark.lean4
+def test_live_lean4_hardening_warnings_auditor_and_pp_all_unmasking(tmp_path: Path) -> None:
+    from intertwiner._shared import run_sandboxed_subprocess
+    from intertwiner.blackboard_ast import sympy_to_ast
+    from intertwiner.equivariant_simplicial_gnn import DiscreteComplexSpec, TorusCellComplex2D
+    from intertwiner.lean4_sindy_conservation import (
+        LEAN4_CONSERVATION_PRELUDE,
+        Lean4ConservationPlugin,
+        compile_sindy_conservation_bundle,
+    )
+    from intertwiner.lean4_verifier_plugin import (
+        LEAN4_CORE_PRELUDE,
+        LEAN4_PUBLICATION_AUDITOR_SOURCE,
+        LEAN_TOOLCHAIN,
+        STRICT_LEAN_CLI_FLAGS,
+        LeanObligationBundle,
+        compile_discrete_complex_obligations,
+        render_lakefile_toml,
+        verify_lake_project,
+    )
+
+    plugin = Lean4ConservationPlugin()
+
+    # 1. Unused-variable warning is rejected under warnings-as-errors (LEAN4_WARNING_REJECTED)
+    warn_bundle = LeanObligationBundle(
+        lean_source=(
+            "set_option autoImplicit false\n"
+            "set_option linter.unusedVariables true\n"
+            "theorem unused_var_thm (unused_x : Int) : 1 + 1 = 2 := by decide\n"
+            "#print axioms unused_var_thm\n"
+        ),
+        theorem_names=("unused_var_thm",),
+        checked_axioms=("TEST_WARN",),
+    )
+    warn_rep = plugin.run_lean_bundle(warn_bundle)
+    assert warn_rep.ok is False
+
+    # 2. Elaboration unmasking (pp.all) on polymorphic conservation + CSR theorems
+    a1, a2 = sp.symbols("a1 a2")
+    vf = {"a1": sympy_to_ast(-14 * a1**2), "a2": sympy_to_ast(sp.Rational(-19, 3) * a2**2)}
+    rg_bundle = compile_sindy_conservation_bundle(
+        vf,
+        [sympy_to_ast(a1**(-1) - sp.Rational(42, 19) * a2**(-1))],
+        phase_symbol_order=["a1", "a2"],
+    )
+    pp_file = tmp_path / "PPCheck.lean"
+    pp_file.write_text(
+        rg_bundle.lean_source + "\nset_option pp.all true in\n#check @sindy_quot_conservation_inv_0\n",
+        encoding="utf-8",
+    )
+    pp_res = run_sandboxed_subprocess(["lean", *STRICT_LEAN_CLI_FLAGS, str(pp_file)], timeout_sec=60.0)
+    assert pp_res.returncode == 0, pp_res.stderr or pp_res.stdout
+    assert "CommRingLaw" in pp_res.stdout
+    assert "Nat.sub" not in pp_res.stdout
+    assert "HDiv.hDiv" not in pp_res.stdout
+
+    # 3. Live Gates 1-3 via verify_lake_project (including out-of-process native publication_audit)
+    proj = tmp_path / "live_lake_proj"
+    (proj / "IntertwinerProofs").mkdir(parents=True)
+    (proj / "Audit").mkdir(parents=True)
+    (proj / "lean-toolchain").write_text(LEAN_TOOLCHAIN + "\n", encoding="utf-8")
+    (proj / "lakefile.toml").write_text(render_lakefile_toml(include_auditor=True), encoding="utf-8")
+    (proj / "Audit" / "PublicationAudit.lean").write_text(LEAN4_PUBLICATION_AUDITOR_SOURCE, encoding="utf-8")
+    core_stripped = LEAN4_CORE_PRELUDE.strip()
+    cons_stripped = LEAN4_CONSERVATION_PRELUDE.strip()
+    (proj / "IntertwinerProofs" / "Prelude.lean").write_text(core_stripped + "\n", encoding="utf-8")
+    (proj / "IntertwinerProofs" / "ConservationPrelude.lean").write_text(
+        "import IntertwinerProofs.Prelude\n\n" + cons_stripped + "\n", encoding="utf-8"
+    )
+
+    cplx = TorusCellComplex2D(3)
+    disc_b = compile_discrete_complex_obligations(
+        DiscreteComplexSpec(
+            complex_type="CELL_GAUGE_COMPLEX",
+            canonical_graph_hash=cplx.canonical_graph_hash,
+            max_dim=2,
+            boundary_ops={1: cplx.d1_z, 2: cplx.d2_z},
+        ).model_dump(mode="json")
+    )
+    disc_body = disc_b.lean_source.strip()[len(core_stripped) :].strip()
+    rg_body = rg_bundle.lean_source.strip()[len(core_stripped) :].strip()[len(cons_stripped) :].strip()
+    (proj / "IntertwinerProofs" / "Proof_disc.lean").write_text(
+        f"import IntertwinerProofs.Prelude\nnamespace IntertwinerProof_disc\n{disc_body}\nend IntertwinerProof_disc\n",
+        encoding="utf-8",
+    )
+    (proj / "IntertwinerProofs" / "Proof_rg.lean").write_text(
+        "import IntertwinerProofs.Prelude\nimport IntertwinerProofs.ConservationPrelude\n"
+        f"namespace IntertwinerProof_rg\n{rg_body}\nend IntertwinerProof_rg\n",
+        encoding="utf-8",
+    )
+    (proj / "IntertwinerProofs.lean").write_text(
+        "import IntertwinerProofs.Prelude\n"
+        "import IntertwinerProofs.ConservationPrelude\n"
+        "import IntertwinerProofs.Proof_disc\n"
+        "import IntertwinerProofs.Proof_rg\n",
+        encoding="utf-8",
+    )
+    expected_thms = [f"IntertwinerProof_disc.{t}" for t in disc_b.theorem_names] + [
+        f"IntertwinerProof_rg.{t}" for t in rg_bundle.theorem_names
+    ]
+    (proj / "AuditAxioms.lean").write_text(
+        "import IntertwinerProofs\n\n" + "\n".join(f"#print axioms {t}" for t in expected_thms) + "\n",
+        encoding="utf-8",
+    )
+
+    rep = verify_lake_project(
+        proj,
+        paranoid=False,
+        strict_guards=True,
+        expected_theorems=expected_thms,
+        timeout_sec=120.0,
+    )
+    assert rep["ok"] is True, rep
+    assert rep["gates"]["gate1_static"]["ok"] is True
+    assert rep["gates"]["gate2_build"]["ok"] is True
+    assert rep["gates"]["gate3_audit"]["ok"] is True
+    assert rep["gates"]["gate3_audit"]["native_audit"]["ok"] is True
+    assert rep["gates"]["gate3_audit"]["native_audit"]["junk_value_findings"] == []
+    assert rep["gates"]["gate3_audit"]["forbidden_axioms"] == {}
+    assert rep["gates"]["gate3_audit"]["missing_theorems"] == []
+
+
 @pytest.mark.postgres
 def test_live_postgres_nan_rejection_and_init_db_idempotence() -> None:
     import psycopg

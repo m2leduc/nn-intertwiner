@@ -51,6 +51,12 @@ Any change touching physics, Lie algebra, or numerical modules must preserve the
   - Never commute non-commutative products (`ncmul`) or collapse `wedge(F, F)` for unknown/even-grade forms.
   - Never snap nonzero scalar constants to `Rat(1)` under `make_monic=True`.
   - Keep single-monomial invariants in the nullspace, preserve signed `dt_mean` in Koopman EDMD, and compute exact $\mathbb{F}_2$ boundary ranks for $\beta_1$.
+- **Lean 4 Emitters, Preludes & Export (`lean4_verifier_plugin/`, `lean4_sindy_conservation/`):**
+  - All Lean 4 files in this repository are **generated** by Python emitters; never hand-edit `lean4_exported_proofs/` (it is gitignored disposable build output overwritten on export).
+  - **Pinned Toolchain & Strict Options:** Keep `LEAN_TOOLCHAIN = "leanprover/lean4:v4.35.0"` as the single source of truth (aligned with CI). Enforce `autoImplicit = false`, `relaxedAutoImplicit = false`, `linter.unusedVariables = true`, and warnings-as-errors (`lake --wfail build` / `-DwarningAsError=true`) everywhere Lean runs.
+  - **Banned Constructs & Approved Resource Policy (D1):** Zero `sorry`, `sorryAx`, `native_decide`, `unsafe`, `implemented_by`, `extern`, custom `axiom`, `Lean.trustCompiler`, `Lean.ofReduceBool`, or `#eval` in proof modules. Only `ALLOWED_KERNEL_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}` are permitted. Only the centralized, documented overrides `APPROVED_MAX_HEARTBEATS = 1_000_000` and `APPROVED_MAX_REC_DEPTH = 8_192` (for large CSR $\partial^2 = 0$ and Lie Jacobi reflection `decide` runs) are allowed, scoped via `set_option ... in` and whitelisted exclusively in Gate 1's comment-stripped static scanner.
+  - **4-Gate Verification Pipeline & Export (D3):** Export verification (`intertwiner export-lean --verify` / `intertwiner verify-lean <lake_dir>`) runs Gate 1 (comment-stripped static scan + umbrella root import sync) → Gate 2 (`lake --wfail build --no-ansi`) → Gate 3 (isolated out-of-process `publication_audit` via `Lean.importModules` + `Lean.collectAxioms` + guard-aware junk-value audit + `#print axioms` cross-check) → Gate 4 (`lake check --paranoid` multi-kernel replay by default; `--no-paranoid` / `--allow-no-sandbox` are explicit flags recorded in `manifest.json`). Keep `import Lean` strictly inside `Audit/PublicationAudit.lean`, never in proof modules.
+  - **Statement Fidelity & Non-Vacuity:** Never emit disconnected closed-numeral tautologies (e.g. `(1 : Int) > 0`). Bind every theorem to the payload's actual objects (CSR matrices, Lie tables, anomaly terms, vector fields, invariants). State algebraic conservation/symmetry/Lie-closure identities polymorphically over `{α : Type} [CommRingLaw α]` (so they lift simultaneously to $\mathbb{Z}, \mathbb{Q}, \mathbb{R}, \mathbb{C}$), maintain positive & negative `#guard` suites on reflection checkers, and emit non-vacuity witnesses (`existsNonZero`, `existsNonConstant`, joint `allDensNonZero`) for hypothesis-bearing obligations.
 - **DRY Principle:** Keep a single canonical source of truth for flavor observable extraction, SM RG beta functions, GAP SLA execution, bounded rational AST conversion, and worker job loops.
 
 ---
@@ -117,6 +123,9 @@ When modifying Lean 4, GAP/SLA, or PostgreSQL code (and the corresponding tools 
 ```bash
 # 4. Live verification gates (when lean / gap / BLACKBOARD_TEST_DSN are available)
 .venv/bin/pytest -v --run-live
+
+# 4b. When touching Lean 4 emitters/preludes and an exported Lake project exists:
+.venv/bin/intertwiner verify-lean <lake_dir>
 
 # 5. Branch & line coverage check (matches CI offline-suite gate)
 .venv/bin/pytest -v --cov=src/intertwiner --cov-branch --cov-report=term-missing:skip-covered --cov-fail-under=75

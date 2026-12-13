@@ -264,4 +264,39 @@ theorem checkLieJacobi_sound (dim : Nat) (table : Array (List (Nat × Int)))
       · rw [← jacobiSum_cyclic]; exact jacobiSum_eq12 dim table hdiag hanti j i c hj hi
       · rw [jacobiSum_swap12 dim table hanti j i k c hj hi hk]
         rw [← jacobiSum_cyclic, ← jacobiSum_cyclic, hord k j i c hk hj hi hkj hji]; rfl
+
+-- Positive and negative #guard suite for Lie table bounds, antisymmetry, and Jacobi checkers
+#guard lieTableBoundsOk 3 #[
+  [], [(2, 1)], [(1, -1)],
+  [(2, -1)], [], [(0, 1)],
+  [(1, 1)], [(0, -1)], []
+] == true
+#guard lieTableBoundsOk 0 #[] == false
+#guard lieTableBoundsOk 3 #[[], []] == false
+#guard lieTableBoundsOk 2 #[[(2, 1)], [], [], []] == false
+#guard checkLieAntisym 3 #[
+  [], [(2, 1)], [(1, -1)],
+  [(2, -1)], [], [(0, 1)],
+  [(1, 1)], [(0, -1)], []
+] == true
+#guard checkLieJacobi 3 #[
+  [], [(2, 1)], [(1, -1)],
+  [(2, -1)], [], [(0, 1)],
+  [(1, 1)], [(0, -1)], []
+] == true
+-- Negative: nonzero diagonal fails antisymmetry
+#guard checkLieAntisym 2 #[[(0, 1)], [], [], []] == false
+-- Negative: symmetric off-diagonal fails antisymmetry
+#guard checkLieAntisym 2 #[[], [(0, 1)], [(0, 1)], []] == false
+-- Negative: antisymmetric table violating Jacobi ([0,1]=e1, [1,2]=e0, [2,0]=0 => J(0,1,2) = -e0 ≠ 0)
+#guard checkLieAntisym 3 #[
+  [], [(1, 1)], [],
+  [(1, -1)], [], [(0, 1)],
+  [], [(0, -1)], []
+] == true
+#guard checkLieJacobi 3 #[
+  [], [(1, 1)], [],
+  [(1, -1)], [], [(0, 1)],
+  [], [(0, -1)], []
+] == false
 """

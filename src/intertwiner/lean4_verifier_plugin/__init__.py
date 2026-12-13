@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .auditor import LEAN4_PUBLICATION_AUDITOR_SOURCE
+from .bridge_compiler import compile_bridge_morphism_bundle
 from .compilers import (
     LeanObligationBundle,
     compile_algebraic_spec_obligations,
@@ -8,7 +10,12 @@ from .compilers import (
     compile_expr_identities_bundle,
     compile_lie_structure_constant_blocks,
 )
-from .dispatcher import Lean4EnabledGateDispatcher, enqueue_lean4_promotions
+from .dispatcher import (
+    Lean4EnabledGateDispatcher,
+    enqueue_lean4_promotions,
+    export_formally_proven_to_lake,
+)
+from .lake_verify import _detect_lean_toolchain, verify_lake_project
 from .olean_cache import classify_lean_resource_exhaustion, prepare_cached_lean_source
 from .pexpr import (
     _build_unique_lean_var_index,
@@ -41,5 +48,78 @@ from .prelude import (
     MAX_PEXPR_NODES,
     MAX_PEXPR_SRC_LEN,
 )
+from .security import (
+    APPROVED_LIMITS_HEADER,
+    APPROVED_LIMITS_SCOPED_PREFIX,
+    APPROVED_MAX_HEARTBEATS,
+    APPROVED_MAX_REC_DEPTH,
+    LEAN_TOOLCHAIN,
+    STRICT_LEAN_CLI_FLAGS,
+    STRICT_LEAN_OPTIONS_HEADER,
+    render_lakefile_toml,
+    scan_lean_source_static,
+    strip_lean_comments_and_strings,
+    validate_artifact_kind,
+    validate_canonical_hash,
+    validate_lean_header_field,
+    validate_lean_toolchain,
+    verify_umbrella_imports,
+)
 
-__all__ = ['ALLOWED_KERNEL_AXIOMS', 'LEAN4_CORE_PRELUDE', 'Lean4EnabledGateDispatcher', 'Lean4VerifierPlugin', 'LeanObligationBundle', 'LeanRunReport', 'MAX_CSR_DIM', 'MAX_CSR_NNZ', 'MAX_INT_BITS', 'MAX_LIE_DIM', 'MAX_PEXPR_EXPONENT', 'MAX_PEXPR_NODES', 'MAX_PEXPR_SRC_LEN', '_LeanPExprTree', '_build_unique_lean_var_index', '_collect_ast_symbols', '_compile_ast_structural', '_is_poly_expr_ast', '_is_trivial_identity', '_p_add', '_p_const', '_p_mul', '_p_pow', '_p_var', '_sanitize_lean_ident', 'classify_lean_resource_exhaustion', 'compile_algebraic_spec_obligations', 'compile_discrete_complex_obligations', 'compile_dynamical_invariant_obligations', 'compile_expr_identities_bundle', 'compile_lie_structure_constant_blocks', 'emit_lean_expr_identity_obligation', 'enqueue_lean4_promotions', 'parse_lean_axioms_and_diagnostics', 'prepare_cached_lean_source']
+__all__ = [
+    "ALLOWED_KERNEL_AXIOMS",
+    "APPROVED_LIMITS_HEADER",
+    "APPROVED_LIMITS_SCOPED_PREFIX",
+    "APPROVED_MAX_HEARTBEATS",
+    "APPROVED_MAX_REC_DEPTH",
+    "LEAN4_CORE_PRELUDE",
+    "LEAN4_PUBLICATION_AUDITOR_SOURCE",
+    "LEAN_TOOLCHAIN",
+    "Lean4EnabledGateDispatcher",
+    "Lean4VerifierPlugin",
+    "LeanObligationBundle",
+    "LeanRunReport",
+    "MAX_CSR_DIM",
+    "MAX_CSR_NNZ",
+    "MAX_INT_BITS",
+    "MAX_LIE_DIM",
+    "MAX_PEXPR_EXPONENT",
+    "MAX_PEXPR_NODES",
+    "MAX_PEXPR_SRC_LEN",
+    "STRICT_LEAN_CLI_FLAGS",
+    "STRICT_LEAN_OPTIONS_HEADER",
+    "_LeanPExprTree",
+    "_build_unique_lean_var_index",
+    "_collect_ast_symbols",
+    "_compile_ast_structural",
+    "_detect_lean_toolchain",
+    "_is_poly_expr_ast",
+    "_is_trivial_identity",
+    "_p_add",
+    "_p_const",
+    "_p_mul",
+    "_p_pow",
+    "_p_var",
+    "_sanitize_lean_ident",
+    "classify_lean_resource_exhaustion",
+    "compile_algebraic_spec_obligations",
+    "compile_bridge_morphism_bundle",
+    "compile_discrete_complex_obligations",
+    "compile_dynamical_invariant_obligations",
+    "compile_expr_identities_bundle",
+    "compile_lie_structure_constant_blocks",
+    "emit_lean_expr_identity_obligation",
+    "enqueue_lean4_promotions",
+    "export_formally_proven_to_lake",
+    "parse_lean_axioms_and_diagnostics",
+    "prepare_cached_lean_source",
+    "render_lakefile_toml",
+    "scan_lean_source_static",
+    "strip_lean_comments_and_strings",
+    "validate_artifact_kind",
+    "validate_canonical_hash",
+    "validate_lean_header_field",
+    "validate_lean_toolchain",
+    "verify_lake_project",
+    "verify_umbrella_imports",
+]

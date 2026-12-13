@@ -788,29 +788,64 @@ def test_worker_sql_lock_fencing_and_sandboxed_lake_export(
     async def _fake_open(_pg: Any, _dsn: str) -> _ExportConn:
         return _ExportConn()
 
+    import intertwiner.lean4_verifier_plugin.lake_verify as lake_verify_mod
+
     sandbox_calls: list[list[str]] = []
 
     def _fake_sandbox(cmd: list[str], **_kw: Any) -> SubprocessExecutionResult:
         sandbox_calls.append(list(cmd))
+        if len(cmd) >= 3 and cmd[1] == "exe" and cmd[2] == "publication_audit":
+            return SubprocessExecutionResult(
+                returncode=0,
+                stdout=(
+                    '{"ok": true, "root": "IntertwinerProofs", "strict_guards": true, '
+                    '"checked_declarations": 10, "checked_theorems": 5, '
+                    '"axioms_used": ["propext"], "forbidden_axioms": {}, "junk_value_findings": []}\n'
+                ),
+                stderr="",
+                timed_out=False,
+            )
+        if len(cmd) >= 2 and cmd[1] == "--version":
+            return SubprocessExecutionResult(
+                returncode=0,
+                stdout="Lean (version 4.35.0, x86_64-unknown-linux-gnu)\n",
+                stderr="",
+                timed_out=False,
+            )
         return SubprocessExecutionResult(returncode=0, stdout="", stderr="", timed_out=False)
 
     monkeypatch.setattr(lean_disp, "open_async_pg_connection", _fake_open)
-    monkeypatch.setattr(lean_disp, "run_sandboxed_subprocess", _fake_sandbox)
-    monkeypatch.setattr(lean_disp.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(lake_verify_mod, "run_sandboxed_subprocess", _fake_sandbox)
+    monkeypatch.setattr(lake_verify_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
 
     out_dir = tmp_path / "lake_export_test"
     report = asyncio.run(
         lean_disp.export_formally_proven_to_lake(
             dsn="postgresql://dummy/db",
             out_dir=out_dir,
-            toolchain="leanprover/lean4:v4.12.0",
+            toolchain="leanprover/lean4:v4.35.0",
             verify=True,
         )
     )
     assert report["lake_build_ok"] is True
     assert sandbox_calls == [
-        ["/usr/bin/lake", "build"],
-        ["/usr/bin/lake", "env", "lean", str((out_dir / "AuditAxioms.lean").resolve())],
+        ["/usr/bin/lean", "--version"],
+        ["/usr/bin/lake", "--wfail", "build", "--no-ansi"],
+        ["/usr/bin/lake", "--wfail", "build", "--no-ansi", "publication_audit"],
+        ["/usr/bin/lake", "exe", "publication_audit", "--strict-guards", "IntertwinerProofs"],
+        [
+            "/usr/bin/lake",
+            "env",
+            "lean",
+            "-DautoImplicit=false",
+            "-DrelaxedAutoImplicit=false",
+            "-Dlinter.unusedVariables=true",
+            "-DwarningAsError=true",
+            str((out_dir / "AuditAxioms.lean").resolve()),
+        ],
+        ["/usr/bin/lake", "check", "--paranoid"],
     ]
+    assert (out_dir / "lakefile.toml").is_file()
+    assert (out_dir / "Audit" / "PublicationAudit.lean").is_file()
     assert (out_dir / "manifest.json").is_file()
     assert list(out_dir.rglob(".tmp_*")) == []

@@ -236,3 +236,15 @@ def _env_expr_lean(
     arms = " ".join(f"| {var_index[s][0]} => {var_index[s][1]}" for s in ordered_syms)
     env_fn = f"(fun idx => match idx with {arms} | _ => 0)"
     return binders, intros, env_fn
+
+
+def _env_expr_lean_ring(
+    ordered_syms: Sequence[str],
+    var_index: dict[str, tuple[int, str]],
+) -> tuple[str, str, str]:
+    """Polymorphic commutative-ring binders and environment function over `{α : Type} [CommRingLaw α]`."""
+    binders = " ".join(f"({var_index[s][1]} : α)" for s in ordered_syms)
+    intros = " ".join(var_index[s][1] for s in ordered_syms)
+    arms = " ".join(f"| {var_index[s][0]} => {var_index[s][1]}" for s in ordered_syms)
+    env_fn = f"(fun idx => match idx with {arms} | _ => CommRingLaw.zero)"
+    return binders, intros, env_fn

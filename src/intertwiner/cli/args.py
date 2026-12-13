@@ -182,7 +182,58 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicit lean-toolchain string (auto-detected from lean --version if omitted)",
     )
     p_export.add_argument("--limit", type=_positive_int, default=500, help="Max FORMALLY_PROVEN artifacts to export")
-    p_export.add_argument("--verify", action="store_true", help="Run `lake build` and audit `#print axioms`")
+    p_export.add_argument(
+        "--verify",
+        action="store_true",
+        help="Run the 4-gate pipeline (static scan, lake --wfail build, native auditor, lake check --paranoid)",
+    )
+    p_export.add_argument("--no-paranoid", action="store_true", help="Skip Gate 4 `lake check --paranoid` replay")
+    p_export.add_argument(
+        "--allow-no-sandbox",
+        action="store_true",
+        help="Pass --inadvisably-no-sandbox to `lake check --paranoid` (recorded in manifest)",
+    )
+    p_export.add_argument(
+        "--no-strict-guards",
+        action="store_true",
+        help="Do not fail Gate 3 on junk-value guard warnings",
+    )
+    p_export.add_argument(
+        "--strict-toolchain",
+        action="store_true",
+        help="Fail if local Lean binary version differs from pinned LEAN_TOOLCHAIN",
+    )
+    p_export.add_argument("--timeout", type=_positive_float, default=180.0, help="Per-gate timeout seconds")
     p_export.add_argument("--json", action="store_true", help="Emit JSON export report")
+
+    p_verify = sub.add_parser(
+        "verify-lean",
+        help="Run the 4-gate Lean 4 verification pipeline on an exported Lake project",
+    )
+    p_verify.add_argument(
+        "lake_dir",
+        nargs="?",
+        default="./lean4_exported_proofs",
+        help="Path to exported Lean 4 Lake project directory",
+    )
+    p_verify.add_argument("--lean-bin", default="lean", help="Path to Lean 4 binary")
+    p_verify.add_argument("--no-paranoid", action="store_true", help="Skip Gate 4 `lake check --paranoid` replay")
+    p_verify.add_argument(
+        "--allow-no-sandbox",
+        action="store_true",
+        help="Pass --inadvisably-no-sandbox to `lake check --paranoid` (recorded in report)",
+    )
+    p_verify.add_argument(
+        "--no-strict-guards",
+        action="store_true",
+        help="Do not fail Gate 3 on junk-value guard warnings",
+    )
+    p_verify.add_argument(
+        "--strict-toolchain",
+        action="store_true",
+        help="Fail if local/project Lean toolchain differs from pinned LEAN_TOOLCHAIN",
+    )
+    p_verify.add_argument("--timeout", type=_positive_float, default=180.0, help="Per-gate timeout seconds")
+    p_verify.add_argument("--json", action="store_true", help="Emit JSON verification report")
 
     return parser

@@ -6,8 +6,8 @@ Every conjecture published to the blackboard starts in `CONJECTURED` and must pa
 - `src/intertwiner/gap_lie_verifier.py` — GAP subprocess verifier for Lie structure constants, Jacobi identities, Killing inertia, and Levi/Cartan classification.
 - `src/intertwiner/gap_sla_branching.py` — GAP `SLA` branching rules and exact 5-channel 4D anomaly engine.
 - `src/intertwiner/gap_sla_chain.py` — Multi-step GUT symmetry-breaking chain composition ($G_0 \supset G_1 \supset \dots \supset G_m$).
-- `src/intertwiner/lean4_verifier_plugin.py` — Zero-Mathlib Lean 4 compiler & `#print axioms` auditor.
-- `src/intertwiner/lean4_sindy_conservation.py` — Universal Lean 4 conservation ($\mathcal{L}_F(h) = 0$) and symmetry commutator ($[L_a, F] = 0$) proof compiler.
+- `src/intertwiner/lean4_verifier_plugin/` — Zero-Mathlib Lean 4 compiler, strict compiler hardening, Gate 1–4 Lake verifier (`security.py`, `auditor.py`, `lake_verify.py`), and `#print axioms` auditor.
+- `src/intertwiner/lean4_sindy_conservation/` — Universal polymorphic (`CommRingLaw α`) Lean 4 conservation ($\mathcal{L}_F(h) = 0$), symmetry commutator ($[L_a, F] = 0$), and Lie-closure proof compiler.
 - `src/intertwiner/blackboard_worker.py` & `src/intertwiner/unified_blackboard_worker.py` — `BlackboardGateway`, `UnifiedGateDispatcher`, and `UnifiedAsyncBlackboardWorker`.
 
 ---
@@ -60,24 +60,33 @@ $$
 
 ---
 
-## 4. Lean 4 Formalization Plugins (`lean4_verifier_plugin.py` & `lean4_sindy_conservation.py`)
+## 4. Lean 4 Formalization Plugins (`lean4_verifier_plugin/` & `lean4_sindy_conservation/`)
 
-Artifacts promoted to `SYMBOLIC_PASS` can be upgraded to the terminal `FORMALLY_PROVEN` state by compiling standalone `.lean` proof files and checking them inside the Lean 4 kernel.
+Artifacts promoted to `SYMBOLIC_PASS` can be upgraded to the terminal `FORMALLY_PROVEN` state by compiling standalone `.lean` proof files and checking them inside the Lean 4 kernel (`LEAN_TOOLCHAIN = "leanprover/lean4:v4.35.0"`).
 
-### Minimal Trusted Computing Base (TCB)
-1. **Zero-Mathlib Constructive Core Prelude:** Every emitted `.lean` file embeds a pure Lean 4 `Init`-only prelude (~90 lines) containing:
-   - A formally proved reflective multivariate polynomial normalizer (`PExpr.norm_sound` / `peq_of_norm`).
-   - An exact sparse CSR product verifier (`csrProductIsZero`) for $\partial_1 \partial_2 = 0$ over $\mathbb{Z}$ and $\mathbb{F}_2$.
-   - Exact Lie antisymmetry and Jacobi checkers.
+### Minimal Trusted Computing Base (TCB) & Compiler Hardening
+1. **Zero-Mathlib Constructive Core Prelude:** Every emitted `.lean` file embeds a pure Lean 4 `Init`-only prelude (`prelude_poly.py`, `prelude_csr.py`, `prelude_lie.py`) containing:
+   - A formally proved reflective multivariate polynomial normalizer (`PExpr.norm_sound` / `peq_of_norm` over `Int`, and polymorphic `PExpr.norm_sound_ring` / `peq_of_norm_ring` over any `CommRingLaw α`, simultaneously covering $\mathbb{Z}, \mathbb{Q}, \mathbb{R}, \mathbb{C}$).
+   - An exact sparse CSR product verifier (`csrProductIsZeroChecked_sound`) for $\partial_1 \partial_2 = 0$ over $\mathbb{Z}$ and $\mathbb{F}_2$.
+   - Exact Lie antisymmetry and Jacobi reflection soundness theorems (`checkLieAntisym_sound`, `checkLieJacobi_sound`).
+   - Positive and negative `#guard` test suites verifying that every reflection checker accepts valid structures and rejects malformed/adversarial inputs.
 2. **SymPy Outside the TCB:** `ExprAST` trees have rational denominators cleared *structurally* without calling `sp.expand`, so Lean 4 performs every algebraic expansion and equivalence proof itself.
-3. **Fail-Closed `#print axioms` Audit:** After `lean` exits with status `0`, the plugin parses `#print axioms` for every obligation and rejects any theorem depending on `sorryAx`, `Lean.ofReduceBool` (`native_decide`), `Lean.trustCompiler`, or undeclared axioms—allowing only pure kernel reduction ($\emptyset$ or `{propext, Quot.sound}`).
-4. **Optional Mathlib Lake Project:** Pass `--lake-dir /path/to/lake_project` to invoke `lake env lean` against a precompiled Mathlib `.olean` cache when formalizing transcendental or manifold theorems.
+3. **Strict Elaboration & Warnings-as-Errors:** Both per-artifact runs (`lean` with `STRICT_LEAN_CLI_FLAGS`) and exported Lake projects (`lakefile.toml` `[leanOptions]` + `lake --wfail build --no-ansi`) enforce `autoImplicit = false`, `relaxedAutoImplicit = false`, `linter.unusedVariables = true`, and reject any compiler or linter warning (`LEAN4_WARNING_REJECTED`).
+4. **Approved Resource Overrides (D1):** Only two centralized, documented overrides are permitted — `APPROVED_MAX_REC_DEPTH = 8192` and `APPROVED_MAX_HEARTBEATS = 1_000_000` — scoped via `set_option ... in` around large sparse CSR $\partial^2 = 0$ and Lie-table Jacobi reflection `decide` proofs. Any other `maxHeartbeats`/`maxRecDepth` override is rejected by Gate 1.
+5. **Fail-Closed Axiom Policy:** Only the three standard Lean kernel axioms `ALLOWED_KERNEL_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}` are permitted. Any theorem depending on `sorryAx`, `Lean.ofReduceBool` (`native_decide`), `Lean.trustCompiler`, or custom axioms is rejected.
+6. **4-Gate Lake Export & Verification Pipeline (`intertwiner export-lean --verify` / `intertwiner verify-lean`):**
+   - **Gate 1 (Static Scan & Umbrella Sync):** Strips nested `/- ... -/` comments, `--` comments, and string/char literals (preserving line numbers) and fails on any banned construct (`sorry`, `native_decide`, `unsafe`, `implemented_by`, `extern`, `axiom`, `Lean.trustCompiler`, `Lean.ofReduceBool`, `#eval`, unapproved `set_option` limits, or weakening of strict options), and verifies `IntertwinerProofs.lean` imports every module under `IntertwinerProofs/`.
+   - **Gate 2 (Warnings-as-Errors Build):** Runs `lake --wfail build --no-ansi`.
+   - **Gate 3 (Out-of-Process Native Auditor + Cross-Check):** Builds and runs the isolated `publication_audit` executable (`Audit/PublicationAudit.lean`, keeping `import Lean` out of proof `.olean`s), loading compiled `.olean`s via `Lean.importModules` (`trustLevel := 0`) to run transitive `Lean.collectAxioms` over every declaration and a guard-aware `MetaM` junk-value audit (catching unguarded division, unguarded `Nat` subtraction, and partial `!` lookups), plus `#print axioms` cross-checking via `AuditAxioms.lean`. *(Per-artifact blackboard verification uses Gate 1 static scan + strict `lean` CLI flags + `#print axioms` auditing to avoid building a `Lean`-importing binary per single artifact, while batch/export verification runs the full out-of-process native auditor.)*
+   - **Gate 4 (Independent Multi-Kernel Replay):** Runs `lake check --paranoid` (`leanchecker-paranoid`, `lean4lean`, `nanoda`, `con-leche`, `con-ron`) by default during export verification (`--no-paranoid` and `--allow-no-sandbox` are explicit flags recorded in `manifest.json`).
+7. **Optional Mathlib Lake Project:** Pass `--lake-dir /path/to/lake_project` to invoke `lake env lean` against a precompiled Mathlib `.olean` cache when formalizing transcendental or manifold theorems.
 
-### Universal SINDy Conservation & Symmetry Proofs (`lean4_sindy_conservation.py`)
-When Jet-Space SINDy discovers a polynomial vector field $F(x)$ and candidate invariants $h(x)$ (plus optional polynomial symmetry generators $L_a$), the plugin generates universal Lean 4 theorems:
-- **In-Kernel Formal Differentiation (`PExpr.deriv`):** Partial derivatives and the Lie derivative $\mathcal{L}_F(h) = \sum_i \frac{\partial h}{\partial x_i} F_i$ are evaluated inside Lean 4.
-- **Polynomial + Laurent Quotient Conservation:** Pure polynomial invariants ($J_k, H$) reduce via `conservation_of_norm` ($\mathcal{L}_F(h) = 0$). Laurent invariants with negative powers (such as 1-loop RG invariants $b_2 a_1^{-1} - b_1 a_2^{-1}$) are structurally split into $h = P / M$ and proved universally via `quot_conservation_of_norm` ($M \cdot \mathcal{L}_F(P) = P \cdot \mathcal{L}_F(M)$) with zero division.
-- **Symmetry Commutators:** Emits componentwise universal theorems proving $\mathcal{L}_{L_a}(F_j) = \mathcal{L}_F(L_{a,j})$ alongside Lie antisymmetry and Jacobi identities.
+### Universal SINDy Conservation & Symmetry Proofs (`lean4_sindy_conservation/`)
+When Jet-Space SINDy discovers a polynomial vector field $F(x)$ and candidate invariants $h(x)$ (plus optional polynomial symmetry generators $L_a$), the plugin generates universal polymorphic Lean 4 theorems over `{α : Type} [CommRingLaw α]`:
+- **Algebraic $\mathbb{Z} \to \mathbb{R}/\mathbb{Q}$ Lift:** Because `PExpr.norm_sound_ring` proves normal-form equality implies evaluation equality in *every* commutative ring `α`, all emitted conservation, symmetry-commutator, and Lie-closure theorems hold directly over $\mathbb{Z}, \mathbb{Q}, \mathbb{R}, \mathbb{C}$ (purely algebraic Lie-derivative cancellation; analytic ODE existence/uniqueness along trajectories remains outside scope).
+- **In-Kernel Formal Differentiation (`PExpr.deriv`):** Partial derivatives and the polymorphic Lie derivative $\mathcal{L}_F(h) = \sum_i \frac{\partial h}{\partial x_i} F_i$ (`evalLieDerivRing`) are evaluated inside Lean 4.
+- **Polynomial + Laurent Quotient Conservation & Non-Vacuity:** Pure polynomial invariants ($J_k, H$) reduce via `conservation_of_norm_ring`. Laurent invariants with negative powers (such as 1-loop RG invariants $b_2 a_1^{-1} - b_1 a_2^{-1}$) are structurally split into $h = P / M$ and proved universally via `quot_conservation_of_norm_ring` ($M \cdot \mathcal{L}_F(P) = P \cdot \mathcal{L}_F(M)$) with zero division, paired with existential non-vanishing (`existsNonZero`), non-constancy (`quotExistsNonConstant`), joint domain non-vacuity (`allDensNonZero`), and Jacobian functional-independence witnesses (never disconnected closed-numeral tautologies).
+- **Symmetry Commutators & Lie Closure:** Emits componentwise universal polymorphic theorems proving $\mathcal{L}_{L_a}(F_j) = \mathcal{L}_F(L_{a,j})$ and $[L_a, L_b] = f^c_{ab} L_c$ alongside Lie antisymmetry and Jacobi identities.
 - **Rejecting Approximate Invariants:** An approximate 1-loop invariant evaluated on a 2-loop flow ($\dot{h} = \mathcal{O}(a^3) \neq 0$) cleanly fails `by decide`, preserving `NUMERICAL_PASS` without ever mislabeling it `FORMALLY_PROVEN`.
 
 ---

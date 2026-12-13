@@ -19,6 +19,7 @@ from .pexpr import (
     emit_lean_expr_identity_obligation,
 )
 from .prelude import LEAN4_CORE_PRELUDE, MAX_CSR_DIM, MAX_CSR_NNZ, MAX_INT_BITS, MAX_LIE_DIM
+from .security import APPROVED_LIMITS_SCOPED_PREFIX
 
 # =============================================================================
 # 3. Artifact-to-Lean-4 Obligation Compilers
@@ -97,7 +98,7 @@ def _build_core_bundle(
 ) -> LeanObligationBundle:
     src = (
         LEAN4_CORE_PRELUDE
-        + "\nopen PhysicsBlackboard\n\nset_option maxRecDepth 8192\nset_option maxHeartbeats 1000000\n\n"
+        + "\nopen PhysicsBlackboard\n\n"
         + "\n\n".join(blocks)
         + "\n"
     )
@@ -359,6 +360,7 @@ def compile_discrete_complex_obligations(payload: dict[str, Any]) -> LeanObligat
             f"def {mat_a} : Array (List (Nat × Int)) := {_csr_to_lean_array_literal(d_prev)}",
             f"def {mat_b} : Array (List (Nat × Int)) := {_csr_to_lean_array_literal(d_cur)}",
             (
+                f"{APPROVED_LIMITS_SCOPED_PREFIX}"
                 f"theorem {thm_name} : {mat_a}.size > 0 ∧ {mat_b}.size > 0 ∧ {n_cols_a} = {mat_b}.size ∧ "
                 f"∀ i j, i < {mat_a}.size → "
                 f"if {mod2_lit} then matMulEntry {n_cols_a} {mat_a} {mat_b} i j % 2 = 0 "
@@ -418,7 +420,10 @@ def compile_lie_structure_constant_blocks(
     blocks = [
         f"def lie_dim : Nat := {dim}",
         f"def lie_sc_table : Array (List (Nat × Int)) := {table_lit}",
-        "private theorem lie_antisym_check : checkLieAntisym lie_dim lie_sc_table = true := by decide",
+        (
+            f"{APPROVED_LIMITS_SCOPED_PREFIX}"
+            "private theorem lie_antisym_check : checkLieAntisym lie_dim lie_sc_table = true := by decide"
+        ),
         (
             "theorem lie_antisymmetry :\n"
             "    lie_dim > 0 ∧ lie_sc_table.size = lie_dim * lie_dim ∧\n"
@@ -429,6 +434,7 @@ def compile_lie_structure_constant_blocks(
         ),
         "#print axioms lie_antisymmetry",
         (
+            f"{APPROVED_LIMITS_SCOPED_PREFIX}"
             "theorem lie_jacobi_identity :\n"
             "    ∀ i j k c, i < lie_dim → j < lie_dim → k < lie_dim →\n"
             "      jacobiSum lie_dim lie_sc_table i j k c = 0 :=\n"

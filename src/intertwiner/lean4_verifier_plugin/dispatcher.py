@@ -3,8 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
-import shutil
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -13,7 +11,6 @@ from typing import Any
 from intertwiner._shared import (
     atomic_write_text,
     open_async_pg_connection,
-    run_sandboxed_subprocess,
 )
 from intertwiner.blackboard_worker import (
     ArtifactKind,
@@ -21,8 +18,17 @@ from intertwiner.blackboard_worker import (
     VerificationGateDispatcher,
 )
 
-from .plugin import Lean4VerifierPlugin, parse_lean_axioms_and_diagnostics
+from .auditor import LEAN4_PUBLICATION_AUDITOR_SOURCE
+from .lake_verify import _detect_lean_toolchain, verify_lake_project
+from .plugin import Lean4VerifierPlugin
 from .prelude import LEAN4_CORE_PRELUDE
+from .security import (
+    render_lakefile_toml,
+    validate_artifact_kind,
+    validate_canonical_hash,
+    validate_lean_header_field,
+    validate_lean_toolchain,
+)
 
 psycopg: Any = None
 try:
@@ -185,20 +191,6 @@ async def enqueue_lean4_promotions(dsn: str, *, limit: int = 25) -> int:
                 return inserted
 
 
-_LEAN_VER_RE = re.compile(r"version\s+(\d+\.\d+\.\d+(?:-[^\s,)]+)?)")
-
-
-def _detect_lean_toolchain(lean_binary: str = "lean") -> str:
-    lean_exe = shutil.which(lean_binary) or lean_binary
-    try:
-        res = run_sandboxed_subprocess([lean_exe, "--version"], timeout_sec=10.0)
-        if not res.timed_out and res.returncode == 0 and (m := _LEAN_VER_RE.search(res.stdout)):
-            return f"leanprover/lean4:v{m.group(1)}"
-    except OSError:
-        pass
-    return "leanprover/lean4:stable"
-
-
 async def export_formally_proven_to_lake(
     *,
     dsn: str,
@@ -207,6 +199,10 @@ async def export_formally_proven_to_lake(
     toolchain: str | None = None,
     limit: int = 500,
     verify: bool = False,
+    paranoid: bool = True,
+    allow_no_sandbox: bool = False,
+    strict_guards: bool = True,
+    strict_toolchain: bool = False,
     timeout_sec: float = 180.0,
     plugin: Lean4VerifierPlugin | None = None,
     conservation_prelude: str | None = None,
@@ -214,7 +210,8 @@ async def export_formally_proven_to_lake(
 ) -> dict[str, Any]:
     """
     Export all FORMALLY_PROVEN blackboard artifacts from PostgreSQL into a standalone
-    zero-Python Lean 4 Lake project and optionally run `lake build` + `#print axioms`.
+    zero-Python Lean 4 Lake project and optionally run the 4-gate verification pipeline
+    (static scan, `lake --wfail build`, native auditor + `#print axioms`, `lake check --paranoid`).
     """
     if psycopg is None:
         raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) to export from PostgreSQL.")
@@ -238,18 +235,31 @@ async def export_formally_proven_to_lake(
                 payload = json.loads(raw_payload) if isinstance(raw_payload, str) else dict(raw_payload)
                 rows.append((str(c_hash), kind, str(prod), str(ood_tag), payload))
 
+    # Validate all metadata fields and toolchain BEFORE touching disk (fail closed; no partial exports)
+    resolved_tc = validate_lean_toolchain(
+        toolchain if toolchain is not None else _detect_lean_toolchain(lean_binary, strict=strict_toolchain)
+    )
+    for c_hash, kind, prod, ood_tag, _payload in rows:
+        validate_canonical_hash(c_hash)
+        validate_artifact_kind(str(kind))
+        validate_lean_header_field(prod, "producer_module")
+        validate_lean_header_field(ood_tag, "ood_regime_tag")
+
     out_path = Path(out_dir).resolve()
     lib_dir = out_path / "IntertwinerProofs"
+    audit_dir = out_path / "Audit"
     lib_dir.mkdir(parents=True, exist_ok=True)
+    audit_dir.mkdir(parents=True, exist_ok=True)
     for stale in lib_dir.glob("Proof_*.lean"):
         stale.unlink()
+    stale_lakefile_lean = out_path / "lakefile.lean"
+    if stale_lakefile_lean.exists():
+        stale_lakefile_lean.unlink()
 
-    resolved_tc = toolchain or _detect_lean_toolchain(lean_binary)
     atomic_write_text(out_path / "lean-toolchain", resolved_tc + "\n")
-    atomic_write_text(
-        out_path / "lakefile.lean",
-        "import Lake\nopen Lake DSL\n\npackage intertwiner_proofs\n\n@[default_target]\nlean_lib IntertwinerProofs\n",
-    )
+    atomic_write_text(out_path / "lakefile.toml", render_lakefile_toml(include_auditor=True))
+    atomic_write_text(audit_dir / "PublicationAudit.lean", LEAN4_PUBLICATION_AUDITOR_SOURCE)
+
     core_stripped = LEAN4_CORE_PRELUDE.strip()
     cons_stripped = conservation_prelude.strip() if conservation_prelude is not None else None
     atomic_write_text(lib_dir / "Prelude.lean", core_stripped + "\n")
@@ -314,12 +324,15 @@ async def export_formally_proven_to_lake(
             "checked_axioms": list(bundle.checked_axioms),
         })
 
+    cons_path = lib_dir / "ConservationPrelude.lean"
     if any_conservation and cons_stripped is not None:
         atomic_write_text(
-            lib_dir / "ConservationPrelude.lean",
+            cons_path,
             "import IntertwinerProofs.Prelude\n\n" + cons_stripped + "\n",
         )
         root_imports.insert(1, "import IntertwinerProofs.ConservationPrelude")
+    elif cons_path.exists():
+        cons_path.unlink()
 
     atomic_write_text(out_path / "IntertwinerProofs.lean", "\n".join(root_imports) + "\n")
 
@@ -339,72 +352,17 @@ async def export_formally_proven_to_lake(
     }
 
     if verify:
-        lake_exe = shutil.which("lake")
-        if lake_exe is None:
-            report.update({
-                "lake_build_ok": False,
-                "verified_theorems_count": 0,
-                "error": "`lake` binary not found on PATH.",
-            })
-        else:
-            build_proc = run_sandboxed_subprocess(
-                [lake_exe, "build"],
-                cwd=out_path,
-                timeout_sec=timeout_sec,
-            )
-            if build_proc.timed_out:
-                report.update({
-                    "lake_build_ok": False,
-                    "verified_theorems_count": 0,
-                    "error": f"`lake build` timed out after {timeout_sec}s.",
-                })
-            elif build_proc.returncode != 0:
-                _, _, _, build_diags = parse_lean_axioms_and_diagnostics(
-                    build_proc.stdout, build_proc.stderr, ()
-                )
-                if not build_diags:
-                    build_diags = [
-                        {"severity": "error", "message": ln.strip()}
-                        for ln in (build_proc.stdout + "\n" + build_proc.stderr).splitlines()
-                        if "error:" in ln or "timeout" in ln
-                    ][:20]
-                report.update({
-                    "lake_build_ok": False,
-                    "lake_returncode": build_proc.returncode,
-                    "verified_theorems_count": 0,
-                    "diagnostics": build_diags[:20],
-                })
-            else:
-                audit_proc = run_sandboxed_subprocess(
-                    [lake_exe, "env", "lean", str(audit_file)],
-                    cwd=out_path,
-                    timeout_sec=timeout_sec,
-                )
-                if audit_proc.timed_out:
-                    report.update({
-                        "lake_build_ok": False,
-                        "verified_theorems_count": 0,
-                        "error": f"`lake env lean AuditAxioms.lean` timed out after {timeout_sec}s.",
-                    })
-                else:
-                    found_ax, forbidden, missing, diags = parse_lean_axioms_and_diagnostics(
-                        audit_proc.stdout, audit_proc.stderr, expected_qualified_theorems
-                    )
-                    has_error_diag = any(d.get("severity") == "error" for d in diags)
-                    build_ok = (
-                        audit_proc.returncode == 0
-                        and not forbidden
-                        and not missing
-                        and not has_error_diag
-                    )
-                    report.update({
-                        "lake_build_ok": build_ok,
-                        "lake_returncode": audit_proc.returncode,
-                        "verified_theorems_count": len(found_ax),
-                        "forbidden_axioms": forbidden,
-                        "missing_theorems": list(missing),
-                        "diagnostics": diags[:20],
-                    })
+        verify_report = verify_lake_project(
+            out_path,
+            paranoid=paranoid,
+            allow_no_sandbox=allow_no_sandbox,
+            strict_guards=strict_guards,
+            strict_toolchain=strict_toolchain,
+            lean_binary=lean_binary,
+            timeout_sec=timeout_sec,
+            expected_theorems=expected_qualified_theorems,
+        )
+        report.update(verify_report)
 
     atomic_write_text(
         out_path / "manifest.json",

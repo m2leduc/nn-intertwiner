@@ -12,6 +12,7 @@ from typing import Any, Literal
 from intertwiner._shared import atomic_write_text, run_sandboxed_subprocess
 
 from .prelude import LEAN4_CORE_PRELUDE
+from .security import STRICT_LEAN_CLI_FLAGS, STRICT_LEAN_OPTIONS_HEADER
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +109,7 @@ def _ensure_olean_module(
             prev = env.get("LEAN_PATH", "")
             env["LEAN_PATH"] = f"{extra_lean_path}{os.pathsep}{prev}" if prev else str(extra_lean_path)
         res = run_sandboxed_subprocess(
-            [lean_exe, f"--root={cache_root}", "-o", str(tmp_olean), str(lean_path)],
+            [lean_exe, *STRICT_LEAN_CLI_FLAGS, f"--root={cache_root}", "-o", str(tmp_olean), str(lean_path)],
             cwd=cache_root,
             timeout_sec=timeout_sec,
             env=env,
@@ -167,7 +168,8 @@ def prepare_cached_lean_source(
     obligations_body = remainder[split_idx:]
 
     ver_tag = _get_lean_version_tag(lean_exe)
-    core_key = hashlib.sha256(f"{ver_tag}\n{LEAN4_CORE_PRELUDE}".encode()).hexdigest()[:24]
+    flags_tag = " ".join(STRICT_LEAN_CLI_FLAGS)
+    core_key = hashlib.sha256(f"{ver_tag}\n{flags_tag}\n{LEAN4_CORE_PRELUDE}".encode()).hexdigest()[:24]
     base_dir = cache_base_dir or (Path(tempfile.gettempdir()) / "intertwiner_lean4_olean_cache")
     core_root = base_dir / f"core_{core_key}"
 
@@ -182,11 +184,11 @@ def prepare_cached_lean_source(
         return lean_source, None
 
     if not extra_prelude:
-        return "import PhysicsBlackboard.Core\n" + obligations_body, core_root
+        return "import PhysicsBlackboard.Core\n" + STRICT_LEAN_OPTIONS_HEADER + obligations_body, core_root
 
     ext_key = hashlib.sha256(f"{core_key}\n{extra_prelude}".encode()).hexdigest()[:24]
     ext_mod = f"Ext_{ext_key[:12]}"
-    ext_source = f"import PhysicsBlackboard.Core\n\n{extra_prelude}\n"
+    ext_source = f"import PhysicsBlackboard.Core\n\n{STRICT_LEAN_OPTIONS_HEADER}\n{extra_prelude}\n"
     ext_olean = _ensure_olean_module(
         lean_exe=lean_exe,
         cache_root=core_root,
@@ -196,6 +198,17 @@ def prepare_cached_lean_source(
         timeout_sec=timeout_sec,
     )
     if ext_olean is None:
-        return "import PhysicsBlackboard.Core\n\n" + extra_prelude + "\n" + obligations_body, core_root
+        return (
+            "import PhysicsBlackboard.Core\n"
+            + STRICT_LEAN_OPTIONS_HEADER
+            + "\n"
+            + extra_prelude
+            + "\n"
+            + obligations_body,
+            core_root,
+        )
 
-    return f"import PhysicsBlackboard.{ext_mod}\n" + obligations_body, core_root
+    return (
+        f"import PhysicsBlackboard.{ext_mod}\n" + STRICT_LEAN_OPTIONS_HEADER + obligations_body,
+        core_root,
+    )

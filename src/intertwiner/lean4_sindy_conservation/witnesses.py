@@ -201,6 +201,17 @@ def find_vf_nonzero_witness(
     return None
 
 
+def find_joint_nonzero_witness(
+    pexpr_srcs: Sequence[str], n_vars: int
+) -> tuple[int, ...] | None:
+    """Find a single integer environment where every listed PExpr evaluates to nonzero."""
+    nodes = [_parse_pexpr_src(s) for s in pexpr_srcs]
+    for pt in _candidate_points(n_vars, n_random=64):
+        if all(_eval_pexpr(node, pt) != 0 for node in nodes):
+            return pt
+    return None
+
+
 def _exact_pivot_columns(mat: list[list[int]]) -> list[int]:
     """Return linearly independent pivot column indices via exact Fraction RREF."""
     n_rows = len(mat)

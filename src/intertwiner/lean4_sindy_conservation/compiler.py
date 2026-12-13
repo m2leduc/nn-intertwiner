@@ -1,14 +1,11 @@
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
-from fractions import Fraction
 
 from intertwiner.blackboard_ast import (
     ExactRational,
     ExprAST,
 )
-from intertwiner.gap_lie_verifier import normalize_structure_constants
 from intertwiner.jet_sindy_poincare import (
     CandidateInvariant,
     SymmetryGenerator,
@@ -20,28 +17,25 @@ from intertwiner.lean4_verifier_plugin import (
     _collect_ast_symbols,
     _is_poly_expr_ast,
     _LeanPExprTree,
-    _p_add,
-    _p_const,
     _sanitize_lean_ident,
 )
 
 from .ast_compiler import (
     _compile_laurent_ast_structural,
     _compile_vector_field_common_denom,
-    _env_expr_lean,
+    _env_expr_lean_ring,
     _is_laurent_expr_ast,
     _p_is_one,
-    _p_mul_clean,
 )
+from .lie_closure import emit_lie_closure_blocks
 from .prelude import (
     LEAN4_CONSERVATION_PRELUDE,
-    MAX_INT_BITS,
     MAX_LEAN_BUNDLE_CHARS,
     MAX_LEAN_THEOREMS,
-    MAX_PEXPR_SRC_LEN,
 )
 from .witnesses import (
     find_jacobian_independence_witness,
+    find_joint_nonzero_witness,
     find_nonzero_witness,
     find_poly_nonconstant_witness,
     find_quot_nonconstant_witness,
@@ -152,21 +146,22 @@ def compile_sindy_conservation_bundle(
 
     n_vars = len(ordered_syms)
     var_index = _build_unique_lean_var_index(ordered_syms)
-    binders, intros, env_fn = _env_expr_lean(ordered_syms, var_index)
+    binders, intros, env_fn = _env_expr_lean_ring(ordered_syms, var_index)
 
     # Compile SINDy vector field F(x) with positive common denominator D_F
     vf_trees, D_F = _compile_vector_field_common_denom(ordered_syms, vector_field_asts, var_index)
+    if D_F <= 0:
+        raise ValueError(f"Cleared vector-field common denominator must be positive, got {D_F}.")
     vf_entries = ",\n  ".join(f"({i}, {t.pexpr_src})" for i, t in enumerate(vf_trees))
 
     blocks: list[str] = [
-        f"-- Cleared common denominator for vector field F(x) over Z: D_F = {D_F}",
+        f"-- Cleared common denominator for vector field F(x): D_F = {D_F} > 0",
         f"def sindy_vf : List (Nat × PExpr) := [\n  {vf_entries}\n]",
     ]
     theorems: list[str] = list(extra_theorems)
     axioms: list[str] = list(extra_axioms)
 
-    # Verify D_F > 0 and existential non-vanishing of sindy_vf over Int
-    thm_df = "sindy_vf_common_denom_pos"
+    # Verify existential non-vanishing of sindy_vf (no disconnected closed-numeral tautologies)
     thm_vfnz = "sindy_vf_nonzero"
     vf_srcs = [t.pexpr_src for t in vf_trees]
     vf_wit = find_vf_nonzero_witness(vf_srcs, n_vars)
@@ -176,16 +171,14 @@ def compile_sindy_conservation_bundle(
     vf_env_lit = format_lean_int_env(vf_env_w)
     vf_pair_lit = f"({vf_comp_idx}, {vf_trees[vf_comp_idx].pexpr_src})"
     blocks.extend([
-        f"theorem {thm_df} : ({D_F} : Int) > 0 := by decide",
-        f"#print axioms {thm_df}",
         (
             f"theorem {thm_vfnz} : PExpr.vfExistsNonZero sindy_vf :=\n"
             f"  ⟨{vf_env_lit}, {vf_pair_lit}, by decide, by decide⟩"
         ),
         f"#print axioms {thm_vfnz}",
     ])
-    theorems.extend([thm_df, thm_vfnz])
-    axioms.extend(["LEAN4_ALGEBRAIC_Z_VF_DENOM_POS", "LEAN4_ALGEBRAIC_Z_VF_NONZERO"])
+    theorems.append(thm_vfnz)
+    axioms.append("LEAN4_ALGEBRAIC_Z_VF_NONZERO")
 
     # 1. Emit algebraic Lie-derivative cancellation + existential non-vacuity theorems for EVERY invariant
     n_inv_emitted = 0
@@ -203,6 +196,7 @@ def compile_sindy_conservation_bundle(
 
         # Emit existential non-vanishing obligations for every intermediate denominator (blocks ((x-x)^-1)^-1 / ^0)
         seen_dens: set[str] = set()
+        subden_srcs: list[str] = []
         if not _p_is_one(den_tree):
             seen_dens.add(den_tree.pexpr_src)
         subden_idx = 0
@@ -210,6 +204,7 @@ def compile_sindy_conservation_bundle(
             if _p_is_one(d_tree) or d_tree.pexpr_src in seen_dens:
                 continue
             seen_dens.add(d_tree.pexpr_src)
+            subden_srcs.append(d_tree.pexpr_src)
             thm_sd = f"sindy_inv_{idx}_subden_{subden_idx}_nonzero"
             sd_env = find_nonzero_witness(d_tree.pexpr_src, n_vars)
             if sd_env is None:
@@ -228,7 +223,7 @@ def compile_sindy_conservation_bundle(
             subden_idx += 1
 
         if _p_is_one(den_tree):
-            # Pure polynomial invariant: sum_i (dh/dx_i)(x) * F_i(x) = 0 over Int + existential non-constant
+            # Pure polynomial invariant: sum_i (dh/dx_i)(x) * F_i(x) = 0 over any CommRingLaw α
             def_h = f"sindy_inv_{idx}"
             thm = f"sindy_conservation_inv_{idx}"
             thm_nc = f"sindy_inv_{idx}_nonconstant"
@@ -243,9 +238,9 @@ def compile_sindy_conservation_bundle(
                     f"  ⟨{format_lean_int_env(e1)}, {format_lean_int_env(e2)}, by decide⟩"
                 ),
                 f"#print axioms {thm_nc}",
-                f"theorem {thm} : ∀ {binders}, evalLieDeriv {env_fn} sindy_vf {def_h} = 0 := by",
+                f"theorem {thm} {{α : Type}} [CommRingLaw α] : ∀ {binders}, evalLieDerivRing {env_fn} sindy_vf {def_h} = CommRingLaw.zero := by",
                 f"  intro {intros}",
-                f"  exact conservation_of_norm sindy_vf {def_h} (by decide) {env_fn}",
+                f"  exact conservation_of_norm_ring sindy_vf {def_h} (by decide) {env_fn}",
                 f"#print axioms {thm}",
             ])
             theorems.extend([thm_nc, thm])
@@ -256,7 +251,8 @@ def compile_sindy_conservation_bundle(
             inv_pair_defs.append((def_h, "(PExpr.c 1)", num_tree.pexpr_src, "(PExpr.c 1)"))
         else:
             # Laurent / inverse-coupling invariant h = num / den:
-            # proves existential non-zero den, existential non-constancy, and den * L_F(num) = num * L_F(den)
+            # proves existential non-zero den, joint domain non-vacuity when multiple dens,
+            # existential non-constancy, and den * L_F(num) = num * L_F(den) over any CommRingLaw α
             def_num = f"sindy_inv_{idx}_num"
             def_den = f"sindy_inv_{idx}_den"
             thm = f"sindy_quot_conservation_inv_{idx}"
@@ -282,19 +278,40 @@ def compile_sindy_conservation_bundle(
                     f"  ⟨{format_lean_int_env(qe1)}, {format_lean_int_env(qe2)}, by decide⟩"
                 ),
                 f"#print axioms {thm_nc}",
-                f"theorem {thm} : ∀ {binders},",
-                f"    {def_den}.eval {env_fn} * evalLieDeriv {env_fn} sindy_vf {def_num}",
-                f"    = {def_num}.eval {env_fn} * evalLieDeriv {env_fn} sindy_vf {def_den} := by",
-                f"  intro {intros}",
-                f"  exact quot_conservation_of_norm sindy_vf {def_num} {def_den} (by decide) {env_fn}",
-                f"#print axioms {thm}",
             ])
-            theorems.extend([thm_den_nz, thm_nc, thm])
+            theorems.extend([thm_den_nz, thm_nc])
             axioms.extend([
                 f"LEAN4_ALGEBRAIC_Z_NONZERO_DENOM_INV_{idx}",
                 f"LEAN4_ALGEBRAIC_Z_NONCONSTANT_INV_{idx}",
-                f"LEAN4_ALGEBRAIC_Z_LIE_DERIV_ZERO_LAURENT_INV_{idx}",
             ])
+            if subden_srcs:
+                all_inv_dens = [den_tree.pexpr_src, *subden_srcs]
+                joint_env = find_joint_nonzero_witness(all_inv_dens, n_vars)
+                if joint_env is None:
+                    raise ValueError(
+                        f"Unable to find joint non-zero denominator witness for Laurent invariant #{idx}."
+                    )
+                dens_list_lean = "[" + ", ".join([def_den, *(f"({s})" for s in subden_srcs)]) + "]"
+                thm_dom = f"sindy_inv_{idx}_domain_nonempty"
+                blocks.extend([
+                    (
+                        f"theorem {thm_dom} : ∃ env, allDensNonZero env {dens_list_lean} :=\n"
+                        f"  ⟨{format_lean_int_env(joint_env)}, by decide⟩"
+                    ),
+                    f"#print axioms {thm_dom}",
+                ])
+                theorems.append(thm_dom)
+                axioms.append(f"LEAN4_ALGEBRAIC_Z_DOMAIN_NONEMPTY_INV_{idx}")
+            blocks.extend([
+                f"theorem {thm} {{α : Type}} [CommRingLaw α] : ∀ {binders},",
+                f"    CommRingLaw.mul ({def_den}.evalRing {env_fn}) (evalLieDerivRing {env_fn} sindy_vf {def_num})",
+                f"    = CommRingLaw.mul ({def_num}.evalRing {env_fn}) (evalLieDerivRing {env_fn} sindy_vf {def_den}) := by",
+                f"  intro {intros}",
+                f"  exact quot_conservation_of_norm_ring sindy_vf {def_num} {def_den} (by decide) {env_fn}",
+                f"#print axioms {thm}",
+            ])
+            theorems.append(thm)
+            axioms.append(f"LEAN4_ALGEBRAIC_Z_LIE_DERIV_ZERO_LAURENT_INV_{idx}")
             inv_pair_defs.append((def_num, def_den, num_tree.pexpr_src, den_tree.pexpr_src))
 
     # 1b. Functional independence via cleared Jacobian minor non-vanishing when >= 2 invariants claimed
@@ -332,14 +349,9 @@ def compile_sindy_conservation_bundle(
         theorems.append(thm_ind)
         axioms.append("LEAN4_ALGEBRAIC_Z_FUNCTIONAL_INDEPENDENCE")
 
-    # 2. Emit universal algebraic symmetry-commutation theorems [L_a, F]^j = 0 over Int
+    # 2. Emit universal algebraic symmetry-commutation theorems [L_a, F]^j = 0 over any CommRingLaw α
     n_sym_emitted = 0
     compiled_gens: list[tuple[str, str, str, list[_LeanPExprTree], int]] = []
-    if not verify_symmetries and symmetry_generators:
-        raise ValueError(
-            "verify_symmetries=False with non-empty symmetry_generators is disallowed; "
-            "refusing partial FORMALLY_PROVEN."
-        )
 
     if verify_symmetries:
         used_gen_ids: set[str] = set()
@@ -360,9 +372,10 @@ def compile_sindy_conservation_bundle(
             g_trees, D_L = _compile_vector_field_common_denom(
                 ordered_syms, gen.vector_field_ast, var_index, require_all_keys=False
             )
+            if D_L <= 0:
+                raise ValueError(f"Symmetry generator #{g_idx} denominator must be positive, got {D_L}.")
             g_entries = ",\n  ".join(f"({i}, {t.pexpr_src})" for i, t in enumerate(g_trees))
             vf_g_def = f"sindy_sym_vf_{g_idx}_{safe_g}"
-            thm_dl = f"sindy_sym_{g_idx}_{safe_g}_denom_pos"
             thm_nz = f"sindy_sym_{g_idx}_{safe_g}_nonzero"
             g_wit = find_vf_nonzero_witness([t.pexpr_src for t in g_trees], n_vars)
             if g_wit is None:
@@ -370,17 +383,15 @@ def compile_sindy_conservation_bundle(
             g_cidx, g_env_w = g_wit
             g_pair_lit = f"({g_cidx}, {g_trees[g_cidx].pexpr_src})"
             blocks.extend([
-                f"-- Symmetry generator {safe_g} (D_L = {D_L})",
+                f"-- Symmetry generator {safe_g} (D_L = {D_L} > 0)",
                 f"def {vf_g_def} : List (Nat × PExpr) := [\n  {g_entries}\n]",
-                f"theorem {thm_dl} : ({D_L} : Int) > 0 := by decide",
-                f"#print axioms {thm_dl}",
                 (
                     f"theorem {thm_nz} : PExpr.vfExistsNonZero {vf_g_def} :=\n"
                     f"  ⟨{format_lean_int_env(g_env_w)}, {g_pair_lit}, by decide, by decide⟩"
                 ),
                 f"#print axioms {thm_nz}",
             ])
-            theorems.extend([thm_dl, thm_nz])
+            theorems.append(thm_nz)
             axioms.append(f"LEAN4_ALGEBRAIC_Z_SYMMETRY_NONZERO_{safe_g.upper()}")
             compiled_gens.append((gen.name, safe_g, vf_g_def, g_trees, D_L))
 
@@ -390,11 +401,11 @@ def compile_sindy_conservation_bundle(
                 compL_src = g_trees[comp_i].pexpr_src
                 compF_src = vf_trees[comp_i].pexpr_src
                 blocks.extend([
-                    f"theorem {thm_c} : ∀ {binders},",
-                    f"    evalLieDeriv {env_fn} {vf_g_def} ({compF_src})",
-                    f"    = evalLieDeriv {env_fn} sindy_vf ({compL_src}) := by",
+                    f"theorem {thm_c} {{α : Type}} [CommRingLaw α] : ∀ {binders},",
+                    f"    evalLieDerivRing {env_fn} {vf_g_def} ({compF_src})",
+                    f"    = evalLieDerivRing {env_fn} sindy_vf ({compL_src}) := by",
                     f"  intro {intros}",
-                    f"  exact symmetry_commutator_of_norm {vf_g_def} sindy_vf ({compL_src}) ({compF_src}) (by decide) {env_fn}",
+                    f"  exact symmetry_commutator_of_norm_ring {vf_g_def} sindy_vf ({compL_src}) ({compF_src}) (by decide) {env_fn}",
                     f"#print axioms {thm_c}",
                 ])
                 theorems.append(thm_c)
@@ -408,71 +419,17 @@ def compile_sindy_conservation_bundle(
                 "Cannot certify structure_constants alongside vector_field_ast without matching "
                 "symmetry_generators (refusing decoupled abstract Lie certification)."
             )
-        gen_orig_names = [g[0] for g in compiled_gens]
-        sc_names, sc_tensor, antisym_w = normalize_structure_constants(
-            structure_constants, generator_names=gen_orig_names
+        cl_blocks, cl_thms, cl_ax = emit_lie_closure_blocks(
+            structure_constants=structure_constants,
+            compiled_gens=compiled_gens,
+            ordered_syms=ordered_syms,
+            binders=binders,
+            intros=intros,
+            env_fn=env_fn,
         )
-        if antisym_w is not None:
-            raise ValueError(f"Invalid structure_constants: {antisym_w}")
-        if sc_names != gen_orig_names:
-            raise ValueError(
-                f"structure_constants generators {sc_names} do not match symmetry_generators {gen_orig_names}."
-            )
-        n_gen = len(compiled_gens)
-        for a in range(n_gen):
-            _, safe_a, vf_a, trees_a, D_a = compiled_gens[a]
-            for b in range(a + 1, n_gen):
-                _, safe_b, vf_b, trees_b, D_b = compiled_gens[b]
-                coeffs_ab: list[tuple[int, Fraction]] = []
-                M_ab = D_a * D_b
-                for c in range(n_gen):
-                    f_abc = sc_tensor.get((a + 1, b + 1, c + 1))
-                    if f_abc is not None and f_abc != 0:
-                        coeffs_ab.append((c, f_abc))
-                        M_ab = math.lcm(M_ab, compiled_gens[c][4] * f_abc.denominator)
-                        if M_ab.bit_length() > MAX_INT_BITS:
-                            raise ValueError(f"Cleared Lie-closure scale exceeds {MAX_INT_BITS}-bit cap.")
-                scale_ab = M_ab // (D_a * D_b)
-                if scale_ab <= 0 or M_ab.bit_length() > MAX_INT_BITS:
-                    raise ValueError(f"Invalid cleared Lie-closure scale for ({safe_a}, {safe_b}).")
-                for comp_i, sym_name in enumerate(ordered_syms):
-                    safe_c_name = _sanitize_lean_ident(sym_name, prefix=f"c{comp_i}_")
-                    rhs_terms: list[_LeanPExprTree] = []
-                    for c_idx, f_abc in coeffs_ab:
-                        D_c = compiled_gens[c_idx][4]
-                        num_w = M_ab * f_abc.numerator
-                        den_w = D_c * f_abc.denominator
-                        if num_w % den_w != 0:
-                            raise ValueError(
-                                f"Non-exact Lie-closure scaling for ({safe_a}, {safe_b}) -> {c_idx}: "
-                                f"{num_w} is not divisible by {den_w}."
-                            )
-                        w_c = num_w // den_w
-                        if w_c != 0:
-                            rhs_terms.append(_p_mul_clean(_p_const(w_c), compiled_gens[c_idx][3][comp_i]))
-                    if not rhs_terms:
-                        rhs_tree = _p_const(0)
-                    else:
-                        rhs_tree = rhs_terms[0]
-                        for t in rhs_terms[1:]:
-                            rhs_tree = _p_add(rhs_tree, t)
-                        if len(rhs_tree.pexpr_src) > MAX_PEXPR_SRC_LEN or len(rhs_tree.int_src) > MAX_PEXPR_SRC_LEN:
-                            raise ValueError("Lie-closure RHS PExpr exceeds source size budget.")
-                    rhs_def = f"sindy_lie_rhs_{a}_{b}_c{comp_i}"
-                    thm_cl = f"sindy_lie_closure_{a}_{b}_{safe_a}_{safe_b}_c{comp_i}_{safe_c_name}"
-                    compA_src = trees_a[comp_i].pexpr_src
-                    compB_src = trees_b[comp_i].pexpr_src
-                    blocks.extend([
-                        f"def {rhs_def} : PExpr := {rhs_tree.pexpr_src}",
-                        f"theorem {thm_cl} : ∀ {binders},",
-                        f"    ({scale_ab} : Int) * evalLieDeriv {env_fn} {vf_a} ({compB_src})",
-                        f"    = ({scale_ab} : Int) * evalLieDeriv {env_fn} {vf_b} ({compA_src}) + {rhs_def}.eval {env_fn} := by",
-                        f"  intro {intros}",
-                        f"  exact lie_bracket_closure_of_norm {scale_ab} {vf_a} {vf_b} ({compA_src}) ({compB_src}) {rhs_def} (by decide) {env_fn}",
-                        f"#print axioms {thm_cl}",
-                    ])
-                    theorems.append(thm_cl)
-                axioms.append(f"LEAN4_ALGEBRAIC_Z_LIE_CLOSURE_{safe_a.upper()}_{safe_b.upper()}")
+        blocks.extend(cl_blocks)
+        theorems.extend(cl_thms)
+        axioms.extend(cl_ax)
 
     if n_inv_emitted == 0 and n_sym_emitted == 0 and not extra_theorems:
         raise ValueError("No formalizable polynomial/Laurent invariants or symmetries found.")

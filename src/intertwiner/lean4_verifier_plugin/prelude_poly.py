@@ -193,4 +193,196 @@ theorem PExpr.norm_sound (env : Nat → Int) :
 theorem peq_of_norm (e1 e2 : PExpr) (h : e1.norm = e2.norm) :
     ∀ env, e1.eval env = e2.eval env := fun env => by
   rw [← PExpr.norm_sound env e1, ← PExpr.norm_sound env e2, h]
+
+-- Polymorphic commutative-ring evaluation (lifts algebraic normal-form identities
+-- simultaneously to Int, Rat, Real, Complex, or any commutative ring α in pure core)
+class CommRingLaw (α : Type) where
+  zero : α
+  one : α
+  add : α → α → α
+  mul : α → α → α
+  ofInt : Int → α
+  add_assoc : ∀ a b c, add (add a b) c = add a (add b c)
+  add_comm : ∀ a b, add a b = add b a
+  zero_add : ∀ a, add zero a = a
+  add_zero : ∀ a, add a zero = a
+  mul_assoc : ∀ a b c, mul (mul a b) c = mul a (mul b c)
+  mul_comm : ∀ a b, mul a b = mul b a
+  one_mul : ∀ a, mul one a = a
+  mul_one : ∀ a, mul a one = a
+  zero_mul : ∀ a, mul zero a = zero
+  mul_zero : ∀ a, mul a zero = zero
+  add_mul : ∀ a b c, mul (add a b) c = add (mul a c) (mul b c)
+  mul_add : ∀ a b c, mul a (add b c) = add (mul a b) (mul a c)
+  ofInt_zero : ofInt 0 = zero
+  ofInt_one : ofInt 1 = one
+  ofInt_add : ∀ m n, ofInt (m + n) = add (ofInt m) (ofInt n)
+  ofInt_mul : ∀ m n, ofInt (m * n) = mul (ofInt m) (ofInt n)
+
+instance : CommRingLaw Int where
+  zero := 0
+  one := 1
+  add := (· + ·)
+  mul := (· * ·)
+  ofInt := id
+  add_assoc := Int.add_assoc
+  add_comm := Int.add_comm
+  zero_add := Int.zero_add
+  add_zero := Int.add_zero
+  mul_assoc := Int.mul_assoc
+  mul_comm := Int.mul_comm
+  one_mul := Int.one_mul
+  mul_one := Int.mul_one
+  zero_mul := Int.zero_mul
+  mul_zero := Int.mul_zero
+  add_mul := Int.add_mul
+  mul_add := Int.mul_add
+  ofInt_zero := rfl
+  ofInt_one := rfl
+  ofInt_add _ _ := rfl
+  ofInt_mul _ _ := rfl
+
+def powRing {α : Type} [CommRingLaw α] (a : α) : Nat → α
+  | 0 => CommRingLaw.one
+  | k + 1 => CommRingLaw.mul (powRing a k) a
+
+def PExpr.evalRing {α : Type} [CommRingLaw α] (env : Nat → α) : PExpr → α
+  | .c n => CommRingLaw.ofInt n
+  | .v i => env i
+  | .add a b => CommRingLaw.add (a.evalRing env) (b.evalRing env)
+  | .mul a b => CommRingLaw.mul (a.evalRing env) (b.evalRing env)
+  | .pow a k => powRing (a.evalRing env) k
+
+def evalMonRing {α : Type} [CommRingLaw α] (env : Nat → α) : List Nat → α
+  | [] => CommRingLaw.one
+  | i :: is => CommRingLaw.mul (env i) (evalMonRing env is)
+
+theorem evalMonRing_insertVar {α : Type} [CommRingLaw α] (env : Nat → α) (x : Nat) :
+    ∀ m, evalMonRing env (insertVar x m) = CommRingLaw.mul (env x) (evalMonRing env m)
+  | [] => by simp [insertVar, evalMonRing]
+  | y :: ys => by
+    simp only [insertVar]
+    split
+    · rfl
+    · simp only [evalMonRing]
+      rw [evalMonRing_insertVar env x ys, ← CommRingLaw.mul_assoc,
+          CommRingLaw.mul_comm (env y) (env x), CommRingLaw.mul_assoc]
+
+theorem evalMonRing_mergeMon {α : Type} [CommRingLaw α] (env : Nat → α) :
+    ∀ m1 m2, evalMonRing env (mergeMon m1 m2) = CommRingLaw.mul (evalMonRing env m1) (evalMonRing env m2)
+  | [], m2 => by simp [mergeMon, evalMonRing, CommRingLaw.one_mul]
+  | x :: xs, m2 => by
+    simp only [mergeMon, evalMonRing]
+    rw [evalMonRing_insertVar, evalMonRing_mergeMon env xs m2, CommRingLaw.mul_assoc]
+
+def evalPolyRing {α : Type} [CommRingLaw α] (env : Nat → α) : List (Int × List Nat) → α
+  | [] => CommRingLaw.zero
+  | (c, m) :: ts => CommRingLaw.add (CommRingLaw.mul (CommRingLaw.ofInt c) (evalMonRing env m)) (evalPolyRing env ts)
+
+theorem evalPolyRing_insertTermAux {α : Type} [CommRingLaw α] (env : Nat → α) (c : Int) (m : List Nat) :
+    ∀ ts, evalPolyRing env (insertTermAux c m ts) =
+          CommRingLaw.add (CommRingLaw.mul (CommRingLaw.ofInt c) (evalMonRing env m)) (evalPolyRing env ts)
+  | [] => by simp [insertTermAux, evalPolyRing]
+  | (c', m') :: rest => by
+    simp only [insertTermAux]
+    split
+    · next hm =>
+      subst hm
+      split
+      · next hs =>
+        simp only [evalPolyRing]
+        rw [← CommRingLaw.add_assoc, ← CommRingLaw.add_mul, ← CommRingLaw.ofInt_add,
+            hs, CommRingLaw.ofInt_zero, CommRingLaw.zero_mul, CommRingLaw.zero_add]
+      · simp only [evalPolyRing]
+        rw [← CommRingLaw.add_assoc, ← CommRingLaw.add_mul, ← CommRingLaw.ofInt_add]
+    · split
+      · rfl
+      · simp only [evalPolyRing]
+        rw [evalPolyRing_insertTermAux env c m rest]
+        rw [← CommRingLaw.add_assoc,
+            CommRingLaw.add_comm (CommRingLaw.mul (CommRingLaw.ofInt c') (evalMonRing env m'))
+              (CommRingLaw.mul (CommRingLaw.ofInt c) (evalMonRing env m)),
+            CommRingLaw.add_assoc]
+
+theorem evalPolyRing_insertTerm {α : Type} [CommRingLaw α] (env : Nat → α) (c : Int) (m : List Nat)
+    (ts : List (Int × List Nat)) :
+    evalPolyRing env (insertTerm c m ts) =
+    CommRingLaw.add (CommRingLaw.mul (CommRingLaw.ofInt c) (evalMonRing env m)) (evalPolyRing env ts) := by
+  unfold insertTerm
+  split
+  · next hc => subst hc; rw [CommRingLaw.ofInt_zero, CommRingLaw.zero_mul, CommRingLaw.zero_add]
+  · exact evalPolyRing_insertTermAux env c m ts
+
+theorem evalPolyRing_addPoly {α : Type} [CommRingLaw α] (env : Nat → α) :
+    ∀ p q, evalPolyRing env (addPoly p q) = CommRingLaw.add (evalPolyRing env p) (evalPolyRing env q)
+  | [], q => by simp [addPoly, evalPolyRing, CommRingLaw.zero_add]
+  | (c, m) :: rest, q => by
+    simp only [addPoly, evalPolyRing]
+    rw [evalPolyRing_insertTerm, evalPolyRing_addPoly env rest q, CommRingLaw.add_assoc]
+
+theorem evalPolyRing_scalePoly {α : Type} [CommRingLaw α] (env : Nat → α) (c : Int) (m : List Nat) :
+    ∀ q, evalPolyRing env (scalePoly c m q) =
+         CommRingLaw.mul (CommRingLaw.mul (CommRingLaw.ofInt c) (evalMonRing env m)) (evalPolyRing env q)
+  | [] => by simp [scalePoly, evalPolyRing, CommRingLaw.mul_zero]
+  | (c', m') :: rest => by
+    simp only [scalePoly, evalPolyRing]
+    rw [evalPolyRing_insertTerm, evalPolyRing_scalePoly env c m rest, evalMonRing_mergeMon]
+    rw [CommRingLaw.mul_add, CommRingLaw.ofInt_mul]
+    have hterm :
+        CommRingLaw.mul (CommRingLaw.mul (CommRingLaw.ofInt c) (CommRingLaw.ofInt c'))
+          (CommRingLaw.mul (evalMonRing env m) (evalMonRing env m')) =
+        CommRingLaw.mul (CommRingLaw.mul (CommRingLaw.ofInt c) (evalMonRing env m))
+          (CommRingLaw.mul (CommRingLaw.ofInt c') (evalMonRing env m')) := by
+      rw [CommRingLaw.mul_assoc (CommRingLaw.ofInt c) (CommRingLaw.ofInt c'),
+          ← CommRingLaw.mul_assoc (CommRingLaw.ofInt c') (evalMonRing env m),
+          CommRingLaw.mul_comm (CommRingLaw.ofInt c') (evalMonRing env m),
+          CommRingLaw.mul_assoc (evalMonRing env m),
+          ← CommRingLaw.mul_assoc (CommRingLaw.ofInt c)]
+    rw [hterm]
+
+theorem evalPolyRing_mulPoly {α : Type} [CommRingLaw α] (env : Nat → α) :
+    ∀ p q, evalPolyRing env (mulPoly p q) = CommRingLaw.mul (evalPolyRing env p) (evalPolyRing env q)
+  | [], q => by simp [mulPoly, evalPolyRing, CommRingLaw.zero_mul]
+  | (c, m) :: rest, q => by
+    simp only [mulPoly, evalPolyRing]
+    rw [evalPolyRing_addPoly, evalPolyRing_scalePoly, evalPolyRing_mulPoly env rest q, CommRingLaw.add_mul]
+
+theorem evalPolyRing_powPoly {α : Type} [CommRingLaw α] (env : Nat → α) (p : List (Int × List Nat)) :
+    ∀ k, evalPolyRing env (powPoly p k) = powRing (evalPolyRing env p) k
+  | 0 => by
+    simp [powPoly, powRing, evalPolyRing, evalMonRing, CommRingLaw.ofInt_one,
+          CommRingLaw.mul_one, CommRingLaw.add_zero]
+  | k + 1 => by
+    simp only [powPoly, powRing]
+    rw [evalPolyRing_mulPoly, evalPolyRing_powPoly env p k]
+
+theorem PExpr.norm_sound_ring {α : Type} [CommRingLaw α] (env : Nat → α) :
+    ∀ (e : PExpr), evalPolyRing env e.norm = e.evalRing env
+  | .c n => by
+    simp only [PExpr.norm, PExpr.evalRing]
+    rw [evalPolyRing_insertTerm]
+    simp [evalMonRing, evalPolyRing, CommRingLaw.mul_one, CommRingLaw.add_zero]
+  | .v i => by
+    simp [PExpr.norm, PExpr.evalRing, evalPolyRing, evalMonRing, CommRingLaw.ofInt_one,
+          CommRingLaw.one_mul, CommRingLaw.mul_one, CommRingLaw.add_zero]
+  | .add a b => by
+    simp only [PExpr.norm, PExpr.evalRing]
+    rw [evalPolyRing_addPoly, PExpr.norm_sound_ring env a, PExpr.norm_sound_ring env b]
+  | .mul a b => by
+    simp only [PExpr.norm, PExpr.evalRing]
+    rw [evalPolyRing_mulPoly, PExpr.norm_sound_ring env a, PExpr.norm_sound_ring env b]
+  | .pow a k => by
+    simp only [PExpr.norm, PExpr.evalRing]
+    rw [evalPolyRing_powPoly, PExpr.norm_sound_ring env a]
+
+theorem peq_of_norm_ring {α : Type} [CommRingLaw α] (e1 e2 : PExpr) (h : e1.norm = e2.norm) :
+    ∀ env : Nat → α, e1.evalRing env = e2.evalRing env := fun env => by
+  rw [← PExpr.norm_sound_ring env e1, ← PExpr.norm_sound_ring env e2, h]
+
+-- Positive and negative #guard suite for polynomial normalizer
+#guard (PExpr.pow (.add (.v 0) (.v 1)) 2).norm ==
+       (PExpr.add (.add (.pow (.v 0) 2) (.mul (.c 2) (.mul (.v 0) (.v 1)))) (.pow (.v 1) 2)).norm
+#guard (PExpr.add (.v 0) (.mul (.c (-1)) (.v 0))).norm == []
+#guard (PExpr.pow (.add (.v 0) (.v 1)) 2).norm !=
+       (PExpr.add (.pow (.v 0) 2) (.pow (.v 1) 2)).norm
 """
