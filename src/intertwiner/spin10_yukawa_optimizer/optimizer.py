@@ -239,7 +239,7 @@ def optimize_spin10_yukawa_texture(
                     1 if y126_s[idx_i][0] >= 0.0 else -1,
                     1 if y126_s[idx_i][1] >= 0.0 else -1,
                     1 if y126_s[idx_i][2] >= 0.0 else -1,
-                    1 if vl_s[idx_i] >= 0.0 else -1,
+                    (1 if vl_s[idx_i] >= 0.0 else -1) if config.include_type_ii else 1,
                 )
                 if sec not in seen_sectors:
                     seen_sectors.add(sec)
@@ -305,7 +305,47 @@ def optimize_spin10_yukawa_texture(
             best_model = hopped
 
     elapsed = time.perf_counter() - t0
-    return _package_fit_result(best_model, config, target, elapsed)
+    primary_fit = _package_fit_result(best_model, config, target, elapsed)
+
+    # Harvest up to 3 distinct non-winning M3 sign-sector survivors from Stage-2 polish
+    if config.mode == "M3_10_126_120_scpv" and len(polished_survivors) > 1:
+        def _sector_key(mdl: BatchedSpin10YukawaTexture) -> tuple[int, int, int, int]:
+            ys = mdl.y126_diag_signs[0].detach().cpu().tolist()
+            vl = float(mdl.vL_sign[0].item()) if config.include_type_ii else 1.0
+            return (
+                1 if ys[0] >= 0.0 else -1,
+                1 if ys[1] >= 0.0 else -1,
+                1 if ys[2] >= 0.0 else -1,
+                1 if vl >= 0.0 else -1,
+            )
+
+        best_sec = _sector_key(best_model)
+        ranked_pool = sorted(
+            (
+                (val_s, cand_s)
+                for val_s, cand_s in polished_survivors
+                if math.isfinite(val_s) and val_s <= 50.0
+            ),
+            key=(
+                (lambda item: candidate_ranker(item[1], item[0]))
+                if candidate_ranker is not None
+                else (lambda item: (0, item[0]))
+            ),
+        )
+        seen_sec: set[tuple[int, int, int, int]] = {best_sec}
+        sec_fits: list[YukawaFitResult] = []
+        for _, cand_s in ranked_pool:
+            sec_k = _sector_key(cand_s)
+            if sec_k in seen_sec:
+                continue
+            seen_sec.add(sec_k)
+            sec_fits.append(_package_fit_result(cand_s, config, target, 0.0))
+            if len(sec_fits) >= 3:
+                break
+        if sec_fits:
+            return dataclasses.replace(primary_fit, secondary_fits=tuple(sec_fits))
+
+    return primary_fit
 
 def run_spin10_texture_sweep(
     *,

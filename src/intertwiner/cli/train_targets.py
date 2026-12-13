@@ -149,7 +149,12 @@ async def _train_yukawa_target(
     if resume:
         await asyncio.to_thread(_load_persisted_replay, gen_yk, ckpt_store.root, gen_yk.model_family)
     ing, new_cursor = await _ingest_replay_sources(
-        gen_yk, dsn=dsn, blob_store=blob_store, limit=feedback_limit, after_id=yk_after
+        gen_yk,
+        dsn=dsn,
+        blob_store=blob_store,
+        limit=feedback_limit,
+        blob_limit=max(feedback_limit, 256),
+        after_id=yk_after,
     )
     flow = None
     if resume:

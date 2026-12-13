@@ -1,6 +1,7 @@
 """Helpers for Spin(10) Yukawa shooting: flow-prior gating, candidate ranking, and telemetry."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import math
@@ -24,8 +25,19 @@ from intertwiner.training_generators_base import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from intertwiner.spin10_yukawa_observables import BatchedSpin10YukawaTexture
+    from intertwiner.spin10_yukawa_observables import (
+        BatchedSpin10YukawaTexture,
+        DifferentiableSpin10MassExtractor,
+        GUTTargetBenchmarks,
+    )
     from intertwiner.spin10_yukawa_observables.models import YukawaFitConfig
+    from intertwiner.spin10_yukawa_optimizer import YukawaFitResult
+
+from .models import (
+    SecondaryYukawaCandidate,
+    YukawaAcceptanceGates,
+    package_yukawa_fit_as_bridge,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -231,9 +243,128 @@ class YukawaAdaptiveHyperparams:
     enforce_kamland_zen_strict: bool = False
     eta_b_min_ratio: float = 0.25
     eta_b_max_ratio: float = 4.0
+    # Cross-run cold-start exploration quota & Stage-2 bonus sector export
+    cold_start_interval: int = 4
+    max_sector_streak_before_cold: int = 3
+    max_secondary_sector_exports: int = 2
+
+
+def extract_fit_sign_sector(fit: YukawaFitResult) -> tuple[int, int, int, int]:
+    """Extract canonical (y126_s0, y126_s1, y126_s2, vL_sign) tuple from a YukawaFitResult."""
+    sd = fit.state_dict
+    ys_raw = sd.get("y126_diag_signs")
+    vl_raw = sd.get("vL_sign")
+    if isinstance(ys_raw, torch.Tensor) and ys_raw.numel() >= 3:
+        vals = [float(x) for x in ys_raw.detach().cpu().reshape(-1).tolist()[:3]]
+        ys_flat = [1 if (not math.isfinite(x) or x >= 0.0) else -1 for x in vals]
+    else:
+        ys_flat = [1, 1, 1]
+    if fit.config.include_type_ii and isinstance(vl_raw, torch.Tensor) and vl_raw.numel() >= 1:
+        vl_f = float(vl_raw.detach().cpu().reshape(-1)[0].item())
+        vl_i = 1 if (not math.isfinite(vl_f) or vl_f >= 0.0) else -1
+    else:
+        vl_i = 1
+    return (ys_flat[0], ys_flat[1], ys_flat[2], vl_i)
+
+
+def evaluate_secondary_sector_fits(
+    extractor: DifferentiableSpin10MassExtractor,
+    pool: dict[tuple[int, int, int, int], tuple[int, YukawaFitResult, GUTTargetBenchmarks, float]],
+    *,
+    primary_sector: tuple[int, int, int, int],
+    gates: YukawaAcceptanceGates,
+    src_hash: str,
+    cfg_hp: YukawaAdaptiveHyperparams,
+    max_exports: int = 2,
+    max_mz_export: float = 250.0,
+) -> tuple[SecondaryYukawaCandidate, ...]:
+    """Run 2-loop RG + leptogenesis/cosmo verification on distinct Stage-2 bonus sectors."""
+    if max_exports <= 0 or not pool:
+        return ()
+    from intertwiner.clifford_bridge_proposer import hash_bridge_morphism
+    from intertwiner.rg_gauge_yukawa_blackboard import verify_gut_boundary_at_mz
+    from intertwiner.spin10_leptogenesis_cosmo import (
+        LeptogenesisCosmoGateConfig,
+        evaluate_leptogenesis_and_cosmo,
+    )
+
+    uv_cap = max(cfg_hp.max_chi2_accept * 1.5, 35.0)
+    ranked = sorted(
+        (
+            (s_idx, sec_fit, tgt, lam_g)
+            for sec_k, (s_idx, sec_fit, tgt, lam_g) in pool.items()
+            if sec_k != primary_sector
+            and math.isfinite(sec_fit.chi2_total)
+            and sec_fit.chi2_total <= uv_cap
+        ),
+        key=lambda item: (-item[0], item[1].chi2_total),
+    )
+
+    out: list[SecondaryYukawaCandidate] = []
+    rg_evals = 0
+    for _, sec_fit, sec_tgt, sec_lam in ranked:
+        if rg_evals >= max_exports:
+            break
+        sec_pkg = package_yukawa_fit_as_bridge(
+            extractor, sec_fit, target=sec_tgt, gates=gates, source_hash=src_hash
+        )
+        if not sec_pkg.accepted:
+            continue
+        rg_evals += 1
+        sec_rt = verify_gut_boundary_at_mz(
+            sec_pkg.boundary_export,
+            ordering=sec_fit.config.ordering,
+            g_gut=cfg_hp.g_gut,
+            lam_gut=sec_lam,
+            loop_order=cfg_hp.rg_loop_order,
+            points_per_segment=cfg_hp.rg_points_per_segment,
+            jet_subset="full_flavor_invariants",
+            max_mz_chi2_accept=cfg_hp.max_mz_chi2_accept,
+            min_higgs_lambda_bound=cfg_hp.min_higgs_lambda_bound,
+            intermediate_chain=cfg_hp.intermediate_chain,
+            enforce_hyper_k_10yr=cfg_hp.enforce_hyper_k_10yr,
+        )
+        if sec_rt.rg_result.hit_landau_pole:
+            continue
+        lc_cfg = LeptogenesisCosmoGateConfig(
+            enforce_leptogenesis_sign=cfg_hp.enforce_leptogenesis,
+            enforce_leptogenesis_magnitude=cfg_hp.enforce_leptogenesis,
+            eta_b_min_ratio=cfg_hp.eta_b_min_ratio,
+            eta_b_max_ratio=cfg_hp.eta_b_max_ratio,
+            sum_mnu_policy=(
+                cfg_hp.sum_mnu_policy_io
+                if sec_fit.config.ordering == "IO"
+                else cfg_hp.sum_mnu_policy
+            ),
+            enforce_kamland_zen_strict=cfg_hp.enforce_kamland_zen_strict,
+        )
+        _, _, lc_checks, lc_syms = evaluate_leptogenesis_and_cosmo(
+            sec_pkg.boundary_export,
+            rg_result=sec_rt.rg_result,
+            ordering=sec_fit.config.ordering,
+            gate_cfg=lc_cfg,
+        )
+        merged = sec_rt.bridge.model_copy(
+            update={
+                "commuting_checks": list(sec_rt.bridge.commuting_checks) + lc_checks,
+                "symbol_dictionary": {**sec_rt.bridge.symbol_dictionary, **lc_syms},
+            }
+        )
+        sec_rt = dataclasses.replace(
+            sec_rt,
+            bridge=merged,
+            bridge_hash=hash_bridge_morphism(merged),
+            accepted=(sec_rt.accepted and all(c.exact_symbolic_match for c in lc_checks)),
+        )
+        if math.isfinite(sec_rt.chi2_mz_total) and sec_rt.chi2_mz_total <= max_mz_export:
+            out.append(SecondaryYukawaCandidate(uv_package=sec_pkg, fit=sec_fit, round_trip=sec_rt))
+    return tuple(out)
 
 
 __all__ = [
+    "YukawaAdaptiveHyperparams",
+    "evaluate_secondary_sector_fits",
+    "extract_fit_sign_sector",
     "format_shooting_telemetry",
     "load_gated_flow_prior",
     "rank_lepto_candidate",

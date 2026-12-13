@@ -56,8 +56,9 @@ class _AffineCouplingBlock(nn.Module):
 class ConditionalYukawaFlowPrior(nn.Module):
     """
     Exact-invertible FP64 conditional RealNVP normalizing flow p_phi(theta | c)
-    generating Spin(10) Yukawa warm-start vectors conditioned on 20-D flavor
-    observables and NO/IO ordering.
+    generating Spin(10) Yukawa warm-start vectors conditioned on 24-D flavor
+    observables, NO/IO & Type-II flags, and Sylvester sign sector (backward
+    compatible with legacy 20-D checkpoints).
     """
 
     theta_mean: torch.Tensor

@@ -90,3 +90,4 @@ class YukawaFitResult:
     v126_ew: np.ndarray | None = None
     v126_dr: np.ndarray | None = None
     v126_dl: np.ndarray | None = None
+    secondary_fits: tuple[YukawaFitResult, ...] = ()

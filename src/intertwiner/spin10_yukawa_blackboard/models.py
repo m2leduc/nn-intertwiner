@@ -61,6 +61,13 @@ class YukawaBridgePackage:
     accepted: bool
 
 @dataclass(frozen=True)
+class SecondaryYukawaCandidate:
+    """Verified secondary distinct-sector survivor harvested from the same GPU pass."""
+    uv_package: YukawaBridgePackage
+    fit: YukawaFitResult
+    round_trip: UVToIRRoundTripReport
+
+@dataclass(frozen=True)
 class ShotYukawaRoundResult:
     """Combined UV Yukawa fit + 2-loop UV->M_Z round-trip shooting result."""
     uv_package: YukawaBridgePackage
@@ -70,6 +77,7 @@ class ShotYukawaRoundResult:
     chi2_mz_history: tuple[float, ...]
     parent_hashes: tuple[str, ...]
     ood_regime_tag: str
+    secondary_candidates: tuple[SecondaryYukawaCandidate, ...] = ()
 
 def _rat_ast(
     val: float, *, max_den: int = 10_000, allow_nonfinite: bool = False

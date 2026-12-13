@@ -11,13 +11,11 @@ import torch
 from intertwiner._contracts import CounterexampleRow
 from intertwiner.off_blackboard_store import LocalArtifactStore
 from intertwiner.spin10_yukawa_observables import (
-    BatchedSpin10YukawaTexture,
     DifferentiableSpin10MassExtractor,
     GUTTargetBenchmarks,
     NeutrinoOrdering,
     TextureMode,
     compute_flavor_observables,
-    compute_gut_chi2_loss,
 )
 from intertwiner.training_generators_base import (
     BaseTrainingGenerator,
@@ -26,12 +24,18 @@ from intertwiner.training_generators_base import (
 
 from .codec import (
     CONDITION_DIM,
+    LEGACY_CONDITION_DIM,
     TextureParameterCodec,
     _measure_canonical_vev_constants,
     _parse_ordering_from_label,
+    align_condition_array,
     encode_gut_target_condition,
     encode_observables_condition,
-    invert_m1_boundary_to_theta,
+)
+from .forward_replay import (
+    _is_finite_real,
+    _parse_meta_sign_sector,
+    _YukawaBlobIngestionMixin,
 )
 from .forward_sampler import _YukawaForwardSamplerMixin
 
@@ -39,9 +43,10 @@ from .forward_sampler import _YukawaForwardSamplerMixin
 @dataclass(frozen=True)
 class YukawaForwardPair:
     theta: np.ndarray        # (D_theta,) active BatchedSpin10YukawaTexture parameters
-    condition: np.ndarray    # (20,) encoded flavor + ordering + seesaw condition
+    condition: np.ndarray    # (24,) encoded flavor + ordering + seesaw + sign-sector condition
     ordering: NeutrinoOrdering
     max_abs_y: float
+
 
 _HANDLED_VIOLATION_CODES: frozenset[str] = frozenset(
     {
@@ -64,7 +69,10 @@ _HANDLED_VIOLATION_CODES: frozenset[str] = frozenset(
     }
 )
 
-class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGenerator[YukawaForwardPair]):
+
+class Spin10YukawaForwardGenerator(
+    _YukawaBlobIngestionMixin, _YukawaForwardSamplerMixin, BaseTrainingGenerator[YukawaForwardPair]
+):
     """
     Batched forward-inverse Spin(10) Yukawa generator:
       - Samples perturbative, unit-sphere EW VEV textures in complex128.
@@ -100,14 +108,39 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
         self.vev_consts = _measure_canonical_vev_constants(extractor)
         self.rng = np.random.default_rng(seed)
         self._torch_gen = torch.Generator(device=self.device).manual_seed(seed)
+        # Stratify positive replay uniformly across (ordering, Sylvester sign sector)
+        self.replay.positive_stratify_key = self._positive_stratum_key
+
+    def _positive_stratum_key(self, sample: ReplaySample) -> tuple[str, tuple[int, ...]]:
+        p = sample.payload
+        ordering = str(p.get("ordering", "NO"))
+        raw_sec = p.get("sign_sector")
+        if (
+            isinstance(raw_sec, Sequence)
+            and not isinstance(raw_sec, (str, bytes))
+            and len(raw_sec) == 4
+            and all(_is_finite_real(v) for v in raw_sec)
+        ):
+            s_vals = [1 if float(v) >= 0.0 else -1 for v in raw_sec]
+        else:
+            raw_c = p.get("condition")
+            if (
+                isinstance(raw_c, Sequence)
+                and not isinstance(raw_c, (str, bytes))
+                and len(raw_c) >= CONDITION_DIM
+                and all(_is_finite_real(v) for v in raw_c[20:24])
+            ):
+                s_vals = [1 if float(v) >= 0.0 else -1 for v in raw_c[20:24]]
+            else:
+                s_vals = [1, 1, 1, 1]
+        if not self.include_type_ii:
+            s_vals[3] = 1
+        return (ordering, (s_vals[0], s_vals[1], s_vals[2], s_vals[3]))
 
     def sample_synthetic(
         self, batch_size: int, *, difficulty: float | None = None
     ) -> list[YukawaForwardPair]:
-        """
-        Sample a synthetic batch balanced across `self.orderings` (e.g. 50/50 NO & IO)
-        so flow normalizers and training batches always observe all active orderings.
-        """
+        """Sample a synthetic batch balanced across `self.orderings` and M3 sign sectors."""
         if batch_size <= 0 or not self.orderings:
             return []
         diff = self.curriculum.difficulty if difficulty is None else float(difficulty)
@@ -129,7 +162,7 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
             attempts = 0
             while len(ord_collected) < target_count and attempts < 4:
                 attempts += 1
-                need = max(8, (target_count - len(ord_collected)) * 2)
+                need = max(16, (target_count - len(ord_collected)) * 2)
                 model = self._sample_random_model(need, difficulty=diff, ordering=ordering)
                 with torch.no_grad():
                     masses, d = model.forward_with_yukawas()
@@ -138,7 +171,12 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
                     if y10 is None or y126 is None:
                         continue
                     obs = compute_flavor_observables(masses, ordering=ordering)
-                    cond = encode_observables_condition(obs, include_type_ii=self.include_type_ii)
+                    cond = encode_observables_condition(
+                        obs,
+                        include_type_ii=self.include_type_ii,
+                        y126_diag_signs=model.y126_diag_signs,
+                        vL_sign=model.vL_sign,
+                    )
                     theta = self.codec.pack(model)
 
                     max_y = torch.maximum(
@@ -156,6 +194,9 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
                         & (obs.dm3l_sq_abs_ev2 > 1e-10)
                     )
                     valid_idx = torch.nonzero(valid, as_tuple=False).squeeze(-1).cpu().tolist()
+                    if len(valid_idx) > 1:
+                        perm_v = self.rng.permutation(len(valid_idx))
+                        valid_idx = [valid_idx[int(i)] for i in perm_v]
                     theta_np = theta.cpu().numpy()
                     cond_np = cond.cpu().numpy()
                     max_y_np = max_y.cpu().numpy()
@@ -178,173 +219,12 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
             collected = [collected[int(i)] for i in perm]
         return collected
 
-    def _recover_theta_from_record(self, blob_store: LocalArtifactStore, blob_hash: str) -> tuple[torch.Tensor | None, Any]:
-        """Recover canonical `theta` for a stored GUT_YUKAWA_BOUNDARY blob if mode-compatible."""
-        rec = blob_store.get_record(blob_hash)
-        if rec.blob_kind != "GUT_YUKAWA_BOUNDARY":
-            return None, None
-        meta_mode = rec.metadata.get("texture_mode")
-        if isinstance(meta_mode, str) and meta_mode != self.mode:
-            return None, None
-        meta_t2 = rec.metadata.get("include_type_ii")
-        if isinstance(meta_t2, bool) and meta_t2 != self.include_type_ii:
-            return None, None
-
-        b = blob_store.load_gut_boundary(blob_hash, verify_hash=True)
-        theta_t: torch.Tensor | None = None
-        raw_theta = rec.metadata.get("theta")
-        if isinstance(raw_theta, list) and len(raw_theta) == self.codec.dim:
-            try:
-                cand = torch.tensor(raw_theta, dtype=torch.float64, device=self.device)
-                if bool(torch.isfinite(cand).all()):
-                    theta_t = cand
-            except (TypeError, ValueError):
-                theta_t = None
-        if theta_t is None:
-            theta_t = invert_m1_boundary_to_theta(
-                b, self.extractor, self.codec, vev_consts=self.vev_consts
-            )
-        return theta_t, b
-
-    def ingest_verified_blobs(
-        self,
-        blob_store: LocalArtifactStore,
-        *,
-        limit: int = 64,
-        max_replay_chi2: float | None = None,
-    ) -> int:
-        """Recover canonical (theta, condition) pairs from stored GUT_YUKAWA_BOUNDARY blobs."""
-        chi2_cap = self.max_replay_chi2 if max_replay_chi2 is None else max_replay_chi2
-        ingested = 0
-        skipped_mode = 0
-        skipped_chi2 = 0
-        cand_records: list[tuple[float, str, Any]] = []
-        for h in blob_store.list_blob_hashes():
-            rec = blob_store.get_record(h)
-            if rec.blob_kind != "GUT_YUKAWA_BOUNDARY":
-                continue
-            raw_c2 = rec.metadata.get("chi2_mz")
-            sort_key = (
-                float(raw_c2)
-                if isinstance(raw_c2, (int, float))
-                and not isinstance(raw_c2, bool)
-                and math.isfinite(float(raw_c2))
-                else float("inf")
-            )
-            cand_records.append((sort_key, h, rec))
-        cand_records.sort(key=lambda item: (item[0], item[1]))
-        for _, h, rec in cand_records:
-            if ingested >= limit:
-                break
-            theta_t, b = self._recover_theta_from_record(blob_store, h)
-            if theta_t is None or b is None:
-                skipped_mode += 1
-                continue
-
-            ordering = _parse_ordering_from_label(b.config_label)
-            single = BatchedSpin10YukawaTexture(
-                self.extractor,
-                batch_size=1,
-                mode=self.mode,
-                include_type_ii=self.include_type_ii,
-                v_ew_gev=b.v_ew_gev,
-            ).to(self.device)
-            self.codec.unpack_into(single, theta_t.unsqueeze(0))
-            raw_signs = rec.metadata.get("y126_diag_signs")
-            if (
-                isinstance(raw_signs, list)
-                and len(raw_signs) == 3
-                and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in raw_signs)
-            ):
-                single.y126_diag_signs.copy_(
-                    torch.tensor(
-                        [[1.0 if float(v) >= 0.0 else -1.0 for v in raw_signs]],
-                        dtype=torch.float64,
-                        device=self.device,
-                    )
-                )
-            elif self.mode == "M3_10_126_120_scpv":
-                n_sec = 16 if self.include_type_ii else 8
-                probe = BatchedSpin10YukawaTexture(
-                    self.extractor,
-                    batch_size=n_sec,
-                    mode=self.mode,
-                    include_type_ii=self.include_type_ii,
-                    v_ew_gev=b.v_ew_gev,
-                ).to(self.device)
-                self.codec.unpack_into(probe, theta_t.unsqueeze(0).expand(n_sec, -1))
-                with torch.no_grad():
-                    m_probe = probe()
-                    ref_d = torch.tensor(b.Y_d * b.v_ew_gev, dtype=torch.complex128, device=self.device)
-                    ref_e = torch.tensor(b.Y_e * b.v_ew_gev, dtype=torch.complex128, device=self.device)
-                    err = torch.sum(torch.abs(m_probe.M_d - ref_d.unsqueeze(0)), dim=(-2, -1)) + torch.sum(
-                        torch.abs(m_probe.M_e - ref_e.unsqueeze(0)), dim=(-2, -1)
-                    )
-                    best_sec = int(torch.argmin(err).item())
-                single.y126_diag_signs.copy_(probe.y126_diag_signs[best_sec : best_sec + 1])
-                single.vL_sign.copy_(probe.vL_sign[best_sec : best_sec + 1])
-            raw_vl_sign = rec.metadata.get("vL_sign")
-            if isinstance(raw_vl_sign, (int, float)) and not isinstance(raw_vl_sign, bool):
-                single.vL_sign.fill_(1.0 if float(raw_vl_sign) >= 0.0 else -1.0)
-            with torch.no_grad():
-                masses_b, d = single.forward_with_yukawas()
-                obs = compute_flavor_observables(masses_b, ordering=ordering)
-                cond_t = encode_observables_condition(obs, include_type_ii=self.include_type_ii)[0]
-                y10 = d["Y10"]
-                y126 = d["Y126"]
-                if y10 is None or y126 is None:
-                    skipped_mode += 1
-                    continue
-                max_y_t = torch.maximum(torch.max(torch.abs(y10)), torch.max(torch.abs(y126)))
-                y120 = d["Y120"]
-                if y120 is not None:
-                    max_y_t = torch.maximum(max_y_t, torch.max(torch.abs(y120)))
-                max_y = float(max_y_t.item())
-                if chi2_cap is not None:
-                    meta_chi2_mz = rec.metadata.get("chi2_mz")
-                    if isinstance(meta_chi2_mz, (int, float)) and not isinstance(meta_chi2_mz, bool):
-                        chi2_scalar = float(meta_chi2_mz)
-                    else:
-                        tgt = GUTTargetBenchmarks.nufit60(ordering)
-                        chi2_v, _ = compute_gut_chi2_loss(obs, tgt, yukawas=d, reg_weight=0.0)
-                        chi2_scalar = float(chi2_v[0].item())
-                    sum_mnu_ev = float(torch.sum(obs.m_nu_ev[0]).item())
-                    floor_ev = 0.097 if ordering == "IO" else 0.057
-                    if (
-                        (not math.isfinite(chi2_scalar))
-                        or chi2_scalar > chi2_cap
-                        or max_y > math.sqrt(4.0 * math.pi)
-                        or sum_mnu_ev < floor_ev
-                    ):
-                        skipped_chi2 += 1
-                        continue
-
-            if torch.isfinite(cond_t).all():
-                self.replay.add_positive(
-                    sample_id=f"blob:{h}",
-                    payload={
-                        "theta": theta_t.cpu().numpy().tolist(),
-                        "condition": cond_t.cpu().numpy().tolist(),
-                        "ordering": ordering,
-                        "max_abs_y": max_y,
-                    },
-                    priority=2.0,
-                )
-                ingested += 1
-        self.last_skipped_mode_blobs = skipped_mode
-        self.last_skipped_high_chi2_blobs = skipped_chi2
-        return ingested
-
     def format_counterexample_with_store(
         self,
         row: CounterexampleRow,
         blob_store: LocalArtifactStore | None = None,
     ) -> dict[str, Any] | None:
-        """
-        Prefer explicit witness parameters; if absent and `blob_store` holds the
-        refuted GUT_YUKAWA_BOUNDARY artifact (matched by `blob_hash` or `bridge_hash`),
-        recover its exact `theta` before falling back to synthetic violation augmentation.
-        """
+        """Resolve refuted GUT_YUKAWA_BOUNDARY blobs before synthetic violation fallback."""
         if row.violation_code not in _HANDLED_VIOLATION_CODES:
             return None
         if "theta" in row.witness and "condition" in row.witness:
@@ -379,30 +259,35 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
                 theta_t, b = self._recover_theta_from_record(blob_store, matched_hash)
                 if theta_t is not None and b is not None:
                     ordering = _parse_ordering_from_label(b.config_label)
+                    rec_m = blob_store.get_record(matched_hash).metadata
+                    ce_signs, ce_vl_opt = _parse_meta_sign_sector(
+                        rec_m, include_type_ii=self.include_type_ii
+                    )
+                    ce_vl = ce_vl_opt if ce_vl_opt is not None else 1.0
                     with torch.no_grad():
                         cond = encode_gut_target_condition(
                             GUTTargetBenchmarks.nufit60(ordering),
                             include_type_ii=self.include_type_ii,
+                            y126_diag_signs=ce_signs,
+                            vL_sign=ce_vl,
                             device=self.device,
                         )
                     if torch.isfinite(cond).all() and torch.isfinite(theta_t).all():
+                        sec_ce = [int(v) for v in (ce_signs or [1.0, 1.0, 1.0])] + [int(ce_vl)]
                         return {
                             "theta": theta_t.cpu().numpy().tolist(),
                             "condition": cond.cpu().numpy().tolist(),
+                            "sign_sector": sec_ce,
                             "violation_code": row.violation_code,
                             "replay_source": "blob_lookup",
                         }
         return self.format_counterexample(row)
 
     def format_counterexample(self, row: CounterexampleRow) -> dict[str, Any] | None:
-        """
-        Convert a Yukawa/RG/Leptogenesis/Cosmo CounterexampleRow into a hard-negative
-        (theta, condition) pair for contrastive margin regularization of the flow prior.
-        """
+        """Convert a Yukawa/RG/Leptogenesis/Cosmo CounterexampleRow into a hard negative."""
         if row.violation_code not in _HANDLED_VIOLATION_CODES:
             return None
 
-        # Use explicit theta if provided in witness, else synthesize localized violating texture
         if "theta" in row.witness and "condition" in row.witness:
             try:
                 th_arr = np.asarray(row.witness["theta"], dtype=np.float64)
@@ -413,14 +298,23 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
                 th_arr.ndim != 1
                 or th_arr.shape[0] != self.codec.dim
                 or c_arr.ndim != 1
-                or c_arr.shape[0] != CONDITION_DIM
+                or c_arr.shape[0] not in {LEGACY_CONDITION_DIM, CONDITION_DIM}
                 or not np.all(np.isfinite(th_arr))
                 or not np.all(np.isfinite(c_arr))
             ):
                 return None
+            try:
+                c_aligned = align_condition_array(
+                    c_arr, target_dim=CONDITION_DIM, sign_sector=row.witness.get("sign_sector")
+                )
+            except ValueError:
+                return None
+            if not self.include_type_ii:
+                c_aligned[23] = 1.0
             return {
                 "theta": th_arr.tolist(),
-                "condition": c_arr.tolist(),
+                "condition": c_aligned.tolist(),
+                "sign_sector": [1 if float(v) >= 0.0 else -1 for v in c_aligned[20:24]],
                 "violation_code": row.violation_code,
                 "replay_source": "witness",
             }
@@ -435,29 +329,50 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
         bad_model = self._sample_random_model(
             1, difficulty=0.5, ordering=ordering, violation_bias=row.violation_code
         )
+        # Randomize M3 Sylvester sign sector so synthetic hard negatives cover all 8/16 sectors
+        if self.mode == "M3_10_126_120_scpv":
+            rand_s3 = [1.0 if bool(b) else -1.0 for b in self.rng.integers(0, 2, size=3)]
+            rand_vl = (1.0 if int(self.rng.integers(0, 2)) == 1 else -1.0) if self.include_type_ii else 1.0
+            with torch.no_grad():
+                bad_model.y126_diag_signs.copy_(
+                    torch.tensor([rand_s3], dtype=torch.float64, device=self.device)
+                )
+                bad_model.vL_sign.fill_(rand_vl)
         with torch.no_grad():
-            # Condition hard-negative texture on the physical target condition (where warm-start
-            # queries p(theta | c_target)) so contrastive margin directly suppresses bad draws.
+            s3_vals = bad_model.y126_diag_signs[0].detach().cpu().tolist()
+            vl_val = float(bad_model.vL_sign[0].item()) if self.include_type_ii else 1.0
             cond = encode_gut_target_condition(
                 GUTTargetBenchmarks.nufit60(ordering),
                 include_type_ii=self.include_type_ii,
+                y126_diag_signs=s3_vals,
+                vL_sign=vl_val,
                 device=self.device,
             )
             theta = self.codec.pack(bad_model)[0]
         if not (torch.isfinite(cond).all() and torch.isfinite(theta).all()):
             return None
+        sec_syn = [1 if float(v) >= 0.0 else -1 for v in s3_vals] + [1 if vl_val >= 0.0 else -1]
         return {
             "theta": theta.cpu().numpy().tolist(),
             "condition": cond.cpu().numpy().tolist(),
+            "sign_sector": sec_syn,
             "violation_code": row.violation_code,
             "replay_source": "synthetic_violation_augmentation",
         }
 
     def decode_positive_replay(self, sample: ReplaySample) -> YukawaForwardPair:
         p = sample.payload
+        cond_arr = align_condition_array(
+            np.asarray(p["condition"], dtype=np.float64),
+            target_dim=CONDITION_DIM,
+            sign_sector=p.get("sign_sector"),
+        )
+        if not self.include_type_ii:
+            cond_arr = cond_arr.copy()
+            cond_arr[23] = 1.0
         return YukawaForwardPair(
             theta=np.asarray(p["theta"], dtype=np.float64),
-            condition=np.asarray(p["condition"], dtype=np.float64),
+            condition=cond_arr,
             ordering=p["ordering"],
             max_abs_y=float(p.get("max_abs_y", 1.0)),
         )
@@ -487,3 +402,21 @@ class Spin10YukawaForwardGenerator(_YukawaForwardSamplerMixin, BaseTrainingGener
                     if ord_val in counts:
                         counts[str(ord_val)] += 1
         return counts
+
+    def positive_replay_sector_counts(self) -> dict[str, int]:
+        """Count distinct (ordering, sign_sector) strata represented in positive replay."""
+        seen: dict[str, set[tuple[int, ...]]] = {"NO": set(), "IO": set()}
+        raw_items = getattr(self.replay, "_positives", {})
+        items = list(raw_items.values()) if isinstance(raw_items, dict) else []
+        for item in items:
+            ord_val, sec = self._positive_stratum_key(item)
+            if ord_val in seen:
+                seen[ord_val].add(sec)
+        return {k: len(v) for k, v in seen.items()}
+
+
+__all__ = [
+    "Spin10YukawaForwardGenerator",
+    "YukawaForwardPair",
+    "_HANDLED_VIOLATION_CODES",
+]

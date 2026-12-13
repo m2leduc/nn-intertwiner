@@ -155,6 +155,7 @@ async def _ingest_replay_sources(
     dsn: str | None,
     blob_store: LocalArtifactStore | None,
     limit: int,
+    blob_limit: int | None = None,
     after_id: int = 0,
     mark_consumed: bool = False,
 ) -> tuple[dict[str, int], int]:
@@ -162,6 +163,7 @@ async def _ingest_replay_sources(
     Ingest counterexample feedback and verified blobs without stealing rows from
     other model families (defaults to non-destructive per-family cursor replay).
     """
+    eff_blob_limit = limit if blob_limit is None else int(blob_limit)
     if dsn is not None:
         # ingest_postgres_feedback runs sync ingest_feedback (including blob lookup
         # and verified blob ingestion) inside asyncio.to_thread, keeping disk I/O off the loop.
@@ -169,13 +171,16 @@ async def _ingest_replay_sources(
             dsn,
             blob_store=blob_store,
             limit=limit,
+            blob_limit=eff_blob_limit,
             after_id=after_id,
             mark_consumed=mark_consumed,
         )
         new_cursor = max(after_id, int(getattr(gen, "_last_feedback_id", after_id)))
         return stats, new_cursor
     if blob_store is not None:
-        stats = await asyncio.to_thread(gen.ingest_feedback, (), blob_store=blob_store, blob_limit=limit)
+        stats = await asyncio.to_thread(
+            gen.ingest_feedback, (), blob_store=blob_store, blob_limit=eff_blob_limit
+        )
         return stats, after_id
     return {"negatives_ingested": 0, "positives_ingested": 0}, after_id
 

@@ -336,3 +336,55 @@ def test_evaluate_viability_rejects_nan_and_inf_yukawas() -> None:
     assert math.isinf(rep_inf_y126.max_yukawa_spec)
     assert not rep_inf_y126.is_perturbative
     assert not rep_inf_y126.all_gates_passed
+
+
+def test_m3_type_i_canonical_vl_sign_and_secondary_sector_harvesting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from intertwiner.spin10_yukawa_blackboard.shooting_helpers import extract_fit_sign_sector
+
+    basis = Spin10YukawaBasis(device=torch.device("cpu"))
+    extractor = DifferentiableSpin10MassExtractor(basis)
+    target = GUTTargetBenchmarks.nufit60("NO")
+
+    # 1. In M3 Type-I (include_type_ii=False), vL_sign is physically inert and must stay +1.0
+    m3_t1 = BatchedSpin10YukawaTexture(
+        extractor, batch_size=16, mode="M3_10_126_120_scpv", include_type_ii=False, seed=9
+    )
+    torch.testing.assert_close(m3_t1.vL_sign, torch.ones(16, dtype=torch.float64))
+
+    # 2. Stub _polish_lbfgs so multiple distinct M3 sectors finish under the 50.0 cutoff
+    call_losses = iter([4.0, 7.5, 9.0, 12.0, 60.0, 15.0, 20.0, 25.0])
+
+    def _fake_polish(
+        _cand: BatchedSpin10YukawaTexture,
+        _tgt: GUTTargetBenchmarks,
+        *,
+        max_iter: int,
+        reg_weight: float,
+    ) -> float:
+        return next(call_losses, 80.0)
+
+    monkeypatch.setattr(opt_mod, "_polish_lbfgs", _fake_polish)
+    fit = optimize_spin10_yukawa_texture(
+        extractor,
+        OptimizerConfig(
+            mode="M3_10_126_120_scpv",
+            ordering="NO",
+            include_type_ii=False,
+            batch_size=16,
+            adam_steps=0,
+            top_k_polish=6,
+            lbfgs_steps=0,
+            basin_hops=0,
+            seed=17,
+        ),
+        base_target=target,
+    )
+    primary_sec = extract_fit_sign_sector(fit)
+    assert primary_sec[3] == 1
+    assert 1 <= len(fit.secondary_fits) <= 3
+    sec_keys = [extract_fit_sign_sector(sf) for sf in fit.secondary_fits]
+    assert primary_sec not in sec_keys
+    assert len(set(sec_keys)) == len(sec_keys)
+    assert all(k[3] == 1 for k in sec_keys)

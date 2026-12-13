@@ -4,7 +4,7 @@ import contextlib
 import json
 import math
 import random
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Hashable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -40,10 +40,12 @@ class CounterexampleReplayBuffer:
         max_negatives: int = 2048,
         max_positives: int = 2048,
         seed: int = 42,
+        positive_stratify_key: Callable[[ReplaySample], Hashable] | None = None,
     ) -> None:
         self.max_negatives = max_negatives
         self.max_positives = max_positives
         self.rng = random.Random(seed)
+        self.positive_stratify_key = positive_stratify_key
         self._negatives: dict[str, ReplaySample] = {}
         self._positives: dict[str, ReplaySample] = {}
         self._step_counter = 0
@@ -130,7 +132,57 @@ class CounterexampleReplayBuffer:
     def sample_negatives(self, k: int) -> list[ReplaySample]:
         return self._sample_without_replacement(self._negatives, k)
 
+    def _sample_stratified(
+        self,
+        bucket: dict[str, ReplaySample],
+        k: int,
+        key_fn: Callable[[ReplaySample], Hashable],
+    ) -> list[ReplaySample]:
+        """Two-stage balanced sampling across strata (e.g., ordering x sign sector).
+
+        Returns `min(k, len(bucket))` samples. Within each stratum samples are drawn
+        without replacement in Efraimidis-Spirakis priority order, wrapping rare strata
+        so every represented stratum gets equal draw budget when `len(strata) >= 2`.
+        """
+        if k <= 0 or not bucket:
+            return []
+        target_k = min(k, len(bucket))
+        strata: dict[Hashable, list[ReplaySample]] = {}
+        for sample in bucket.values():
+            strata.setdefault(key_fn(sample), []).append(sample)
+        if len(strata) <= 1:
+            return self._sample_without_replacement(bucket, target_k)
+
+        def _weighted_perm(items: list[ReplaySample]) -> list[ReplaySample]:
+            keyed = [
+                (math.log(max(self.rng.random(), 1e-300)) / max(s.priority, 1e-12), idx, s)
+                for idx, s in enumerate(items)
+            ]
+            keyed.sort(key=lambda t: t[0], reverse=True)
+            return [s for _, _, s in keyed]
+
+        queues = {sk: _weighted_perm(items) for sk, items in strata.items()}
+        cursors = {sk: 0 for sk in strata}
+        stratum_keys = list(strata.keys())
+        out: list[ReplaySample] = []
+        while len(out) < target_k:
+            self.rng.shuffle(stratum_keys)
+            for sk in stratum_keys:
+                q = queues[sk]
+                pos = cursors[sk]
+                if pos >= len(q):
+                    q = _weighted_perm(strata[sk])
+                    queues[sk] = q
+                    pos = 0
+                out.append(q[pos])
+                cursors[sk] = pos + 1
+                if len(out) >= target_k:
+                    break
+        return out
+
     def sample_positives(self, k: int) -> list[ReplaySample]:
+        if self.positive_stratify_key is not None:
+            return self._sample_stratified(self._positives, k, self.positive_stratify_key)
         return self._sample_without_replacement(self._positives, k)
 
     def violation_histogram(self) -> dict[str, int]:

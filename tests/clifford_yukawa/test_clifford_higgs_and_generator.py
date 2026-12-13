@@ -374,3 +374,175 @@ def test_clifford_expanded_signatures_so22_and_decoupled_curriculum(tmp_path: Pa
     assert out30["rotor_equivariance_err"] < 1e-12
     assert 0.0 <= out30["ood_feasibility_acc"] <= 1.0
     assert ckpt_store.get_latest_hash("clifford_biv_3_0_su2") is not None
+
+
+def test_sign_sector_condition_alignment_legacy_flow_and_balanced_blob_ingestion(tmp_path: Path) -> None:
+    from intertwiner.clifford_yukawa_generator.codec import (
+        CONDITION_DIM,
+        LEGACY_CONDITION_DIM,
+        align_condition_array,
+        encode_gut_target_condition,
+        encode_observables_condition,
+    )
+    from intertwiner.spin10_yukawa_observables import compute_flavor_observables
+
+    # 1. align_condition_array round-trip, defaults, and strict error rejection
+    c20 = np.arange(LEGACY_CONDITION_DIM, dtype=np.float64)
+    c24_def = align_condition_array(c20, target_dim=CONDITION_DIM)
+    np.testing.assert_array_equal(c24_def[:20], c20)
+    np.testing.assert_array_equal(c24_def[20:], np.array([1.0, 1.0, 1.0, 1.0]))
+
+    c24_sec = align_condition_array(c20, target_dim=CONDITION_DIM, sign_sector=[-2.0, 0.0, -0.1, -3.0])
+    np.testing.assert_array_equal(c24_sec[20:], np.array([-1.0, 1.0, -1.0, -1.0]))
+    np.testing.assert_array_equal(
+        align_condition_array(c24_sec, target_dim=LEGACY_CONDITION_DIM), c20
+    )
+    with pytest.raises(ValueError, match="Cannot align condition vector"):
+        align_condition_array(np.zeros(12, dtype=np.float64), target_dim=CONDITION_DIM)
+    with pytest.raises(ValueError, match="Expected numeric sign indicator"):
+        align_condition_array(c20, target_dim=CONDITION_DIM, sign_sector=[True, 1.0, 1.0, 1.0])
+    with pytest.raises(ValueError, match="Sign indicator must be finite"):
+        align_condition_array(c20, target_dim=CONDITION_DIM, sign_sector=[float("nan"), 1.0, 1.0, 1.0])
+    # 4-char string must not be treated as a 4-element numeric sequence
+    c24_str = align_condition_array(c20, target_dim=CONDITION_DIM, sign_sector="++++")  # type: ignore[arg-type]
+    np.testing.assert_array_equal(c24_str[20:], np.array([1.0, 1.0, 1.0, 1.0]))
+
+    # 2. Type-I canonicalizes vL_sign to +1.0; Type-II preserves vL_sign=-1.0; NaN rejected/preserved
+    tgt = GUTTargetBenchmarks.nufit60("NO")
+    c_t1 = encode_gut_target_condition(tgt, include_type_ii=False, y126_diag_signs=[-1.0, 1.0, -1.0], vL_sign=-1.0)
+    c_t2 = encode_gut_target_condition(tgt, include_type_ii=True, y126_diag_signs=[-1.0, 1.0, -1.0], vL_sign=-1.0)
+    assert c_t1.shape == (CONDITION_DIM,)
+    torch.testing.assert_close(c_t1[20:], torch.tensor([-1.0, 1.0, -1.0, 1.0], dtype=torch.float64))
+    torch.testing.assert_close(c_t2[20:], torch.tensor([-1.0, 1.0, -1.0, -1.0], dtype=torch.float64))
+    with pytest.raises(ValueError, match="Sign indicator must be finite"):
+        encode_gut_target_condition(tgt, include_type_ii=True, y126_diag_signs=[float("nan"), 1.0, 1.0])
+
+    dev = torch.device("cpu")
+    basis = Spin10YukawaBasis(device=dev)
+    extractor = DifferentiableSpin10MassExtractor(basis)
+    m_t2 = BatchedSpin10YukawaTexture(
+        extractor, batch_size=2, mode="M3_10_126_120_scpv", include_type_ii=True, seed=11
+    )
+    with torch.no_grad():
+        obs = compute_flavor_observables(m_t2(), ordering="NO")
+        nan_signs = torch.tensor([[float("nan"), 1.0, -1.0], [1.0, -1.0, 1.0]], dtype=torch.float64)
+        c_obs = encode_observables_condition(
+            obs, include_type_ii=True, y126_diag_signs=nan_signs, vL_sign=torch.tensor([-1.0, 1.0])
+        )
+    assert bool(torch.isnan(c_obs[0, 20]))
+    torch.testing.assert_close(c_obs[1, 20:], torch.tensor([1.0, -1.0, 1.0, 1.0], dtype=torch.float64))
+
+    # 3. Legacy 20-D flow warm-start and resumed training align both c_pos and c_neg cleanly
+    gen_m3 = Spin10YukawaForwardGenerator(
+        extractor, mode="M3_10_126_120_scpv", include_type_ii=True, seed=23
+    )
+    legacy_flow = ConditionalYukawaFlowPrior(
+        theta_dim=gen_m3.codec.dim, cond_dim=LEGACY_CONDITION_DIM, hidden_dim=32, n_layers=2
+    )
+    warm_legacy = warm_start_batched_texture(
+        legacy_flow, extractor, tgt, batch_size=4, mode="M3_10_126_120_scpv", include_type_ii=True, seed=5
+    )
+    assert warm_legacy.batch_size == 4
+    bad_flow = ConditionalYukawaFlowPrior(theta_dim=gen_m3.codec.dim, cond_dim=12, hidden_dim=16, n_layers=2)
+    with pytest.raises(ValueError, match="Unsupported ConditionalYukawaFlowPrior cond_dim=12"):
+        warm_start_batched_texture(
+            bad_flow, extractor, tgt, batch_size=2, mode="M3_10_126_120_scpv", include_type_ii=True
+        )
+    # Seed a negative witness with 20-D condition + verify legacy 20-D flow trains without shape mismatch
+    fmt_leg = gen_m3.format_counterexample(
+        CounterexampleRow(
+            feedback_id=1,
+            target_hash="a" * 64,
+            target_producer="bridge_opt",
+            violation_code="HIGH_CHI2_FIT",
+            witness={"theta": [0.0] * gen_m3.codec.dim, "condition": c20.tolist(), "sign_sector": [-1, 1, -1, -1]},
+        )
+    )
+    assert fmt_leg is not None and len(fmt_leg["condition"]) == CONDITION_DIM
+    assert fmt_leg["sign_sector"] == [-1, 1, -1, -1]
+    assert gen_m3.format_counterexample(
+        CounterexampleRow(
+            feedback_id=2,
+            target_hash="b" * 64,
+            target_producer="bridge_opt",
+            violation_code="HIGH_CHI2_FIT",
+            witness={"theta": [0.0] * gen_m3.codec.dim, "condition": c20.tolist(), "sign_sector": [float("nan"), 1, 1, 1]},
+        )
+    ) is None
+    gen_m3.replay.add_negative("neg:leg", "HIGH_CHI2_FIT", fmt_leg)
+    trained_leg, _ = train_yukawa_flow_prior(
+        gen_m3, flow=legacy_flow, steps=2, batch_size=8, validate_warm_starts=False
+    )
+    assert trained_leg.cond_dim == LEGACY_CONDITION_DIM
+
+    # 4. Synthetic M3 counterexamples span multiple Sylvester sectors (not stuck on (+1,+1,+1,+1))
+    syn_sectors: set[tuple[int, ...]] = set()
+    for fid in range(10, 34):
+        ce = gen_m3.format_counterexample(
+            CounterexampleRow(
+                feedback_id=fid,
+                target_hash=f"{fid:064x}",
+                target_producer="bridge_opt",
+                violation_code="HIGH_CHI2_FIT",
+                witness={"ordering": "NO"},
+            )
+        )
+        assert ce is not None
+        syn_sectors.add(tuple(ce["sign_sector"]))
+    assert len(syn_sectors) >= 4
+
+    # 5. Legacy M3 Type-II blob probing recovers M_L sign + sector-balanced ingestion prevents starvation
+    bstore = LocalArtifactStore(tmp_path / "m3_t2_blobs")
+    codec = gen_m3.codec
+    # Create 3 blobs in dominant sector (+1,+1,+1,+1) with lower chi2 and 1 blob in rare sector (-1,+1,-1,-1)
+    # without metadata signs on the rare blob so M_L probing is exercised too.
+    sectors_cfg = [
+        ([1.0, 1.0, 1.0], 1.0, 5.0, True),
+        ([1.0, 1.0, 1.0], 1.0, 6.0, True),
+        ([1.0, 1.0, 1.0], 1.0, 7.0, True),
+        ([-1.0, 1.0, -1.0], -1.0, 20.0, False),
+    ]
+    for idx_b, (s3, vl, c2, include_sign_meta) in enumerate(sectors_cfg):
+        mdl = BatchedSpin10YukawaTexture(
+            extractor, batch_size=1, mode="M3_10_126_120_scpv", include_type_ii=True, seed=50 + idx_b
+        )
+        with torch.no_grad():
+            mdl.y126_diag_signs.copy_(torch.tensor([s3], dtype=torch.float64))
+            mdl.vL_sign.fill_(vl)
+            mdl.log10_vL.fill_(-9.5)
+            masses = mdl()
+            theta_b = codec.pack(mdl)[0].cpu().numpy().tolist()
+        v_ew = mdl.v_ew_gev
+        exp = GUTYukawaBoundaryExport(
+            bridge_hash=f"{idx_b + 1:064x}",
+            config_label="M3_10_126_120_scpv|NO|TypeI+II|delta_pred",
+            v_ew_gev=v_ew,
+            Y_u=masses.M_u[0].numpy() / v_ew,
+            Y_d=masses.M_d[0].numpy() / v_ew,
+            Y_e=masses.M_e[0].numpy() / v_ew,
+            Y_nu=masses.M_nu_D[0].numpy() / v_ew,
+            M_R_gev=masses.M_R[0].numpy(),
+            M_L_gev=masses.M_L[0].numpy(),
+            M_nu_light_ev=masses.M_nu_light_ev[0].numpy(),
+        )
+        extra: dict[str, Any] = {
+            "texture_mode": "M3_10_126_120_scpv",
+            "include_type_ii": True,
+            "chi2_mz": c2,
+            "theta": theta_b,
+        }
+        if include_sign_meta:
+            extra["y126_diag_signs"] = s3
+            extra["vL_sign"] = vl
+        bstore.put_gut_boundary(exp, extra_metadata=extra)
+
+    # With limit=2, sector-balanced ingestion MUST pick both sectors instead of 2 from dominant sector
+    gen_ing = Spin10YukawaForwardGenerator(
+        extractor, mode="M3_10_126_120_scpv", include_type_ii=True, max_replay_chi2=None, seed=31
+    )
+    assert gen_ing.ingest_verified_blobs(bstore, limit=2) == 2
+    assert gen_ing.positive_replay_sector_counts() == {"NO": 2, "IO": 0}
+    ingested_secs = {
+        tuple(s.payload["sign_sector"]) for s in gen_ing.replay.sample_positives(2)
+    }
+    assert ingested_secs == {(1, 1, 1, 1), (-1, 1, -1, -1)}

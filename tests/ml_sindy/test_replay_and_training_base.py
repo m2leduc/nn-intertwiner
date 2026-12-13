@@ -304,3 +304,42 @@ def test_replay_buffer_json_roundtrip_and_sindy_unlabeled_blob(tmp_path: Path) -
     assert s_gen.ingest_verified_blobs(bstore) == 1
     decoded = s_gen.decode_positive_replay(s_gen.replay.sample_positives(1)[0])
     assert decoded.true_intrinsic_dim == 0
+
+
+def test_replay_buffer_stratified_positive_sampling() -> None:
+    buf = CounterexampleReplayBuffer(
+        max_positives=128,
+        seed=13,
+        positive_stratify_key=lambda s: str(s.payload["stratum"]),
+    )
+    # Skewed pool: 1 rare sample in stratum A, 20 samples in stratum B
+    buf.add_positive("rare_a", {"stratum": "A"}, priority=1.0)
+    for idx in range(20):
+        buf.add_positive(f"dom_b_{idx}", {"stratum": "B"}, priority=1.0)
+
+    drawn = buf.sample_positives(10)
+    assert len(drawn) == 10
+    n_a = sum(1 for s in drawn if s.payload["stratum"] == "A")
+    n_b = sum(1 for s in drawn if s.payload["stratum"] == "B")
+    assert n_a == 5 and n_b == 5
+
+    # Must respect min(k, num_positives) even when k > num_positives across >=2 strata
+    tiny = CounterexampleReplayBuffer(
+        max_positives=16,
+        seed=7,
+        positive_stratify_key=lambda s: str(s.payload["stratum"]),
+    )
+    tiny.add_positive("a1", {"stratum": "A"}, priority=1.0)
+    tiny.add_positive("b1", {"stratum": "B"}, priority=1.0)
+    assert len(tiny.sample_positives(10)) == 2
+
+    # Single-stratum fallback behaves identically to without-replacement sampling
+    single = CounterexampleReplayBuffer(
+        max_positives=16,
+        seed=7,
+        positive_stratify_key=lambda s: str(s.payload["stratum"]),
+    )
+    single.add_positive("s1", {"stratum": "ONLY"}, priority=1.0)
+    single.add_positive("s2", {"stratum": "ONLY"}, priority=2.0)
+    out_single = single.sample_positives(5)
+    assert {s.sample_id for s in out_single} == {"s1", "s2"}

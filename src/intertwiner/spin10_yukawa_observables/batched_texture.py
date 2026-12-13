@@ -78,7 +78,10 @@ class BatchedSpin10YukawaTexture(nn.Module):
                 [1.0 if ((b >> k) & 1) == 0 else -1.0 for k in range(3)]
                 for b in range(batch_size)
             ]
-            vl_signs = [1.0 if ((b // 8) % 2 == 0) else -1.0 for b in range(batch_size)]
+            vl_signs = [
+                (1.0 if ((b // 8) % 2 == 0) else -1.0) if include_type_ii else 1.0
+                for b in range(batch_size)
+            ]
         else:
             sign_rows = [[1.0, 1.0, 1.0] for _ in range(batch_size)]
             vl_signs = [1.0 for _ in range(batch_size)]

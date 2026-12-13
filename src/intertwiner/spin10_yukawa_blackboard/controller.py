@@ -237,145 +237,183 @@ class YukawaOuterSearchController(OuterSearchController):
             repair=repair,
         )
 
-        pkg = shot.uv_package
-        fit = shot.fit
-        rt = shot.round_trip
+        # Primary candidate + strictly passing distinct-sector bonus survivors (Proposal #4)
+        cand_specs: list[tuple[Any, Any, Any, str]] = [
+            (shot.uv_package, shot.fit, shot.round_trip, shot.ood_regime_tag)
+        ]
+        for s_idx, sec in enumerate(shot.secondary_candidates):
+            if sec.uv_package.accepted and sec.round_trip.accepted:
+                cand_specs.append(
+                    (sec.uv_package, sec.fit, sec.round_trip, f"{shot.ood_regime_tag}_sec{s_idx + 1}")
+                )
 
         # Precompute deterministic hashes and write local blobs BEFORE DB submission so
         # no committed blackboard artifact is ever observed without its linked local blobs.
-        uv_model_ver = (
-            self.yukawa_addon._last_flow_version_tag
-            or f"spin10_yukawa_{fit.config.mode}_{fit.config.ordering}"
-        )
-        uv_payload = pkg.bridge.model_dump(mode="json")
-        h_uv_pre = canonical_payload_hash("BRIDGE_MORPHISM", uv_payload)
-        anchored_rg_bridge = rt.bridge.model_copy(update={"source_hash": h_uv_pre})
-        rt = dataclasses.replace(
-            rt,
-            bridge=anchored_rg_bridge,
-            bridge_hash=hash_bridge_morphism(anchored_rg_bridge),
-        )
-        rg_bridge_payload = anchored_rg_bridge.model_dump(mode="json")
-        h_rg_pre = canonical_payload_hash("BRIDGE_MORPHISM", rg_bridge_payload)
-        anchored_boundary = dataclasses.replace(pkg.boundary_export, bridge_hash=h_uv_pre)
-
+        prepared: list[dict[str, Any]] = []
         staged_blobs: list[tuple[BlobRecord, str, str]] = []
-        if self.blob_store is not None:
-            extra_meta: dict[str, Any] = {
-                "texture_mode": fit.config.mode,
-                "include_type_ii": bool(fit.config.include_type_ii),
-            }
-            if math.isfinite(fit.chi2_total):
-                extra_meta["chi2_gut"] = float(fit.chi2_total)
-            if math.isfinite(rt.chi2_mz_total):
-                extra_meta["chi2_mz"] = float(rt.chi2_mz_total)
-            try:
-                extractor = self.yukawa_addon._ensure_engine()
-                single_tex = BatchedSpin10YukawaTexture(
-                    extractor,
-                    batch_size=1,
-                    mode=fit.config.mode,
-                    include_type_ii=fit.config.include_type_ii,
-                    v_ew_gev=anchored_boundary.v_ew_gev,
-                ).to(self.yukawa_addon.device)
-                single_tex.load_state_dict(fit.state_dict, strict=True)
-                codec = TextureParameterCodec(
-                    extractor, mode=fit.config.mode, include_type_ii=fit.config.include_type_ii
-                )
-                with torch.no_grad():
-                    theta_np = codec.pack(single_tex)[0].detach().cpu().numpy()
-                if np.all(np.isfinite(theta_np)):
-                    extra_meta["theta"] = [float(x) for x in theta_np.tolist()]
-                extra_meta["y126_diag_signs"] = [
-                    float(x) for x in single_tex.y126_diag_signs[0].detach().cpu().tolist()
-                ]
-                extra_meta["vL_sign"] = float(single_tex.vL_sign[0].detach().cpu().item())
-            except (RuntimeError, KeyError, ValueError) as exc:
-                logger.warning("Skipping raw theta sidecar metadata on GUT boundary blob: %s", exc)
-
-            rec_b = await asyncio.to_thread(
-                self.blob_store.put_gut_boundary, anchored_boundary, extra_metadata=extra_meta
+        for pkg, fit, rt, regime_tag in cand_specs:
+            uv_model_ver = (
+                self.yukawa_addon._last_flow_version_tag
+                or f"spin10_yukawa_{fit.config.mode}_{fit.config.ordering}"
             )
-            rec_rg = await asyncio.to_thread(self.blob_store.put_coupled_rg_result, rt.rg_result)
-            staged_blobs.append((rec_b, h_uv_pre, "gut_boundary"))
-            staged_blobs.append((rec_rg, h_rg_pre, "rg_states"))
-            jet_segs = [list(seg) for seg in rt.jet_segments if seg]
-            if not jet_segs and rt.jet_samples:
-                jet_segs = [list(rt.jet_samples)]
-            if jet_segs:
-                rec_j = await asyncio.to_thread(self.blob_store.put_jet_trajectories, jet_segs)
-                staged_blobs.append((rec_j, h_rg_pre, "sindy_jets"))
+            uv_payload = pkg.bridge.model_dump(mode="json")
+            h_uv_pre = canonical_payload_hash("BRIDGE_MORPHISM", uv_payload)
+            anchored_rg_bridge = rt.bridge.model_copy(update={"source_hash": h_uv_pre})
+            rt_anc = dataclasses.replace(
+                rt,
+                bridge=anchored_rg_bridge,
+                bridge_hash=hash_bridge_morphism(anchored_rg_bridge),
+            )
+            rg_bridge_payload = anchored_rg_bridge.model_dump(mode="json")
+            h_rg_pre = canonical_payload_hash("BRIDGE_MORPHISM", rg_bridge_payload)
+            anchored_boundary = dataclasses.replace(pkg.boundary_export, bridge_hash=h_uv_pre)
+            prepared.append({
+                "pkg": pkg,
+                "fit": fit,
+                "rt": rt_anc,
+                "regime_tag": regime_tag,
+                "uv_model_ver": uv_model_ver,
+                "uv_payload": uv_payload,
+                "rg_payload": rg_bridge_payload,
+                "boundary": anchored_boundary,
+            })
 
-        # Submit h_uv, h_rg, and all PostgreSQL blob registrations atomically on one connection
+            if self.blob_store is not None:
+                extra_meta: dict[str, Any] = {
+                    "texture_mode": fit.config.mode,
+                    "include_type_ii": bool(fit.config.include_type_ii),
+                }
+                if math.isfinite(fit.chi2_total):
+                    extra_meta["chi2_gut"] = float(fit.chi2_total)
+                if math.isfinite(rt_anc.chi2_mz_total):
+                    extra_meta["chi2_mz"] = float(rt_anc.chi2_mz_total)
+                try:
+                    extractor = self.yukawa_addon._ensure_engine()
+                    single_tex = BatchedSpin10YukawaTexture(
+                        extractor,
+                        batch_size=1,
+                        mode=fit.config.mode,
+                        include_type_ii=fit.config.include_type_ii,
+                        v_ew_gev=anchored_boundary.v_ew_gev,
+                    ).to(self.yukawa_addon.device)
+                    single_tex.load_state_dict(fit.state_dict, strict=True)
+                    codec = TextureParameterCodec(
+                        extractor, mode=fit.config.mode, include_type_ii=fit.config.include_type_ii
+                    )
+                    with torch.no_grad():
+                        theta_np = codec.pack(single_tex)[0].detach().cpu().numpy()
+                    if np.all(np.isfinite(theta_np)):
+                        extra_meta["theta"] = [float(x) for x in theta_np.tolist()]
+                    extra_meta["y126_diag_signs"] = [
+                        float(x) for x in single_tex.y126_diag_signs[0].detach().cpu().tolist()
+                    ]
+                    extra_meta["vL_sign"] = (
+                        float(single_tex.vL_sign[0].detach().cpu().item())
+                        if fit.config.include_type_ii
+                        else 1.0
+                    )
+                except (RuntimeError, KeyError, ValueError) as exc:
+                    logger.warning("Skipping raw theta sidecar metadata on GUT boundary blob: %s", exc)
+
+                rec_b = await asyncio.to_thread(
+                    self.blob_store.put_gut_boundary, anchored_boundary, extra_metadata=extra_meta
+                )
+                rec_rg = await asyncio.to_thread(self.blob_store.put_coupled_rg_result, rt_anc.rg_result)
+                staged_blobs.append((rec_b, h_uv_pre, "gut_boundary"))
+                staged_blobs.append((rec_rg, h_rg_pre, "rg_states"))
+                jet_segs = [list(seg) for seg in rt_anc.jet_segments if seg]
+                if not jet_segs and rt_anc.jet_samples:
+                    jet_segs = [list(rt_anc.jet_samples)]
+                if jet_segs:
+                    rec_j = await asyncio.to_thread(self.blob_store.put_jet_trajectories, jet_segs)
+                    staged_blobs.append((rec_j, h_rg_pre, "sindy_jets"))
+
+        # Submit primary + bonus pairs and all PostgreSQL blob links atomically on one connection
+        submitted_pairs: list[tuple[str, str, dict[str, Any]]] = []
         if isinstance(self.store, PostgresBlackboardStore):
             async with self.store._acquire_conn() as pg_conn:
                 async with pg_conn.transaction():
-                    h_uv = await self.store.submit(
-                        artifact_kind="BRIDGE_MORPHISM",
-                        payload=uv_payload,
-                        producer_module="bridge_opt",
-                        model_version=uv_model_ver,
-                        precision_mode="fp64",
-                        ood_regime_tag=shot.ood_regime_tag,
-                        invariance_class="STRICT_INVARIANT",
-                        parent_hashes=shot.parent_hashes,
-                        residual_l2=(fit.chi2_total if math.isfinite(fit.chi2_total) else None),
-                        conn=pg_conn,
-                    )
-                    h_rg = await self.store.submit(
-                        artifact_kind="BRIDGE_MORPHISM",
-                        payload=rg_bridge_payload,
-                        producer_module="rg_generator",
-                        model_version=f"coupled_rg_loop{rt.rg_result.loop_order}_{fit.config.ordering}",
-                        precision_mode="fp64",
-                        ood_regime_tag=f"{shot.ood_regime_tag}_mz",
-                        invariance_class="STRICT_INVARIANT",
-                        parent_hashes=[h_uv],
-                        residual_l2=(rt.chi2_mz_total if math.isfinite(rt.chi2_mz_total) else None),
-                        conn=pg_conn,
-                    )
+                    for item in prepared:
+                        fit_i, rt_i, tag_i = item["fit"], item["rt"], item["regime_tag"]
+                        h_uv = await self.store.submit(
+                            artifact_kind="BRIDGE_MORPHISM",
+                            payload=item["uv_payload"],
+                            producer_module="bridge_opt",
+                            model_version=item["uv_model_ver"],
+                            precision_mode="fp64",
+                            ood_regime_tag=tag_i,
+                            invariance_class="STRICT_INVARIANT",
+                            parent_hashes=shot.parent_hashes,
+                            residual_l2=(fit_i.chi2_total if math.isfinite(fit_i.chi2_total) else None),
+                            conn=pg_conn,
+                        )
+                        h_rg = await self.store.submit(
+                            artifact_kind="BRIDGE_MORPHISM",
+                            payload=item["rg_payload"],
+                            producer_module="rg_generator",
+                            model_version=f"coupled_rg_loop{rt_i.rg_result.loop_order}_{fit_i.config.ordering}",
+                            precision_mode="fp64",
+                            ood_regime_tag=f"{tag_i}_mz",
+                            invariance_class="STRICT_INVARIANT",
+                            parent_hashes=[h_uv],
+                            residual_l2=(rt_i.chi2_mz_total if math.isfinite(rt_i.chi2_mz_total) else None),
+                            conn=pg_conn,
+                        )
+                        submitted_pairs.append((h_uv, h_rg, item))
                     for rec_item, target_h, role_name in staged_blobs:
                         await self._persist_and_link_blob(rec_item, target_h, role_name, conn=pg_conn)
         else:
-            h_uv = await self.store.submit(
-                artifact_kind="BRIDGE_MORPHISM",
-                payload=uv_payload,
-                producer_module="bridge_opt",
-                model_version=uv_model_ver,
-                precision_mode="fp64",
-                ood_regime_tag=shot.ood_regime_tag,
-                invariance_class="STRICT_INVARIANT",
-                parent_hashes=shot.parent_hashes,
-                residual_l2=(fit.chi2_total if math.isfinite(fit.chi2_total) else None),
-            )
-            h_rg = await self.store.submit(
-                artifact_kind="BRIDGE_MORPHISM",
-                payload=rg_bridge_payload,
-                producer_module="rg_generator",
-                model_version=f"coupled_rg_loop{rt.rg_result.loop_order}_{fit.config.ordering}",
-                precision_mode="fp64",
-                ood_regime_tag=f"{shot.ood_regime_tag}_mz",
-                invariance_class="STRICT_INVARIANT",
-                parent_hashes=[h_uv],
-                residual_l2=(rt.chi2_mz_total if math.isfinite(rt.chi2_mz_total) else None),
-            )
+            for item in prepared:
+                fit_i, rt_i, tag_i = item["fit"], item["rt"], item["regime_tag"]
+                h_uv = await self.store.submit(
+                    artifact_kind="BRIDGE_MORPHISM",
+                    payload=item["uv_payload"],
+                    producer_module="bridge_opt",
+                    model_version=item["uv_model_ver"],
+                    precision_mode="fp64",
+                    ood_regime_tag=tag_i,
+                    invariance_class="STRICT_INVARIANT",
+                    parent_hashes=shot.parent_hashes,
+                    residual_l2=(fit_i.chi2_total if math.isfinite(fit_i.chi2_total) else None),
+                )
+                h_rg = await self.store.submit(
+                    artifact_kind="BRIDGE_MORPHISM",
+                    payload=item["rg_payload"],
+                    producer_module="rg_generator",
+                    model_version=f"coupled_rg_loop{rt_i.rg_result.loop_order}_{fit_i.config.ordering}",
+                    precision_mode="fp64",
+                    ood_regime_tag=f"{tag_i}_mz",
+                    invariance_class="STRICT_INVARIANT",
+                    parent_hashes=[h_uv],
+                    residual_l2=(rt_i.chi2_mz_total if math.isfinite(rt_i.chi2_mz_total) else None),
+                )
+                submitted_pairs.append((h_uv, h_rg, item))
             for rec_item, target_h, role_name in staged_blobs:
                 await self._persist_and_link_blob(rec_item, target_h, role_name)
 
+        submitted_all: list[str] = []
+        any_novel = False
+        weight_map: dict[str, float] | None = getattr(self.memory, "submitted_weight_by_hash", None)
+        # Normalize per-artifact UCB1 weight so total weight across all pairs in 1 pull equals 1.0
+        pair_weight = 0.5 / max(1, len(submitted_pairs))
+        for h_uv, h_rg, item in submitted_pairs:
+            if (h_uv not in self.memory.submitted_by_arm) or (h_rg not in self.memory.submitted_by_arm):
+                any_novel = True
+            self._pending_yukawa_niches[h_uv] = item["pkg"].niche
+            self.memory.submitted_by_arm[h_uv] = "yukawa_fit"
+            self.memory.submitted_by_arm[h_rg] = "yukawa_fit"
+            if weight_map is not None:
+                weight_map[h_uv] = pair_weight
+                weight_map[h_rg] = pair_weight
+            self.yukawa_addon.config_by_hash[h_uv] = item["fit"].config
+            self.yukawa_addon.config_by_hash[h_rg] = item["fit"].config
+            self.yukawa_addon.last_boundary_exports[h_uv] = item["boundary"]
+            submitted_all.extend([h_uv, h_rg])
+
         # Match OuterSearchController duplicate pull accounting: increment pulls only on novel hashes
-        if (h_uv not in self.memory.submitted_by_arm) or (h_rg not in self.memory.submitted_by_arm):
+        if any_novel:
             self.memory.arms["yukawa_fit"].pulls += 1
 
-        self._pending_yukawa_niches[h_uv] = pkg.niche
-        self.memory.submitted_by_arm[h_uv] = "yukawa_fit"
-        self.memory.submitted_by_arm[h_rg] = "yukawa_fit"
-        weight_map: dict[str, float] | None = getattr(self.memory, "submitted_weight_by_hash", None)
-        if weight_map is not None:
-            weight_map[h_uv] = 0.5
-            weight_map[h_rg] = 0.5
-        self.yukawa_addon.config_by_hash[h_uv] = fit.config
-        self.yukawa_addon.config_by_hash[h_rg] = fit.config
-        self.yukawa_addon.last_boundary_exports[h_uv] = anchored_boundary
         # Bound long-running daemon caches to 2048 entries (FIFO eviction)
         cache_maps: tuple[dict[str, Any], ...] = (
             self.yukawa_addon.config_by_hash,
@@ -390,7 +428,7 @@ class YukawaOuterSearchController(OuterSearchController):
             round_index=round_index,
             selected_arm="yukawa_fit",
             was_repair=(repair is not None),
-            submitted_hashes=(h_uv, h_rg),
+            submitted_hashes=tuple(submitted_all),
             counterexamples_ingested=n_fb,
             cross_model_matches=n_matches,
             discovered_niches_total=len(self.memory.discovered_niches),

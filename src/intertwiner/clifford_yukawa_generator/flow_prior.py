@@ -21,7 +21,13 @@ from intertwiner.training_generators_base import (
     ContentAddressedCheckpointStore,
 )
 
-from .codec import CONDITION_DIM, TextureParameterCodec, encode_gut_target_condition
+from .codec import (
+    CONDITION_DIM,
+    LEGACY_CONDITION_DIM,
+    TextureParameterCodec,
+    align_condition_array,
+    encode_gut_target_condition,
+)
 from .flow_model import ConditionalYukawaFlowPrior
 from .forward import Spin10YukawaForwardGenerator
 
@@ -154,7 +160,11 @@ def train_yukawa_flow_prior(
         if not init_pairs:
             raise ValueError("Cannot fit Yukawa flow normalizers on empty synthetic warm-up batch.")
         t_init = torch.tensor(np.stack([p.theta for p in init_pairs]), dtype=torch.float64, device=dev)
-        c_init = torch.tensor(np.stack([p.condition for p in init_pairs]), dtype=torch.float64, device=dev)
+        c_init = torch.tensor(
+            np.stack([align_condition_array(p.condition, target_dim=flow.cond_dim) for p in init_pairs]),
+            dtype=torch.float64,
+            device=dev,
+        )
         flow.fit_normalizers(t_init, c_init)
     else:
         flow = flow.to(dev)
@@ -178,7 +188,9 @@ def train_yukawa_flow_prior(
             continue
         t_pos = torch.tensor(np.stack([p.theta for p in pos_all], axis=0), dtype=torch.float64, device=dev)
         c_pos = torch.tensor(
-            np.stack([p.condition for p in pos_all], axis=0), dtype=torch.float64, device=dev
+            np.stack([align_condition_array(p.condition, target_dim=flow.cond_dim) for p in pos_all], axis=0),
+            dtype=torch.float64,
+            device=dev,
         )
 
         # Gaussian dequantization jitter on replayed positive blobs prevents RealNVP delta collapse
@@ -200,8 +212,18 @@ def train_yukawa_flow_prior(
                 dtype=torch.float64, device=dev,
             )
             c_neg = torch.tensor(
-                np.stack([np.asarray(n.payload["condition"], dtype=np.float64) for n in mb.counterexamples]),
-                dtype=torch.float64, device=dev,
+                np.stack(
+                    [
+                        align_condition_array(
+                            np.asarray(n.payload["condition"], dtype=np.float64),
+                            target_dim=flow.cond_dim,
+                            sign_sector=n.payload.get("sign_sector"),
+                        )
+                        for n in mb.counterexamples
+                    ]
+                ),
+                dtype=torch.float64,
+                device=dev,
             )
             effective_neg_margin = (
                 float(logp_pos.detach().mean().item()) - 0.75 * float(flow.theta_dim)
@@ -237,6 +259,7 @@ def train_yukawa_flow_prior(
     manifest: CheckpointManifest | None = None
     if checkpoint_store is not None and steps > 0:
         pos_by_ord = generator.positive_replay_counts_by_ordering()
+        sec_by_ord = generator.positive_replay_sector_counts()
         save_metrics: dict[str, float] = {
             "initial_nll": initial_nll,
             "final_nll": final_nll,
@@ -244,6 +267,8 @@ def train_yukawa_flow_prior(
             "num_positive_replays": float(generator.replay.num_positives),
             "num_positive_replays_NO": float(pos_by_ord.get("NO", 0)),
             "num_positive_replays_IO": float(pos_by_ord.get("IO", 0)),
+            "num_positive_sectors_NO": float(sec_by_ord.get("NO", 0)),
+            "num_positive_sectors_IO": float(sec_by_ord.get("IO", 0)),
             "skipped_mode_blobs": float(skipped_mode_blobs),
             "skipped_high_chi2_blobs": float(skipped_high_chi2_blobs),
         }
@@ -325,7 +350,28 @@ def warm_start_batched_texture(
     n_flow = max(0, min(batch_size, int(round(batch_size * flow_fraction))))
     if n_flow == 0:
         return model
-    cond = encode_gut_target_condition(target, include_type_ii=include_type_ii, device=dev)
+    cond_base = encode_gut_target_condition(target, include_type_ii=include_type_ii, device=dev)
+    if flow.cond_dim == CONDITION_DIM:
+        vl_col = (
+            model.vL_sign[:n_flow].unsqueeze(-1)
+            if include_type_ii
+            else torch.ones((n_flow, 1), dtype=torch.float64, device=dev)
+        )
+        signs_4 = torch.cat(
+            [model.y126_diag_signs[:n_flow], vl_col],
+            dim=-1,
+        ).to(device=dev, dtype=torch.float64)
+        cond = torch.cat(
+            [cond_base[:LEGACY_CONDITION_DIM].unsqueeze(0).expand(n_flow, -1), signs_4],
+            dim=-1,
+        )
+    elif flow.cond_dim == LEGACY_CONDITION_DIM:
+        cond = cond_base[:LEGACY_CONDITION_DIM]
+    else:
+        raise ValueError(
+            f"Unsupported ConditionalYukawaFlowPrior cond_dim={flow.cond_dim} "
+            f"(expected {CONDITION_DIM} or {LEGACY_CONDITION_DIM})."
+        )
     gen = torch.Generator(device=dev).manual_seed(seed + 77)
 
     was_training = flow.training

@@ -15,23 +15,17 @@ from intertwiner.blackboard_controller import (
     BlackboardArtifactRow,
     RepairTicket,
 )
-from intertwiner.clifford_bridge_proposer import (
-    hash_bridge_morphism,
-)
 from intertwiner.clifford_yukawa_higgs import (
     Spin10YukawaBasis,
 )
 from intertwiner.rg_gauge_yukawa_blackboard import (
     LowEnergyMZBenchmarks,
     refine_gut_targets_from_ir,
-    verify_gut_boundary_at_mz,
-)
-from intertwiner.spin10_leptogenesis_cosmo import (
-    LeptogenesisCosmoGateConfig,
-    evaluate_leptogenesis_and_cosmo,
 )
 from intertwiner.spin10_yukawa_blackboard.shooting_helpers import (
     YukawaAdaptiveHyperparams,
+    evaluate_secondary_sector_fits,
+    extract_fit_sign_sector,
     format_shooting_telemetry,
     load_gated_flow_prior,
     rank_lepto_candidate,
@@ -55,6 +49,14 @@ from .models import (
     YukawaAcceptanceGates,
     YukawaBridgePackage,
     package_yukawa_fit_as_bridge,
+)
+from .proposal_policy import (
+    apply_repair_hyperparams,
+    evaluate_rg_and_lepto_step,
+    merge_secondary_fits,
+    resolve_repair_grid_key,
+    should_force_cold_start,
+    update_sector_streak,
 )
 
 logger = logging.getLogger(__name__)
@@ -101,6 +103,9 @@ class YukawaProposalAddon:
         self._cursor = 0
         self._seed_step = 0
         self._repairs_by_config: dict[ConfigGridKey, int] = {}
+        self._rounds_by_config: dict[ConfigGridKey, int] = {}
+        self._last_sector_by_config: dict[ConfigGridKey, tuple[int, int, int, int]] = {}
+        self._sector_streak_by_config: dict[ConfigGridKey, int] = {}
 
         # Per-configuration refined GUT targets persisted across shooting iterations
         self.targets_by_config: dict[ConfigGridKey, GUTTargetBenchmarks] = {}
@@ -155,76 +160,30 @@ class YukawaProposalAddon:
         hypothesis and never silently flip physical hypotheses (TypeI/II, M1/M3, NO/IO).
         """
         if repair is not None:
-            prev_cfg = self.config_by_hash.get(repair.failed_hash)
-            fallback_mode, fallback_ord, fallback_t2, fallback_wcp = self._grid[
-                self._cursor % len(self._grid)
-            ]
-            hint = repair.patch_hint
-            if prev_cfg is not None:
-                mode: TextureMode = prev_cfg.mode
-                ordering: NeutrinoOrdering = prev_cfg.ordering
-                use_t2 = prev_cfg.include_type_ii
-                w_cp = prev_cfg.weight_pmns_J
-            else:
-                raw_m = hint.get("mode")
-                mode = raw_m if raw_m in ("M1_10_126", "M3_10_126_120_scpv", "full_10_126_120") else fallback_mode
-                raw_o = hint.get("ordering")
-                ordering = raw_o if raw_o in ("NO", "IO") else fallback_ord
-                use_t2 = bool(hint["include_type_ii"]) if "include_type_ii" in hint else fallback_t2
-                w_cp = float(hint["weight_pmns_J"]) if "weight_pmns_J" in hint else fallback_wcp
-            key: ConfigGridKey = (mode, ordering, use_t2, w_cp)
+            key = resolve_repair_grid_key(
+                repair,
+                prev_cfg=self.config_by_hash.get(repair.failed_hash),
+                fallback_key=self._grid[self._cursor % len(self._grid)],
+            )
+            mode, ordering, use_t2, w_cp = key
             cfg_hp = self.get_config_hp(key)
             code = repair.violation_code
             max_repairs = 3 if self.best_chi2_mz_by_config.get(key, float("inf")) <= 100.0 else 2
             if self._repairs_by_config.get(key, 0) >= max_repairs:
-                mode, ordering, use_t2, w_cp = self._grid[self._cursor % len(self._grid)]
-                key = (mode, ordering, use_t2, w_cp)
+                key = self._grid[self._cursor % len(self._grid)]
+                mode, ordering, use_t2, w_cp = key
                 cfg_hp = self.get_config_hp(key)
                 self._cursor += 1
                 code = ""
             else:
                 self._repairs_by_config[key] = self._repairs_by_config.get(key, 0) + 1
 
-            if code in {"NON_PERTURBATIVE_YUKAWA", "RG_LANDAU_POLE_HIT"}:
-                cfg_hp.reg_weight = min(200.0, cfg_hp.reg_weight * 2.5)
-                cfg_hp.adam_lr = max(5e-3, cfg_hp.adam_lr * 0.7)
-                cfg_hp.yukawa_safety_margin = min(0.6, cfg_hp.yukawa_safety_margin + 0.15)
-            elif code == "RG_HIGGS_INSTABILITY":
-                cfg_hp.lam_gut = min(0.30, cfg_hp.lam_gut + 0.03)
-                if key in self.lam_gut_by_config:
-                    self.lam_gut_by_config[key] = min(
-                        0.30, max(self.lam_gut_by_config[key] + 0.03, cfg_hp.lam_gut)
-                    )
-            elif code in {"LEPTOGENESIS_SCALE_TOO_LOW", "SUB_GUT_MR_EXCEEDED"}:
-                cfg_hp.reg_weight = min(200.0, cfg_hp.reg_weight * 2.0)
-                cfg_hp.basin_hops = min(5, cfg_hp.basin_hops + 1)
-            elif code in {"HIGH_CHI2_FIT", "RG_MZ_CHI2_TOO_HIGH", "RG_ORDERING_SIGN_FLIP"}:
-                cfg_hp.adam_steps = min(1200, int(cfg_hp.adam_steps * 1.35))
-                cfg_hp.lbfgs_steps = min(140, int(cfg_hp.lbfgs_steps * 1.35))
-                cfg_hp.shooting_rounds = min(10, cfg_hp.shooting_rounds + 1)
-            elif code in {
-                "COSMO_DESI_SUM_MNU_EXCEEDED", "COSMO_PLANCK_SUM_MNU_EXCEEDED",
-                "COSMO_KAMLAND_ZEN_MBB_EXCLUDED", "COSMO_LEGEND_200_MBB_EXCLUDED",
-                "LEPTOGENESIS_WRONG_BARYON_SIGN", "LEPTOGENESIS_INSUFFICIENT_ETA_B",
-            }:
-                cfg_hp.basin_hops = min(5, cfg_hp.basin_hops + 1)
-                cfg_hp.batch_size = min(128, int(cfg_hp.batch_size * 1.5))
-            elif code in {
-                "PROTON_DECAY_SUPER_K_EXCLUDED",
-                "PROTON_DECAY_HYPER_K_EXCLUDED",
-                "UNIFICATION_NON_CONVERGENT",
-                "UNIFICATION_UNPHYSICAL_HIERARCHY",
-            }:
-                # Escalate PS_422 -> LR_3221 when Hyper-K excludes PS_422 (higher M_GUT / tau_p)
-                if code == "PROTON_DECAY_HYPER_K_EXCLUDED" and cfg_hp.intermediate_chain == "PS_422":
-                    cfg_hp.intermediate_chain = "LR_3221"
-                elif cfg_hp.intermediate_chain != "PS_422":
-                    cfg_hp.intermediate_chain = "PS_422"
-                else:
-                    cfg_hp.intermediate_chain = "LR_3221"
+            apply_repair_hyperparams(
+                cfg_hp, code, key=key, lam_gut_by_config=self.lam_gut_by_config
+            )
         else:
-            mode, ordering, use_t2, w_cp = self._grid[self._cursor % len(self._grid)]
-            key = (mode, ordering, use_t2, w_cp)
+            key = self._grid[self._cursor % len(self._grid)]
+            mode, ordering, use_t2, w_cp = key
             cfg_hp = self.get_config_hp(key)
             self._cursor += 1
 
@@ -286,10 +245,29 @@ class YukawaProposalAddon:
         best_score = (9, float("inf"))
         chi2_mz_hist: list[float] = []
 
-        # Optionally load latest trained ConditionalYukawaFlowPrior for warm-starting
-        flow_prior, self._last_flow_version_tag = load_gated_flow_prior(
-            self.ckpt_root_dir, extractor, cfg, self.device
+        cfg_round = self._rounds_by_config.get(key, 0)
+        self._rounds_by_config[key] = cfg_round + 1
+        sec_streak = self._sector_streak_by_config.get(key, 0)
+        force_cold = should_force_cold_start(
+            mode=cfg.mode,
+            cfg_round=cfg_round,
+            sec_streak=sec_streak,
+            cfg_hp=cfg_hp,
+            is_repair=(repair is not None),
         )
+        # Optionally load latest trained ConditionalYukawaFlowPrior for warm-starting
+        if force_cold:
+            flow_prior, self._last_flow_version_tag = None, None
+            logger.info(
+                "Cold-start exploration round for %s (round=%d, sector_streak=%d).",
+                cfg.label,
+                cfg_round,
+                sec_streak,
+            )
+        else:
+            flow_prior, self._last_flow_version_tag = load_gated_flow_prior(
+                self.ckpt_root_dir, extractor, cfg, self.device
+            )
 
         escape_basin_codes = {
             "LEPTOGENESIS_WRONG_BARYON_SIGN", "LEPTOGENESIS_INSUFFICIENT_ETA_B",
@@ -298,9 +276,14 @@ class YukawaProposalAddon:
             "COSMO_KAMLAND_ZEN_MBB_EXCLUDED", "COSMO_LEGEND_200_MBB_EXCLUDED",
         }
         prev_best_mz = self.best_chi2_mz_by_config.get(key, float("inf"))
-        reuse_prior_basin = prev_best_mz <= 2.0 * cfg_hp.max_mz_chi2_accept and (
-            repair is None or repair.violation_code not in escape_basin_codes
+        reuse_prior_basin = (
+            (not force_cold)
+            and prev_best_mz <= 2.0 * cfg_hp.max_mz_chi2_accept
+            and (repair is None or repair.violation_code not in escape_basin_codes)
         )
+        secondary_pool: dict[
+            tuple[int, int, int, int], tuple[int, YukawaFitResult, GUTTargetBenchmarks, float]
+        ] = {}
         prev_fit_state = self.best_state_by_config.get(key) if reuse_prior_basin else None
         prev_chi2_gut = float("inf")
         best_next_target, best_next_lam = cur_target, cur_lam_gut
@@ -345,6 +328,14 @@ class YukawaProposalAddon:
             if math.isfinite(fit.chi2_total):
                 prev_fit_state = fit.state_dict
                 prev_chi2_gut = fit.chi2_total
+            merge_secondary_fits(
+                secondary_pool,
+                fit.secondary_fits,
+                s_idx=s_idx,
+                cur_target=cur_target,
+                cur_lam_gut=cur_lam_gut,
+                max_chi2_accept=cfg_hp.max_chi2_accept,
+            )
             pkg = package_yukawa_fit_as_bridge(
                 extractor,
                 fit,
@@ -352,48 +343,12 @@ class YukawaProposalAddon:
                 gates=gates,
                 source_hash=src_hash,
             )
-            rt = verify_gut_boundary_at_mz(
-                pkg.boundary_export,
+            rt = evaluate_rg_and_lepto_step(
+                pkg,
                 ordering=iter_cfg.ordering,
-                g_gut=cfg_hp.g_gut,
-                lam_gut=cur_lam_gut,
-                loop_order=cfg_hp.rg_loop_order,
-                points_per_segment=cfg_hp.rg_points_per_segment,
-                jet_subset="full_flavor_invariants",
-                max_mz_chi2_accept=cfg_hp.max_mz_chi2_accept,
-                min_higgs_lambda_bound=cfg_hp.min_higgs_lambda_bound,
-                intermediate_chain=cfg_hp.intermediate_chain,
-                enforce_hyper_k_10yr=cfg_hp.enforce_hyper_k_10yr,
+                cur_lam_gut=cur_lam_gut,
+                cfg_hp=cfg_hp,
             )
-            lc_cfg = LeptogenesisCosmoGateConfig(
-                enforce_leptogenesis_sign=cfg_hp.enforce_leptogenesis,
-                enforce_leptogenesis_magnitude=cfg_hp.enforce_leptogenesis,
-                eta_b_min_ratio=cfg_hp.eta_b_min_ratio,
-                eta_b_max_ratio=cfg_hp.eta_b_max_ratio,
-                sum_mnu_policy=(
-                    cfg_hp.sum_mnu_policy_io
-                    if iter_cfg.ordering == "IO"
-                    else cfg_hp.sum_mnu_policy
-                ),
-                enforce_kamland_zen_strict=cfg_hp.enforce_kamland_zen_strict,
-            )
-            if not rt.rg_result.hit_landau_pole:
-                _, _, lc_checks, lc_syms = evaluate_leptogenesis_and_cosmo(
-                    pkg.boundary_export,
-                    rg_result=rt.rg_result,
-                    ordering=iter_cfg.ordering,
-                    gate_cfg=lc_cfg,
-                )
-                merged_bridge = rt.bridge.model_copy(update={
-                    "commuting_checks": list(rt.bridge.commuting_checks) + lc_checks,
-                    "symbol_dictionary": {**rt.bridge.symbol_dictionary, **lc_syms},
-                })
-                rt = dataclasses.replace(
-                    rt,
-                    bridge=merged_bridge,
-                    bridge_hash=hash_bridge_morphism(merged_bridge),
-                    accepted=(rt.accepted and all(c.exact_symbolic_match for c in lc_checks)),
-                )
             chi2_mz_hist.append(rt.chi2_mz_total)
 
             # Rank by (UV+IR acceptance, IR acceptance, finite non-Landau, lowest M_Z chi2)
@@ -447,6 +402,28 @@ class YukawaProposalAddon:
         elif reuse_prior_basin and best_mz >= prev_best_mz - 0.5:
             self.best_state_by_config.pop(key, None)
 
+        primary_sec = extract_fit_sign_sector(best_fit)
+        update_sector_streak(
+            mode=best_fit.config.mode,
+            key=key,
+            primary_sec=primary_sec,
+            sec_streak=sec_streak,
+            accepted=(best_pkg.accepted and best_rt.accepted),
+            force_cold=force_cold,
+            last_sector_by_config=self._last_sector_by_config,
+            sector_streak_by_config=self._sector_streak_by_config,
+        )
+
+        secondary_cands = evaluate_secondary_sector_fits(
+            extractor,
+            secondary_pool,
+            primary_sector=primary_sec,
+            gates=gates,
+            src_hash=src_hash,
+            cfg_hp=cfg_hp,
+            max_exports=cfg_hp.max_secondary_sector_exports,
+        )
+
         logger.info(
             "%s",
             format_shooting_telemetry(
@@ -455,6 +432,8 @@ class YukawaProposalAddon:
         )
 
         tag = f"yukawa_{best_fit.config.label.replace('|', '_')}_shoot{len(chi2_mz_hist)}"
+        if force_cold:
+            tag = f"cold_{tag}"
         if repair is not None:
             tag = f"repair_{repair.violation_code.lower()}_{tag}"
 
@@ -466,4 +445,5 @@ class YukawaProposalAddon:
             chi2_mz_history=tuple(chi2_mz_hist),
             parent_hashes=parent_hashes,
             ood_regime_tag=tag,
+            secondary_candidates=secondary_cands,
         )

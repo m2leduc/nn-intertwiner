@@ -364,6 +364,7 @@ class BaseTrainingGenerator(ABC, Generic[SampleT]):
         *,
         blob_store: LocalArtifactStore | None = None,
         limit: int = 64,
+        blob_limit: int | None = None,
         after_id: int | None = None,
         mark_consumed: bool = False,
     ) -> dict[str, int]:
@@ -378,8 +379,9 @@ class BaseTrainingGenerator(ABC, Generic[SampleT]):
         if rows:
             self._last_feedback_id = max(self._last_feedback_id, *(r.feedback_id for r in rows))
             self.curriculum.last_feedback_id = max(self.curriculum.last_feedback_id, self._last_feedback_id)
+        eff_blob_limit = limit if blob_limit is None else int(blob_limit)
         return await asyncio.to_thread(
-            self.ingest_feedback, rows, blob_store=blob_store, blob_limit=limit
+            self.ingest_feedback, rows, blob_store=blob_store, blob_limit=eff_blob_limit
         )
 
     def mix_batch(

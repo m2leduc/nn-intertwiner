@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Sequence
 
 import numpy as np
 import torch
@@ -21,8 +22,45 @@ from intertwiner.spin10_yukawa_observables import (
 # PART B: Amortized Spin(10) Yukawa Forward-Inverse Generator & Flow Prior
 # =============================================================================
 
-CONDITION_DIM = 20
-BINARY_CONDITION_INDICES: tuple[int, ...] = (18, 19)
+LEGACY_CONDITION_DIM = 20
+CONDITION_DIM = 24
+BINARY_CONDITION_INDICES: tuple[int, ...] = (18, 19, 20, 21, 22, 23)
+DEFAULT_SIGN_SECTOR: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
+
+
+def _parse_sign_bit(val: object) -> float:
+    """Validate a finite numeric sign indicator (rejecting bool/str/NaN) and map to +/-1.0."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Expected numeric sign indicator, got {type(val).__name__}: {val!r}.")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"Sign indicator must be finite, got {val!r}.")
+    return 1.0 if fval >= 0.0 else -1.0
+
+
+def align_condition_array(
+    cond: np.ndarray,
+    *,
+    target_dim: int = CONDITION_DIM,
+    sign_sector: Sequence[float] | None = None,
+) -> np.ndarray:
+    """Align legacy 20-D or sign-conditioned 24-D condition vectors to `target_dim`."""
+    arr = np.asarray(cond, dtype=np.float64).reshape(-1)
+    if arr.shape[0] == target_dim:
+        return arr
+    if arr.shape[0] == LEGACY_CONDITION_DIM and target_dim == CONDITION_DIM:
+        if (
+            sign_sector is not None
+            and not isinstance(sign_sector, (str, bytes))
+            and len(sign_sector) == 4
+        ):
+            signs = np.asarray([_parse_sign_bit(v) for v in sign_sector], dtype=np.float64)
+        else:
+            signs = np.asarray(DEFAULT_SIGN_SECTOR, dtype=np.float64)
+        return np.concatenate([arr, signs], axis=0)
+    if arr.shape[0] == CONDITION_DIM and target_dim == LEGACY_CONDITION_DIM:
+        return arr[:LEGACY_CONDITION_DIM].copy()
+    raise ValueError(f"Cannot align condition vector of length {arr.shape[0]} to {target_dim}.")
 
 def _parse_ordering_from_label(label: str) -> NeutrinoOrdering:
     """Parse neutrino mass ordering ('NO' or 'IO') from arbitrary delimited config labels."""
@@ -79,17 +117,40 @@ class TextureParameterCodec:
                 pos += sz
 
 def encode_observables_condition(
-    obs: FlavorObservables, *, include_type_ii: bool = False
+    obs: FlavorObservables,
+    *,
+    include_type_ii: bool = False,
+    y126_diag_signs: torch.Tensor | None = None,
+    vL_sign: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
-    Encode batched FlavorObservables into a smooth, scale-balanced 20-D FP64
-    condition vector c for ConditionalYukawaFlowPrior (supports both NO & IO).
+    Encode batched FlavorObservables + discrete M3 Sylvester sign sector into a
+    smooth, scale-balanced 24-D FP64 condition vector c for ConditionalYukawaFlowPrior.
     """
     eps = 1e-18
     ord_sign = 1.0 if obs.ordering == "NO" else -1.0
     t2_flag = 1.0 if include_type_ii else 0.0
     B_shape = obs.ckm_s12.shape
     dev = obs.ckm_s12.device
+
+    if y126_diag_signs is None:
+        s_y126 = torch.ones((*B_shape, 3), dtype=torch.float64, device=dev)
+    else:
+        s_raw = y126_diag_signs.to(device=dev, dtype=torch.float64)
+        s_y126 = torch.where(
+            torch.isfinite(s_raw),
+            torch.where(s_raw >= 0.0, 1.0, -1.0),
+            s_raw,
+        ).reshape(*B_shape, 3)
+    if (not include_type_ii) or vL_sign is None:
+        s_vl = torch.ones((*B_shape, 1), dtype=torch.float64, device=dev)
+    else:
+        vl_raw = vL_sign.to(device=dev, dtype=torch.float64)
+        s_vl = torch.where(
+            torch.isfinite(vl_raw),
+            torch.where(vl_raw >= 0.0, 1.0, -1.0),
+            vl_raw,
+        ).reshape(*B_shape, 1)
 
     parts = [
         torch.log10(torch.clamp(obs.m_u_gev, min=eps)),                           # 3
@@ -106,18 +167,31 @@ def encode_observables_condition(
         obs.pmns_sin2_13.unsqueeze(-1),                                           # 1
         torch.full((*B_shape, 1), ord_sign, dtype=torch.float64, device=dev),     # 1
         torch.full((*B_shape, 1), t2_flag, dtype=torch.float64, device=dev),      # 1
+        s_y126,                                                                   # 3
+        s_vl,                                                                     # 1
     ]
-    return torch.cat(parts, dim=-1)  # (..., 20)
+    return torch.cat(parts, dim=-1)  # (..., 24)
 
 def encode_gut_target_condition(
     target: GUTTargetBenchmarks,
     *,
     include_type_ii: bool = False,
+    y126_diag_signs: Sequence[float] | None = None,
+    vL_sign: float = 1.0,
     device: torch.device | None = None,
 ) -> torch.Tensor:
-    """Encode a PDG/NuFIT 6.0 GUTTargetBenchmarks into the exact same 20-D condition vector."""
+    """Encode a PDG/NuFIT 6.0 GUTTargetBenchmarks + sign sector into the 24-D condition vector."""
     dev = device or torch.device("cpu")
     ord_sign = 1.0 if target.ordering == "NO" else -1.0
+    if (
+        y126_diag_signs is not None
+        and not isinstance(y126_diag_signs, (str, bytes))
+        and len(y126_diag_signs) == 3
+    ):
+        s3 = [_parse_sign_bit(s) for s in y126_diag_signs]
+    else:
+        s3 = [1.0, 1.0, 1.0]
+    svl = _parse_sign_bit(vL_sign) if include_type_ii else 1.0
     vals = [
         *(math.log10(max(m, 1e-18)) for m in target.m_u_gev),
         *(math.log10(max(m, 1e-18)) for m in target.m_d_gev),
@@ -133,6 +207,8 @@ def encode_gut_target_condition(
         target.pmns_sin2_13,
         ord_sign,
         1.0 if include_type_ii else 0.0,
+        *s3,
+        svl,
     ]
     return torch.tensor(vals, dtype=torch.float64, device=dev)
 

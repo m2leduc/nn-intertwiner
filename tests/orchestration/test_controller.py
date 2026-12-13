@@ -3,6 +3,10 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import numpy as np
+import pytest
+
+from intertwiner.blackboard_ast import Rat
 from intertwiner.blackboard_controller import (
     BlackboardArtifactRow,
     InMemoryBlackboardStore,
@@ -202,3 +206,281 @@ def test_pass2_pass3_inmemory_gauge_fixed_coset_cap_and_yukawa_niche_window() ->
 
     assert defects["u"] == 0.0
     assert defects["nu"] == pytest.approx(2.0 / 3.0, rel=0.0, abs=1e-12)
+
+
+def test_yukawa_cold_start_policy_secondary_pool_and_multi_pair_ucb_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    import torch
+
+    from intertwiner.clifford_bridge_proposer import BridgeMorphism, CommutingCheck
+    from intertwiner.off_blackboard_store import LocalArtifactStore
+    from intertwiner.spin10_yukawa_blackboard import YukawaOuterSearchController
+    from intertwiner.spin10_yukawa_blackboard.models import (
+        SecondaryYukawaCandidate,
+        ShotYukawaRoundResult,
+        YukawaAcceptanceGates,
+        YukawaBridgePackage,
+    )
+    from intertwiner.spin10_yukawa_blackboard.proposal_policy import (
+        merge_secondary_fits,
+        should_force_cold_start,
+        update_sector_streak,
+    )
+    from intertwiner.spin10_yukawa_blackboard.shooting_helpers import (
+        YukawaAdaptiveHyperparams,
+        evaluate_secondary_sector_fits,
+    )
+    from intertwiner.spin10_yukawa_observables import GUTTargetBenchmarks
+    from intertwiner.spin10_yukawa_optimizer import OptimizerConfig, YukawaFitResult
+
+    hp = YukawaAdaptiveHyperparams(cold_start_interval=4, max_sector_streak_before_cold=3)
+    # 1. Cold-start policy: periodic applies to all modes, streak breaking only to M3, never on repairs
+    assert not should_force_cold_start(
+        mode="M3_10_126_120_scpv", cfg_round=0, sec_streak=0, cfg_hp=hp, is_repair=False
+    )
+    assert should_force_cold_start(
+        mode="M1_10_126", cfg_round=4, sec_streak=0, cfg_hp=hp, is_repair=False
+    )
+    assert not should_force_cold_start(
+        mode="M1_10_126", cfg_round=2, sec_streak=5, cfg_hp=hp, is_repair=False
+    )
+    assert should_force_cold_start(
+        mode="M3_10_126_120_scpv", cfg_round=2, sec_streak=3, cfg_hp=hp, is_repair=False
+    )
+    assert not should_force_cold_start(
+        mode="M3_10_126_120_scpv", cfg_round=4, sec_streak=4, cfg_hp=hp, is_repair=True
+    )
+
+    last_sec: dict[tuple[object, ...], tuple[int, int, int, int]] = {}
+    streaks: dict[tuple[object, ...], int] = {}
+    key_m3 = ("M3_10_126_120_scpv", "NO", True, 0.0)
+    update_sector_streak(
+        mode="M3_10_126_120_scpv",
+        key=key_m3,  # type: ignore[arg-type]
+        primary_sec=(1, -1, 1, 1),
+        sec_streak=0,
+        accepted=True,
+        force_cold=False,
+        last_sector_by_config=last_sec,  # type: ignore[arg-type]
+        sector_streak_by_config=streaks,  # type: ignore[arg-type]
+    )
+    update_sector_streak(
+        mode="M3_10_126_120_scpv",
+        key=key_m3,  # type: ignore[arg-type]
+        primary_sec=(1, -1, 1, 1),
+        sec_streak=streaks[key_m3],
+        accepted=True,
+        force_cold=False,
+        last_sector_by_config=last_sec,  # type: ignore[arg-type]
+        sector_streak_by_config=streaks,  # type: ignore[arg-type]
+    )
+    assert streaks[key_m3] == 2
+    update_sector_streak(
+        mode="M3_10_126_120_scpv",
+        key=key_m3,  # type: ignore[arg-type]
+        primary_sec=(1, -1, 1, 1),
+        sec_streak=streaks[key_m3],
+        accepted=True,
+        force_cold=True,
+        last_sector_by_config=last_sec,  # type: ignore[arg-type]
+        sector_streak_by_config=streaks,  # type: ignore[arg-type]
+    )
+    assert streaks[key_m3] == 0
+
+    # 2. merge_secondary_fits must not overwrite a UV-viable fit with a degraded later fit
+    def _dummy_fit(chi2: float, signs: list[float], vl: float = 1.0) -> YukawaFitResult:
+        z3 = np.zeros((3, 3), dtype=np.complex128)
+        return YukawaFitResult(
+            config=OptimizerConfig(mode="M3_10_126_120_scpv", ordering="NO", include_type_ii=True),
+            chi2_total=chi2,
+            loss_total=chi2,
+            n_observables=18,
+            n_free_params=17,
+            chi2_breakdown={},
+            viability=SimpleNamespace(all_gates_passed=True),  # type: ignore[arg-type]
+            Y10=z3, Y126=z3, Y120=None,
+            v10=np.zeros(10, dtype=np.complex128),
+            v126=np.zeros(126, dtype=np.complex128),
+            v120=None,
+            M_u=z3, M_d=z3, M_e=z3, M_nu_D=z3, M_R=z3, M_L=z3, M_nu_light_ev=z3,
+            observables_summary={},
+            state_dict={
+                "y126_diag_signs": torch.tensor([signs], dtype=torch.float64),
+                "vL_sign": torch.tensor([vl], dtype=torch.float64),
+            },
+            elapsed_sec=0.0,
+            n_effective_params=17,
+        )
+
+    tgt = GUTTargetBenchmarks.nufit60("NO")
+    pool: dict[tuple[int, int, int, int], tuple[int, YukawaFitResult, GUTTargetBenchmarks, float]] = {}
+    good_s0 = _dummy_fit(8.5, [-1.0, 1.0, 1.0], -1.0)
+    bad_s1 = _dummy_fit(46.0, [-1.0, 1.0, 1.0], -1.0)
+    better_s1 = _dummy_fit(12.0, [-1.0, 1.0, 1.0], -1.0)
+    merge_secondary_fits(pool, [good_s0], s_idx=0, cur_target=tgt, cur_lam_gut=0.04, max_chi2_accept=25.0)
+    merge_secondary_fits(pool, [bad_s1], s_idx=1, cur_target=tgt, cur_lam_gut=0.04, max_chi2_accept=25.0)
+    assert pool[(-1, 1, 1, -1)][0] == 0 and pool[(-1, 1, 1, -1)][1].chi2_total == 8.5
+    merge_secondary_fits(pool, [better_s1], s_idx=1, cur_target=tgt, cur_lam_gut=0.04, max_chi2_accept=25.0)
+    assert pool[(-1, 1, 1, -1)][0] == 1 and pool[(-1, 1, 1, -1)][1].chi2_total == 12.0
+
+    # 3. evaluate_secondary_sector_fits short-circuits UV-rejected fits before calling 2-loop RG
+    import intertwiner.rg_gauge_yukawa_blackboard as rg_bb_mod
+    import intertwiner.spin10_yukawa_blackboard.shooting_helpers as sh_mod
+
+    rg_calls = 0
+
+    def _fake_pkg(_ext: object, f: YukawaFitResult, **_kw: object) -> YukawaBridgePackage:
+        return YukawaBridgePackage(
+            bridge=BridgeMorphism(
+                source_hash="a" * 64,
+                target_hash=None,
+                morphism_kind="UV_TO_IR_SYMMETRY_BREAKING",
+                symbol_dictionary={"c": Rat(1)},
+                commuting_checks=[],
+            ),
+            bridge_hash="b" * 64,
+            higgs_report=SimpleNamespace(unbroken_dim=9),  # type: ignore[arg-type]
+            boundary_export=SimpleNamespace(v_ew_gev=174.104),  # type: ignore[arg-type]
+            boundary_hash="c" * 64,
+            niche=("yukawa_fit",),
+            accepted=(f.chi2_total < 20.0),
+        )
+
+    def _counting_rg(*_a: object, **_kw: object) -> object:
+        nonlocal rg_calls
+        rg_calls += 1
+        return SimpleNamespace(
+            rg_result=SimpleNamespace(hit_landau_pole=True),
+            bridge=BridgeMorphism(
+                source_hash="a" * 64,
+                target_hash=None,
+                morphism_kind="RG_FLOW_LIFT",
+                symbol_dictionary={"c": Rat(1)},
+                commuting_checks=[],
+            ),
+            chi2_mz_total=10.0,
+            accepted=True,
+        )
+
+    monkeypatch.setattr(sh_mod, "package_yukawa_fit_as_bridge", _fake_pkg)
+    monkeypatch.setattr(rg_bb_mod, "verify_gut_boundary_at_mz", _counting_rg)
+    pool_uv = {
+        (-1, -1, 1, 1): (1, _dummy_fit(30.0, [-1.0, -1.0, 1.0]), tgt, 0.04),  # UV rejected (chi2>=20)
+        (-1, 1, -1, 1): (0, _dummy_fit(9.0, [-1.0, 1.0, -1.0]), tgt, 0.04),    # UV accepted -> calls RG
+    }
+    res_sec = evaluate_secondary_sector_fits(
+        SimpleNamespace(),  # type: ignore[arg-type]
+        pool_uv,
+        primary_sector=(1, 1, 1, 1),
+        gates=YukawaAcceptanceGates(),
+        src_hash="a" * 64,
+        cfg_hp=hp,
+        max_exports=2,
+    )
+    assert res_sec == ()
+    assert rg_calls == 1
+
+    # 4. YukawaOuterSearchController submits only strictly accepted secondary pairs and normalizes UCB1 weights
+    from dataclasses import dataclass
+
+    from intertwiner._contracts import GUTYukawaBoundaryExport
+
+    @dataclass(frozen=True)
+    class _FakeRT:
+        bridge: BridgeMorphism
+        bridge_hash: str
+        chi2_mz_total: float
+        rg_result: object
+        jet_segments: tuple[object, ...]
+        jet_samples: tuple[object, ...]
+        accepted: bool
+
+    def _make_cand(label_idx: int, accepted: bool) -> SecondaryYukawaCandidate:
+        z3 = np.eye(3, dtype=np.complex128) * (0.01 * (label_idx + 1))
+        b_exp = GUTYukawaBoundaryExport(
+            bridge_hash="0" * 64,
+            config_label=f"M3_10_126_120_scpv|NO|TypeI+II|delta_pred_{label_idx}",
+            v_ew_gev=174.104,
+            Y_u=z3, Y_d=z3, Y_e=z3, Y_nu=z3,
+            M_R_gev=np.diag([1e10, 1e11, 1e12]).astype(np.complex128),
+            M_L_gev=np.zeros((3, 3), dtype=np.complex128),
+            M_nu_light_ev=np.diag([0.005, 0.01, 0.05]).astype(np.complex128),
+        )
+        uv_br = BridgeMorphism(
+            source_hash="a" * 64,
+            target_hash=None,
+            target_label=f"uv_{label_idx}",
+            morphism_kind="UV_TO_IR_SYMMETRY_BREAKING",
+            symbol_dictionary={"idx": Rat(label_idx + 1)},
+            commuting_checks=[
+                CommutingCheck(
+                    source_op="uv_ok",
+                    target_op="uv_ok",
+                    exact_symbolic_match=accepted,
+                    discrepancy_norm=0.0 if accepted else 1.0,
+                )
+            ],
+        )
+        rg_br = BridgeMorphism(
+            source_hash="a" * 64,
+            target_hash=None,
+            target_label=f"rg_{label_idx}",
+            morphism_kind="RG_FLOW_LIFT",
+            symbol_dictionary={"idx_mz": Rat(label_idx + 10)},
+            commuting_checks=[],
+        )
+        pkg = YukawaBridgePackage(
+            bridge=uv_br,
+            bridge_hash=f"{label_idx + 1:064x}",
+            higgs_report=SimpleNamespace(unbroken_dim=9),  # type: ignore[arg-type]
+            boundary_export=b_exp,
+            boundary_hash=b_exp.content_hash(),
+            niche=("yukawa_fit", "M3_10_126_120_scpv", "NO", "TypeI+II", "delta_pred", f"t{label_idx}"),
+            accepted=accepted,
+        )
+        rt = _FakeRT(
+            bridge=rg_br,
+            bridge_hash=f"{label_idx + 10:064x}",
+            chi2_mz_total=5.0 + label_idx,
+            rg_result=SimpleNamespace(loop_order=2, hit_landau_pole=False),
+            jet_segments=(),
+            jet_samples=(),
+            accepted=accepted,
+        )
+        return SecondaryYukawaCandidate(
+            uv_package=pkg,
+            fit=_dummy_fit(4.0 + label_idx, [1.0, -1.0 if label_idx else 1.0, 1.0]),
+            round_trip=rt,  # type: ignore[arg-type]
+        )
+
+    prim = _make_cand(0, accepted=True)
+    sec_pass = _make_cand(1, accepted=True)
+    sec_fail = _make_cand(2, accepted=False)
+    shot = ShotYukawaRoundResult(
+        uv_package=prim.uv_package,
+        fit=prim.fit,
+        round_trip=prim.round_trip,
+        shooting_iterations_run=2,
+        chi2_mz_history=(8.0, 5.0),
+        parent_hashes=(),
+        ood_regime_tag="yukawa_M3_NO_shoot2",
+        secondary_candidates=(sec_pass, sec_fail),
+    )
+
+    store = InMemoryBlackboardStore()
+    bstore = LocalArtifactStore(tmp_path / "ctrl_blobs")
+    y_ctrl = YukawaOuterSearchController(store, blob_store=bstore, seed=11)
+    monkeypatch.setattr(y_ctrl, "_select_arm", lambda: ("yukawa_fit", None))
+    monkeypatch.setattr(y_ctrl.yukawa_addon, "propose_with_shooting", lambda *_a, **_kw: shot)
+    monkeypatch.setattr(bstore, "put_coupled_rg_result", lambda _rg: bstore.put_gut_boundary(prim.uv_package.boundary_export))
+
+    summary = asyncio.run(y_ctrl.run_one_round(1))
+    # Primary + 1 accepted secondary = 2 pairs = 4 artifacts (rejected secondary omitted)
+    assert len(summary.submitted_hashes) == 4
+    assert y_ctrl.memory.arms["yukawa_fit"].pulls == 1
+    weights = [y_ctrl.memory.submitted_weight_by_hash[h] for h in summary.submitted_hashes]
+    assert weights == [pytest.approx(0.25)] * 4
+    assert sum(weights) == pytest.approx(1.0)
