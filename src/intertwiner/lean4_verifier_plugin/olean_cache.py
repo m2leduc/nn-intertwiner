@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-from intertwiner._shared import run_sandboxed_subprocess
+from intertwiner._shared import atomic_write_text, run_sandboxed_subprocess
 
 from .prelude import LEAN4_CORE_PRELUDE
 
@@ -99,12 +99,10 @@ def _ensure_olean_module(
     if olean_path.is_file() and lean_path.is_file():
         return olean_path
 
-    # Write source atomically and compile to a sibling temp .olean, then os.replace
-    tmp_lean = pkg_dir / f".{module_name}_{uuid.uuid4().hex}.lean"
+    # Write source atomically and compile to a sibling temp .olean, then fsync + os.replace
     tmp_olean = pkg_dir / f".{module_name}_{uuid.uuid4().hex}.olean"
     try:
-        tmp_lean.write_text(source_text, encoding="utf-8")
-        os.replace(tmp_lean, lean_path)
+        atomic_write_text(lean_path, source_text)
         env = dict(os.environ)
         if extra_lean_path is not None:
             prev = env.get("LEAN_PATH", "")
@@ -124,13 +122,17 @@ def _ensure_olean_module(
             )
             tmp_olean.unlink(missing_ok=True)
             return None
+        with open(tmp_olean, "rb") as fh:
+            os.fsync(fh.fileno())
         os.replace(tmp_olean, olean_path)
         return olean_path
     except OSError as exc:
         logger.debug("Lean 4 prelude .olean cache I/O error: %s", exc)
-        tmp_lean.unlink(missing_ok=True)
         tmp_olean.unlink(missing_ok=True)
         return None
+    except BaseException:
+        tmp_olean.unlink(missing_ok=True)
+        raise
 
 
 _PRELUDE_SPLIT_MARKER = "\nopen PhysicsBlackboard\n"

@@ -211,3 +211,95 @@ def test_cold_interpreter_import_isolation() -> None:
         "spin10_yukawa_blackboard",
     ):
         subprocess.run([sys.executable, "-c", f"import intertwiner.{mod}"], check=True)
+
+
+def test_sandboxed_subprocess_kills_grandchild_group_on_timeout_and_abort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import time
+
+    pid_file = tmp_path / "grandchild.pid"
+    spawn_script = (
+        "import pathlib, subprocess, sys, time; "
+        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); "
+        "time.sleep(30)"
+    )
+    res = _shared.run_sandboxed_subprocess([sys.executable, "-c", spawn_script], timeout_sec=0.5)
+    assert res.timed_out is True
+    assert res.returncode == -1
+    gpid = int(pid_file.read_text(encoding="utf-8").strip())
+    # Wait briefly for OS reaping of killed grandchild in process group
+    alive = True
+    for _ in range(20):
+        try:
+            os.kill(gpid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+            break
+    assert alive is False
+
+    # BaseException (e.g., KeyboardInterrupt) must also kill the entire process group
+    pid_file2 = tmp_path / "grandchild2.pid"
+    spawn_script2 = spawn_script.replace(str(pid_file), str(pid_file2))
+    real_popen = subprocess.Popen
+
+    class _AbortingPopen(real_popen):  # type: ignore[misc]
+        def communicate(self, input: Any = None, timeout: float | None = None) -> tuple[str, str]:
+            for _ in range(40):
+                if pid_file2.is_file():
+                    break
+                time.sleep(0.025)
+            raise KeyboardInterrupt("simulated SIGINT")
+
+    monkeypatch.setattr(_shared.subprocess, "Popen", _AbortingPopen)
+    with pytest.raises(KeyboardInterrupt, match="simulated SIGINT"):
+        _shared.run_sandboxed_subprocess([sys.executable, "-c", spawn_script2], timeout_sec=5.0)
+    gpid2 = int(pid_file2.read_text(encoding="utf-8").strip())
+    alive2 = True
+    for _ in range(20):
+        try:
+            os.kill(gpid2, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive2 = False
+            break
+    assert alive2 is False
+
+
+def test_install_shutdown_signal_handlers_cleans_up() -> None:
+    import asyncio
+    import signal
+
+    async def _exercise() -> tuple[list[int], list[int]]:
+        added: list[int] = []
+        removed: list[int] = []
+        loop = asyncio.get_running_loop()
+        orig_add = loop.add_signal_handler
+        orig_rem = loop.remove_signal_handler
+
+        def _rec_add(sig: int, cb: Any, *args: Any) -> None:
+            added.append(int(sig))
+            orig_add(sig, cb, *args)
+
+        def _rec_rem(sig: int) -> bool:
+            removed.append(int(sig))
+            return orig_rem(sig)
+
+        loop.add_signal_handler = _rec_add  # type: ignore[method-assign]
+        loop.remove_signal_handler = _rec_rem  # type: ignore[method-assign]
+        try:
+            ev = asyncio.Event()
+            with _shared.install_shutdown_signal_handlers(ev):
+                assert added == [int(signal.SIGINT), int(signal.SIGTERM)]
+                assert removed == []
+            return added, removed
+        finally:
+            loop.add_signal_handler = orig_add  # type: ignore[method-assign]
+            loop.remove_signal_handler = orig_rem  # type: ignore[method-assign]
+
+    added, removed = asyncio.run(_exercise())
+    assert added == [int(signal.SIGINT), int(signal.SIGTERM)]
+    assert removed == [int(signal.SIGINT), int(signal.SIGTERM)]

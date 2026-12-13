@@ -3,17 +3,36 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import signal
 import subprocess
 import time
 from collections.abc import Sequence
 from typing import Any
 
-from intertwiner._shared import PGError, default_worker_id, open_async_pg_connection, strict_jsonb
+from intertwiner._shared import (
+    PGError,
+    default_worker_id,
+    install_shutdown_signal_handlers,
+    open_async_pg_connection,
+    strict_jsonb,
+)
 
 # --- Local 9-module mathematical-physics stack ---
 from .dispatcher import VerificationGateDispatcher
 from .models import GateEvaluationResult
+from .worker_sql import (
+    SQL_CLAIM_NEXT_JOB,
+    SQL_CLOSE_JOB_BEFORE_CERT,
+    SQL_CLOSE_TERMINAL_ARTIFACT_JOB,
+    SQL_CLOSE_TERMINAL_CONFLICT_JOB,
+    SQL_FAIL_MISSING_ARTIFACT_JOB,
+    SQL_INSERT_CERTIFICATE,
+    SQL_INSERT_EXPR_AST,
+    SQL_LOAD_ARTIFACT,
+    SQL_LOAD_BRIDGE_ENDPOINTS,
+    SQL_LOAD_PARENTS,
+    SQL_MARK_JOB_FAILED_OR_RETRY,
+    SQL_RECLAIM_STALE_JOBS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,16 +94,7 @@ class AsyncBlackboardWorker:
         async with conn.transaction():
             async with conn.cursor() as cur:
                 await cur.execute(
-                    """
-                    UPDATE verification_jobs
-                       SET status = CASE WHEN attempts < max_attempts THEN 'PENDING' ELSE 'FAILED' END,
-                           error_text = COALESCE(error_text, 'Reclaimed stale RUNNING job lock'),
-                           available_at = now(),
-                           finished_at = CASE WHEN attempts < max_attempts THEN NULL ELSE now() END
-                     WHERE status = 'RUNNING'
-                       AND requested_gate = ANY(%s)
-                       AND locked_at < now() - (%s || ' seconds')::INTERVAL
-                    """,
+                    SQL_RECLAIM_STALE_JOBS,
                     (list(self.allowed_gates), str(self.stale_lock_timeout_sec)),
                 )
                 reclaimed = int(cur.rowcount or 0)
@@ -129,18 +139,11 @@ class AsyncBlackboardWorker:
         async with conn.transaction():
             async with conn.cursor() as cur:
                 await cur.execute(
-                    """
-                    UPDATE verification_jobs
-                       SET status = %s,
-                           error_text = %s,
-                           available_at = now() + (%s || ' seconds')::INTERVAL,
-                           finished_at = CASE WHEN %s THEN NULL ELSE now() END
-                     WHERE job_id = %s
-                       AND worker_id = %s
-                       AND status = 'RUNNING'
-                    """,
+                    SQL_MARK_JOB_FAILED_OR_RETRY,
                     (
                         "PENDING" if retryable else "FAILED",
+                        retryable,
+                        retryable,
                         error_text[:2000],
                         str(backoff_sec),
                         retryable,
@@ -153,15 +156,7 @@ class AsyncBlackboardWorker:
         self, cur: Any, target_hash: str, artifact: dict[str, Any]
     ) -> list[dict[str, Any]]:
         """Load provenance parents (plus bridge endpoints if BRIDGE_MORPHISM)."""
-        await cur.execute(
-            """
-            SELECT a.canonical_hash, a.artifact_kind, a.epistemic_state, a.payload
-              FROM artifact_provenance p
-              JOIN blackboard_artifacts a ON a.canonical_hash = p.parent_hash
-             WHERE p.child_hash = %s
-            """,
-            (target_hash,),
-        )
+        await cur.execute(SQL_LOAD_PARENTS, (target_hash,))
         parents: list[dict[str, Any]] = list(await cur.fetchall())
         if artifact["artifact_kind"] == "BRIDGE_MORPHISM" and isinstance(artifact["payload"], dict):
             ep_hashes = [
@@ -174,14 +169,7 @@ class AsyncBlackboardWorker:
             ]
             if ep_hashes:
                 seen_p = {str(p["canonical_hash"]).strip() for p in parents}
-                await cur.execute(
-                    """
-                    SELECT canonical_hash, artifact_kind, epistemic_state, payload
-                      FROM blackboard_artifacts
-                     WHERE canonical_hash = ANY(%s)
-                    """,
-                    (ep_hashes,),
-                )
+                await cur.execute(SQL_LOAD_BRIDGE_ENDPOINTS, (ep_hashes,))
                 for row in await cur.fetchall():
                     if str(row["canonical_hash"]).strip() not in seen_p:
                         parents.append(row)
@@ -193,70 +181,21 @@ class AsyncBlackboardWorker:
         """Claim one pending job, resolve its artifact/parents, or return True/False if no gate work needed."""
         async with conn.transaction():
             async with conn.cursor(row_factory=dict_row) as cur:
-                await cur.execute(
-                    """
-                    WITH next_job AS (
-                        SELECT job_id
-                          FROM verification_jobs
-                         WHERE status = 'PENDING'
-                           AND available_at <= now()
-                           AND requested_gate = ANY(%s)
-                         ORDER BY priority DESC, available_at ASC
-                         LIMIT 1
-                           FOR UPDATE SKIP LOCKED
-                    )
-                    UPDATE verification_jobs j
-                       SET status = 'RUNNING',
-                           worker_id = %s,
-                           locked_at = now(),
-                           attempts = attempts + 1
-                      FROM next_job
-                     WHERE j.job_id = next_job.job_id
-                    RETURNING j.job_id, j.target_hash, j.requested_gate,
-                              j.attempts, j.max_attempts
-                    """,
-                    (list(self.allowed_gates), self.worker_id),
-                )
+                await cur.execute(SQL_CLAIM_NEXT_JOB, (list(self.allowed_gates), self.worker_id))
                 job = await cur.fetchone()
                 if job is None:
                     return False
 
-                await cur.execute(
-                    """
-                    SELECT canonical_hash, artifact_kind, epistemic_state,
-                           invariance_class, precision_floor, payload
-                      FROM blackboard_artifacts
-                     WHERE canonical_hash = %s
-                    """,
-                    (job["target_hash"],),
-                )
+                await cur.execute(SQL_LOAD_ARTIFACT, (job["target_hash"],))
                 artifact = await cur.fetchone()
 
                 if artifact is None:
-                    await cur.execute(
-                        """
-                        UPDATE verification_jobs
-                           SET status = 'FAILED',
-                               error_text = 'Target artifact not found in blackboard_artifacts',
-                               finished_at = now()
-                         WHERE job_id = %s
-                        """,
-                        (job["job_id"],),
-                    )
+                    await cur.execute(SQL_FAIL_MISSING_ARTIFACT_JOB, (job["job_id"], self.worker_id))
                     return True
 
                 # Skip already-terminal artifacts cleanly so duplicate jobs do not churn
                 if artifact["epistemic_state"] in ("FORMALLY_PROVEN", "REFUTED"):
-                    await cur.execute(
-                        """
-                        UPDATE verification_jobs
-                           SET status = 'DONE',
-                               error_text = NULL,
-                               finished_at = now()
-                         WHERE job_id = %s
-                        """,
-                        (job["job_id"],),
-                    )
+                    await cur.execute(SQL_CLOSE_TERMINAL_ARTIFACT_JOB, (job["job_id"], self.worker_id))
                     return True
 
                 parents = await self._load_job_parents(cur, str(job["target_hash"]), artifact)
@@ -278,13 +217,7 @@ class AsyncBlackboardWorker:
             async with conn.transaction():
                 async with conn.cursor() as cur:
                     await cur.execute(
-                        """
-                        UPDATE verification_jobs
-                           SET status = %s, finished_at = now(), error_text = %s
-                         WHERE job_id = %s
-                           AND worker_id = %s
-                           AND status = 'RUNNING'
-                        """,
+                        SQL_CLOSE_JOB_BEFORE_CERT,
                         (final_job_status, final_err_text, job["job_id"], self.worker_id),
                     )
                     if (cur.rowcount or 0) == 0:
@@ -295,12 +228,7 @@ class AsyncBlackboardWorker:
                         )
                         return
                     await cur.execute(
-                        """
-                        INSERT INTO verification_certificates (
-                            target_hash, verifier_engine, verdict, granted_state,
-                            checked_axioms, proof_or_log_hash, counterexample_witness, elapsed_ms
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                        """,
+                        SQL_INSERT_CERTIFICATE,
                         (
                             gate_res.target_hash,
                             gate_res.verifier_engine,
@@ -321,12 +249,7 @@ class AsyncBlackboardWorker:
                     )
                     for expr in derived_to_index:
                         await cur.execute(
-                            """
-                            INSERT INTO expr_ast_index (
-                                expr_hash, artifact_hash, role, label, is_monic, canonical_ast
-                            ) VALUES (%s, %s, %s, %s, %s, %s)
-                            ON CONFLICT DO NOTHING
-                            """,
+                            SQL_INSERT_EXPR_AST,
                             (
                                 expr.expr_hash,
                                 gate_res.target_hash,
@@ -355,11 +278,7 @@ class AsyncBlackboardWorker:
                     async with conn.transaction():
                         async with conn.cursor() as cur:
                             await cur.execute(
-                                """
-                                UPDATE verification_jobs
-                                   SET status = 'DONE', finished_at = now(), error_text = NULL
-                                 WHERE job_id = %s AND worker_id = %s AND status = 'RUNNING'
-                                """,
+                                SQL_CLOSE_TERMINAL_CONFLICT_JOB,
                                 (job["job_id"], self.worker_id),
                             )
                 except (PGError, OSError) as close_exc:
@@ -436,63 +355,58 @@ class AsyncBlackboardWorker:
         """Event-driven PostgreSQL LISTEN/NOTIFY loop with stale-lock reaping, reconnect & shutdown."""
         stop_event = asyncio.Event()
         self._stop_event = stop_event
-
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            try:
-                loop.add_signal_handler(sig, stop_event.set)
-            except (NotImplementedError, RuntimeError):
-                pass
-
         backoff = self.reconnect_backoff_sec
-        while not stop_event.is_set():
-            listen_conn = None
-            work_conn = None
-            try:
-                listen_conn = await open_async_pg_connection(psycopg, self.dsn, autocommit=True)
-                work_conn = await open_async_pg_connection(psycopg, self.dsn)
-                await listen_conn.execute("LISTEN blackboard_jobs;")
-                logger.info(
-                    "[%s] Listening for verification jobs (gates=%s) on PostgreSQL...",
-                    self.worker_id,
-                    ",".join(self.allowed_gates),
-                )
-                backoff = self.reconnect_backoff_sec
-                last_reap: float | None = None
+        with install_shutdown_signal_handlers(stop_event):
+            while not stop_event.is_set():
+                listen_conn = None
+                work_conn = None
+                try:
+                    listen_conn = await open_async_pg_connection(psycopg, self.dsn, autocommit=True)
+                    work_conn = await open_async_pg_connection(psycopg, self.dsn)
+                    await listen_conn.execute("LISTEN blackboard_jobs;")
+                    logger.info(
+                        "[%s] Listening for verification jobs (gates=%s) on PostgreSQL...",
+                        self.worker_id,
+                        ",".join(self.allowed_gates),
+                    )
+                    backoff = self.reconnect_backoff_sec
+                    last_reap: float | None = None
 
-                while not stop_event.is_set():
-                    now_mono = time.monotonic()
-                    if last_reap is None or (now_mono - last_reap >= max(10.0, self.stale_lock_timeout_sec / 4.0)):
-                        await self._reclaim_stale_jobs(work_conn)
-                        last_reap = now_mono
+                    while not stop_event.is_set():
+                        now_mono = time.monotonic()
+                        if last_reap is None or (
+                            now_mono - last_reap >= max(10.0, self.stale_lock_timeout_sec / 4.0)
+                        ):
+                            await self._reclaim_stale_jobs(work_conn)
+                            last_reap = now_mono
 
-                    while not stop_event.is_set() and await self.process_one_job(work_conn):
-                        pass
+                        while not stop_event.is_set() and await self.process_one_job(work_conn):
+                            pass
+                        if stop_event.is_set():
+                            break
+
+                        async for _ in listen_conn.notifies(timeout=self.poll_interval_sec, stop_after=1):
+                            break
+                except asyncio.CancelledError:
+                    break
+                except (PGError, OSError, TimeoutError) as exc:
                     if stop_event.is_set():
                         break
-
-                    async for _ in listen_conn.notifies(timeout=self.poll_interval_sec, stop_after=1):
-                        break
-            except asyncio.CancelledError:
-                break
-            except (PGError, OSError, TimeoutError) as exc:
-                if stop_event.is_set():
-                    break
-                logger.warning(
-                    "[%s] PostgreSQL connection error (%s); reconnecting in %.1fs...",
-                    self.worker_id,
-                    exc,
-                    backoff,
-                )
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=backoff)
-                except TimeoutError:
-                    pass
-                backoff = min(30.0, backoff * 2.0)
-            finally:
-                if work_conn is not None:
-                    with contextlib.suppress(PGError, OSError):
-                        await work_conn.close()
-                if listen_conn is not None:
-                    with contextlib.suppress(PGError, OSError):
-                        await listen_conn.close()
+                    logger.warning(
+                        "[%s] PostgreSQL connection error (%s); reconnecting in %.1fs...",
+                        self.worker_id,
+                        exc,
+                        backoff,
+                    )
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+                    except TimeoutError:
+                        pass
+                    backoff = min(30.0, backoff * 2.0)
+                finally:
+                    if work_conn is not None:
+                        with contextlib.suppress(PGError, OSError):
+                            await work_conn.close()
+                    if listen_conn is not None:
+                        with contextlib.suppress(PGError, OSError):
+                            await listen_conn.close()

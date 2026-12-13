@@ -419,6 +419,7 @@ class YukawaOuterSearchController(OuterSearchController):
             self.yukawa_addon.config_by_hash,
             self.yukawa_addon.last_boundary_exports,
             self.blob_links,
+            self._pending_yukawa_niches,
         )
         for cache_map in cache_maps:
             while len(cache_map) > 2048:

@@ -3,16 +3,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
-import signal
-import uuid
+from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
 
 import torch
 
 from intertwiner._contracts import CounterexampleRow
-from intertwiner._shared import load_json_file
+from intertwiner._shared import (
+    atomic_write_text,
+    install_shutdown_signal_handlers,
+    load_json_file,
+)
 
 from .models import (
     _EPISTEMIC_REWARD,
@@ -80,18 +82,15 @@ class OuterSearchController:
         if cpath is None:
             return
         try:
-            cpath.parent.mkdir(parents=True, exist_ok=True)
-            tmp = cpath.parent / f".{cpath.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-            tmp.write_text(
+            atomic_write_text(
+                cpath,
                 json.dumps(
                     {"last_seen_feedback_id": int(self.memory.last_seen_feedback_id)},
                     sort_keys=True,
                     allow_nan=False,
                 )
                 + "\n",
-                encoding="utf-8",
             )
-            os.replace(tmp, cpath)
         except OSError as exc:
             logger.warning("Failed to persist controller feedback cursor %s: %s", cpath, exc)
 
@@ -217,16 +216,8 @@ class OuterSearchController:
         if self.memory.last_seen_feedback_id > prev_cursor_id:
             self._persist_feedback_cursor()
 
-        # Bound in-memory tracking tables for long-running --rounds 0 daemons
-        if len(self.memory.seen_feedback_ids) > 4096:
-            self.memory.seen_feedback_ids = {
-                fid for fid in self.memory.seen_feedback_ids if fid >= self.memory.last_seen_feedback_id
-            }
-        if len(self.memory.submitted_by_arm) > 8192:
-            for sh in list(self.memory.submitted_by_arm.keys())[:-4096]:
-                if self.memory.scored_state_by_hash.get(sh) in terminal_states:
-                    self.memory.submitted_by_arm.pop(sh, None)
-                    self.memory.submitted_weight_by_hash.pop(sh, None)
+        # Bound all in-memory tracking tables for long-running --rounds 0 daemons
+        self.memory.evict_bounded()
 
         return verified, new_fb_count, len(matches)
 
@@ -408,36 +399,36 @@ class OuterSearchController:
 
     async def run(self, *, max_rounds: int | None = None, sleep_sec: float = 0.0) -> list[ControllerRoundSummary]:
         stop_event = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            try:
-                loop.add_signal_handler(sig, stop_event.set)
-            except (NotImplementedError, RuntimeError):
-                pass
-
-        summaries: list[ControllerRoundSummary] = []
-        r = 1
-        while (not stop_event.is_set()) and (max_rounds is None or r <= max_rounds):
-            summary = await self.run_one_round(r)
-            summaries.append(summary)
-            logger.info(
-                "[Round %02d] arm=%-11s | repair=%-5s | submitted=%d | fb_in=%d | niches=%d",
-                r,
-                summary.selected_arm,
-                str(summary.was_repair),
-                len(summary.submitted_hashes),
-                summary.counterexamples_ingested,
-                summary.discovered_niches_total,
-            )
-            if sleep_sec > 0.0:
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=sleep_sec)
-                except TimeoutError:
-                    pass
-            r += 1
-        # Final signal ingestion pass to record outcomes of the last round
-        await self.ingest_blackboard_signals()
-        return summaries
+        # Keep bounded recent history for unbounded --rounds 0 daemons; full list for finite runs.
+        summaries: list[ControllerRoundSummary] | deque[ControllerRoundSummary] = (
+            deque(maxlen=256) if max_rounds is None else []
+        )
+        with install_shutdown_signal_handlers(stop_event):
+            r = 1
+            while (not stop_event.is_set()) and (max_rounds is None or r <= max_rounds):
+                summary = await self.run_one_round(r)
+                summaries.append(summary)
+                logger.info(
+                    "[Round %02d] arm=%-11s | repair=%-5s | submitted=%d | fb_in=%d | niches=%d",
+                    r,
+                    summary.selected_arm,
+                    str(summary.was_repair),
+                    len(summary.submitted_hashes),
+                    summary.counterexamples_ingested,
+                    summary.discovered_niches_total,
+                )
+                if sleep_sec > 0.0 and not stop_event.is_set():
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=sleep_sec)
+                    except TimeoutError:
+                        pass
+                r += 1
+            if not stop_event.is_set():
+                # Final signal ingestion pass to record outcomes of the last round
+                await self.ingest_blackboard_signals()
+            else:
+                self._persist_feedback_cursor()
+        return list(summaries)
 
 # =============================================================================
 # 5. Offline Closed-Loop Dry-Run (Including Counterexample Injection & Repair)

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -484,3 +486,110 @@ def test_yukawa_cold_start_policy_secondary_pool_and_multi_pair_ucb_weights(
     weights = [y_ctrl.memory.submitted_weight_by_hash[h] for h in summary.submitted_hashes]
     assert weights == [pytest.approx(0.25)] * 4
     assert sum(weights) == pytest.approx(1.0)
+
+
+def test_search_memory_bounded_eviction_and_graceful_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from intertwiner.blackboard_controller.models import (
+        BoundedOrderedSet,
+        ControllerRoundSummary,
+        RepairTicket,
+        SearchMemory,
+    )
+
+    # 1. BoundedOrderedSet enforces FIFO/LRU eviction and set equality
+    bset: BoundedOrderedSet[str] = BoundedOrderedSet(max_size=3)
+    for k in ("a", "b", "c", "b", "d"):
+        bset.add(k)
+    assert list(bset) == ["c", "b", "d"]
+    assert bset == {"b", "c", "d"}
+    with pytest.raises(ValueError, match="max_size must be >= 1"):
+        BoundedOrderedSet(max_size=0)
+
+    # 2. SearchMemory.evict_bounded cleans terminal & non-terminal maps, queues, and sets
+    mem = SearchMemory()
+    for i in range(20):
+        h = f"{i:064x}"
+        mem.submitted_by_arm[h] = "coset_chain"
+        mem.submitted_weight_by_hash[h] = 1.0
+        mem.scored_state_by_hash[h] = "REFUTED" if i < 12 else "CONJECTURED"
+        mem.pending_niche_by_hash[h] = ("niche", i)
+        mem.seen_feedback_ids.add(i + 1)
+        mem.repair_queue.append(
+            RepairTicket(
+                source_feedback_id=i + 1,
+                failed_hash=h,
+                violation_code="TEST_FAIL",
+                target_arm="coset_chain",
+                patch_hint={},
+            )
+        )
+    mem.last_seen_feedback_id = 18
+    mem.evict_bounded(
+        max_tracked_hashes=6,
+        retain_tracked_hashes=4,
+        max_pending_niches=4,
+        max_seen_feedback_ids=5,
+        max_repair_queue=3,
+    )
+    assert len(mem.submitted_by_arm) <= 6
+    assert len(mem.scored_state_by_hash) <= 6
+    assert len(mem.submitted_weight_by_hash) <= 6
+    assert len(mem.pending_niche_by_hash) <= 4
+    assert len(mem.repair_queue) == 3
+    assert [t.source_feedback_id for t in mem.repair_queue] == [18, 19, 20]
+    assert mem.seen_feedback_ids == {18, 19, 20}
+    # All evicted terminal hashes must also be gone from scored_state_by_hash
+    for i in range(12):
+        assert f"{i:064x}" not in mem.scored_state_by_hash
+
+    # 3. OuterSearchController.run(max_rounds=None) bounds summary history & exits cleanly on signal
+    store = InMemoryBlackboardStore()
+    ctrl = OuterSearchController(store, ckpt_root_dir=tmp_path / "ckpt_ctrl", seed=7)
+    ingest_calls = 0
+    captured_stop: list[asyncio.Event] = []
+
+    import contextlib
+    from collections.abc import Iterator
+
+    @contextlib.contextmanager
+    def _capture_stop(ev: asyncio.Event) -> Iterator[None]:
+        captured_stop.append(ev)
+        yield
+
+    monkeypatch.setattr(
+        "intertwiner.blackboard_controller.controller.install_shutdown_signal_handlers",
+        _capture_stop,
+    )
+
+    async def _fake_round(r: int) -> ControllerRoundSummary:
+        ctrl.memory.last_seen_feedback_id = r
+        if r >= 3:
+            captured_stop[0].set()
+        return ControllerRoundSummary(
+            round_index=r,
+            selected_arm="coset_chain",
+            was_repair=False,
+            submitted_hashes=(),
+            counterexamples_ingested=0,
+            cross_model_matches=0,
+            discovered_niches_total=0,
+        )
+
+    async def _count_ingest() -> tuple[list[Any], int, int]:
+        nonlocal ingest_calls
+        ingest_calls += 1
+        return [], 0, 0
+
+    monkeypatch.setattr(ctrl, "run_one_round", _fake_round)
+    monkeypatch.setattr(ctrl, "ingest_blackboard_signals", _count_ingest)
+
+    summaries = asyncio.run(ctrl.run(max_rounds=None, sleep_sec=5.0))
+    assert [s.round_index for s in summaries] == [1, 2, 3]
+    # On signal shutdown, skips final DB round-trip and persists feedback cursor atomically
+    assert ingest_calls == 0
+    cursor_file = tmp_path / "ckpt_ctrl" / "controller_feedback_cursor.json"
+    assert cursor_file.is_file()
+    assert json.loads(cursor_file.read_text(encoding="utf-8")) == {"last_seen_feedback_id": 3}
+    assert list((tmp_path / "ckpt_ctrl").glob("*.tmp")) == []

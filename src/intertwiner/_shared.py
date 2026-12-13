@@ -15,12 +15,23 @@ import socket
 import subprocess
 import tempfile
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, BinaryIO, Literal
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal
+
+from intertwiner._shared_pg import (
+    get_pg_error_cls,
+    open_async_pg_connection,
+    open_async_pg_pool,
+)
+
+if TYPE_CHECKING:
+    import asyncio
+
+    PGError: type[Exception]
 
 __all__ = [
     "PGError",
@@ -33,6 +44,8 @@ __all__ = [
     "canonical_le_bytes",
     "canonical_sha256",
     "default_worker_id",
+    "get_pg_error_cls",
+    "install_shutdown_signal_handlers",
     "load_json_file",
     "non_negative_float",
     "non_negative_int",
@@ -59,17 +72,31 @@ def validate_sha256_hex(value: str, label: str = "sha256") -> str:
     return value
 
 
-class _UninstalledPostgresError(Exception):
-    """Sentinel exception type used when optional psycopg is not installed."""
+def __getattr__(name: str) -> Any:
+    if name == "PGError":
+        return get_pg_error_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-PGError: type[Exception]
-try:
-    import psycopg as _psycopg_mod
+@contextlib.contextmanager
+def install_shutdown_signal_handlers(stop_event: asyncio.Event) -> Iterator[None]:
+    """Register SIGINT/SIGTERM handlers to set `stop_event` and remove them on exit."""
+    import asyncio
 
-    PGError = _psycopg_mod.Error
-except ImportError:
-    PGError = _UninstalledPostgresError
+    loop = asyncio.get_running_loop()
+    installed: list[signal.Signals] = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+            installed.append(sig)
+        except (NotImplementedError, RuntimeError):
+            pass
+    try:
+        yield
+    finally:
+        for sig in installed:
+            with contextlib.suppress(NotImplementedError, RuntimeError):
+                loop.remove_signal_handler(sig)
 
 
 def sanitize_json(obj: Any) -> Any:
@@ -132,85 +159,6 @@ def default_worker_id(prefix: str) -> str:
     """Build a container-safe unique worker identifier (hostname + pid + random suffix)."""
     host = socket.gethostname() or "host"
     return f"{prefix}-{host}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-
-
-async def open_async_pg_connection(
-    psycopg_mod: Any,
-    dsn: str,
-    *,
-    autocommit: bool = False,
-    connect_timeout: int = 10,
-    statement_timeout_ms: int | None = None,
-) -> Any:
-    """
-    Open an async psycopg v3 connection with TCP keepalives and timeouts when the
-    underlying connector accepts libpq keyword arguments (falling back cleanly for mocks).
-    """
-    import inspect
-
-    connect_fn = psycopg_mod.AsyncConnection.connect
-    kwargs: dict[str, Any] = {}
-    if autocommit:
-        kwargs["autocommit"] = True
-    try:
-        sig = inspect.signature(connect_fn)
-        accepts_varkw = any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        )
-        if accepts_varkw or "connect_timeout" in sig.parameters:
-            kwargs["connect_timeout"] = int(connect_timeout)
-            kwargs["keepalives"] = 1
-            kwargs["keepalives_idle"] = 30
-            kwargs["keepalives_interval"] = 10
-            kwargs["keepalives_count"] = 3
-            if statement_timeout_ms is not None and statement_timeout_ms > 0:
-                kwargs["options"] = f"-c statement_timeout={int(statement_timeout_ms)}"
-    except (TypeError, ValueError):
-        pass
-    return await connect_fn(dsn, **kwargs)
-
-
-@contextlib.asynccontextmanager
-async def open_async_pg_pool(
-    dsn: str,
-    *,
-    min_size: int = 1,
-    max_size: int = 4,
-    connect_timeout: int = 10,
-    statement_timeout_ms: int | None = None,
-) -> AsyncIterator[Any]:
-    """
-    Open an async psycopg_pool.AsyncConnectionPool when `psycopg_pool` is installed,
-    yielding `None` otherwise so callers can fall back to `open_async_pg_connection`.
-    """
-    try:
-        from psycopg_pool import AsyncConnectionPool
-    except ImportError:
-        yield None
-        return
-
-    conn_kwargs: dict[str, Any] = {
-        "connect_timeout": int(connect_timeout),
-        "keepalives": 1,
-        "keepalives_idle": 30,
-        "keepalives_interval": 10,
-        "keepalives_count": 3,
-    }
-    if statement_timeout_ms is not None and statement_timeout_ms > 0:
-        conn_kwargs["options"] = f"-c statement_timeout={int(statement_timeout_ms)}"
-
-    pool = AsyncConnectionPool(
-        conninfo=dsn,
-        min_size=min_size,
-        max_size=max_size,
-        open=False,
-        kwargs=conn_kwargs,
-    )
-    await pool.open()
-    try:
-        yield pool
-    finally:
-        await pool.close()
 
 
 def _canonical_json_default(obj: Any) -> str:
@@ -300,6 +248,19 @@ class SubprocessExecutionResult:
     timed_out: bool
 
 
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    """Terminate an isolated subprocess group (falling back to proc.kill if killpg fails)."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except (PermissionError, OSError, AttributeError):
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+
+
 def run_sandboxed_subprocess(
     cmd: Sequence[str],
     *,
@@ -327,10 +288,7 @@ def run_sandboxed_subprocess(
             timed_out=False,
         )
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        _kill_process_group(proc)
         stdout_t, stderr_t = proc.communicate()
         return SubprocessExecutionResult(
             returncode=-1,
@@ -339,12 +297,15 @@ def run_sandboxed_subprocess(
             timed_out=True,
         )
     except BaseException:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait()
+        _kill_process_group(proc)
+        with contextlib.suppress(OSError):
+            proc.wait(timeout=5.0)
         raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
 
 
 def run_gap_json_script(

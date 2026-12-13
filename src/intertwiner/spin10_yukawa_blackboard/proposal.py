@@ -4,7 +4,7 @@ import dataclasses
 import itertools
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -209,7 +209,7 @@ class YukawaProposalAddon:
     def propose_with_shooting(
         self,
         verified_parents: Sequence[BlackboardArtifactRow],
-        refuted_hashes: set[str],
+        refuted_hashes: Collection[str],
         *,
         repair: RepairTicket | None = None,
     ) -> ShotYukawaRoundResult:

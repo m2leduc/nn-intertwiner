@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import subprocess
+import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -218,3 +220,174 @@ def test_no_catchall_test_filenames() -> None:
         if p.name.startswith(("test_review_pass_", "test_coverage_"))
     ]
     assert bad == [], f"Found forbidden catch-all test files: {bad}"
+
+
+_PACKAGE_LAYERS: dict[str, int] = {
+    # Layer 0: Core foundations
+    "__init__": 0,
+    "_shared": 0,
+    "_shared_pg": 0,
+    "_contracts": 0,
+    "blackboard_ast": 0,
+    # Layer 1: Storage & Schema
+    "sql": 1,
+    "off_blackboard_store": 1,
+    # Layer 2: Domain Physics / Math / Simulators
+    "gap_lie_verifier": 2,
+    "gap_sla_branching": 2,
+    "gap_sla_chain": 2,
+    "rg_beta_generator": 2,
+    "rg_gauge_yukawa": 2,
+    "clifford_bridge_proposer": 2,
+    "clifford_spinor_bridge": 2,
+    "clifford_yukawa_higgs": 2,
+    "equivariant_simplicial_gnn": 2,
+    "jet_sindy_poincare": 2,
+    "spin10_unification_proton": 2,
+    "spin10_yukawa_observables": 2,
+    "spin10_leptogenesis_cosmo": 2,
+    "rg_gauge_yukawa_blackboard": 2,
+    # Layer 3: Verifiers, Trainers & Optimizers
+    "training_generators_base": 3,
+    "clifford_yukawa_generator": 3,
+    "spin10_yukawa_optimizer": 3,
+    "gnn_training_generator": 3,
+    "sindy_training_generator": 3,
+    "blackboard_worker": 3,
+    "lean4_verifier_plugin": 3,
+    "lean4_sindy_conservation": 3,
+    # Layer 4: Controllers, Unified Worker, Dashboard & CLI
+    "blackboard_controller": 4,
+    "spin10_yukawa_blackboard": 4,
+    "unified_blackboard_worker": 4,
+    "blackboard_dashboard": 4,
+    "cli": 4,
+}
+
+_ALLOWED_LAZY_UPWARD_IMPORTS: frozenset[tuple[str, str]] = frozenset({
+    ("off_blackboard_store/serializers_jet.py", "rg_beta_generator"),
+    ("off_blackboard_store/serializers_physics.py", "rg_gauge_yukawa"),
+})
+
+
+def test_strict_layered_import_hierarchy() -> None:
+    """Enforce L0 -> L1 -> L2 -> L3 -> L4 layered imports and dashboard controller decoupling."""
+    src_root = Path(__file__).resolve().parents[1] / "src" / "intertwiner"
+    unmapped: set[str] = set()
+    top_violations: list[str] = []
+    lazy_violations: list[str] = []
+    dashboard_violations: list[str] = []
+    forbidden_dashboard_deps = {
+        "blackboard_controller",
+        "spin10_yukawa_blackboard",
+        "unified_blackboard_worker",
+    }
+
+    for path in sorted(src_root.rglob("*.py")):
+        rel = path.relative_to(src_root).as_posix()
+        me = _package_name(src_root, path)
+        if me not in _PACKAGE_LAYERS:
+            unmapped.add(me)
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+        def _visit(stmts: list[ast.stmt], *, is_top: bool, rel: str = rel, me: str = me) -> None:
+            for st in stmts:
+                if isinstance(st, ast.If):
+                    is_tc = (isinstance(st.test, ast.Name) and st.test.id == "TYPE_CHECKING") or (
+                        isinstance(st.test, ast.Attribute) and st.test.attr == "TYPE_CHECKING"
+                    )
+                    if is_tc:
+                        continue
+                    _visit(st.body, is_top=is_top)
+                    _visit(st.orelse, is_top=is_top)
+                elif isinstance(st, (ast.Try, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
+                    _visit(st.body, is_top=is_top)
+                    if isinstance(st, ast.Try):
+                        for h in st.handlers:
+                            _visit(h.body, is_top=is_top)
+                        _visit(st.orelse, is_top=is_top)
+                        _visit(st.finalbody, is_top=is_top)
+                elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    _visit(st.body, is_top=False)
+                else:
+                    targets: list[str] = []
+                    if isinstance(st, ast.ImportFrom) and st.module and st.module.startswith("intertwiner."):
+                        targets.append(st.module.split(".")[1])
+                    elif isinstance(st, ast.Import):
+                        for alias in st.names:
+                            if alias.name.startswith("intertwiner."):
+                                parts = alias.name.split(".")
+                                if len(parts) > 1:
+                                    targets.append(parts[1])
+                    for tgt in targets:
+                        if tgt == me or tgt not in _PACKAGE_LAYERS:
+                            continue
+                        if me == "blackboard_dashboard" and tgt in forbidden_dashboard_deps:
+                            dashboard_violations.append(f"{rel}:{st.lineno} -> {tgt}")
+                        if _PACKAGE_LAYERS[tgt] > _PACKAGE_LAYERS[me]:
+                            desc = f"{rel}:{st.lineno} ({me}:L{_PACKAGE_LAYERS[me]} -> {tgt}:L{_PACKAGE_LAYERS[tgt]})"
+                            if is_top:
+                                top_violations.append(desc)
+                            elif (rel, tgt) not in _ALLOWED_LAZY_UPWARD_IMPORTS:
+                                lazy_violations.append(desc)
+
+        _visit(tree.body, is_top=True)
+
+    assert unmapped == set(), f"Unmapped packages in _PACKAGE_LAYERS: {sorted(unmapped)}"
+    assert top_violations == [], f"Upward top-level layer imports: {top_violations}"
+    assert lazy_violations == [], f"Unapproved upward lazy imports: {lazy_violations}"
+    assert dashboard_violations == [], f"Dashboard must not depend on controllers: {dashboard_violations}"
+
+
+def test_cold_interpreter_import_isolation() -> None:
+    """Verify lightweight layers, CLI, and dashboard cold-import without heavy unwanted dependencies."""
+    checks: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("intertwiner", ("torch", "scipy", "sympy", "psycopg", "pyarrow", "numpy")),
+        ("intertwiner._contracts", ("torch", "scipy", "sympy", "psycopg", "pyarrow", "numpy")),
+        ("intertwiner._shared", ("torch", "scipy", "sympy", "psycopg", "pyarrow", "numpy")),
+        ("intertwiner.cli", ("torch", "scipy", "sympy", "psycopg", "pyarrow", "numpy")),
+        ("intertwiner.cli.args", ("torch", "scipy", "sympy", "psycopg", "pyarrow", "numpy")),
+        ("intertwiner.blackboard_ast", ("torch", "scipy", "psycopg", "pyarrow")),
+        ("intertwiner.off_blackboard_store", ("torch", "scipy", "sympy")),
+        ("intertwiner.gap_lie_verifier", ("torch", "scipy", "psycopg")),
+        ("intertwiner.rg_gauge_yukawa", ("torch", "scipy", "psycopg")),
+        ("intertwiner.blackboard_dashboard", ("torch",)),
+    )
+    for mod_name, forbidden in checks:
+        script = (
+            f"import json, sys, {mod_name}; "
+            f"print(json.dumps([m for m in {list(forbidden)!r} if m in sys.modules]))"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30.0,
+        )
+        assert proc.stdout.strip() == "[]", (
+            f"Cold import of {mod_name} unexpectedly loaded forbidden modules: {proc.stdout.strip()}"
+        )
+
+
+def test_no_raw_subprocess_outside_shared() -> None:
+    """Enforce all subprocess execution goes through _shared.run_sandboxed_subprocess."""
+    src_root = Path(__file__).resolve().parents[1] / "src" / "intertwiner"
+    forbidden_attrs = {"run", "Popen", "call", "check_call", "check_output"}
+    hits: list[str] = []
+    for path in sorted(src_root.rglob("*.py")):
+        rel = path.relative_to(src_root).as_posix()
+        if rel == "_shared.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in forbidden_attrs
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "subprocess"
+            ):
+                hits.append(f"{rel}:{node.lineno} (subprocess.{node.func.attr})")
+    assert hits == [], f"Found raw subprocess calls outside _shared.py: {hits}"

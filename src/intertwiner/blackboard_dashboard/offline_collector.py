@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from intertwiner._contracts import GUTYukawaBoundaryExport
 from intertwiner.off_blackboard_store import BlobIntegrityError, LocalArtifactStore
 from intertwiner.rg_gauge_yukawa import CoupledRGState, extract_low_energy_observables
 from intertwiner.rg_gauge_yukawa_blackboard import (
@@ -25,7 +26,6 @@ from intertwiner.spin10_unification_proton import (
     compute_proton_decay_e_pi0,
     solve_two_stage_unification,
 )
-from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 from intertwiner.spin10_yukawa_observables import GUTTargetBenchmarks, NeutrinoOrdering
 
 from .models import (

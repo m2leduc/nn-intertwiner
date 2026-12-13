@@ -3,9 +3,10 @@ from __future__ import annotations
 import dataclasses
 import math
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-import torch
+if TYPE_CHECKING:
+    import torch
 
 TextureMode = Literal["M1_10_126", "M3_10_126_120_scpv", "full_10_126_120"]
 NeutrinoOrdering = Literal["NO", "IO"]

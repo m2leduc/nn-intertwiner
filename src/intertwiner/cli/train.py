@@ -4,14 +4,18 @@ import argparse
 import asyncio
 import json
 import logging
-import signal
 import sys
 import time
 from pathlib import Path
 from typing import Literal
 
 from intertwiner._contracts import TrainReportDict, TrainTargetResultDict
-from intertwiner._shared import sanitize_json as _sanitize_json
+from intertwiner._shared import (
+    install_shutdown_signal_handlers,
+)
+from intertwiner._shared import (
+    sanitize_json as _sanitize_json,
+)
 
 from .args import ALL_TRAIN_TARGETS, SingleTrainTarget, TrainTarget, _resolve_device
 from .train_helpers import (
@@ -45,6 +49,7 @@ async def run_training_targets(
     resume: bool = False,
     qec_iters: int | None = None,
     feedback_cursors: dict[str, int] | None = None,
+    stop_event: asyncio.Event | None = None,
 ) -> TrainReportDict:
     """
     Execute one training + checkpointing pass for a single model family or `all`.
@@ -75,7 +80,11 @@ async def run_training_targets(
     t_start = time.perf_counter()
     yukawa_cursor_key = f"yukawa_flow_{yukawa_mode}_{'t2' if include_type_ii else 't1'}"
 
+    completed_active_fams: list[str] = []
     for idx, fam in enumerate(targets):
+        if stop_event is not None and stop_event.is_set():
+            logger.info("Shutdown requested; stopping training before family %s.", fam)
+            break
         fam_seed = seed + 101 * idx
         fam_cursor = cursors.get(fam, 0)
         if fam == "clifford":
@@ -111,12 +120,13 @@ async def run_training_targets(
                 batch_size=batch_size, fam_seed=fam_seed, device=device,
                 feedback_limit=feedback_limit, resume=resume, fam_cursor=fam_cursor,
             )
+        active_k = yukawa_cursor_key if fam == "yukawa" else fam
+        completed_active_fams.append(active_k)
         if dsn is not None and cursors:
-            active_k = yukawa_cursor_key if fam == "yukawa" else fam
             _save_feedback_cursors(ckpt_dir, cursors, active_keys=(active_k,))
 
-    if dsn is not None and cursors:
-        active_fams = tuple(yukawa_cursor_key if fam == "yukawa" else fam for fam in targets)
+    if dsn is not None and cursors and completed_active_fams:
+        active_fams = tuple(completed_active_fams)
         _save_feedback_cursors(ckpt_dir, cursors, active_keys=active_fams)
         await _ack_feedback_watermarks(
             dsn, cursors, yukawa_cursor_key, ckpt_dir=ckpt_dir, active_families=active_fams
@@ -161,52 +171,49 @@ def _render_train_summary(report: TrainReportDict) -> str:
 
 async def _cmd_train_async(args: argparse.Namespace) -> None:
     stop_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop_event.set)
-        except (NotImplementedError, RuntimeError):
-            pass
-
     feedback_cursors: dict[str, int] = _load_feedback_cursors(args.ckpt_dir) if args.dsn is not None else {}
     cycle = 0
-    while not stop_event.is_set():
-        cycle += 1
-        try:
-            report = await run_training_targets(
-                args.target,
-                ckpt_dir=args.ckpt_dir,
-                blob_dir=args.blob_dir,
-                dsn=args.dsn,
-                steps=args.steps,
-                batch_size=args.batch_size,
-                seed=args.seed + (cycle - 1) * 997,
-                device_arg=args.device,
-                yukawa_mode=args.mode,
-                include_type_ii=args.type_ii,
-                feedback_limit=args.feedback_limit,
-                resume=(args.resume or cycle > 1),
-                qec_iters=args.qec_iters,
-                feedback_cursors=feedback_cursors,
-            )
-            if args.json:
-                print(json.dumps(_sanitize_json(report), indent=2, default=str, allow_nan=False))
-            else:
-                print(_render_train_summary(report))
-            sys.stdout.flush()
-        except asyncio.CancelledError:
-            break
-        except Exception as exc:
-            if args.loop_interval <= 0.0:
-                raise
-            logger.exception("Training cycle %d failed: %s; retrying after %.1fs.", cycle, exc, args.loop_interval)
+    with install_shutdown_signal_handlers(stop_event):
+        while not stop_event.is_set():
+            cycle += 1
+            try:
+                report = await run_training_targets(
+                    args.target,
+                    ckpt_dir=args.ckpt_dir,
+                    blob_dir=args.blob_dir,
+                    dsn=args.dsn,
+                    steps=args.steps,
+                    batch_size=args.batch_size,
+                    seed=args.seed + (cycle - 1) * 997,
+                    device_arg=args.device,
+                    yukawa_mode=args.mode,
+                    include_type_ii=args.type_ii,
+                    feedback_limit=args.feedback_limit,
+                    resume=(args.resume or cycle > 1),
+                    qec_iters=args.qec_iters,
+                    feedback_cursors=feedback_cursors,
+                    stop_event=stop_event,
+                )
+                if args.json:
+                    print(json.dumps(_sanitize_json(report), indent=2, default=str, allow_nan=False))
+                else:
+                    print(_render_train_summary(report))
+                sys.stdout.flush()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                if args.loop_interval <= 0.0:
+                    raise
+                logger.exception(
+                    "Training cycle %d failed: %s; retrying after %.1fs.", cycle, exc, args.loop_interval
+                )
 
-        if args.loop_interval <= 0.0:
-            break
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=args.loop_interval)
-        except TimeoutError:
-            pass
+            if args.loop_interval <= 0.0 or stop_event.is_set():
+                break
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=args.loop_interval)
+            except TimeoutError:
+                pass
 
 def _cmd_train(args: argparse.Namespace) -> None:
     asyncio.run(_cmd_train_async(args))

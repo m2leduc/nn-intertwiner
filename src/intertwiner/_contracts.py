@@ -6,11 +6,12 @@ import hashlib
 import math
 import struct
 from dataclasses import dataclass
-from typing import Any, Literal, NotRequired, TypedDict
-
-import numpy as np
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 from intertwiner._shared import canonical_le_bytes
+
+if TYPE_CHECKING:
+    import numpy as np
 
 ProducerName = Literal[
     "clifford_gatr", "equivariant_gnn", "jet_sindy", "rg_generator", "bridge_opt", "verifier"
@@ -48,6 +49,8 @@ class GUTYukawaBoundaryExport:
 
     def content_hash(self) -> str:
         """Compute canonical SHA-256 hash of the GUT boundary matrices."""
+        import numpy as np
+
         v_ew = float(self.v_ew_gev)
         if not math.isfinite(v_ew):
             raise ValueError(f"Non-finite v_ew_gev cannot be content-hashed: {v_ew!r}")

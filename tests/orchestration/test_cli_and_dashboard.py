@@ -572,3 +572,78 @@ def test_dashboard_matched_dof_verdict_and_offline_ordering_sign() -> None:
     sc_wrong = _score_gut_boundary_offline(b_no_mass, ordering="IO")
     assert sc_wrong["ordering_sign_ok"] is False
     assert sc_wrong["chi2_gut"] >= 1e6
+
+
+def test_ack_watermarks_multifamily_yukawa_and_train_stop_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from intertwiner.cli.train import run_training_targets
+    from intertwiner.cli.train_helpers import _ack_feedback_watermarks, _save_feedback_cursors
+
+    ckpt_dir = tmp_path / "ckpts_wm"
+    t0 = 1_700_000_000.0
+    # M3 Yukawa trainer already ran and advanced cursor to 40; M1 was never trained
+    _save_feedback_cursors(
+        ckpt_dir,
+        {"yukawa_flow_M3_10_126_120_scpv_t1": 40},
+        active_keys=("yukawa_flow_M3_10_126_120_scpv_t1",),
+        now=t0,
+    )
+    # Now clifford runs alone with default yukawa_cursor_key=M1 and advances clifford to 55
+    _save_feedback_cursors(
+        ckpt_dir,
+        {"clifford": 55},
+        active_keys=("clifford",),
+        now=t0 + 10.0,
+    )
+
+    acked: list[dict[str, int]] = []
+
+    async def _fake_ack(_dsn: str, watermarks: dict[str, int]) -> int:
+        acked.append(dict(watermarks))
+        return len(watermarks)
+
+    monkeypatch.setattr(
+        "intertwiner.training_generators_base.ack_feedback_watermark_in_postgres", _fake_ack
+    )
+    asyncio.run(
+        _ack_feedback_watermarks(
+            "postgresql://dummy/db",
+            {"clifford": 55},
+            "yukawa_flow_M1_10_126_t1",
+            ckpt_dir=ckpt_dir,
+            active_families=("clifford",),
+            now=t0 + 20.0,
+        )
+    )
+    # Must merge on-disk M3 cursor and NOT block bridge_opt on untrained default M1 key
+    assert acked == [{"clifford_gatr": 55, "bridge_opt": 40}]
+
+    # Verify stop_event stops run_training_targets("all") cleanly between families
+    stop_ev = asyncio.Event()
+    called_fams: list[str] = []
+
+    async def _stub_clifford(**_kw: Any) -> tuple[dict[str, Any], int]:
+        called_fams.append("clifford")
+        stop_ev.set()
+        return {
+            "ingested": {"positives_ingested": 0, "negatives_ingested": 0},
+            "metrics": {},
+            "manifests": {},
+            "elapsed_sec": 0.01,
+        }, 10
+
+    async def _fail_if_called(**_kw: Any) -> tuple[dict[str, Any], int]:
+        raise AssertionError("Subsequent family should not run after stop_event is set")
+
+    monkeypatch.setattr("intertwiner.cli.train._train_clifford_target", _stub_clifford)
+    monkeypatch.setattr("intertwiner.cli.train._train_yukawa_target", _fail_if_called)
+    monkeypatch.setattr("intertwiner.cli.train._train_su2_gnn_target", _fail_if_called)
+    monkeypatch.setattr("intertwiner.cli.train._train_qec_bp_target", _fail_if_called)
+    monkeypatch.setattr("intertwiner.cli.train._train_sindy_target", _fail_if_called)
+
+    report = asyncio.run(
+        run_training_targets("all", ckpt_dir=ckpt_dir, dsn=None, stop_event=stop_ev)
+    )
+    assert called_fams == ["clifford"]
+    assert list(report["results"].keys()) == ["clifford"]

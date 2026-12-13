@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from intertwiner._shared import PGError, atomic_write_text, load_json_file
+from intertwiner._contracts import ProducerName
+from intertwiner._shared import atomic_write_text, get_pg_error_cls, load_json_file
 
 if TYPE_CHECKING:
     import torch
@@ -78,6 +80,21 @@ def _load_feedback_cursor_timestamps(ckpt_dir: str | Path) -> dict[str, float]:
     return out
 
 
+@contextlib.contextmanager
+def _feedback_cursor_lock(ckpt_dir: str | Path) -> Iterator[Path]:
+    root = Path(ckpt_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = root / f".{_FEEDBACK_CURSORS_FILENAME}.lock"
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        if _fcntl is not None:
+            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+        try:
+            yield root
+        finally:
+            if _fcntl is not None:
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+
+
 def _save_feedback_cursors(
     ckpt_dir: str | Path,
     cursors: dict[str, int],
@@ -85,33 +102,24 @@ def _save_feedback_cursors(
     active_keys: Sequence[str] | None = None,
     now: float | None = None,
 ) -> None:
-    root = Path(ckpt_dir)
-    root.mkdir(parents=True, exist_ok=True)
-    path = root / _FEEDBACK_CURSORS_FILENAME
-    ts_path = root / _FEEDBACK_CURSOR_TS_FILENAME
-    lock_path = root / f".{_FEEDBACK_CURSORS_FILENAME}.lock"
     ts_now = time.time() if now is None else float(now)
-    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
-        if _fcntl is not None:
-            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
-        try:
-            # Merge monotonically with on-disk cursors so concurrent trainers never clobber each other
-            merged = _load_feedback_cursors(root)
-            for k, v in cursors.items():
-                merged[k] = max(merged.get(k, 0), int(v))
-            atomic_write_text(path, json.dumps(merged, indent=2, sort_keys=True, allow_nan=False) + "\n")
-            timestamps = _load_feedback_cursor_timestamps(root)
-            touched = list(active_keys) if active_keys is not None else list(cursors.keys())
-            for k in touched:
-                if k in merged:
-                    timestamps[k] = ts_now
-            atomic_write_text(
-                ts_path, json.dumps(timestamps, indent=2, sort_keys=True, allow_nan=False) + "\n"
-            )
-            cursors.update(merged)
-        finally:
-            if _fcntl is not None:
-                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+    with _feedback_cursor_lock(ckpt_dir) as root:
+        path = root / _FEEDBACK_CURSORS_FILENAME
+        ts_path = root / _FEEDBACK_CURSOR_TS_FILENAME
+        # Merge monotonically with on-disk cursors so concurrent trainers never clobber each other
+        merged = _load_feedback_cursors(root)
+        for k, v in cursors.items():
+            merged[k] = max(merged.get(k, 0), int(v))
+        atomic_write_text(path, json.dumps(merged, indent=2, sort_keys=True, allow_nan=False) + "\n")
+        timestamps = _load_feedback_cursor_timestamps(root)
+        touched = list(active_keys) if active_keys is not None else list(cursors.keys())
+        for k in touched:
+            if k in merged:
+                timestamps[k] = ts_now
+        atomic_write_text(
+            ts_path, json.dumps(timestamps, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        )
+        cursors.update(merged)
 
 
 def _replay_buffer_path(ckpt_dir: str | Path, family_key: str) -> Path:
@@ -243,26 +251,32 @@ async def _ack_feedback_watermarks(
     stale_ttl_sec: float = DEFAULT_STALE_CURSOR_TTL_SEC,
     now: float | None = None,
 ) -> None:
-    from intertwiner.blackboard_controller import ProducerName
     from intertwiner.training_generators_base import ack_feedback_watermark_in_postgres
 
     active_set = set(active_families) if active_families is not None else None
-    timestamps = _load_feedback_cursor_timestamps(ckpt_dir) if ckpt_dir is not None else {}
     now_ts = time.time() if now is None else float(now)
-
-    # Seed any legacy cursor keys missing from timestamps to now_ts so they expire after TTL
-    missing_keys = [k for k in cursors if k not in timestamps]
-    if missing_keys:
-        for k in missing_keys:
-            timestamps[k] = now_ts
-        if ckpt_dir is not None:
-            ts_path = Path(ckpt_dir) / _FEEDBACK_CURSOR_TS_FILENAME
-            try:
-                atomic_write_text(
-                    ts_path, json.dumps(timestamps, indent=2, sort_keys=True, allow_nan=False) + "\n"
-                )
-            except OSError as exc:
-                logger.warning("Failed to persist seeded cursor timestamps to %s: %s", ts_path, exc)
+    effective_cursors = dict(cursors)
+    if ckpt_dir is not None:
+        try:
+            with _feedback_cursor_lock(ckpt_dir) as root:
+                disk_cursors = _load_feedback_cursors(root)
+                for k, v in disk_cursors.items():
+                    effective_cursors[k] = max(effective_cursors.get(k, 0), v)
+                timestamps = _load_feedback_cursor_timestamps(root)
+                # Seed legacy cursor keys missing from timestamps under the same flock
+                missing_keys = [k for k in effective_cursors if k not in timestamps]
+                if missing_keys:
+                    for k in missing_keys:
+                        timestamps[k] = now_ts
+                    ts_path = root / _FEEDBACK_CURSOR_TS_FILENAME
+                    atomic_write_text(
+                        ts_path, json.dumps(timestamps, indent=2, sort_keys=True, allow_nan=False) + "\n"
+                    )
+        except OSError as exc:
+            logger.warning("Failed to synchronize cursor timestamps in %s: %s", ckpt_dir, exc)
+            timestamps = _load_feedback_cursor_timestamps(ckpt_dir)
+    else:
+        timestamps = {}
 
     def _is_stale(key: str) -> bool:
         if active_set is not None and key in active_set:
@@ -272,10 +286,19 @@ async def _ack_feedback_watermarks(
 
     fresh_yukawa = sorted(
         k
-        for k, v in cursors.items()
+        for k, v in effective_cursors.items()
         if k.startswith("yukawa_flow_") and v > 0 and not _is_stale(k)
     )
-    yukawa_keys = tuple(dict.fromkeys([yukawa_cursor_key, *fresh_yukawa]))
+    include_default_yukawa = (
+        active_set is None
+        or yukawa_cursor_key in active_set
+        or not fresh_yukawa
+    )
+    yukawa_keys = (
+        tuple(dict.fromkeys([yukawa_cursor_key, *fresh_yukawa]))
+        if include_default_yukawa
+        else tuple(fresh_yukawa)
+    )
     producer_families: dict[ProducerName, tuple[str, ...]] = {
         "clifford_gatr": ("clifford",),
         "bridge_opt": ("clifford", *yukawa_keys),
@@ -286,11 +309,11 @@ async def _ack_feedback_watermarks(
     watermarks: dict[ProducerName, int] = {}
     for prod, sharing_fams in producer_families.items():
         non_stale = [sf for sf in sharing_fams if not _is_stale(sf)]
-        if non_stale and all(cursors.get(sf, 0) > 0 for sf in non_stale):
-            watermarks[prod] = min(cursors[sf] for sf in non_stale)
+        if non_stale and all(effective_cursors.get(sf, 0) > 0 for sf in non_stale):
+            watermarks[prod] = min(effective_cursors[sf] for sf in non_stale)
     if watermarks:
         try:
             await ack_feedback_watermark_in_postgres(dsn, watermarks)
-        except (PGError, ImportError, OSError, RuntimeError, ValueError) as exc:
+        except (get_pg_error_cls(), ImportError, OSError, RuntimeError, ValueError) as exc:
             logger.warning("Failed to acknowledge counterexample feedback watermarks: %s", exc)
 

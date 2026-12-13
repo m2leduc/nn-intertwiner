@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -678,3 +679,138 @@ def test_pass3_bridge_validity_dynamical_closure_and_coset_invariants() -> None:
     r_coset = disp.evaluate(canonical_hash="c" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=bad_coset)
     assert r_coset.verdict == "FAIL" and r_coset.counterexample_witness is not None
     assert r_coset.counterexample_witness["violation"] == "NONZERO_ANOMALY_CUBIC_GAUGE"
+
+
+def test_worker_sql_lock_fencing_and_sandboxed_lake_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+
+    from intertwiner._shared import SubprocessExecutionResult
+    from intertwiner.blackboard_worker import worker_sql
+    from intertwiner.blackboard_worker.worker import AsyncBlackboardWorker
+    from intertwiner.lean4_verifier_plugin import dispatcher as lean_disp
+
+    # 1. Every post-claim UPDATE verification_jobs enforces worker_id + RUNNING fencing
+    fenced_sqls = (
+        worker_sql.SQL_MARK_JOB_FAILED_OR_RETRY,
+        worker_sql.SQL_FAIL_MISSING_ARTIFACT_JOB,
+        worker_sql.SQL_CLOSE_TERMINAL_ARTIFACT_JOB,
+        worker_sql.SQL_CLOSE_JOB_BEFORE_CERT,
+        worker_sql.SQL_CLOSE_TERMINAL_CONFLICT_JOB,
+    )
+    for sql in fenced_sqls:
+        norm = " ".join(sql.split())
+        assert "AND worker_id = %s" in norm
+        assert "AND status = 'RUNNING'" in norm
+
+    # Stale-lock reclamation clears worker_id & locked_at when returning to PENDING
+    reclaim_norm = " ".join(worker_sql.SQL_RECLAIM_STALE_JOBS.split())
+    assert "worker_id = CASE WHEN attempts < max_attempts THEN NULL ELSE worker_id END" in reclaim_norm
+    assert "locked_at = CASE WHEN attempts < max_attempts THEN NULL ELSE locked_at END" in reclaim_norm
+
+    # 2. _claim_job_and_parents passes (job_id, worker_id) on missing/terminal artifact paths
+    executed: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _FakeCursor:
+        def __init__(self, rows: list[dict[str, Any] | None]) -> None:
+            self._rows = list(rows)
+
+        async def __aenter__(self) -> _FakeCursor:
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+        async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            executed.append((sql, params))
+
+        async def fetchone(self) -> dict[str, Any] | None:
+            return self._rows.pop(0) if self._rows else None
+
+    class _FakeConn:
+        def __init__(self, rows: list[dict[str, Any] | None]) -> None:
+            self._rows = rows
+
+        @contextlib.asynccontextmanager
+        async def transaction(self) -> Any:
+            yield
+
+        def cursor(self, **_kw: Any) -> _FakeCursor:
+            return _FakeCursor(self._rows)
+
+    worker = AsyncBlackboardWorker("postgresql://dummy/db", worker_id="w-fence-1")
+    job_row = {
+        "job_id": 77,
+        "target_hash": "a" * 64,
+        "requested_gate": "AUTO",
+        "attempts": 1,
+        "max_attempts": 3,
+    }
+    assert asyncio.run(worker._claim_job_and_parents(_FakeConn([job_row, None]))) is True
+    assert executed[-1] == (worker_sql.SQL_FAIL_MISSING_ARTIFACT_JOB, (77, "w-fence-1"))
+
+    term_art = {
+        "canonical_hash": "a" * 64,
+        "artifact_kind": "DISCRETE_COMPLEX",
+        "epistemic_state": "FORMALLY_PROVEN",
+        "invariance_class": "STRICT_INVARIANT",
+        "precision_floor": None,
+        "payload": {},
+    }
+    assert asyncio.run(worker._claim_job_and_parents(_FakeConn([job_row, term_art]))) is True
+    assert executed[-1] == (worker_sql.SQL_CLOSE_TERMINAL_ARTIFACT_JOB, (77, "w-fence-1"))
+
+    # 3. export_formally_proven_to_lake uses run_sandboxed_subprocess and atomic writes
+    class _ExportCur:
+        async def __aenter__(self) -> _ExportCur:
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+        async def execute(self, _sql: str, _params: tuple[Any, ...] = ()) -> None:
+            return None
+
+        async def fetchall(self) -> list[Any]:
+            return []
+
+    class _ExportConn:
+        async def __aenter__(self) -> _ExportConn:
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+        def cursor(self) -> _ExportCur:
+            return _ExportCur()
+
+    async def _fake_open(_pg: Any, _dsn: str) -> _ExportConn:
+        return _ExportConn()
+
+    sandbox_calls: list[list[str]] = []
+
+    def _fake_sandbox(cmd: list[str], **_kw: Any) -> SubprocessExecutionResult:
+        sandbox_calls.append(list(cmd))
+        return SubprocessExecutionResult(returncode=0, stdout="", stderr="", timed_out=False)
+
+    monkeypatch.setattr(lean_disp, "open_async_pg_connection", _fake_open)
+    monkeypatch.setattr(lean_disp, "run_sandboxed_subprocess", _fake_sandbox)
+    monkeypatch.setattr(lean_disp.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    out_dir = tmp_path / "lake_export_test"
+    report = asyncio.run(
+        lean_disp.export_formally_proven_to_lake(
+            dsn="postgresql://dummy/db",
+            out_dir=out_dir,
+            toolchain="leanprover/lean4:v4.12.0",
+            verify=True,
+        )
+    )
+    assert report["lake_build_ok"] is True
+    assert sandbox_calls == [
+        ["/usr/bin/lake", "build"],
+        ["/usr/bin/lake", "env", "lean", str((out_dir / "AuditAxioms.lean").resolve())],
+    ]
+    assert (out_dir / "manifest.json").is_file()
+    assert list(out_dir.rglob(".tmp_*")) == []
