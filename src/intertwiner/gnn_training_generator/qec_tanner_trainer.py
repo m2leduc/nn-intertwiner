@@ -22,6 +22,7 @@ from .css_codes import (
     build_rotated_surface_css_code,
     build_toric_css_code,
 )
+from .qec_baselines import evaluate_qec_baselines
 from .qec_tanner import QECTannerTrainingGenerator
 
 
@@ -32,25 +33,31 @@ def compute_tanner_coset_loss(
     true_error: torch.Tensor,
     importance_weights: torch.Tensor,
     *,
-    w_bce: float = 0.5,
-    w_syndrome: float = 0.8,
-    w_coset: float = 1.8,
+    w_bce: float = 0.0,
+    w_syndrome: float = 1.0,
+    w_coset: float = 2.0,
+    w_weight: float = 0.05,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """
-    Differentiable degeneracy-aware QEC loss:
-      1. Importance-weighted per-qubit BCE on (-post_llr, true_error).
-      2. Smooth padded-product syndrome satisfaction loss:
+    Stabilizer-degenerate, coset-aware differentiable QEC loss:
+      1. Smooth padded-product syndrome satisfaction loss (X-stabilizer invariant):
            L_syn = mean_c (1 - (-1)^{s_c} * prod_{v in N(c)} tanh(L_v / 2)) / 2
-      3. Smooth logical coset loss (invariant under X-stabilizer degeneracy):
+      2. Smooth logical coset loss (strictly invariant under X-stabilizer degeneracy e -> e ^ g):
            L_coset = mean_l (1 - prod_{v in supp(L_Zl)} ((1 - 2 e_v) * tanh(L_v / 2))) / 2
+      3. Soft Hamming-weight tie-breaker L_wt = mean(sigmoid(-L_v)) favoring minimal-weight
+         coset representatives without penalizing equal-weight stabilizer-degenerate partners.
+      4. Optional per-qubit BCE (default w_bce=0.0 so degenerate optimal decodings are unpenalized).
     """
     iw = importance_weights / torch.clamp(importance_weights.mean(), min=1e-12)
 
-    # 1. Per-qubit BCE (positive logit = error, so pass -post_llr)
-    bce_per_shot = F_nn.binary_cross_entropy_with_logits(
-        -post_llr, true_error, reduction="none"
-    ).mean(dim=-1)
-    loss_bce = torch.mean(iw * bce_per_shot)
+    # 1. Optional per-qubit BCE (disabled by default to preserve X-stabilizer degeneracy invariance)
+    if w_bce > 0.0:
+        bce_per_shot = F_nn.binary_cross_entropy_with_logits(
+            -post_llr, true_error, reduction="none"
+        ).mean(dim=-1)
+        loss_bce = torch.mean(iw * bce_per_shot)
+    else:
+        loss_bce = torch.tensor(0.0, dtype=torch.float64, device=post_llr.device)
 
     # Soft bipolar spin variable t_v = tanh(post_llr / 2) in (-1, +1) (+1 = no error, -1 = error)
     t_pred = torch.tanh(0.5 * torch.clamp(post_llr, -16.0, 16.0))  # (B, n)
@@ -81,11 +88,16 @@ def compute_tanner_coset_loss(
     else:
         loss_coset = torch.tensor(0.0, dtype=torch.float64, device=post_llr.device)
 
-    total = w_bce * loss_bce + w_syndrome * loss_syn + w_coset * loss_coset
+    # 4. Stabilizer-degenerate soft minimum-weight tie-breaker
+    wt_per_shot = torch.sigmoid(-torch.clamp(post_llr, -16.0, 16.0)).mean(dim=-1)
+    loss_weight = torch.mean(iw * wt_per_shot)
+
+    total = w_bce * loss_bce + w_syndrome * loss_syn + w_coset * loss_coset + w_weight * loss_weight
     return total, {
         "loss_bce": float(loss_bce.item()),
         "loss_syn": float(loss_syn.item()),
         "loss_coset": float(loss_coset.item()),
+        "loss_weight": float(loss_weight.item()),
     }
 
 @torch.no_grad()
@@ -243,6 +255,8 @@ def train_equivariant_tanner_bp(
 
     ood_metrics: dict[str, dict[str, float]] = {}
     plain_bp_ood_metrics: dict[str, dict[str, float]] = {}
+    bp_osd_ood_metrics: dict[str, dict[str, float]] = {}
+    mwpm_ood_metrics: dict[str, dict[str, float]] = {}
     for ood_code in eval_list:
         ood_metrics[ood_code.name] = evaluate_tanner_decoder_metrics(
             bp, ood_code, p_phys=0.04, n_shots=256, seed=generator.seed + 55
@@ -250,6 +264,12 @@ def train_equivariant_tanner_bp(
         plain_bp_ood_metrics[ood_code.name] = evaluate_tanner_decoder_metrics(
             plain_bp, ood_code, p_phys=0.04, n_shots=256, seed=generator.seed + 55
         )
+        base_m = evaluate_qec_baselines(
+            bp, ood_code, p_phys=0.04, n_shots=256, seed=generator.seed + 55
+        )
+        bp_osd_ood_metrics[ood_code.name] = base_m["bp_osd"]
+        if "mwpm" in base_m:
+            mwpm_ood_metrics[ood_code.name] = base_m["mwpm"]
         # Also evaluate hgp_58_16_3 at p_phys=0.01 to separate decoder gain from d=3 ML floor
         if ood_code.name == "hgp_58_16_3":
             ood_metrics["hgp_58_16_3_p01"] = evaluate_tanner_decoder_metrics(
@@ -258,6 +278,10 @@ def train_equivariant_tanner_bp(
             plain_bp_ood_metrics["hgp_58_16_3_p01"] = evaluate_tanner_decoder_metrics(
                 plain_bp, ood_code, p_phys=0.01, n_shots=512, seed=generator.seed + 77
             )
+            base_p01 = evaluate_qec_baselines(
+                bp, ood_code, p_phys=0.01, n_shots=512, seed=generator.seed + 77
+            )
+            bp_osd_ood_metrics["hgp_58_16_3_p01"] = base_p01["bp_osd"]
 
     mean_damp = float(torch.sigmoid(bp.logit_damp).mean().item())
     final_loss_val = best_ema if best_state is not None else (loss_hist[-1] if loss_hist else 0.0)
@@ -297,5 +321,7 @@ def train_equivariant_tanner_bp(
         "mean_damp_alpha": mean_damp,
         "ood_metrics": ood_metrics,
         "plain_bp_ood_metrics": plain_bp_ood_metrics,
+        "bp_osd_ood_metrics": bp_osd_ood_metrics,
+        "mwpm_ood_metrics": mwpm_ood_metrics,
         "manifest": manifest,
     }

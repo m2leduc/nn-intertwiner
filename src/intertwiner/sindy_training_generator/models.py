@@ -227,6 +227,26 @@ class SINDyTrajectorySample:
     noise_level: float
     invariant_items: tuple[CandidateInvariantTrainingItem, ...]
     term_items: tuple[SINDyTermTrainingItem, ...]
+    is_dissipative: bool = False
+    true_invariant_count: int | None = None
+
+    @property
+    def attractor_codimension(self) -> int:
+        """Geometric codimension D - d_int (applies to both conservative manifolds and strange attractors)."""
+        return max(0, self.ambient_dim - self.true_intrinsic_dim)
+
+    @property
+    def expected_invariant_count(self) -> int:
+        """
+        Number of independent conserved first integrals. Strictly 0 for dissipative
+        strange attractors (e.g. Rossler, Lorenz), separating attractor codimension
+        from conservative invariant_count_gap.
+        """
+        if self.true_invariant_count is not None:
+            return max(0, int(self.true_invariant_count))
+        if self.is_dissipative:
+            return 0
+        return self.attractor_codimension
 
     def to_jet_samples(self, *, noisy: bool = False) -> list[JetSpaceSample]:
         X_use = self.X_noisy if noisy else self.X_clean

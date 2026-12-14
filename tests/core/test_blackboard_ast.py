@@ -207,3 +207,22 @@ def test_sympy_bridge_consistent_nc_symbols_and_pi_e_roundtrip() -> None:
     # 0 raised to negative fractional power raises division by zero
     with pytest.raises(ValueError, match="Division by zero"):
         canonicalize_ast(Op("pow", Rat(0), Rat(-1, 2)))
+
+
+def test_sympy_bridge_nc_diff_and_no_silent_mul_to_ncmul_coercion() -> None:
+    # Non-commutative diff matches symbol commutativity across operand and variable
+    nc_diff = Op("diff", Op("ncmul", Sym("A"), Sym("x")), Sym("x"))
+    sym_diff = ast_to_sympy(nc_diff)
+    assert isinstance(sym_diff, sp.Derivative)
+    assert sym_diff.doit() == sp.Symbol("A", commutative=False)
+
+    # Scalar * non-commutative symbol stays `mul`, not silently coerced to `ncmul`
+    a_nc = sp.Symbol("A", commutative=False)
+    c_comm = sp.Symbol("c", commutative=True)
+    assert sympy_to_ast(2 * a_nc).op == "mul"
+    assert sympy_to_ast(c_comm * a_nc).op == "mul"
+
+    # Commutative `mul` combining >=2 non-commutative symbols raises instead of silently coercing
+    bad_mixed = Op("add", Op("ncmul", Sym("A"), Sym("B")), Op("mul", Sym("A"), Sym("B")))
+    with pytest.raises(ValueError, match="multiple non-commutative operands"):
+        ast_to_sympy(bad_mixed)

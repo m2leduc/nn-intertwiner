@@ -81,6 +81,14 @@ def jacEntry (num den : PExpr) (col : Nat) (env : Nat → Int) : Int :=
 def jacobianMinor (env : Nat → Int) (invs : List (PExpr × PExpr)) (cols : List Nat) : List (List Int) :=
   invs.map (fun p => cols.map (fun c => jacEntry p.1 p.2 c env))
 
+def vfCompEval (vf : List (Nat × PExpr)) (comp : Nat) (env : Nat → Int) : Int :=
+  match vf.find? (fun p => p.1 == comp) with
+  | some (_, e) => e.eval env
+  | none => 0
+
+def symEvalMatrix (vfs : List (List (Nat × PExpr))) (probes : List (Nat × (Nat → Int))) : List (List Int) :=
+  vfs.map (fun vf => probes.map (fun pr => vfCompEval vf pr.1 pr.2))
+
 def allDensNonZero (env : Nat → Int) : List PExpr → Prop
   | [] => True
   | d :: ds => d.eval env ≠ 0 ∧ allDensNonZero env ds

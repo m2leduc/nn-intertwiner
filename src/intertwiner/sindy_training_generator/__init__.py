@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from .features import build_sindy_term_items, extract_invariant_pruner_features
 from .generator import SINDyTrajectoryGenerator
+from .id_baselines import estimate_id_levina_bickel, estimate_id_twonn
 from .models import (
     HELD_OUT_FAMILIES,
     INVARIANT_FEATURE_DIM,
@@ -50,6 +51,8 @@ __all__ = [
     "UNSEEN_DIM_FAMILIES",
     "build_sindy_term_items",
     "compute_multiscale_pca_spectrum",
+    "estimate_id_levina_bickel",
+    "estimate_id_twonn",
     "extract_invariant_pruner_features",
     "standardize_and_pad_trajectory",
     "train_sindy_and_amortized_poincare",

@@ -7,6 +7,7 @@ from fractions import Fraction
 from typing import Any, Literal
 
 from .models import BranchingTerm, ReductiveBranchingRule
+from .u1_gl_solver import _solve_global_u1_gl
 
 # =============================================================================
 # 4. Global Stage-Wide Branching-Rule Comparator (Single U(1) Scale per Stage)
@@ -185,11 +186,14 @@ def _solve_global_u1_scales(
         "detail": "Marginal per-coordinate U(1) scales do not jointly satisfy all branching rules.",
     }
 
+
 def compare_branching_rules_global(
     expected_rules: Sequence[ReductiveBranchingRule],
     actual_by_parent_hw: dict[tuple[int, ...], list[BranchingTerm]],
     *,
-    u1_matching: Literal["exact", "up_to_nonzero_scale", "up_to_diagonal_scale", "ignore_u1"] = "up_to_nonzero_scale",
+    u1_matching: Literal[
+        "exact", "up_to_nonzero_scale", "up_to_diagonal_scale", "up_to_gl_basis", "ignore_u1"
+    ] = "up_to_nonzero_scale",
     simple_factors: Sequence[tuple[str, int]] = (),
     allow_d_spinor_automorphism: bool = True,
 ) -> list[dict[str, Any]]:
@@ -271,11 +275,9 @@ def compare_branching_rules_global(
             ]
             rule_pairs.append((rule, exp_c, act_items))
 
-        if u1_matching in {"up_to_nonzero_scale", "up_to_diagonal_scale"} and n_u1 > 0:
+        if u1_matching in {"up_to_nonzero_scale", "up_to_diagonal_scale", "up_to_gl_basis"} and n_u1 > 0:
             scales, scale_err = _solve_global_u1_scales(rule_pairs, n_u1)
-            if scales is None:
-                cand_failures = [scale_err] if scale_err is not None else []
-            else:
+            if scales is not None:
                 cand_failures = []
                 for rule, exp_c, act_items in rule_pairs:
                     act_c: Counter[tuple[tuple[int, ...], tuple[Fraction, ...]]] = Counter()
@@ -296,6 +298,14 @@ def compare_branching_rules_global(
                                 for k, v in (act_c - exp_c).items()
                             },
                         })
+            elif u1_matching in {"up_to_nonzero_scale", "up_to_gl_basis"} and n_u1 >= 2:
+                gl_mat, gl_err = _solve_global_u1_gl(rule_pairs, n_u1)
+                if gl_mat is not None:
+                    cand_failures = []
+                else:
+                    cand_failures = [gl_err] if gl_err is not None else []
+            else:
+                cand_failures = [scale_err] if scale_err is not None else []
         else:
             cand_failures = []
             for rule, exp_c, act_items in rule_pairs:

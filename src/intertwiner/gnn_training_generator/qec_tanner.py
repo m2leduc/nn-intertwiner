@@ -39,6 +39,8 @@ class TannerSyndromeBatch:
     true_error: torch.Tensor          # (B, n)   float64 in {0, 1}
     importance_weights: torch.Tensor  # (B,)     float64 (mean == 1.0)
     is_hard_tail: bool = False
+    # True for exact zero-truncated Binomial IS shots; False for auxiliary cluster/replay strata
+    is_exact_is_mask: torch.Tensor | None = None
 
 class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
     """
@@ -96,13 +98,14 @@ class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
         difficulty: float,
     ) -> TannerSyndromeBatch:
         """
-        Stratified rare-error sampler combining:
-          - 50% exact zero-truncated Bernoulli(p_prop) importance samples with
-            exact unbiased self-normalized importance weights w(e) = P_phys(e|wt>=1) / P_prop(e|wt>=1)
-            (no post-hoc mutation of zero-weight rows and no ad-hoc exponent tempering).
-          - 50% Tanner-graph-localized multi-qubit clusters (weight 2 .. ceil(d/2)+1)
-            grown across qubits sharing Z-checks to expose short-cycle BP traps.
-        Each stratum is self-normalized independently so cluster shots do not bias IS weights.
+        Two-stratum curriculum sampler combining:
+          - Stratum 1 (50%): exact zero-truncated Binomial(n, p_prop | wt >= 1) importance
+            samples with exact unbiased self-normalized IS weights
+            ``w(e) = P_phys(e | wt >= 1) / P_prop(e | wt >= 1)`` (flagged by ``is_exact_is_mask=True``).
+          - Stratum 2 (50%): auxiliary Tanner-graph-localized multi-qubit cluster shots
+            (weight 2 .. ceil(d/2)+1 across qubits sharing Z-checks) downweighted by a
+            fixed auxiliary curriculum weight ``cluster_scale`` (flagged by ``is_exact_is_mask=False``;
+            intentionally NOT an unbiased IS stratum, used to expose short-cycle BP traps).
         """
         n = code.n
         n_imp = n_shots // 2
@@ -189,6 +192,9 @@ class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
         syndromes = (errors @ code.hz_dense.T) % 2
         prior_llr = math.log((1.0 - p_phys) / p_phys)
 
+        exact_is_mask = np.concatenate(
+            [np.ones(n_imp, dtype=bool), np.zeros(n_clu, dtype=bool)]
+        )
         return TannerSyndromeBatch(
             code_name=code.name,
             p_phys=p_phys,
@@ -197,6 +203,7 @@ class QECTannerTrainingGenerator(BaseTrainingGenerator[TannerSyndromeBatch]):
             true_error=torch.tensor(errors, dtype=torch.float64, device=self.device),
             importance_weights=torch.tensor(weights, dtype=torch.float64, device=self.device),
             is_hard_tail=False,
+            is_exact_is_mask=torch.tensor(exact_is_mask, dtype=torch.bool, device=self.device),
         )
 
     def sample_synthetic(

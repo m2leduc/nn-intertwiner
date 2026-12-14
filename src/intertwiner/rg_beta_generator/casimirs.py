@@ -22,7 +22,15 @@ from intertwiner.gap_sla_chain import (
     ChainStageReport,
 )
 
-from .models import CouplingSymbolDecl, FieldKind, MatterMultiplet, RGSystemSpec
+from .kinetic_mixing import build_u1_kinetic_mixing_tensors
+from .models import (
+    CouplingSymbolDecl,
+    FieldKind,
+    MatterMultiplet,
+    RGSystemSpec,
+    frobenius_schur_indicator,
+    split_real_uv_scalar_terms,
+)
 
 # =============================================================================
 # 2. Exact Bourbaki Bilinear Forms & Lie Group Invariants (C2(G), C2(R), T(R))
@@ -220,6 +228,7 @@ def build_rg_system_from_stage(
     uv_fermion_spectrum: Sequence[ChiralMultiplet] = (),
     *,
     uv_scalar_spectrum: Sequence[ChiralMultiplet] = (),
+    uv_real_scalar_spectrum: Sequence[ChiralMultiplet] = (),
     extra_ir_matter: Sequence[MatterMultiplet] = (),
     fermion_filter: Callable[[BranchingTerm], bool] | None = None,
     scalar_filter: Callable[[BranchingTerm], bool] | None = None,
@@ -296,6 +305,16 @@ def build_rg_system_from_stage(
                         term, field_kind="complex_scalar", scale_mult=spec_m.multiplicity
                     )
                 )
+    for spec_m in uv_real_scalar_spectrum:
+        hw = tuple(spec_m.parent_irrep)
+        matter.extend(
+            split_real_uv_scalar_terms(
+                stage.branching_by_uv_hw[hw],
+                simple_factors,
+                spec_m.multiplicity,
+                scalar_filter,
+            )
+        )
     matter.extend(extra_ir_matter)
 
     # 3. Precompute fundamental-weight Gram matrices & adjoint Casimirs
@@ -315,6 +334,9 @@ def build_rg_system_from_stage(
         for u2 in range(u1 + 1, n_u1)
     }
     mv_terms: list[tuple[FieldKind, int, list[Fraction], list[Fraction]]] = []
+    km_terms: list[
+        tuple[FieldKind, int, int, list[Fraction], list[Fraction], list[Fraction]]
+    ] = []
 
     has_scalars = False
     for m_irrep in matter:
@@ -353,12 +375,24 @@ def build_rg_system_from_stage(
             c2_list.append(c2_val)
 
         q_fracs = [q.to_fraction() for q in m_irrep.u1_charges]
+        if m_irrep.field_kind == "real_scalar":
+            fs = frobenius_schur_indicator(simple_factors, m_irrep.factor_weights, q_fracs)
+            if fs != 1:
+                kind_str = "complex" if fs == 0 else "pseudoreal (symplectic)"
+                raise ValueError(
+                    f"MatterMultiplet {m_irrep.label or ''} marked real_scalar is {kind_str} "
+                    f"(Frobenius-Schur {fs}) under {simple_factors}; use complex_scalar."
+                )
         for u in range(n_u1):
             c2_u = (q_fracs[u] ** 2) / u1_k_fracs[u]
             dt_list.append(Fraction(tot_dim) * c2_u)
             c2_list.append(c2_u)
 
         mv_terms.append((m_irrep.field_kind, m_irrep.multiplicity, dt_list, c2_list))
+        if n_u1 >= 2:
+            km_terms.append(
+                (m_irrep.field_kind, m_irrep.multiplicity, tot_dim, dt_list[:n_simple], c2_list[:n_simple], q_fracs)
+            )
 
         if m_irrep.field_kind == "weyl_fermion":
             km_w = Fraction(2, 3)
@@ -403,6 +437,10 @@ def build_rg_system_from_stage(
         else None
     )
 
+    u1_km_tensors = build_u1_kinetic_mixing_tensors(
+        all_names[:n_simple], all_names[n_simple:], u1_k_fracs, km_terms
+    )
+
     return RGSystemSpec(
         stage_name=stage.step_name,
         couplings=tuple(couplings),
@@ -416,4 +454,5 @@ def build_rg_system_from_stage(
         beta_hashes_2loop=hashes_2l,
         has_scalars=has_scalars,
         two_loop_yukawa_note=yukawa_note,
+        u1_kinetic_mixing_tensors=u1_km_tensors,
     )

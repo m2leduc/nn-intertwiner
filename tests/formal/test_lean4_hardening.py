@@ -470,7 +470,16 @@ def test_statement_fidelity_no_tautologies_and_polymorphic_commring() -> None:
         ],
     ).model_dump(mode="json")
     br_b = Lean4ConservationPlugin().compile_artifact_bundle("BRIDGE_MORPHISM", bridge_payload)
-    assert "((v_t + (1 : Int)) * (v_t + (-1 : Int))) = ((v_t ^ 2) + (-1 : Int))" in br_b.lean_source
+    assert (
+        "def id_commuting_check_0_lhs : PExpr := "
+        "(PExpr.mul (PExpr.add (PExpr.v 0) (PExpr.c 1)) (PExpr.add (PExpr.v 0) (PExpr.c (-1))))"
+    ) in br_b.lean_source
+    assert (
+        "def id_commuting_check_0_rhs : PExpr := "
+        "(PExpr.add (PExpr.pow (PExpr.v 0) 2) (PExpr.c (-1)))"
+    ) in br_b.lean_source
+    assert "theorem id_commuting_check_0 {α : Type} [CommRingLaw α] : ∀ (v_t : α)," in br_b.lean_source
+    assert "peq_of_norm_ring id_commuting_check_0_lhs id_commuting_check_0_rhs" in br_b.lean_source
     assert scan_lean_source_static(br_b.lean_source, allow_approved_limits=False) == []
     assert "#guard csrProductIsZeroChecked" in LEAN4_CORE_PRELUDE
     assert "#guard checkLieJacobi" in LEAN4_CORE_PRELUDE
@@ -594,3 +603,40 @@ def test_n1_gate3_gate4_bridge_provenance_and_olean_cache_hardening(
     p1.write_bytes(b"poisoned_olean_bytes")
     p3 = _ensure_olean_module(lean_exe="lean", cache_root=cache_root, module_name="Core", source_text="def ok := 1\n")
     assert p3 == p1 and len(rebuilds) == 2 and p1.read_bytes() == b"clean_olean_bytes"
+
+
+def test_sindy_symmetry_linear_independence_and_polymorphic_pexpr() -> None:
+    import sympy as sp
+
+    from intertwiner.blackboard_ast import Rat, Sym, sympy_to_ast
+    from intertwiner.jet_sindy_poincare import SymmetryGenerator
+    from intertwiner.lean4_sindy_conservation import compile_sindy_conservation_bundle
+    from intertwiner.lean4_verifier_plugin import emit_lean_expr_identity_obligation
+
+    # 1. Duplicate/linearly dependent symmetry generators are rejected
+    x, y = sp.symbols("x y")
+    vf_2d = {"x": sympy_to_ast(y), "y": sympy_to_ast(-x)}
+    g1 = SymmetryGenerator(name="Rot1", vector_field_ast={"x": Sym("y"), "y": sympy_to_ast(-x)}, commutator_residual_inf=0.0)
+    g2_dup = SymmetryGenerator(name="Rot2", vector_field_ast={"x": sympy_to_ast(2 * y), "y": sympy_to_ast(-2 * x)}, commutator_residual_inf=0.0)
+    with pytest.raises(ValueError, match="linearly dependent"):
+        compile_sindy_conservation_bundle(vf_2d, [], phase_symbol_order=["x", "y"], symmetry_generators=[g1, g2_dup])
+
+    # 2. Genuine 3D SO(3) symmetry algebra on radial 3D field (orbit dim 2 < 3 generators)
+    x1, x2, x3 = sp.symbols("x1 x2 x3")
+    vf_rad = {"x1": Sym("x1"), "x2": Sym("x2"), "x3": Sym("x3")}
+    so3_gens = [
+        SymmetryGenerator(name="Lx", vector_field_ast={"x1": Rat(0), "x2": sympy_to_ast(-x3), "x3": Sym("x2")}, commutator_residual_inf=0.0),
+        SymmetryGenerator(name="Ly", vector_field_ast={"x1": Sym("x3"), "x2": Rat(0), "x3": sympy_to_ast(-x1)}, commutator_residual_inf=0.0),
+        SymmetryGenerator(name="Lz", vector_field_ast={"x1": sympy_to_ast(-x2), "x2": Sym("x1"), "x3": Rat(0)}, commutator_residual_inf=0.0),
+    ]
+    so3_bundle = compile_sindy_conservation_bundle(
+        vf_rad, [], phase_symbol_order=["x1", "x2", "x3"], symmetry_generators=so3_gens
+    )
+    assert "sindy_symmetries_linearly_independent" in so3_bundle.theorem_names
+    assert "LEAN4_ALGEBRAIC_Z_SYMMETRY_LINEAR_INDEPENDENCE" in so3_bundle.checked_axioms
+    assert scan_lean_source_static(so3_bundle.lean_source) == []
+
+    # 3. emit_lean_expr_identity_obligation emits polymorphic {α : Type} [CommRingLaw α]
+    thm_poly = emit_lean_expr_identity_obligation("thm_comm_ring", sympy_to_ast((x + y) ** 2), sympy_to_ast(x**2 + 2 * x * y + y**2))
+    assert "theorem thm_comm_ring {α : Type} [CommRingLaw α]" in thm_poly
+    assert "peq_of_norm_ring" in thm_poly

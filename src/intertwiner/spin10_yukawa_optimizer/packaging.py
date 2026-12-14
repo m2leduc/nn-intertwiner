@@ -27,12 +27,16 @@ def evaluate_viability(
     target: GUTTargetBenchmarks,
 ) -> ViabilityReport:
     """
-    Evaluate perturbativity (entrywise + spectral), Davidson-Ibarra leptogenesis
-    proxy (full flavored Boltzmann eta_B is computed in spin10_leptogenesis_cosmo),
-    seesaw composition, and color exactness on index 0.
+    Evaluate representation-aware UV perturbativity (entrywise + spectral on Y10, Y126, Y120;
+    in unit-Frobenius ||E_R||_F = 1 convention: Y10^{lit} = Y10/sqrt(8), Y126^{bidoublet} = Y126/sqrt(24),
+    Y126 = f_R directly in M_R = Y126 v_R), direct SM-level Yukawa perturbativity (|Y_f|, ||Y_f||_2
+    for Y_f = M_f / v_EW, f in {u, d, e, nu}), Davidson-Ibarra leptogenesis proxy, seesaw
+    composition, and color exactness on index 0.
     """
     max_y = 0.0
     max_y_spec = 0.0
+    max_y126_spec = 0.0
+    uv_pert_ok = True
     for key in ("Y10", "Y126", "Y120"):
         Y = yukawas.get(key)
         if Y is None:
@@ -45,11 +49,42 @@ def evaluate_viability(
             bad_val = float("nan") if has_nan else float("inf")
             max_y = _max_propagating_nonfinite(max_y, bad_val)
             max_y_spec = _max_propagating_nonfinite(max_y_spec, bad_val)
+            if key == "Y126":
+                max_y126_spec = _max_propagating_nonfinite(max_y126_spec, bad_val)
+            uv_pert_ok = False
             continue
         val_y = float(torch.max(torch.abs(y0)).item())
         val_spec = float(torch.linalg.svdvals(y0)[0].item())
         max_y = _max_propagating_nonfinite(max_y, val_y)
         max_y_spec = _max_propagating_nonfinite(max_y_spec, val_spec)
+        if key == "Y126":
+            max_y126_spec = _max_propagating_nonfinite(max_y126_spec, val_spec)
+        rep_bound = target.max_yukawa_for_rep(key)
+        if (not math.isfinite(val_y)) or (not math.isfinite(val_spec)) or val_y > rep_bound or val_spec > rep_bound:
+            uv_pert_ok = False
+
+    # Direct SM-level Yukawa perturbativity check on Y_u, Y_d, Y_e, Y_nu = M_f / v_EW
+    v_ew = max(float(target.v_ew_gev), 1e-12)
+    max_sm_y = 0.0
+    max_sm_spec = 0.0
+    sm_pert_ok = True
+    for m_mat in (masses.M_u[0], masses.M_d[0], masses.M_e[0], masses.M_nu_D[0]):
+        y_sm = m_mat / v_ew
+        if not bool(torch.isfinite(y_sm).all().item()):
+            has_nan = bool(torch.isnan(y_sm.real).any().item()) or (
+                y_sm.is_complex() and bool(torch.isnan(y_sm.imag).any().item())
+            )
+            bad_val = float("nan") if has_nan else float("inf")
+            max_sm_y = _max_propagating_nonfinite(max_sm_y, bad_val)
+            max_sm_spec = _max_propagating_nonfinite(max_sm_spec, bad_val)
+            sm_pert_ok = False
+            continue
+        val_sm = float(torch.max(torch.abs(y_sm)).item())
+        val_sm_spec = float(torch.linalg.svdvals(y_sm)[0].item())
+        max_sm_y = _max_propagating_nonfinite(max_sm_y, val_sm)
+        max_sm_spec = _max_propagating_nonfinite(max_sm_spec, val_sm_spec)
+        if val_sm > target.max_sm_yukawa or val_sm_spec > target.max_sm_yukawa:
+            sm_pert_ok = False
 
     color_err = float(masses.color_universality_err[0].item())
     mr1 = float(obs.m_R_gev[0, 0].item())
@@ -66,10 +101,12 @@ def evaluate_viability(
     # Quick Davidson-Ibarra & washout proxy: M_{R1} >= min_mr1_gev and non-vanishing ||Y_nu||_F
     y_nu_norm = float(torch.linalg.norm(masses.M_nu_D[0] / target.v_ew_gev).item())
     is_pert = (
-        math.isfinite(max_y)
+        uv_pert_ok
+        and sm_pert_ok
+        and math.isfinite(max_y)
         and math.isfinite(max_y_spec)
-        and (max_y <= target.max_yukawa_entry)
-        and (max_y_spec <= target.max_yukawa_entry)
+        and math.isfinite(max_sm_y)
+        and math.isfinite(max_sm_spec)
     )
     lepto_ok = (
         math.isfinite(mr1)
@@ -93,6 +130,9 @@ def evaluate_viability(
         sum_m_nu_ev=sum_mnu,
         all_gates_passed=(is_pert and lepto_ok and sub_gut_ok and color_ok),
         max_yukawa_spec=max_y_spec,
+        max_y126_spec=max_y126_spec,
+        max_sm_yukawa_abs=max_sm_y,
+        max_sm_yukawa_spec=max_sm_spec,
     )
 
 def _package_fit_result(
@@ -104,7 +144,9 @@ def _package_fit_result(
     with torch.no_grad():
         masses, d = single.forward_with_yukawas()
         obs = compute_flavor_observables(masses, ordering=target.ordering)
-        loss_vec, brk = compute_gut_chi2_loss(obs, target, yukawas=d, reg_weight=config.reg_weight)
+        loss_vec, brk = compute_gut_chi2_loss(
+            obs, target, yukawas=d, masses=masses, reg_weight=config.reg_weight
+        )
         viab = evaluate_viability(masses, obs, d, target)
 
     n_free, n_eff = single.effective_physical_param_count()

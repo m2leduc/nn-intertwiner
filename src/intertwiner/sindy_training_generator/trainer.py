@@ -13,6 +13,7 @@ from intertwiner.training_generators_base import (
 )
 
 from .generator import SINDyTrajectoryGenerator
+from .id_baselines import estimate_id_levina_bickel, estimate_id_twonn
 from .models import HELD_OUT_FAMILIES, UNSEEN_DIM_FAMILIES, SINDyTrajectorySample
 from .models_nn import (
     POINCARE_ENCODER_TYPE,
@@ -229,6 +230,8 @@ def _evaluate_sindy_validation(
     )
     val_draws = max(1, int(val_draws))
     val_dim_errs: list[float] = []
+    val_lb_errs: list[float] = []
+    val_twonn_errs: list[float] = []
     val_denoise_losses: list[float] = []
     val_inv_correct: list[float] = []
     val_cegar_2l_fps: list[float] = []
@@ -260,8 +263,10 @@ def _evaluate_sindy_validation(
         val_nl = 2e-4 if "rg" in fam else 1e-3
         for _ in range(val_draws):
             tr_v = val_gen.generate_family_sample(fam, noise_level=val_nl)
-            est_v = p_net.estimate_trajectory_manifold(tr_v.X_noisy, device=dev)
+            est_v = p_net.estimate_trajectory_manifold(tr_v.X_noisy, device=dev, is_dissipative=tr_v.is_dissipative)
             val_dim_errs.append(abs(float(est_v["intrinsic_dim_est"]) - float(tr_v.true_intrinsic_dim)))
+            val_lb_errs.append(abs(estimate_id_levina_bickel(tr_v.X_noisy) - float(tr_v.true_intrinsic_dim)))
+            val_twonn_errs.append(abs(estimate_id_twonn(tr_v.X_noisy) - float(tr_v.true_intrinsic_dim)))
             val_denoise_losses.append(_eval_val_denoise(tr_v))
             for item in tr_v.invariant_items:
                 prob_i = float(s_net.predict_invariant_exact_prob(item.features)[0])
@@ -339,6 +344,8 @@ def _evaluate_sindy_validation(
     return {
         "val_dim_mae": val_dim_mae,
         "val_dim_mae_ci95": dim_mae_ci95,
+        "val_levina_bickel_dim_mae": float(np.mean(val_lb_errs)) if val_lb_errs else 0.0,
+        "val_twonn_dim_mae": float(np.mean(val_twonn_errs)) if val_twonn_errs else 0.0,
         "val_inv_acc": val_inv_acc,
         "val_inv_acc_ci95": inv_acc_ci95,
         "val_term_acc": val_term_acc,

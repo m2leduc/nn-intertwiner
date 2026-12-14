@@ -336,19 +336,21 @@ def emit_lean_expr_identity_obligation(
     ]
 
     if ordered_syms:
-        binders = " ".join(f"({var_index[s][1]} : Int)" for s in ordered_syms)
+        binders = " ".join(f"({var_index[s][1]} : α)" for s in ordered_syms)
         intros = " ".join(var_index[s][1] for s in ordered_syms)
         arms = " ".join(f"| {var_index[s][0]} => {var_index[s][1]}" for s in ordered_syms)
-        env_fn = f"(fun idx => match idx with {arms} | _ => 0)"
+        env_fn = f"(fun idx => match idx with {arms} | _ => CommRingLaw.zero)"
         lines.extend([
-            f"theorem {safe_thm} : ∀ {binders}, {lhs_tree.int_src} = {rhs_tree.int_src} := by",
+            f"theorem {safe_thm} {{α : Type}} [CommRingLaw α] : ∀ {binders},",
+            f"    {safe_thm}_lhs.evalRing {env_fn} = {safe_thm}_rhs.evalRing {env_fn} := by",
             f"  intro {intros}",
-            f"  exact peq_of_norm {safe_thm}_lhs {safe_thm}_rhs (by decide) {env_fn}",
+            f"  exact peq_of_norm_ring {safe_thm}_lhs {safe_thm}_rhs (by decide) {env_fn}",
         ])
     else:
         lines.extend([
-            f"theorem {safe_thm} : {lhs_tree.int_src} = {rhs_tree.int_src} := by",
-            f"  exact peq_of_norm {safe_thm}_lhs {safe_thm}_rhs (by decide) (fun _ => 0)",
+            f"theorem {safe_thm} {{α : Type}} [CommRingLaw α] :",
+            f"    {safe_thm}_lhs.evalRing (fun _ => CommRingLaw.zero) = {safe_thm}_rhs.evalRing (fun _ => CommRingLaw.zero) := by",
+            f"  exact peq_of_norm_ring {safe_thm}_lhs {safe_thm}_rhs (by decide) (fun _ => CommRingLaw.zero)",
         ])
 
     lines.append(f"#print axioms {safe_thm}")

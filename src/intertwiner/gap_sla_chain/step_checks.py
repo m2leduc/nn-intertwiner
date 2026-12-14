@@ -189,7 +189,7 @@ def _compose_step_projection_and_u1(
 
 def _verify_step_branching_and_anomalies(
     spec: SymmetryBreakingChainSpec,
-    u1_matching: Literal["exact", "up_to_diagonal_scale", "ignore_u1"],
+    u1_matching: Literal["exact", "up_to_diagonal_scale", "up_to_gl_basis", "ignore_u1"],
     step: Any,
     s_idx: int,
     a: int,

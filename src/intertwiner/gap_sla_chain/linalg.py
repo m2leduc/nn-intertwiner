@@ -259,7 +259,7 @@ def compare_multi_u1_branching_rule(
     expected_rule: ReductiveBranchingRule,
     actual_terms: Sequence[BranchingTerm],
     *,
-    u1_matching: Literal["exact", "up_to_diagonal_scale", "ignore_u1"] = "up_to_diagonal_scale",
+    u1_matching: Literal["exact", "up_to_diagonal_scale", "up_to_gl_basis", "ignore_u1"] = "up_to_diagonal_scale",
     simple_factors: Sequence[tuple[str, int]] = (),
     allow_d_spinor_automorphism: bool = True,
 ) -> dict[str, Any] | None:

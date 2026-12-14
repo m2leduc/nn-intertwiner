@@ -28,7 +28,7 @@ from .step_fetch import (
 def verify_symmetry_breaking_chain(
     spec: SymmetryBreakingChainSpec,
     *,
-    u1_matching: Literal["exact", "up_to_diagonal_scale", "ignore_u1"] = "up_to_diagonal_scale",
+    u1_matching: Literal["exact", "up_to_diagonal_scale", "up_to_gl_basis", "ignore_u1"] = "up_to_diagonal_scale",
     step_results_override: Sequence[StepGapResult] | None = None,
     gap_binary: str = "gap",
     timeout_sec_per_step: float = 60.0,

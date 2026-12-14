@@ -664,3 +664,77 @@ def test_gap_sla_pass9_parent_aliases_bounds_unaligned_rank_cap_and_a1_u1(
     assert w_paren is None and names_paren == ["1", "2", "3"]
     names_bare, _, w_bare = normalize_structure_constants({"1, 2, 3": ExactRational(p=1, q=1)})
     assert w_bare is None and names_bare == ["1", "2", "3"]
+
+
+def test_gap_u1_gl_basis_change_solver() -> None:
+    from fractions import Fraction
+
+    from intertwiner.blackboard_ast import ExactRational
+    from intertwiner.gap_sla_branching import (
+        BranchingTerm,
+        ReductiveBranchingRule,
+        ReductiveIrrep,
+        compare_branching_rules_global,
+    )
+
+    # Actual GAP output in mixed U(1) basis (q1, q2); expected in rotated basis M = [[1, 1], [1, -1]]
+    actual_by_hw = {
+        (1, 0): [
+            BranchingTerm(((1,),), (2,), (Fraction(1, 2), Fraction(1, 6)), 1),
+            BranchingTerm(((0,),), (1,), (Fraction(-1, 2), Fraction(1, 2)), 1),
+        ],
+        (0, 1): [
+            BranchingTerm(((1,),), (2,), (Fraction(0), Fraction(1, 3)), 1),
+        ],
+    }
+    expected_rules = [
+        ReductiveBranchingRule(
+            parent_irrep=[1, 0],
+            children=[
+                (ReductiveIrrep(dynkin_labels=[1], u1_charges=[ExactRational(p=2, q=3), ExactRational(p=1, q=3)]), 1),
+                (ReductiveIrrep(dynkin_labels=[0], u1_charges=[ExactRational(p=0, q=1), ExactRational(p=-1, q=1)]), 1),
+            ],
+        ),
+        ReductiveBranchingRule(
+            parent_irrep=[0, 1],
+            children=[
+                (ReductiveIrrep(dynkin_labels=[1], u1_charges=[ExactRational(p=1, q=3), ExactRational(p=-1, q=3)]), 1),
+            ],
+        ),
+    ]
+    # Diagonal-only rejects non-diagonal GL(2, Q) mix
+    diag_fails = compare_branching_rules_global(
+        expected_rules, actual_by_hw, u1_matching="up_to_diagonal_scale", simple_factors=(("A", 1),)
+    )
+    assert len(diag_fails) == 1
+    assert diag_fails[0]["violation"] == "BRANCHING_GLOBAL_U1_SCALE_MISMATCH"
+
+    # Full GL(2, Q) solver succeeds across all rules simultaneously
+    assert (
+        compare_branching_rules_global(
+            expected_rules, actual_by_hw, u1_matching="up_to_gl_basis", simple_factors=(("A", 1),)
+        )
+        == []
+    )
+    assert (
+        compare_branching_rules_global(
+            expected_rules, actual_by_hw, u1_matching="up_to_nonzero_scale", simple_factors=(("A", 1),)
+        )
+        == []
+    )
+
+    # Contradictory second rule (inconsistent with M) must fail under GL(2, Q)
+    bad_expected = [
+        expected_rules[0],
+        ReductiveBranchingRule(
+            parent_irrep=[0, 1],
+            children=[
+                (ReductiveIrrep(dynkin_labels=[1], u1_charges=[ExactRational(p=5, q=1), ExactRational(p=1, q=1)]), 1),
+            ],
+        ),
+    ]
+    gl_fails = compare_branching_rules_global(
+        bad_expected, actual_by_hw, u1_matching="up_to_gl_basis", simple_factors=(("A", 1),)
+    )
+    assert len(gl_fails) == 1
+    assert gl_fails[0]["violation"] == "BRANCHING_GLOBAL_U1_GL_MISMATCH"

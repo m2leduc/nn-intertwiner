@@ -57,6 +57,9 @@ class ViabilityReport:
     sum_m_nu_ev: float
     all_gates_passed: bool
     max_yukawa_spec: float = 0.0
+    max_y126_spec: float = 0.0
+    max_sm_yukawa_abs: float = 0.0
+    max_sm_yukawa_spec: float = 0.0
 
 @dataclass(frozen=True)
 class YukawaFitResult:

@@ -100,9 +100,27 @@ class GUTTargetBenchmarks:
     err_pmns_delta_cp_rad: float = math.radians(34.0)
     weight_pmns_J: float = 0.0
 
+    # Representation-aware perturbativity bounds (unit-Frobenius ||E_R||_F = 1 basis):
+    #   - 10_H: k_{10,u} = k_{10,d} = 1/sqrt(8), so Y_{10}^{lit} = Y_{10} / sqrt(8)
+    #     (M_{u,d,e,nu} = (1/sqrt(8)) Y_{10} v_{10}).
+    #   - 126bar_H: k_{126,u} = k_{126,d} = 1/sqrt(24) for quarks (-3/sqrt(24) = -sqrt(3/8)
+    #     for leptons), while k_{126,R} = k_{126,L} = 1 (M_R = Y_{126} v_R = f_R v_R).
+    #     Because the 1-loop Delta_R(10,1,3) Majorana self-coupling enters beta(f_R) with
+    #     multiplicity 6 (6 f_R f_R^dag f_R / (16 pi^2)), requiring 6 ||Y_{126}||_2^2 / (4 pi) <= 1
+    #     gives the tighter representation-aware bound ||Y_{126}||_2 <= sqrt(4*pi/6) ~ 1.447.
+    #   - SM-level Yukawas Y_f = M_f / v_EW (f = u, d, e, nu) are bounded directly by
+    #     max_sm_yukawa = sqrt(4*pi).
     max_yukawa_entry: float = math.sqrt(4.0 * math.pi)
+    max_yukawa_126_spec: float = math.sqrt(4.0 * math.pi / 6.0)
+    max_sm_yukawa: float = math.sqrt(4.0 * math.pi)
     min_mr1_gev: float = 1e9
     max_mr3_gev: float = 1e15
+
+    def max_yukawa_for_rep(self, rep_key: str) -> float:
+        """Return representation-aware spectral/entry perturbativity bound for Y10/Y126/Y120."""
+        if rep_key == "Y126":
+            return min(self.max_yukawa_entry, self.max_yukawa_126_spec)
+        return self.max_yukawa_entry
 
     @classmethod
     def nufit60(

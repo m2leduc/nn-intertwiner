@@ -397,3 +397,171 @@ def test_rg_blowup_initial_guard_scale_validation_and_fixed_point_perturbativity
     assert rg_km.kinetic_mixing_1loop_normalized[("a_U1_a", "a_U1_b")] == pytest.approx(
         4.0 / math.sqrt(4.0 * 16.0), rel=1e-12, abs=0.0
     )
+
+
+def test_real_uv_scalars_reality_validation_kinetic_mixing_and_secondary_proton_channels() -> None:
+    from intertwiner.gap_sla_branching import BranchingTerm, ChiralMultiplet
+    from intertwiner.gap_sla_chain import ChainStageReport
+    from intertwiner.rg_beta_generator import (
+        A_from_upper_triangular_G,
+        MatterMultiplet,
+        build_rg_system_from_stage,
+        evaluate_kinetic_mixing_beta_fp64,
+        evaluate_upper_triangular_G_beta_fp64,
+        frobenius_schur_indicator,
+        simulate_rg_trajectories,
+        simulate_rg_trajectories_kinetic_mixing,
+        upper_triangular_G_from_A,
+    )
+    from intertwiner.spin10_unification_proton import (
+        M_PI0_GEV,
+        M_PIPLUS_GEV,
+        M_PROTON_GEV,
+        compute_proton_decay_e_pi0,
+        solve_two_stage_unification,
+    )
+
+    # 1. Frobenius-Schur indicator exact Lie classification
+    assert frobenius_schur_indicator([("A", 1)], [(1,)]) == -1      # SU(2) doublet: pseudoreal
+    assert frobenius_schur_indicator([("A", 1)], [(2,)]) == 1       # SU(2) triplet: real
+    assert frobenius_schur_indicator([("A", 2)], [(1, 0)]) == 0     # SU(3) fund: complex
+    assert frobenius_schur_indicator([("D", 5)], [(1, 0, 0, 0, 0)]) == 1   # SO(10) 10: real
+    assert frobenius_schur_indicator([("D", 5)], [(0, 0, 0, 0, 1)]) == 0   # SO(10) 16: complex
+    assert frobenius_schur_indicator([("E", 7)], [(0, 0, 0, 0, 0, 0, 1)]) == -1  # E7 56: pseudoreal
+    assert frobenius_schur_indicator([("E", 7)], [(1, 0, 0, 0, 0, 0, 0)]) == 1   # E7 133: real
+    assert frobenius_schur_indicator([("A", 3), ("A", 1), ("A", 1)], [(0, 0, 0), (1,), (1,)]) == 1  # PS (1,2,2)
+
+    with pytest.raises(ValidationError, match="strictly real"):
+        MatterMultiplet(
+            field_kind="real_scalar",
+            factor_weights=((1,),),
+            factor_dims=(2,),
+            factor_families=(("A", 1),),
+        )
+
+    # 2. Real UV scalar splitting: 10_H real under SU(3)xSU(2)xU(1) splits into
+    #    conjugate pairs (3,1,-1/3)+(3bar,1,+1/3) and (1,2,+1/2)+(1,2,-1/2) -> 2 complex_scalars (zero double-count)
+    st_sm = ChainStageReport(
+        step_index=1,
+        step_name="sm_real_uv",
+        active_simple_factors=(("A", 2), ("A", 1)),
+        u1_labels=("U1_Y",),
+        step_lifted_matrix=[],
+        composed_projection_matrix=[],
+        u1_killing_gram=[[Fraction(5, 3)]],
+        u1_gut_normalizations={"U1_Y": Fraction(5, 3)},
+        u1_semisimple_cross_gram=[],
+        is_u1_orthogonal=True,
+        is_u1_centralizing=True,
+        branching_by_uv_hw={
+            (1, 0, 0, 0, 0): [
+                BranchingTerm(((1, 0), (0,)), (3, 1), (Fraction(-1, 3),), 1),
+                BranchingTerm(((0, 1), (0,)), (3, 1), (Fraction(1, 3),), 1),
+                BranchingTerm(((0, 0), (1,)), (1, 2), (Fraction(1, 2),), 1),
+                BranchingTerm(((0, 0), (1,)), (1, 2), (Fraction(-1, 2),), 1),
+            ]
+        },
+        anomaly_report=None,
+    )
+    rg_real_10 = build_rg_system_from_stage(
+        st_sm, uv_real_scalar_spectrum=[ChiralMultiplet(parent_irrep=(1, 0, 0, 0, 0), multiplicity=1)]
+    )
+    rg_cplx_10 = build_rg_system_from_stage(
+        st_sm, uv_scalar_spectrum=[ChiralMultiplet(parent_irrep=(1, 0, 0, 0, 0), multiplicity=1)]
+    )
+    # Real 10_H has half the matter contribution of complex 10_H: b_3 = -11 + 1/6 vs -11 + 1/3
+    assert rg_real_10.one_loop_b["a_A2_0"] == Fraction(-11, 1) + Fraction(1, 6)
+    assert rg_cplx_10.one_loop_b["a_A2_0"] == Fraction(-11, 1) + Fraction(1, 3)
+
+    # build_rg_system_from_stage rejects pseudoreal extra_ir_matter marked real_scalar
+    with pytest.raises(ValueError, match="pseudoreal"):
+        build_rg_system_from_stage(
+            st_sm,
+            extra_ir_matter=[
+                MatterMultiplet(
+                    field_kind="real_scalar",
+                    factor_weights=((0, 0), (1,)),
+                    factor_dims=(1, 2),
+                    u1_charges=(ExactRational(p=0, q=1),),
+                )
+            ],
+        )
+
+    # 3. Fonseca-Malinsky-Porod-Staub (2012) 2x2 upper-triangular U(1)_R x U(1)_{B-L} kinetic mixing
+    st_rbl = ChainStageReport(
+        step_index=1,
+        step_name="lr_u1r_u1bl",
+        active_simple_factors=(("A", 2),),
+        u1_labels=("U1_R", "U1_BL"),
+        step_lifted_matrix=[],
+        composed_projection_matrix=[],
+        u1_killing_gram=[[Fraction(1), Fraction(0)], [Fraction(0), Fraction(3, 2)]],
+        u1_gut_normalizations={"U1_R": Fraction(1), "U1_BL": Fraction(3, 2)},
+        u1_semisimple_cross_gram=[],
+        is_u1_orthogonal=True,
+        is_u1_centralizing=True,
+        branching_by_uv_hw={},
+        anomaly_report=None,
+    )
+    rg_rbl = build_rg_system_from_stage(
+        st_rbl,
+        extra_ir_matter=[
+            MatterMultiplet(
+                field_kind="weyl_fermion",
+                factor_weights=((1, 0),),
+                factor_dims=(3,),
+                u1_charges=(ExactRational(p=1, q=2), ExactRational(p=1, q=6)),
+                multiplicity=3,
+            ),
+            MatterMultiplet(
+                field_kind="complex_scalar",
+                factor_weights=((0, 0),),
+                factor_dims=(1,),
+                u1_charges=(ExactRational(p=1, q=1), ExactRational(p=-1, q=1)),
+                multiplicity=1,
+            ),
+        ],
+    )
+    assert rg_rbl.has_kinetic_mixing is True
+    assert rg_rbl.u1_kinetic_mixing_tensors is not None
+
+    # Verify Fonseca decoupled 1-loop identity: 16*pi^2 * dg11/dt == B11 * g11^3 even for g12 != 0
+    g11_0, g12_0, g22_0 = 0.45, 0.12, 0.50
+    a11_0, a12_0, a22_0 = A_from_upper_triangular_G(g11_0, g12_0, g22_0)
+    assert upper_triangular_G_from_A(a11_0, a12_0, a22_0) == pytest.approx((g11_0, g12_0, g22_0), rel=1e-12)
+    _, dg11_1l, _, _ = evaluate_upper_triangular_G_beta_fp64([0.004], g11_0, g12_0, g22_0, rg_rbl, loop_order=1)
+    b11 = rg_rbl.u1_kinetic_mixing_tensors.b1_u1_norm[0][0]
+    assert 16.0 * (math.pi**2) * dg11_1l == pytest.approx(b11 * (g11_0**3), rel=1e-12)
+
+    # Evolving from g12=0 radiatively generates nonzero g12 via 2-loop matrix RG
+    init_a = {"a_A2_0": 0.002, "a_U1_R": 0.0025, "a_U1_BL": 0.0025}
+    rg_s, _, km_s = simulate_rg_trajectories_kinetic_mixing(
+        rg_rbl, init_a, (math.log(1e16), math.log(1e11)), num_points=40, loop_order=2
+    )
+    assert abs(km_s[0].g12) < 1e-15
+    assert abs(km_s[-1].g12) > 1e-4
+    # simulate_rg_trajectories delegates seamlessly to 2x2 kinetic mixing
+    rg_del, _ = simulate_rg_trajectories(rg_rbl, init_a, (math.log(1e16), math.log(1e11)), num_points=40)
+    assert rg_del[-1].couplings["a_U1_R__x__a_U1_BL"] == pytest.approx(
+        rg_s[-1].couplings["a_U1_R__x__a_U1_BL"], rel=1e-12
+    )
+
+    # Verify diagonal limit matches diagonal 2-loop beta identically
+    da_s, da11, da12, da22 = evaluate_kinetic_mixing_beta_fp64([0.004], 0.0025, 0.0, 0.0025, rg_rbl, loop_order=2)
+    assert math.isfinite(da_s[0]) and math.isfinite(da11) and math.isfinite(da12) and math.isfinite(da22)
+
+    # 4. Secondary d=6 proton decay channels: p -> nu_bar pi+ and p -> mu+ pi0
+    unif = solve_two_stage_unification("PS_422")
+    pd_su5 = compute_proton_decay_e_pi0(unif, m_x_ratio=1.0, m_xprime_ratio=1e6)
+    pd_so10 = compute_proton_decay_e_pi0(unif, m_x_ratio=1.0, m_xprime_ratio=1.0)
+    kin_ratio = ((1.0 - (M_PIPLUS_GEV / M_PROTON_GEV) ** 2) ** 2) / ((1.0 - (M_PI0_GEV / M_PROTON_GEV) ** 2) ** 2)
+    v_ud = pd_su5.v_ud_eff
+    expected_su5_ratio = (
+        kin_ratio
+        * (2.0 * (pd_su5.A_SL**2) * (v_ud**2))
+        / ((pd_su5.A_SR * (1.0 + v_ud**2)) ** 2 + pd_su5.A_SL**2)
+    )
+    assert pd_su5.br_ratio_nu_piplus_over_e_pi0 == pytest.approx(expected_su5_ratio, rel=1e-6)
+    assert pd_so10.br_ratio_nu_piplus_over_e_pi0 > 1.8 * pd_su5.br_ratio_nu_piplus_over_e_pi0
+    assert pd_so10.tau_mu_pi0_yr > 10.0 * pd_so10.tau_e_pi0_yr
+    assert math.isfinite(pd_so10.tau_nu_piplus_yr) and pd_so10.tau_nu_piplus_yr > 0.0

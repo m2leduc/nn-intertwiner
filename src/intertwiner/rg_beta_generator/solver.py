@@ -18,6 +18,7 @@ from intertwiner.gap_sla_chain import (
     matvec_q,
 )
 
+from .kinetic_mixing import simulate_rg_trajectories_kinetic_mixing
 from .models import FixedPointCandidate, JetSpaceSample, RGFlowSample, RGSystemSpec
 
 # =============================================================================
@@ -311,10 +312,24 @@ def simulate_rg_trajectories(
     ``allow_diagonal_approximation=True`` is explicitly passed.
     """
     if rg.has_kinetic_mixing and not allow_diagonal_approximation:
+        if rg.u1_kinetic_mixing_tensors is not None and len(rg.u1_kinetic_mixing_tensors.u1_names) == 2:
+            rg_km_samples, jet_km_samples, _ = simulate_rg_trajectories_kinetic_mixing(
+                rg,
+                initial_a,
+                t_span,
+                num_points=num_points,
+                loop_order=loop_order,
+                jet_order=jet_order,
+                substeps_per_interval=substeps_per_interval,
+                blowup_cap=blowup_cap,
+                raise_on_landau_pole=raise_on_landau_pole,
+            )
+            return rg_km_samples, jet_km_samples
         raise NotImplementedError(
             f"Stage '{rg.stage_name}' has nonzero 1-loop U(1) kinetic mixing "
             f"({rg.kinetic_mixing_1loop}); integrating diagonal gauge beta equations "
-            "is invalid without evolving the upper-triangular gauge-coupling matrix G. "
+            "is invalid without evolving the upper-triangular gauge-coupling matrix G "
+            "(2x2 U1KineticMixingTensors required). "
             "Pass allow_diagonal_approximation=True to explicitly force the diagonal approximation."
         )
     if jet_order < 0:

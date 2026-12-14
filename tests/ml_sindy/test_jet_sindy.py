@@ -720,3 +720,80 @@ def test_sindy_bool_true_intrinsic_dim_guard(tmp_path: Path) -> None:
     stats = gen.ingest_feedback((), blob_store=store, blob_limit=4)
     assert stats["positives_ingested"] == 1
     assert gen.replay.sample_positives(1)[0].payload["true_intrinsic_dim"] == 0
+
+
+def test_resdmd_stiff_schur_qr_dissipative_codim_equivariant_denoiser_and_id_baselines() -> None:
+    from intertwiner.jet_sindy_poincare._spectral_helpers import (
+        filter_resdmd_eigenmodes,
+        propagate_stiff_schur_qr,
+    )
+    from intertwiner.sindy_training_generator import (
+        AmortizedAIPoincareEstimator,
+        SINDyTrajectoryGenerator,
+        estimate_id_levina_bickel,
+        estimate_id_twonn,
+    )
+
+    # 1. Stiff Lyapunov Schur-QR preserves exact Liouville trace and rotates Q properly
+    theta = 0.6
+    Q0 = np.array([[math.cos(theta), -math.sin(theta)], [math.sin(theta), math.cos(theta)]], dtype=np.float64)
+    J_stiff = np.array([[2000.0, 0.0], [0.0, -2000.0]], dtype=np.float64)
+    res_sq = propagate_stiff_schur_qr(Q0, J_stiff, dt=1.0)
+    assert res_sq is not None
+    Q1, dlog = res_sq
+    np.testing.assert_allclose(Q1.T @ Q1, np.eye(2), atol=1e-12)
+    assert float(np.sum(dlog)) == pytest.approx(float(np.trace(J_stiff)), abs=1e-9)
+    assert dlog[0] == pytest.approx(2000.0 + math.log(abs(math.cos(theta))), abs=1e-9)
+    assert dlog[1] == pytest.approx(-2000.0 - math.log(abs(math.cos(theta))), abs=1e-9)
+
+    # 2. Colbrook ResDMD rejects spectrally polluted modes while retaining exact eigenmodes
+    t_lin = np.linspace(0.0, 2.0, 40)
+    Psi_0 = np.column_stack([np.exp(-0.5 * t_lin[:-1]), np.exp(-1.5 * t_lin[:-1])])
+    Psi_1 = np.column_stack([np.exp(-0.5 * t_lin[1:]), np.exp(-1.5 * t_lin[1:])])
+    dt_lin = float(t_lin[1] - t_lin[0])
+    K_polluted = np.diag([math.exp(-0.5 * dt_lin), math.exp(-1.5 * dt_lin) + 0.8])
+    modes_filt = filter_resdmd_eigenmodes(Psi_0, Psi_1, K_polluted, dt_mean=dt_lin, max_modes=4, resdmd_max_residual=0.05)
+    assert len(modes_filt) == 1
+    assert modes_filt[0][0] == pytest.approx(-0.5, abs=1e-6)
+
+    # 3. Dissipative strange attractors separate attractor codimension from conservative invariant count
+    sgen = SINDyTrajectoryGenerator(n_points=64, seed=11, device=torch.device("cpu"))
+    s_ross = sgen.generate_family_sample("rossler_3d", noise_level=1e-3)
+    s_lor = sgen.generate_family_sample("lorenz_3d", noise_level=1e-3)
+    s_duff = sgen.generate_family_sample("duffing_2d", noise_level=1e-3)
+    assert s_ross.is_dissipative is True and s_ross.attractor_codimension == 1 and s_ross.expected_invariant_count == 0
+    assert s_lor.is_dissipative is True and s_lor.attractor_codimension == 1 and s_lor.expected_invariant_count == 0
+    assert s_duff.is_dissipative is False and s_duff.expected_invariant_count == 1
+
+    # 4. Exact O(D)-equivariance of AmortizedAIPoincareEstimator.denoise()
+    p_net = AmortizedAIPoincareEstimator(max_dim=6).eval()
+    rng = np.random.default_rng(23)
+    D_act = 4
+    R_act, _ = np.linalg.qr(rng.normal(size=(D_act, D_act)))
+    R_pad = np.eye(6, dtype=np.float64)
+    R_pad[:D_act, :D_act] = R_act
+    R_t = torch.tensor(R_pad, dtype=torch.float64)
+    x_raw = torch.zeros((16, 6), dtype=torch.float64)
+    x_raw[:, :D_act] = torch.tensor(rng.normal(size=(16, D_act)), dtype=torch.float64)
+    mask = torch.zeros((16, 6), dtype=torch.float64)
+    mask[:, :D_act] = 1.0
+    ls = torch.full((16, 1), math.log(0.1), dtype=torch.float64)
+    ctx = torch.zeros((16, p_net.ctx_dim), dtype=torch.float64)
+    with torch.no_grad():
+        y_orig = p_net.denoise(x_raw, mask, ls, ctx)
+        y_rot = p_net.denoise(x_raw @ R_t, mask, ls, ctx)
+    torch.testing.assert_close(y_rot, y_orig @ R_t, rtol=1e-10, atol=1e-11)
+
+    est_diss = p_net.estimate_trajectory_manifold(s_ross.X_noisy, is_dissipative=True)
+    assert est_diss["invariant_count_gap"] == 0 and est_diss["is_dissipative"] is True
+
+    # 5. Levina-Bickel & TwoNN classical ID baselines accurately recover 1D curve vs 2D surface
+    ang = rng.uniform(0.0, 2.0 * math.pi, size=180)
+    X_1d = np.column_stack([np.cos(ang), np.sin(ang), 0.3 * np.cos(2.0 * ang)])
+    u2 = rng.uniform(0.0, 2.0 * math.pi, size=240)
+    v2 = rng.uniform(0.0, 2.0 * math.pi, size=240)
+    X_2d = np.column_stack([np.cos(u2), np.sin(u2), np.cos(v2), np.sin(v2)])
+    assert 0.7 <= estimate_id_levina_bickel(X_1d) <= 1.35
+    assert 0.7 <= estimate_id_twonn(X_1d) <= 1.35
+    assert 1.6 <= estimate_id_levina_bickel(X_2d) <= 2.4
+    assert 1.6 <= estimate_id_twonn(X_2d) <= 2.4

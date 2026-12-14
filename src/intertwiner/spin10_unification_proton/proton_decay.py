@@ -13,9 +13,12 @@ from .models import (
     HYPER_K_10YR_TAU_E_PI0_YR,
     HYPER_K_20YR_TAU_E_PI0_YR,
     M_PI0_GEV,
+    M_PIPLUS_GEV,
     M_PROTON_GEV,
     M_Z_GEV,
     SUPER_K_TAU_E_PI0_YR,
+    SUPER_K_TAU_MU_PI0_YR,
+    SUPER_K_TAU_NU_PIPLUS_YR,
     HyperKStatus,
     IntermediateChain,
     build_sm_gauge_beta_system,
@@ -48,6 +51,15 @@ class ProtonDecayReport:
     passes_super_k: bool
     passes_super_k_conservative: bool
     hyper_k_status: HyperKStatus
+    # Secondary d=6 gauge-mediated channels (exact SO(10) flavor overlaps & isospin factors)
+    gamma_mu_pi0_gev: float = float("nan")
+    tau_mu_pi0_yr: float = float("nan")
+    gamma_nu_piplus_gev: float = float("nan")
+    tau_nu_piplus_yr: float = float("nan")
+    br_ratio_nu_piplus_over_e_pi0: float = float("nan")
+    br_ratio_mu_pi0_over_e_pi0: float = float("nan")
+    passes_super_k_mu_pi0: bool = False
+    passes_super_k_nu_piplus: bool = False
 
 def _short_distance_rg_factor(
     a_inv_hi: np.ndarray,
@@ -210,11 +222,20 @@ def compute_proton_decay_e_pi0(
     A_SL = A_SL_sm * A_int
     A_SR = A_SR_sm * A_int
 
-    # Extract exact SO(10) chiral-flip flavor amplitudes (V_f^dag U_g^*)_{11} from
-    # fitted boundary if provided (default minimal symmetric limit with |V_ud|=0.9742).
+    # Extract exact SO(10) chiral-flip flavor amplitudes (V_f^dag U_g^*)_{ij} from
+    # fitted boundary if provided (default minimal symmetric limit with |V_ud|=0.9742, |V_us|=0.2254).
     v_ud = 0.9742
-    c_SR = (1.0 + v_ud ** 2) / (m_x_ratio ** 2)
-    c_SL = 1.0 / (m_x_ratio ** 2) + (v_ud ** 2) / (m_xprime_ratio ** 2)
+    v_us = 0.2254
+    r_x2 = m_x_ratio ** 2
+    r_xp2 = m_xprime_ratio ** 2
+    c_SR = (1.0 + v_ud ** 2) / r_x2
+    c_SL = 1.0 / r_x2 + (v_ud ** 2) / r_xp2
+    # Secondary channels in minimal symmetric limit (U_e = U_d, V_f = U_f^*):
+    #   p -> mu+ pi0: c_SR^(mu) = |V_ud V_us| / r_X^2, c_SL^(mu) = |V_ud V_us| / r_X'^2
+    #   p -> nu_bar pi+: sum_i |c_SL^(nu_i)|^2 = |V_ud|^2/r_X^4 + 1/r_X'^4 + 2|V_ud|^2/(r_X^2 r_X'^2)
+    c_SR_mu = (v_ud * v_us) / r_x2
+    c_SL_mu = (v_ud * v_us) / r_xp2
+    c_SL_nu_sq = (v_ud ** 2) / (r_x2 ** 2) + 1.0 / (r_xp2 ** 2) + (2.0 * v_ud ** 2) / (r_x2 * r_xp2)
     if (
         boundary is not None
         and float(np.linalg.norm(boundary.Y_u)) > 0.0
@@ -235,37 +256,74 @@ def compute_proton_decay_e_pi0(
             v_ud = v_ud_calc
 
         # Complex chiral-flip overlaps preserving relative CP phases before abs():
-        #   O_SR ~ (V_u^dag U_u^*)_{11}(V_e^dag U_d^*)_{11} + (V_u^dag U_d^*)_{11}(V_e^dag U_u^*)_{11}
-        #   O_SL ~ (V_u^dag U_u^*)_{11}(V_d^dag U_e^*)_{11}/r_X^2
-        #        + (V_d^dag U_u^*)_{11}(V_u^dag U_e^*)_{11}/r_X'^2
-        vu_uu = complex((Vu_a.conj().T @ Uu_a.conj())[0, 0])
-        vu_ud = complex((Vu_a.conj().T @ Ud_a.conj())[0, 0])
-        vu_ue = complex((Vu_a.conj().T @ Ue_a.conj())[0, 0])
-        vd_uu = complex((Vd_a.conj().T @ Uu_a.conj())[0, 0])
-        vd_ue = complex((Vd_a.conj().T @ Ue_a.conj())[0, 0])
-        ve_uu = complex((Ve_a.conj().T @ Uu_a.conj())[0, 0])
-        ve_ud = complex((Ve_a.conj().T @ Ud_a.conj())[0, 0])
+        vu_uu_m = Vu_a.conj().T @ Uu_a.conj()
+        vu_ud_m = Vu_a.conj().T @ Ud_a.conj()
+        vu_ue_m = Vu_a.conj().T @ Ue_a.conj()
+        vd_uu_m = Vd_a.conj().T @ Uu_a.conj()
+        vd_ud_m = Vd_a.conj().T @ Ud_a.conj()
+        vd_ue_m = Vd_a.conj().T @ Ue_a.conj()
+        ve_uu_m = Ve_a.conj().T @ Uu_a.conj()
+        ve_ud_m = Ve_a.conj().T @ Ud_a.conj()
+        vd_vu_m = Vd_a.conj().T @ Vu_a
 
-        c_SR = abs(vu_uu * ve_ud + vu_ud * ve_uu) / (m_x_ratio ** 2)
+        # p -> e+ pi0 (1st-gen lepton index 0)
+        c_SR = abs(complex(vu_uu_m[0, 0]) * complex(ve_ud_m[0, 0]) + complex(vu_ud_m[0, 0]) * complex(ve_uu_m[0, 0])) / r_x2
         c_SL = abs(
-            (vu_uu * vd_ue) / (m_x_ratio ** 2)
-            + (vd_uu * vu_ue) / (m_xprime_ratio ** 2)
+            (complex(vu_uu_m[0, 0]) * complex(vd_ue_m[0, 0])) / r_x2
+            + (complex(vd_uu_m[0, 0]) * complex(vu_ue_m[0, 0])) / r_xp2
+        )
+
+        # p -> mu+ pi0 (2nd-gen lepton index 1)
+        c_SR_mu = abs(
+            complex(vu_uu_m[0, 0]) * complex(ve_ud_m[1, 0])
+            + complex(vu_ud_m[0, 0]) * complex(ve_uu_m[1, 0])
+        ) / r_x2
+        c_SL_mu = abs(
+            (complex(vu_uu_m[0, 0]) * complex(vd_ue_m[0, 1])) / r_x2
+            + (complex(vd_uu_m[0, 0]) * complex(vu_ue_m[0, 1])) / r_xp2
+        )
+
+        # p -> nu_bar pi+ (incoherent sum over all 3 light neutrinos; U_nu cancels by unitarity)
+        a_x = complex(vu_ud_m[0, 0]) / r_x2
+        a_xp = complex(vd_ud_m[0, 0]) / r_xp2
+        c_SL_nu_sq = max(
+            0.0,
+            (abs(a_x) ** 2)
+            + (abs(a_xp) ** 2)
+            + 2.0 * (a_x * a_xp.conjugate() * complex(vd_vu_m[0, 0])).real,
         )
 
     kin = (M_PROTON_GEV / (32.0 * math.pi)) * ((1.0 - (M_PI0_GEV / M_PROTON_GEV) ** 2) ** 2)
+    kin_piplus = (M_PROTON_GEV / (32.0 * math.pi)) * ((1.0 - (M_PIPLUS_GEV / M_PROTON_GEV) ** 2) ** 2)
     g2_over_m2 = (4.0 * math.pi * unif.alpha_gut) / (unif.m_gut_gev ** 2)
-    wilson_sq = (resolved_A_L ** 2) * (g2_over_m2 ** 2) * ((A_SR * c_SR) ** 2 + (A_SL * c_SL) ** 2)
+    pref_sq = (resolved_A_L ** 2) * (g2_over_m2 ** 2)
+    wilson_sq = pref_sq * ((A_SR * c_SR) ** 2 + (A_SL * c_SL) ** 2)
+    wilson_mu_sq = pref_sq * ((A_SR * c_SR_mu) ** 2 + (A_SL * c_SL_mu) ** 2)
+    # Exact SU(2) isospin factor |<pi+|(ud)_R d_L|p>|^2 = 2 W_0^2 for p -> nu_bar pi+
+    wilson_nu_sq = 2.0 * pref_sq * (A_SL ** 2) * c_SL_nu_sq
 
     gamma_central = kin * (w0_lattice_gev2 ** 2) * wilson_sq
     gamma_hi = kin * ((w0_lattice_gev2 + w0_err_gev2) ** 2) * wilson_sq
     gamma_lo = kin * (max(1e-6, w0_lattice_gev2 - w0_err_gev2) ** 2) * wilson_sq
+    gamma_mu_pi0 = kin * (w0_lattice_gev2 ** 2) * wilson_mu_sq
+    gamma_nu_piplus = kin_piplus * (w0_lattice_gev2 ** 2) * wilson_nu_sq
 
     tau_central = HBAR_GEV_YR / max(gamma_central, 1e-300)
     tau_min = HBAR_GEV_YR / max(gamma_hi, 1e-300)
     tau_max = HBAR_GEV_YR / max(gamma_lo, 1e-300)
+    tau_mu_pi0 = HBAR_GEV_YR / max(gamma_mu_pi0, 1e-300)
+    tau_nu_piplus = HBAR_GEV_YR / max(gamma_nu_piplus, 1e-300)
+    br_nu_over_e = gamma_nu_piplus / max(gamma_central, 1e-300)
+    br_mu_over_e = gamma_mu_pi0 / max(gamma_central, 1e-300)
 
     passes_sk = unif.is_hierarchy_physical and math.isfinite(tau_central) and (tau_central >= super_k_bound_yr)
     passes_sk_cons = unif.is_hierarchy_physical and math.isfinite(tau_min) and (tau_min >= super_k_bound_yr)
+    passes_sk_mu = unif.is_hierarchy_physical and math.isfinite(tau_mu_pi0) and (tau_mu_pi0 >= SUPER_K_TAU_MU_PI0_YR)
+    passes_sk_nu = (
+        unif.is_hierarchy_physical
+        and math.isfinite(tau_nu_piplus)
+        and (tau_nu_piplus >= SUPER_K_TAU_NU_PIPLUS_YR)
+    )
 
     if (not math.isfinite(tau_central)) or tau_central < super_k_bound_yr:
         hk_status: HyperKStatus = "EXCLUDED_BY_SUPER_K"
@@ -297,4 +355,12 @@ def compute_proton_decay_e_pi0(
         passes_super_k=passes_sk,
         passes_super_k_conservative=passes_sk_cons,
         hyper_k_status=hk_status,
+        gamma_mu_pi0_gev=gamma_mu_pi0,
+        tau_mu_pi0_yr=tau_mu_pi0,
+        gamma_nu_piplus_gev=gamma_nu_piplus,
+        tau_nu_piplus_yr=tau_nu_piplus,
+        br_ratio_nu_piplus_over_e_pi0=br_nu_over_e,
+        br_ratio_mu_pi0_over_e_pi0=br_mu_over_e,
+        passes_super_k_mu_pi0=passes_sk_mu,
+        passes_super_k_nu_piplus=passes_sk_nu,
     )

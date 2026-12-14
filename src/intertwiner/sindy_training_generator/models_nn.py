@@ -180,12 +180,15 @@ class AmortizedAIPoincareEstimator(nn.Module):
             nn.SiLU(),
             nn.Linear(hidden_dim // 2, 1, dtype=torch.float64),
         )
+        # O(D)-equivariant scalar-coefficient score network: consumes strictly O(D)-invariant
+        # scalars [||x||, ||delta_nbr||, ||x_rel||, <x, delta_nbr>, <x_rel, delta_nbr>, log_sigma, ctx]
+        # and outputs scalar weights (c_rel, c_rad) for equivariant basis vectors (x_rel, x_tilde).
         self.denoiser = nn.Sequential(
-            nn.Linear(4 * max_dim + 1 + ctx_dim, hidden_dim, dtype=torch.float64),
+            nn.Linear(6 + ctx_dim, hidden_dim, dtype=torch.float64),
             nn.SiLU(),
-            nn.Linear(hidden_dim, hidden_dim, dtype=torch.float64),
+            nn.Linear(hidden_dim, hidden_dim // 2, dtype=torch.float64),
             nn.SiLU(),
-            nn.Linear(hidden_dim, max_dim, dtype=torch.float64),
+            nn.Linear(hidden_dim // 2, 2, dtype=torch.float64),
         )
         self.nbr_gate = nn.Sequential(
             nn.Linear(2 + ctx_dim, hidden_dim // 2, dtype=torch.float64),
@@ -238,50 +241,74 @@ class AmortizedAIPoincareEstimator(nn.Module):
         ctx: torch.Tensor,
     ) -> torch.Tensor:
         """
-        Predict clean manifold projection x_hat for noisy trajectory points x_tilde (P, max_dim).
-        Combines an O(D)-equivariant Wiener-weighted local secant pullback (using only
-        x_tilde itself, zero clean-target leakage) with a learned residual score network.
+        Exact O(D)-equivariant manifold projection x_hat for noisy trajectory points x_tilde (P, D_pad).
+        Scope note: for P >= 8, uses transductive batch-coupled local Wiener-PCA secant pullback
+        (zero clean-target leakage; O(D)-equivariant & permutation-equivariant) combined with
+        scalar-invariant learned weights on the O(D)-equivariant basis (delta_nbr, x_rel, x_tilde).
+        For P < 8, falls back to purely point-wise O(D)-equivariant radial shrinkage.
         """
         log_sig_norm = (log_sigma + 3.0) / 2.0
         sigma = torch.exp(log_sigma)
-        P = x_tilde.shape[0]
-        if P >= 8 and x_tilde.ndim == 2:
+        x_m = x_tilde * mask
+        P = x_m.shape[0]
+        if P >= 8 and x_m.ndim == 2:
             with torch.no_grad():
-                x_det = x_tilde.detach()
+                x_det = x_m.detach()
                 sig_det = sigma.detach()
                 sq = torch.sum(x_det * x_det, dim=-1, keepdim=True)
                 d2 = torch.clamp(sq + sq.T - 2.0 * (x_det @ x_det.T), min=0.0)
                 k_nbr = min(6, P)
                 _, top_idx = torch.topk(d2, k=k_nbr, dim=-1, largest=False)
-                nbrs = x_det[top_idx]                                        # (P, k, max_dim)
-                mu = nbrs.mean(dim=1, keepdim=True)                          # (P, 1, max_dim)
-                centered = nbrs - mu                                         # (P, k, max_dim)
-                _, S, Vh = torch.linalg.svd(centered, full_matrices=False)   # S: (P, k_min), Vh: (P, k_min, max_dim)
+                nbrs = x_det[top_idx]                                        # (P, k, D_pad)
+                mu = nbrs.mean(dim=1, keepdim=True)                          # (P, 1, D_pad)
+                centered = nbrs - mu                                         # (P, k, D_pad)
+                _, S, Vh = torch.linalg.svd(centered, full_matrices=False)   # S: (P, k_min), Vh: (P, k_min, D_pad)
                 ev = S * S
                 noise_floor = float(k_nbr - 1) * (sig_det * sig_det)         # (P, 1)
                 shrink_w = torch.clamp(ev - noise_floor, min=0.0) / torch.clamp(ev, min=1e-12)
-                dx = (x_det - mu.squeeze(1)).unsqueeze(1)                    # (P, 1, max_dim)
-                proj_coeff = torch.bmm(dx, Vh.transpose(1, 2)).squeeze(1)    # (P, k_min)
+                x_rel_det = x_det - mu.squeeze(1)                            # (P, D_pad)
+                proj_coeff = torch.bmm(x_rel_det.unsqueeze(1), Vh.transpose(1, 2)).squeeze(1)
                 x_pca = mu.squeeze(1) + torch.bmm((shrink_w * proj_coeff).unsqueeze(1), Vh).squeeze(1)
                 delta_nbr = (x_pca - x_det) * mask.detach()
+                x_rel = x_rel_det * mask.detach()
         else:
-            delta_nbr = torch.zeros_like(x_tilde)
+            delta_nbr = torch.zeros_like(x_m)
+            x_rel = torch.zeros_like(x_m)
 
-        nbr_rel = torch.log1p(
-            torch.sqrt(torch.sum(delta_nbr * delta_nbr, dim=-1, keepdim=True) + 1e-18)
-            / torch.clamp(sigma, min=1e-6)
-        )
+        # Strictly O(D)-invariant scalar features (exact under any orthogonal rotation on active dims)
+        n_x = torch.sqrt(torch.sum(x_m * x_m, dim=-1, keepdim=True) + 1e-18)
+        n_nbr = torch.sqrt(torch.sum(delta_nbr * delta_nbr, dim=-1, keepdim=True) + 1e-18)
+        n_rel = torch.sqrt(torch.sum(x_rel * x_rel, dim=-1, keepdim=True) + 1e-18)
+        ip_x_nbr = torch.sum(x_m * delta_nbr, dim=-1, keepdim=True) / (n_x * n_nbr + 1e-12)
+        ip_rel_nbr = torch.sum(x_rel * delta_nbr, dim=-1, keepdim=True) / (n_rel * n_nbr + 1e-12)
+
+        nbr_rel = torch.log1p(n_nbr / torch.clamp(sigma, min=1e-6))
         gate = torch.sigmoid(self.nbr_gate(torch.cat([log_sig_norm, nbr_rel, ctx], dim=-1)))
-        inp = torch.cat([x_tilde, x_tilde * x_tilde, delta_nbr, mask, log_sig_norm, ctx], dim=-1)
-        delta = gate * delta_nbr + sigma * self.denoiser(inp)
-        out: torch.Tensor = (x_tilde + delta * mask) * mask
+        inv_feats = torch.cat(
+            [torch.log1p(n_x), nbr_rel, torch.log1p(n_rel), ip_x_nbr, ip_rel_nbr, log_sig_norm, ctx],
+            dim=-1,
+        )
+        coeffs = self.denoiser(inv_feats)  # (P, 2)
+        c_rel = coeffs[:, 0:1]
+        c_rad = coeffs[:, 1:2]
+        delta = gate * delta_nbr + sigma * (c_rel * x_rel + c_rad * x_m)
+        out: torch.Tensor = (x_m + delta * mask) * mask
         return out
 
     @torch.no_grad()
     def estimate_trajectory_manifold(
-        self, X: np.ndarray, *, device: torch.device | None = None
+        self,
+        X: np.ndarray,
+        *,
+        device: torch.device | None = None,
+        is_dissipative: bool = False,
     ) -> dict[str, Any]:
-        """Single-pass dimension-agnostic intrinsic-dimension & invariant-count gap estimate."""
+        """
+        Single-pass dimension-agnostic intrinsic-dimension, manifold codimension,
+        and conservative invariant-count gap estimate (returns invariant_count_gap=0
+        when is_dissipative=True so strange-attractor codimension is not conflated
+        with conserved first integrals).
+        """
         was_training = self.training
         self.eval()
         try:
@@ -313,11 +340,14 @@ class AmortizedAIPoincareEstimator(nn.Module):
                 denoise_ratio = mse_denoised / max(mse_noisy, 1e-18)
 
             d_round = max(1, min(D, int(round(d_est))))
+            codim = max(0, D - d_round)
             return {
                 "ambient_dim": D,
                 "intrinsic_dim_est": d_est,
                 "intrinsic_dim_rounded": d_round,
-                "invariant_count_gap": max(0, D - d_round),
+                "manifold_codimension": codim,
+                "invariant_count_gap": 0 if is_dissipative else codim,
+                "is_dissipative": is_dissipative,
                 "denoise_mse_ratio": denoise_ratio,
             }
         finally:

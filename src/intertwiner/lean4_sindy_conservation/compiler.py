@@ -39,6 +39,7 @@ from .witnesses import (
     find_nonzero_witness,
     find_poly_nonconstant_witness,
     find_quot_nonconstant_witness,
+    find_symmetry_independence_witness,
     find_vf_nonzero_witness,
     format_lean_int_env,
 )
@@ -411,6 +412,42 @@ def compile_sindy_conservation_bundle(
                 theorems.append(thm_c)
                 n_sym_emitted += 1
             axioms.append(f"LEAN4_ALGEBRAIC_Z_SYMMETRY_COMMUTATOR_{safe_g.upper()}")
+
+        # 2b. Linear-independence certificate when >= 2 symmetry generators are claimed
+        if len(compiled_gens) >= 2:
+            m_sym = len(compiled_gens)
+            if m_sym > _MAX_INDEPENDENCE_INVS:
+                raise ValueError(
+                    f"Symmetry linear-independence determinant check supports at most "
+                    f"{_MAX_INDEPENDENCE_INVS} simultaneous generators, got {m_sym}."
+                )
+            sym_probes = find_symmetry_independence_witness(
+                [[t.pexpr_src for t in g_trees] for _, _, _, g_trees, _ in compiled_gens],
+                n_vars,
+            )
+            if sym_probes is None:
+                raise ValueError(
+                    "Symmetry generators are linearly dependent (unable to find non-singular "
+                    "evaluation matrix witness over Int)."
+                )
+            vfs_lean = "[" + ", ".join(vf_def for _, _, vf_def, _, _ in compiled_gens) + "]"
+            probes_lean = (
+                "["
+                + ", ".join(f"({comp_p}, {format_lean_int_env(env_p)})" for comp_p, env_p in sym_probes)
+                + "]"
+            )
+            thm_sym_ind = "sindy_symmetries_linearly_independent"
+            blocks.extend([
+                (
+                    f"theorem {thm_sym_ind} :\n"
+                    f"    ∃ probes : List (Nat × (Nat → Int)),\n"
+                    f"      probes.length = {m_sym} ∧ detInt (symEvalMatrix {vfs_lean} probes) ≠ 0 :=\n"
+                    f"  ⟨{probes_lean}, by decide⟩"
+                ),
+                f"#print axioms {thm_sym_ind}",
+            ])
+            theorems.append(thm_sym_ind)
+            axioms.append("LEAN4_ALGEBRAIC_Z_SYMMETRY_LINEAR_INDEPENDENCE")
 
     # 3. Prove [L_a, L_b] = f^c_{ab} L_c directly linking symmetry_generators to structure_constants
     if structure_constants is not None and (bool(structure_constants) or bool(symmetry_generators)):

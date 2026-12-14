@@ -164,6 +164,7 @@ class _FamilyGeneratorMixin(_HighDimFamilyMixin):
             symbol_names=("x", "y", "z"), t_grid=t, X_clean=X, dX_clean=dX,
             X_noisy=X_n, dX_noisy=dX_n, noise_level=nl,
             invariant_items=tuple(inv_items), term_items=term_items,
+            is_dissipative=True, true_invariant_count=0,
         )
 
     def _sample_lorenz_3d(self, nl: float) -> SINDyTrajectorySample:
@@ -199,6 +200,7 @@ class _FamilyGeneratorMixin(_HighDimFamilyMixin):
             symbol_names=("x", "y", "z"), t_grid=t, X_clean=X, dX_clean=dX,
             X_noisy=X_n, dX_noisy=dX_n, noise_level=nl,
             invariant_items=tuple(inv_items), term_items=term_items,
+            is_dissipative=True, true_invariant_count=0,
         )
 
     def _sample_sm_rg_3d(self, nl: float, *, is_2l: bool) -> SINDyTrajectorySample:

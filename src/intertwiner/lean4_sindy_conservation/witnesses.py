@@ -276,3 +276,33 @@ def find_jacobian_independence_witness(
         if len(pivs) == k:
             return (tuple(pivs), pt)
     return None
+
+
+def find_symmetry_independence_witness(
+    vf_srcs: Sequence[Sequence[str]],
+    n_vars: int,
+) -> list[tuple[int, tuple[int, ...]]] | None:
+    """
+    Search for m = len(vf_srcs) evaluation probes ``(comp_j, env_j)`` such that
+    the m x m integer evaluation matrix ``M_{a,j} = (L_a)_{comp_j}(env_j)`` has
+    ``det(M) != 0``, certifying Q/R-linear independence of the symmetry generators
+    even when m exceeds the orbit dimension at any single point (e.g. SO(3) in R^3).
+    """
+    m = len(vf_srcs)
+    if m < 2 or n_vars <= 0:
+        return None
+    parsed = [[_parse_pexpr_src(src) for src in vf] for vf in vf_srcs]
+    selected: list[tuple[int, tuple[int, ...]]] = []
+    cols_mat: list[list[int]] = [[] for _ in range(m)]
+    for pt in _candidate_points(n_vars, n_random=96):
+        for comp in range(n_vars):
+            col = [_eval_pexpr(parsed[a][comp], pt) for a in range(m)]
+            if all(v == 0 for v in col):
+                continue
+            trial = [cols_mat[a] + [col[a]] for a in range(m)]
+            if len(_exact_pivot_columns(trial)) > len(selected):
+                selected.append((comp, pt))
+                cols_mat = trial
+                if len(selected) == m:
+                    return selected
+    return None

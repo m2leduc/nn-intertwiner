@@ -183,6 +183,7 @@ def compute_gut_chi2_loss(
     target: GUTTargetBenchmarks,
     *,
     yukawas: dict[str, torch.Tensor | None] | None = None,
+    masses: ExtractedMassMatrices | None = None,
     reg_weight: float = 10.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute per-candidate chi2 supporting both NO (dm31_sq > 0) and IO (dm32_sq < 0)."""
@@ -250,11 +251,12 @@ def compute_gut_chi2_loss(
         for k in ("Y10", "Y126", "Y120"):
             Y = yukawas.get(k)
             if Y is not None:
-                pen = pen + torch.sum(torch.relu(torch.abs(Y) - target.max_yukawa_entry) ** 2, dim=(-2, -1))
-                # Basis-invariant spectral norm perturbativity bound ||Y||_2 <= sqrt(4*pi).
-                # For 3x3 skew-symmetric Y120, singular values are (s, s, 0) with s = ||Y120||_F / sqrt(2).
-                # For Y10/Y126, dominant eigenvalue sqrt(lambda_max(Y Y^H)) avoids condition-number loss
-                # (only the largest singular value is needed) and is ~4x faster than svdvals on CUDA.
+                rep_bound = target.max_yukawa_for_rep(k)
+                pen = pen + torch.sum(torch.relu(torch.abs(Y) - rep_bound) ** 2, dim=(-2, -1))
+                # Representation-aware basis-invariant spectral norm perturbativity bound
+                # (||Y10||_2, ||Y120||_2 <= max_yukawa_entry; ||Y126||_2 <= max_yukawa_126_spec).
+                # Note ||E_R||_F = 1 conversion: Y10^{lit} = Y10/sqrt(8), Y126^{bidoublet} = Y126/sqrt(24),
+                # while Y126 = f_R directly in M_R = Y126 * v_R.
                 if k == "Y120":
                     spec_norm = torch.sqrt(
                         0.5 * torch.sum(Y.real * Y.real + Y.imag * Y.imag, dim=(-2, -1)) + 1e-30
@@ -263,7 +265,19 @@ def compute_gut_chi2_loss(
                     gram = torch.matmul(Y, Y.conj().transpose(-1, -2))
                     eig_max = torch.linalg.eigvalsh(gram)[..., -1]
                     spec_norm = torch.sqrt(torch.clamp(eig_max, min=0.0) + 1e-30)
-                pen = pen + torch.relu(spec_norm - target.max_yukawa_entry) ** 2
+                pen = pen + torch.relu(spec_norm - rep_bound) ** 2
+    # Direct SM-level Yukawa perturbativity checks: ||Y_f||_2 <= max_sm_yukawa (f = u, d, e, nu)
+    v_ew = max(float(target.v_ew_gev), 1e-12)
+    sm_bound = target.max_sm_yukawa
+    for m_sv in (obs.m_u_gev[..., -1], obs.m_d_gev[..., -1], obs.m_e_gev[..., -1]):
+        pen = pen + torch.relu(m_sv / v_ew - sm_bound) ** 2
+    if masses is not None:
+        for mat_sm in (masses.M_u, masses.M_d, masses.M_e, masses.M_nu_D):
+            y_sm = mat_sm / v_ew
+            pen = pen + torch.sum(torch.relu(torch.abs(y_sm) - sm_bound) ** 2, dim=(-2, -1))
+            gram_sm = torch.matmul(y_sm, y_sm.conj().transpose(-1, -2))
+            spec_sm = torch.sqrt(torch.clamp(torch.linalg.eigvalsh(gram_sm)[..., -1], min=0.0) + 1e-30)
+            pen = pen + torch.relu(spec_sm - sm_bound) ** 2
     pen = pen + torch.relu(math.log10(target.min_mr1_gev) - torch.log10(torch.clamp(obs.m_R_gev[..., 0], min=1.0))) ** 2
     pen = pen + torch.relu(torch.log10(torch.clamp(obs.m_R_gev[..., 2], min=1.0)) - math.log10(target.max_mr3_gev)) ** 2
 

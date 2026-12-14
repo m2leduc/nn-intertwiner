@@ -313,7 +313,38 @@ def invert_m1_boundary_to_theta(
     if norm_Hu_sq < 1e-30 or norm_DR_sq < 1e-30:
         return None
 
-    # Recover scalar ratios relative to v10_u and v_R and verify M1 proportionality & phase rules
+    # Gauge-fix unphysical U(1)_Y (alpha_Y) and U(1)_{B-L} (alpha_BL, post-Takagi) phases:
+    #   (M_u, M_nuD) -> e^{i(aY-aBL)}, (M_d, M_e) -> e^{i(-aY-aBL)}, M_L -> e^{2i(aY-aBL)}, M_R fixed.
+    # Choosing alpha_Y to make H_d/H_u real and alpha_BL to make S_u/D_R real preserves all observables.
+    ratio_10d_over_10u_raw = complex(np.vdot(H_u, H_d) / norm_Hu_sq)
+    ratio_su_over_R_raw = complex(np.vdot(D_R, S_u) / norm_DR_sq)
+
+    alpha_y = (
+        0.0
+        if abs(ratio_10d_over_10u_raw) <= 1e-15
+        or abs(ratio_10d_over_10u_raw.imag) <= 1e-12 * abs(ratio_10d_over_10u_raw)
+        else 0.5 * math.atan2(ratio_10d_over_10u_raw.imag, ratio_10d_over_10u_raw.real)
+    )
+    ratio_su_mid = ratio_su_over_R_raw * complex(math.cos(alpha_y), math.sin(alpha_y))
+    alpha_bl = (
+        0.0
+        if abs(ratio_su_mid) <= 1e-15 or abs(ratio_su_mid.imag) <= 1e-12 * abs(ratio_su_mid)
+        else math.atan2(ratio_su_mid.imag, ratio_su_mid.real)
+    )
+    if alpha_y != 0.0 or alpha_bl != 0.0:
+        ph_u = complex(math.cos(alpha_y - alpha_bl), math.sin(alpha_y - alpha_bl))
+        ph_d = complex(math.cos(-alpha_y - alpha_bl), math.sin(-alpha_y - alpha_bl))
+        ph_l = ph_u * ph_u
+        M_u_r = ph_u * M_u_r
+        M_nu_r = ph_u * M_nu_r
+        M_d_r = ph_d * M_d_r
+        M_e_r = ph_d * M_e_r
+        M_L_r = ph_l * M_L_r
+        H_u = ph_u * H_u
+        H_d = ph_d * H_d
+        S_u = ph_u * S_u
+        S_d = ph_d * S_d
+
     ratio_10d_over_10u_c = complex(np.vdot(H_u, H_d) / norm_Hu_sq)
     ratio_su_over_R_c = complex(np.vdot(D_R, S_u) / norm_DR_sq)
     ratio_sd_over_R_c = complex(np.vdot(D_R, S_d) / norm_DR_sq)
@@ -321,8 +352,7 @@ def invert_m1_boundary_to_theta(
     ratio_10d_over_10u = float(ratio_10d_over_10u_c.real)
     ratio_su_over_R = float(ratio_su_over_R_c.real)
 
-    # Check both complex-phase mismatch (H_d/H_u and S_u/D_R must be real in M1)
-    # and matrix non-proportionality (e.g. off-diagonal Y126 or distinct 10_H couplings)
+    # Verify M1 matrix proportionality after U(1)_Y x U(1)_{B-L} gauge fixing
     norm_Hd = float(np.linalg.norm(H_d))
     if norm_Hd > 1e-12:
         res_Hd = float(np.linalg.norm(H_d - ratio_10d_over_10u * H_u)) / norm_Hd

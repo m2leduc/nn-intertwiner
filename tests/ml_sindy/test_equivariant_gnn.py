@@ -302,3 +302,74 @@ def test_part3_qec_real_counterexample_witness_true_error_roundtrip() -> None:
     assert fmt_derived["replay_source"] == "witness"
     assert len(fmt_derived["true_error"]) == 32
     assert sum(fmt_derived["true_error"]) >= 1
+
+
+def test_qec_stabilizer_degenerate_loss_and_bposd_mwpm_baselines() -> None:
+    from intertwiner.equivariant_simplicial_gnn import EquivariantTannerNeuralBP
+    from intertwiner.gnn_training_generator import (
+        QECTannerTrainingGenerator,
+        build_default_qldpc_codes,
+        build_rotated_surface_css_code,
+        build_toric_css_code,
+        compute_tanner_coset_loss,
+        decode_bp_osd_batch,
+        decode_mwpm_batch,
+        evaluate_qec_baselines,
+        is_graph_like_parity_matrix,
+    )
+
+    dev = torch.device("cpu")
+    toric = build_toric_css_code(4, dev)
+    surf = build_rotated_surface_css_code(5, dev)
+    hgp = build_default_qldpc_codes(dev)["hgp_34_4_3"]
+
+    # 1. Stabilizer-degenerate coset loss is strictly invariant under X-stabilizer equivalence e -> e ^ g
+    m_x, n_q = toric.hx_csr.shape
+    hx_dense = np.zeros((m_x, n_q), dtype=np.int64)
+    for row_i in range(m_x):
+        for p in range(toric.hx_csr.row_ptr[row_i], toric.hx_csr.row_ptr[row_i + 1]):
+            hx_dense[row_i, toric.hx_csr.col_idx[p]] = int(toric.hx_csr.vals[p]) % 2
+    rng = np.random.default_rng(17)
+    e0 = np.zeros((4, toric.n), dtype=np.int64)
+    e0[:, 0] = 1
+    e0[:, 5] = 1
+    e_equiv = (e0 ^ hx_dense[:4]) % 2
+    syn = (e0 @ toric.hz_dense.T) % 2
+    assert np.array_equal((e_equiv @ toric.hz_dense.T) % 2, syn)
+
+    post_llr = torch.tensor(rng.normal(1.2, 2.5, size=(4, toric.n)), dtype=torch.float64)
+    syn_t = torch.tensor(syn, dtype=torch.float64)
+    iw_t = torch.ones(4, dtype=torch.float64)
+    l0, _ = compute_tanner_coset_loss(toric, post_llr, syn_t, torch.tensor(e0, dtype=torch.float64), iw_t)
+    l1, _ = compute_tanner_coset_loss(toric, post_llr, syn_t, torch.tensor(e_equiv, dtype=torch.float64), iw_t)
+    torch.testing.assert_close(l0, l1, rtol=1e-12, atol=1e-13)
+
+    # 2. Stratified sampler explicitly distinguishes exact-IS vs auxiliary cluster stratum
+    gen = QECTannerTrainingGenerator(train_codes=[toric], shots_per_batch=16, seed=9, device=dev)
+    batch = gen.sample_synthetic(1)[0]
+    assert batch.is_exact_is_mask is not None
+    assert int(batch.is_exact_is_mask.sum().item()) == 8
+
+    # 3. BP+OSD (all codes) and exact MWPM (graph-like toric/surface) achieve 100% syndrome clearance
+    bp = EquivariantTannerNeuralBP(n_iters=6).to(dev).eval()
+    for code in (toric, surf, hgp):
+        res = evaluate_qec_baselines(bp, code, p_phys=0.05, n_shots=32, seed=42)
+        assert res["bp_osd"]["syndrome_clear_rate"] == pytest.approx(1.0, abs=1e-12)
+        if is_graph_like_parity_matrix(code.hz_dense):
+            assert "mwpm" in res
+            assert res["mwpm"]["syndrome_clear_rate"] == pytest.approx(1.0, abs=1e-12)
+        else:
+            assert "mwpm" not in res
+            assert decode_mwpm_batch(code.hz_dense, np.zeros((2, code.hz_dense.shape[0]), dtype=np.int64)) is None
+
+    # Direct single-error exact recovery check on BP+OSD and MWPM
+    errs_1 = np.zeros((3, surf.n), dtype=np.int64)
+    errs_1[0, 0] = 1
+    errs_1[1, 7] = 1
+    errs_1[2, 12] = 1
+    syns_1 = (errs_1 @ surf.hz_dense.T) % 2
+    mwpm_pred = decode_mwpm_batch(surf.hz_dense, syns_1)
+    assert mwpm_pred is not None
+    assert np.all(((errs_1 ^ mwpm_pred) @ surf.hz_dense.T) % 2 == 0)
+    osd_pred = decode_bp_osd_batch(surf.hz_dense, syns_1, np.full((3, surf.n), 2.0))
+    assert np.all(((errs_1 ^ osd_pred) @ surf.hz_dense.T) % 2 == 0)

@@ -10,6 +10,7 @@ import torch
 
 from intertwiner.rg_beta_generator import JetSpaceSample
 
+from ._spectral_helpers import filter_resdmd_eigenmodes, propagate_stiff_schur_qr
 from .basis import build_basis_terms, eval_basis_and_jacobian
 from .models import DynamicalInvariantSpec, SymbolDecl, hash_dynamical_spec, pack_jet_trajectories
 from .poincare import (
@@ -116,11 +117,12 @@ def estimate_lyapunov_spectrum(
                 log_sum += sub_log
                 total_time += abs(dt)
         elif stiffness > 512.0:
-            # Extreme stiffness fallback (avoids float64 overflow in expm(h * J))
-            J_mid = 0.5 * (J0 + J1)
-            eigs_re = np.sort(np.linalg.eigvals(dt * J_mid).real)[::-1]
-            if np.all(np.isfinite(eigs_re)):
-                log_sum += np.clip(eigs_re, -1e6, 1e6)
+            # Overflow-free Schur-QR tangent propagator: rotates Q into the descending
+            # Re(lambda) real Schur basis and accumulates exact Liouville-consistent log|R_ii|.
+            schur_res = propagate_stiff_schur_qr(Q, 0.5 * (J0 + J1), dt)
+            if schur_res is not None:
+                Q, delta_log = schur_res
+                log_sum += delta_log
                 total_time += abs(dt)
         else:
             n_sub = min(256, max(2, int(math.ceil(stiffness / 0.25))))
@@ -159,10 +161,12 @@ def estimate_koopman_eigenvalues_edmd(
     obs_degree: int = 2,
     ridge_alpha: float = 1e-8,
     max_modes: int = 8,
+    resdmd_max_residual: float = 0.25,
 ) -> list[tuple[float, float]]:
     """
     Extended Dynamic Mode Decomposition (EDMD) in FP64 on lifted polynomial
-    observables to extract continuous-time Koopman eigenvalues (re, im).
+    observables with Colbrook ResDMD residual filtering to reject spectrally
+    polluted Koopman modes.
     """
     T, N = x_arr.shape
     dts = np.diff(t_arr)
@@ -215,25 +219,14 @@ def estimate_koopman_eigenvalues_edmd(
     else:
         K = np.linalg.lstsq(Psi_0, Psi_1, rcond=None)[0]
 
-    eigs_disc = np.linalg.eigvals(K)
-    cont: list[tuple[float, float]] = []
-    for mu_k in eigs_disc:
-        if abs(mu_k) < 1e-12:
-            continue
-        # Filter Nyquist-aliased negative-real discrete eigenvalues (Im(lambda) = +-pi/dt)
-        if mu_k.real < 0.0 and abs(mu_k.imag) < 1e-10 * max(1.0, abs(mu_k.real)):
-            continue
-        # Signed dt_mean preserves continuous-time eigenvalue sign on backward-time RG flows
-        lam = np.log(complex(mu_k)) / dt_mean
-        if not (math.isfinite(lam.real) and math.isfinite(lam.imag)):
-            continue
-        re_val = 0.0 if abs(lam.real) < 1e-10 else float(lam.real)
-        im_val = 0.0 if abs(lam.imag) < 1e-10 else float(lam.imag)
-        cont.append((re_val, im_val))
-
-    # Sort canonically by |re| ascending (slowest/conserved modes first), then |im|
-    cont.sort(key=lambda z: (round(abs(z[0]), 6), round(abs(z[1]), 6), -z[1]))
-    return cont[:max_modes]
+    return filter_resdmd_eigenmodes(
+        Psi_0,
+        Psi_1,
+        K,
+        dt_mean=dt_mean,
+        max_modes=max_modes,
+        resdmd_max_residual=resdmd_max_residual,
+    )
 
 def estimate_betti_numbers(
     X_manifold: np.ndarray,

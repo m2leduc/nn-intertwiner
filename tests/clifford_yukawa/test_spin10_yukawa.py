@@ -1560,3 +1560,76 @@ def test_m3_y126_diag_signs_restoration_and_chi2_mz_sorting() -> None:
         ),
     )
     assert [r["label"] for r in sorted_rows] == ["best_mz", "worse_mz", "nan_mz"]
+
+
+def test_rep_aware_perturbativity_sm_yukawas_and_gauge_covariant_m1_inversion() -> None:
+    from intertwiner._contracts import GUTYukawaBoundaryExport
+    from intertwiner.clifford_yukawa_generator import TextureParameterCodec, invert_m1_boundary_to_theta
+    from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis
+
+    dev = torch.device("cpu")
+    extractor = DifferentiableSpin10MassExtractor(Spin10YukawaBasis(device=dev))
+    target = GUTTargetBenchmarks()
+    assert target.max_yukawa_for_rep("Y126") == pytest.approx(math.sqrt(4.0 * math.pi / 6.0), rel=1e-12)
+    assert target.max_yukawa_for_rep("Y10") == pytest.approx(math.sqrt(4.0 * math.pi), rel=1e-12)
+
+    mdl = BatchedSpin10YukawaTexture(extractor, batch_size=1, mode="M1_10_126", include_type_ii=True).to(dev)
+    with torch.no_grad():
+        # Set Y126 spectral norm to 2.0 (> sqrt(4*pi/6) ~ 1.447, < sqrt(4*pi) ~ 3.545)
+        mdl.log_y126_diag[0] = torch.tensor([math.log(0.1), math.log(0.5), math.log(2.0)], dtype=torch.float64)
+        masses, d = mdl.forward_with_yukawas()
+        obs = compute_flavor_observables(masses, ordering="NO")
+        viab_y126 = evaluate_viability(masses, obs, d, target)
+        assert viab_y126.max_y126_spec == pytest.approx(2.0, rel=1e-6)
+        assert viab_y126.is_perturbative is False
+
+        # Set Y126 perturbative (<= 1.0) but inflate SM-level |Y_u| = |M_u| / v_ew > sqrt(4*pi)
+        mdl.log_y126_diag[0] = torch.tensor([math.log(0.05), math.log(0.15), math.log(0.3)], dtype=torch.float64)
+        masses_ok, d_ok = mdl.forward_with_yukawas()
+        obs_ok = compute_flavor_observables(masses_ok, ordering="NO")
+        _, brk_ok = compute_gut_chi2_loss(obs_ok, target, yukawas=d_ok, masses=masses_ok)
+
+        huge_mu = masses_ok.M_u.clone()
+        huge_mu[0, 2, 2] = (5.0 * target.v_ew_gev) + 0.0j
+        masses_sm_bad = dataclasses.replace(masses_ok, M_u=huge_mu)
+        obs_sm_bad = compute_flavor_observables(masses_sm_bad, ordering="NO")
+        viab_sm_bad = evaluate_viability(masses_sm_bad, obs_sm_bad, d_ok, target)
+        assert viab_sm_bad.max_sm_yukawa_spec >= 5.0
+        assert viab_sm_bad.is_perturbative is False
+        _, brk_bad = compute_gut_chi2_loss(obs_sm_bad, target, yukawas=d_ok, masses=masses_sm_bad)
+        assert float(brk_bad["penalty"][0].item()) > float(brk_ok["penalty"][0].item())
+
+        # True U(1)_Y (alpha_y) x U(1)_{B-L} (alpha_bl) VEV phase transformation:
+        #   Y(H_u)=+1/2, Y(H_d)=-1/2, (B-L)(Delta_R)=+2, Y(Delta_L)=+1, (B-L)(Delta_L)=-2
+        v_ew = target.v_ew_gev
+        alpha_y = 0.73
+        alpha_bl = -1.12
+        ph_u = complex(math.cos(alpha_y), math.sin(alpha_y))
+        ph_d = complex(math.cos(-alpha_y), math.sin(-alpha_y))
+        ph_r = complex(math.cos(2.0 * alpha_bl), math.sin(2.0 * alpha_bl))
+        ph_l = complex(math.cos(2.0 * alpha_y - 2.0 * alpha_bl), math.sin(2.0 * alpha_y - 2.0 * alpha_bl))
+
+        boundary_rot = GUTYukawaBoundaryExport(
+            bridge_hash="0" * 64,
+            config_label="M1_10_126|NO|TypeI+II|delta_pred",
+            v_ew_gev=v_ew,
+            Y_u=(ph_u * masses_ok.M_u[0].cpu().numpy()) / v_ew,
+            Y_d=(ph_d * masses_ok.M_d[0].cpu().numpy()) / v_ew,
+            Y_e=(ph_d * masses_ok.M_e[0].cpu().numpy()) / v_ew,
+            Y_nu=(ph_u * masses_ok.M_nu_D[0].cpu().numpy()) / v_ew,
+            M_R_gev=ph_r * masses_ok.M_R[0].cpu().numpy(),
+            M_L_gev=ph_l * masses_ok.M_L[0].cpu().numpy(),
+            M_nu_light_ev=ph_l * masses_ok.M_nu_light_ev[0].cpu().numpy(),
+        )
+        codec = TextureParameterCodec(extractor, mode="M1_10_126", include_type_ii=True)
+        theta_inv = invert_m1_boundary_to_theta(boundary_rot, extractor, codec)
+        assert theta_inv is not None
+        mdl_rec = BatchedSpin10YukawaTexture(extractor, batch_size=1, mode="M1_10_126", include_type_ii=True).to(dev)
+        codec.unpack_into(mdl_rec, theta_inv.unsqueeze(0))
+        obs_rec = compute_flavor_observables(mdl_rec(), ordering="NO")
+        torch.testing.assert_close(obs_rec.m_u_gev, obs_ok.m_u_gev, rtol=1e-7, atol=1e-12)
+        torch.testing.assert_close(obs_rec.m_d_gev, obs_ok.m_d_gev, rtol=1e-7, atol=1e-12)
+        torch.testing.assert_close(obs_rec.m_nu_ev, obs_ok.m_nu_ev, rtol=1e-6, atol=1e-12)
+        torch.testing.assert_close(obs_rec.ckm_abs, obs_ok.ckm_abs, rtol=1e-6, atol=1e-8)
+        torch.testing.assert_close(obs_rec.pmns_abs, obs_ok.pmns_abs, rtol=1e-6, atol=1e-8)
+        torch.testing.assert_close(obs_rec.m_betabeta_ev, obs_ok.m_betabeta_ev, rtol=1e-6, atol=1e-12)

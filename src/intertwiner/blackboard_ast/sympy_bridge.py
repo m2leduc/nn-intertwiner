@@ -73,9 +73,17 @@ def _ast_to_sympy_inner(
             *(_ast_to_sympy_inner(a, noncommutative=noncommutative, nc_symbols=nc_symbols) for a in node.args)
         )
     if op == "mul":
-        return sp.Mul(
-            *(_ast_to_sympy_inner(a, noncommutative=noncommutative, nc_symbols=nc_symbols) for a in node.args)
-        )
+        factors = [
+            _ast_to_sympy_inner(a, noncommutative=False, nc_symbols=nc_symbols)
+            for a in node.args
+        ]
+        nc_factors = [f for f in factors if not f.is_commutative]
+        if len(nc_factors) >= 2:
+            raise ValueError(
+                "Commutative 'mul' cannot combine multiple non-commutative operands "
+                f"({nc_factors}); use 'ncmul' explicitly."
+            )
+        return sp.Mul(*factors)
     if op == "ncmul":
         return sp.Mul(*(_ast_to_sympy_inner(a, noncommutative=True, nc_symbols=nc_symbols) for a in node.args))
     if op == "pow":
@@ -108,7 +116,7 @@ def _ast_to_sympy_inner(
     if op == "diff":
         return sp.Derivative(
             _ast_to_sympy_inner(node.args[0], noncommutative=noncommutative, nc_symbols=nc_symbols),
-            _ast_to_sympy_inner(node.args[1], noncommutative=False, nc_symbols=frozenset()),
+            _ast_to_sympy_inner(node.args[1], noncommutative=noncommutative, nc_symbols=nc_symbols),
             evaluate=False,
         )
     if op == "eq":
@@ -164,9 +172,9 @@ def sympy_to_ast(
             args=[sympy_to_ast(a, float_tol=float_tol, max_denominator=max_denominator) for a in expr.args],
         )
     if isinstance(expr, sp.Mul):
-        is_nc = any(not a.is_commutative for a in expr.args)
+        nc_count = sum(1 for a in expr.args if not a.is_commutative)
         return ExprAST(
-            op="ncmul" if is_nc else "mul",
+            op="ncmul" if nc_count >= 2 else "mul",
             args=[sympy_to_ast(a, float_tol=float_tol, max_denominator=max_denominator) for a in expr.args],
         )
     if isinstance(expr, sp.Pow):
