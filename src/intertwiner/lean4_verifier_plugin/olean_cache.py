@@ -9,7 +9,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-from intertwiner._shared import atomic_write_text, run_sandboxed_subprocess
+from intertwiner._shared import (
+    atomic_write_text,
+    run_sandboxed_subprocess,
+    sanitize_subprocess_env,
+)
 
 from .prelude import LEAN4_CORE_PRELUDE
 from .security import STRICT_LEAN_CLI_FLAGS, STRICT_LEAN_OPTIONS_HEADER
@@ -83,6 +87,37 @@ def _get_lean_version_tag(lean_exe: str) -> str:
     return lean_exe
 
 
+def _ensure_private_cache_dir(path: Path) -> bool:
+    """Create/verify a user-owned, non-group/world-writable (0o700) cache directory."""
+    try:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        st = path.stat()
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            logger.warning("Refusing Lean 4 .olean cache dir owned by another UID: %s", path)
+            return False
+        if st.st_mode & 0o022:
+            os.chmod(path, 0o700)
+            st = path.stat()
+            if st.st_mode & 0o022:
+                logger.warning("Refusing group/world-writable Lean 4 .olean cache dir: %s", path)
+                return False
+        return True
+    except OSError as exc:
+        logger.debug("Lean 4 .olean cache dir setup error (%s): %s", path, exc)
+        return False
+
+
+def _default_olean_cache_base() -> Path:
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return Path(xdg) / "intertwiner" / "lean4_olean_cache"
+    home = Path.home()
+    if home.is_dir():
+        return home / ".cache" / "intertwiner" / "lean4_olean_cache"
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return Path(tempfile.gettempdir()) / f"intertwiner_lean4_olean_cache_{uid}"
+
+
 def _ensure_olean_module(
     *,
     lean_exe: str,
@@ -92,19 +127,34 @@ def _ensure_olean_module(
     extra_lean_path: Path | None = None,
     timeout_sec: float = 60.0,
 ) -> Path | None:
-    """Compile `PhysicsBlackboard.<module_name>` into a cached `.olean` file."""
+    """Compile `PhysicsBlackboard.<module_name>` into a content-verified cached `.olean` file."""
+    if not _ensure_private_cache_dir(cache_root):
+        return None
     pkg_dir = cache_root / "PhysicsBlackboard"
-    pkg_dir.mkdir(parents=True, exist_ok=True)
+    if not _ensure_private_cache_dir(pkg_dir):
+        return None
     lean_path = pkg_dir / f"{module_name}.lean"
     olean_path = pkg_dir / f"{module_name}.olean"
-    if olean_path.is_file() and lean_path.is_file():
-        return olean_path
+    digest_path = pkg_dir / f"{module_name}.sha256"
+    src_sha = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+    if olean_path.is_file() and lean_path.is_file() and digest_path.is_file():
+        try:
+            saved_lines = digest_path.read_text(encoding="utf-8").strip().splitlines()
+            if len(saved_lines) == 2:
+                saved_src_sha, saved_olean_sha = saved_lines[0].strip(), saved_lines[1].strip()
+                cur_src_sha = hashlib.sha256(lean_path.read_bytes()).hexdigest()
+                cur_olean_sha = hashlib.sha256(olean_path.read_bytes()).hexdigest()
+                if saved_src_sha == src_sha == cur_src_sha and saved_olean_sha == cur_olean_sha:
+                    return olean_path
+        except OSError:
+            pass
+        logger.warning("Lean 4 .olean cache integrity mismatch for %s; rebuilding.", olean_path)
 
     # Write source atomically and compile to a sibling temp .olean, then fsync + os.replace
     tmp_olean = pkg_dir / f".{module_name}_{uuid.uuid4().hex}.olean"
     try:
         atomic_write_text(lean_path, source_text)
-        env = dict(os.environ)
+        env = sanitize_subprocess_env(None)
         if extra_lean_path is not None:
             prev = env.get("LEAN_PATH", "")
             env["LEAN_PATH"] = f"{extra_lean_path}{os.pathsep}{prev}" if prev else str(extra_lean_path)
@@ -123,9 +173,11 @@ def _ensure_olean_module(
             )
             tmp_olean.unlink(missing_ok=True)
             return None
+        olean_sha = hashlib.sha256(tmp_olean.read_bytes()).hexdigest()
         with open(tmp_olean, "rb") as fh:
             os.fsync(fh.fileno())
         os.replace(tmp_olean, olean_path)
+        atomic_write_text(digest_path, f"{src_sha}\n{olean_sha}\n")
         return olean_path
     except OSError as exc:
         logger.debug("Lean 4 prelude .olean cache I/O error: %s", exc)
@@ -170,7 +222,9 @@ def prepare_cached_lean_source(
     ver_tag = _get_lean_version_tag(lean_exe)
     flags_tag = " ".join(STRICT_LEAN_CLI_FLAGS)
     core_key = hashlib.sha256(f"{ver_tag}\n{flags_tag}\n{LEAN4_CORE_PRELUDE}".encode()).hexdigest()[:24]
-    base_dir = cache_base_dir or (Path(tempfile.gettempdir()) / "intertwiner_lean4_olean_cache")
+    base_dir = cache_base_dir or _default_olean_cache_base()
+    if not _ensure_private_cache_dir(base_dir):
+        return lean_source, None
     core_root = base_dir / f"core_{core_key}"
 
     core_olean = _ensure_olean_module(

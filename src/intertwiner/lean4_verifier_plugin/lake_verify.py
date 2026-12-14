@@ -146,7 +146,7 @@ def _run_gate3_audit(
     auditor_src = lake_dir / "Audit" / "PublicationAudit.lean"
     audit_axioms_file = lake_dir / "AuditAxioms.lean"
     native_result: dict[str, Any] | None = None
-    native_ok = True
+    native_ok = False
 
     if auditor_src.is_file():
         b_proc = run_sandboxed_subprocess(
@@ -190,10 +190,19 @@ def _run_gate3_audit(
                         "stderr": run_proc.stderr[:400],
                     }
                 else:
-                    native_ok = run_proc.returncode == 0 and bool(parsed.get("ok", False))
+                    native_ok = (
+                        run_proc.returncode == 0
+                        and bool(parsed.get("ok", False))
+                        and int(parsed.get("checked_theorems", 0)) > 0
+                    )
                     native_result = {**parsed, "returncode": run_proc.returncode}
+    else:
+        native_result = {
+            "ok": False,
+            "error": "Missing required Audit/PublicationAudit.lean in Lake project.",
+        }
 
-    crosscheck_ok = True
+    crosscheck_ok = False
     found_ax: dict[str, frozenset[str]] = {}
     forbidden: dict[str, list[str]] = {}
     missing: tuple[str, ...] = ()
@@ -221,6 +230,8 @@ def _run_gate3_audit(
                 and not missing
                 and not has_diag_fail
             )
+    else:
+        diags = [{"severity": "error", "message": "Missing required AuditAxioms.lean in Lake project."}]
 
     if not auditor_src.is_file() and not audit_axioms_file.is_file():
         return {
@@ -249,7 +260,7 @@ def _run_gate3_audit(
         else []
     )
     return {
-        "ok": native_ok and crosscheck_ok and not merged_forbidden and not missing,
+        "ok": native_ok and crosscheck_ok and verified_count > 0 and not merged_forbidden and not missing,
         "native_audit": native_result,
         "axiom_print_returncode": crosscheck_rc,
         "verified_theorems_count": verified_count,
@@ -273,8 +284,8 @@ def _parse_paranoid_checkers(combined_output: str, *, overall_ok: bool) -> dict[
                 lines = [ln for ln in lower.splitlines() if checker in ln]
                 failed = any("error" in ln or "fail" in ln for ln in lines)
                 statuses[checker] = "FAIL" if failed else "OBSERVED"
-        elif overall_ok:
-            statuses[checker] = "PASS"
+        else:
+            statuses[checker] = "NOT_OBSERVED"
     return statuses
 
 

@@ -98,14 +98,12 @@ def parse_lean_axioms_and_diagnostics(
             })
 
     forbidden: dict[str, list[str]] = {}
-    missing: list[str] = []
-    for thm in expected_theorems:
-        if thm not in found_axioms:
-            missing.append(thm)
-            continue
-        disallowed = sorted(found_axioms[thm] - ALLOWED_KERNEL_AXIOMS)
+    for thm, ax_set in found_axioms.items():
+        disallowed = sorted(ax_set - ALLOWED_KERNEL_AXIOMS)
         if disallowed:
             forbidden[thm] = disallowed
+
+    missing: list[str] = [thm for thm in expected_theorems if thm not in found_axioms]
 
     return found_axioms, forbidden, tuple(missing), diagnostics
 
@@ -276,6 +274,8 @@ class Lean4VerifierPlugin:
         payload: dict[str, Any],
         current_epistemic_state: str = "SYMBOLIC_PASS",
         require_symbolic_pass: bool = True,
+        parents: Sequence[dict[str, Any]] | None = None,
+        require_gap_provenance: bool = False,
     ) -> GateEvaluationResult:
         """
         Compile and run Lean 4 verification on an artifact, upgrading
@@ -299,6 +299,35 @@ class Lean4VerifierPlugin:
                 },
                 elapsed_ms=int((time.perf_counter() - t0) * 1000),
             )
+
+        if artifact_kind == "ALGEBRAIC_SPEC" and require_gap_provenance:
+            has_gap_parent = any(
+                str(p.get("epistemic_state", "")) in ("SYMBOLIC_PASS", "FORMALLY_PROVEN")
+                and (
+                    str(p.get("artifact_kind", "")) == "SYMMETRY_CHAIN"
+                    or str(p.get("producer_module", "")) in ("gap_sla_branching", "gap_sla_chain", "gap_lie_verifier")
+                )
+                for p in (parents or ())
+            )
+            if not has_gap_parent:
+                return GateEvaluationResult(
+                    target_hash=canonical_hash,
+                    verifier_engine="LEAN4",
+                    verdict="UNDECIDED",
+                    granted_state=None,
+                    checked_axioms=["REQUIRES_GAP_SLA_PROVENANCE"],
+                    proof_or_log_hash=hashlib.sha256(
+                        f"gap_prov:{canonical_hash}".encode()
+                    ).hexdigest(),
+                    counterexample_witness={
+                        "violation": "MISSING_GAP_SLA_PROVENANCE",
+                        "detail": (
+                            "ALGEBRAIC_SPEC FORMALLY_PROVEN promotion requires a SYMBOLIC_PASS "
+                            "GAP/SLA parent artifact until Dynkin-label invariants are derived in Lean."
+                        ),
+                    },
+                    elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                )
 
         try:
             bundle = self.compile_artifact_bundle(artifact_kind, payload)

@@ -71,15 +71,18 @@ class GUTTargetBenchmarks:
     rel_err_d: tuple[float, float, float] = (0.10, 0.07, 0.02)
     rel_err_e: tuple[float, float, float] = (0.01, 0.01, 0.01)
 
-    # Quark CKM at M_GUT = 2e16 GeV (non-SUSY SM 2-loop running)
+    # Quark CKM at M_GUT = 2e16 GeV (non-SUSY SM 2-loop running; PDG 2024 delta_CKM = 1.144 +/- 0.027 rad
+    # is RG-invariant to < 0.05 deg, while both s23 and s13 run up by ~1.17x so J scales by ~1.37x -> 4.07e-5)
     ckm_s12: float = 0.2254
     ckm_s23: float = 0.0485
     ckm_s13: float = 0.00420
-    ckm_J: float = 3.56e-5
+    ckm_J: float = 4.07e-5
+    ckm_delta_rad: float = 1.144
     err_ckm_s12: float = 0.0010
     err_ckm_s23: float = 0.0010
     err_ckm_s13: float = 0.00020
     err_ckm_J: float = 0.15e-5
+    err_ckm_delta_rad: float = 0.027
 
     # NuFIT 6.0 (IC19 + SK-atm) M_Z neutrino defaults (Normal Ordering; use .nufit60("IO") for IO)
     dm21_sq_ev2: float = 7.49e-5

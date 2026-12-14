@@ -76,13 +76,26 @@ def estimate_intrinsic_dimension_ai_poincare(
         )
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Standardize active coordinates; constant coordinates stay 0
-    mean = np.mean(X_manifold, axis=0)
-    std = np.std(X_manifold, axis=0)
-    active_mask = std > 1e-10
-    n_active = int(np.sum(active_mask))
+    # Scale-invariant PCA whitening (Liu & Tegmark, PRL 2021): drop only directions
+    # with relative variance < 1e-12 * lambda_max so correlated full-rank manifolds
+    # keep isotropic unit variance across all active principal axes.
+    if M == 0:
+        return AIPoincareResult(
+            ambient_dim=N,
+            intrinsic_dim_est=0.0,
+            invariant_count_gap=N,
+            noise_scale_plateau=(10.0 ** lo_log, 10.0 ** hi_log),
+            sweep_L=[],
+            sweep_dim_soft=[],
+            sweep_dim_hard=[],
+        )
+    X_centered = X_manifold - np.mean(X_manifold, axis=0, keepdims=True)
+    _, s_pca, Vt_pca = np.linalg.svd(X_centered, full_matrices=False)
+    s_max = float(s_pca[0]) if s_pca.size else 0.0
+    active_pca = s_pca > 1e-6 * s_max if s_max > 0.0 else np.zeros_like(s_pca, dtype=bool)
+    n_active = int(np.sum(active_pca))
 
-    if M == 0 or n_active == 0:
+    if n_active == 0:
         return AIPoincareResult(
             ambient_dim=N,
             intrinsic_dim_est=0.0,
@@ -93,7 +106,8 @@ def estimate_intrinsic_dimension_ai_poincare(
             sweep_dim_hard=[],
         )
 
-    Z_act = (X_manifold[:, active_mask] - mean[active_mask]) / std[active_mask]
+    pca_stds = s_pca[active_pca] / math.sqrt(float(M))
+    Z_act = (X_centered @ Vt_pca[active_pca].T) / pca_stds[None, :]
     Z_t = torch.tensor(Z_act, dtype=torch.float64, device=dev)
 
     # Bound network capacity and training budget on small-M trajectories to prevent
@@ -178,7 +192,24 @@ def estimate_intrinsic_dimension_ai_poincare(
     positive_runs = [r for r in runs if r[2] > 0]
     pool = positive_runs if positive_runs else runs
     interior_runs = [r for r in pool if 0 < r[2] < n_active and r[3] >= 2]
-    candidates = interior_runs if interior_runs else pool
+    # A full-dimensional (d = n_active) run is genuine only when soft dimension actually
+    # plateaus flatly near n_active across at least half the noise sweep (after PCA whitening,
+    # a true full-rank distribution satisfies d_soft ~ n_active / (1 + L^2)^2); otherwise a
+    # decaying small-L d=n_active transient is excluded in favor of genuine interior plateaus.
+    genuine_full_runs = [
+        r
+        for r in pool
+        if r[2] == n_active
+        and r[3] >= max(3, len(sweep_hard) // 2)
+        and float(np.median(sweep_soft[r[0] : r[1] + 1])) >= (n_active - 0.20)
+        and r[4] <= 0.025
+    ]
+    if genuine_full_runs:
+        candidates = genuine_full_runs
+    elif interior_runs:
+        candidates = interior_runs
+    else:
+        candidates = pool
 
     best = max(
         candidates,

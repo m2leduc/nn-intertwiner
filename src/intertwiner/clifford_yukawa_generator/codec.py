@@ -170,7 +170,7 @@ def encode_observables_condition(
         obs.ckm_s12.unsqueeze(-1),                                                # 1
         obs.ckm_s23.unsqueeze(-1),                                                # 1
         obs.ckm_s13.unsqueeze(-1),                                                # 1
-        torch.asinh(obs.ckm_J * 1e5).unsqueeze(-1),                               # 1
+        obs.ckm_delta_rad.unsqueeze(-1),                                          # 1 (4-quadrant CKM phase)
         torch.log10(torch.clamp(obs.dm21_sq_ev2, min=1e-20)).unsqueeze(-1),       # 1
         torch.log10(torch.clamp(obs.dm3l_sq_abs_ev2, min=1e-20)).unsqueeze(-1),   # 1
         obs.pmns_sin2_12.unsqueeze(-1),                                           # 1
@@ -210,7 +210,7 @@ def encode_gut_target_condition(
         target.ckm_s12,
         target.ckm_s23,
         target.ckm_s13,
-        math.asinh(target.ckm_J * 1e5),
+        target.ckm_delta_rad,
         math.log10(max(target.dm21_sq_ev2, 1e-20)),
         math.log10(max(abs(target.dm3l_sq_ev2), 1e-20)),
         target.pmns_sin2_12,

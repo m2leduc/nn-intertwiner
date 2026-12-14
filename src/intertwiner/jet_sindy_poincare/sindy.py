@@ -126,12 +126,22 @@ def fit_jet_sindy(
         Phi_norm = Phi / col_norms
 
         coeffs = np.zeros((N, P), dtype=np.float64)
-        zero_coord_tol = 1e-12 * max(xdot_global_norm, 1.0)
+        dt_span = max(
+            max((float(np.ptp(tv)) for tv in dataset.t_list if tv.size > 1), default=1.0),
+            1.0,
+        )
         for i in range(N):
             y = Xdot[:, i]
             y_norm = float(np.linalg.norm(y))
-            # Guard conserved coordinates (dx_i/dt == 0) against amplifying roundoff noise
-            if y_norm <= zero_coord_tol:
+            x_i_norm = float(np.linalg.norm(X[:, i]))
+            # Scale-invariant stationary-coordinate guard: only zero out coordinates that
+            # are identically stationary or pure roundoff relative to BOTH global velocity
+            # and their own amplitude (preserving small-scale couplings such as a_e ~ 1e-14).
+            if y_norm == 0.0 or (
+                x_i_norm > 0.0
+                and y_norm <= 1e-15 * xdot_global_norm
+                and y_norm * dt_span <= 1e-14 * x_i_norm
+            ):
                 coeffs[i] = 0.0
                 continue
             y_scaled = y / y_norm
@@ -274,18 +284,26 @@ def discover_unnamed_invariants(
     # (xdot_k == 0) are conditioned accurately without false positives.
     grad_rms = np.sqrt(np.mean(np.sum(dPhi ** 2, axis=2), axis=0))
     phi_rms = np.sqrt(np.mean(Phi ** 2, axis=0))
-    # Only drop basis functions with identically zero gradient across the dataset
-    nonconst_mask = grad_rms > 1e-15
+    # Keep every non-constant basis function with non-zero gradient (scale-invariant)
+    nonconst_mask = np.array(
+        [any(e != 0 for e in t.exponents) for t in terms], dtype=bool
+    ) & (grad_rms > 0.0)
     if not np.any(nonconst_mask):
         return []
 
     terms_eff = [t for t, keep in zip(terms, nonconst_mask, strict=True) if keep]
     dPhi_eff = dPhi[:, nonconst_mask, :]
     coord_vel_rms = np.sqrt(np.mean(Xdot ** 2, axis=0))
-    max_vel = max(float(np.max(coord_vel_rms)) if coord_vel_rms.size else 1.0, 1.0)
-    eff_vel_rms = np.where(coord_vel_rms > 1e-15 * max_vel, coord_vel_rms, max_vel)
+    max_vel = max(float(np.max(coord_vel_rms)) if coord_vel_rms.size else 1.0, 1e-30)
+    # Only substitute fallback velocity on identically stationary coordinates (== 0.0) so
+    # small-amplitude active coordinates retain their true scale and never drop into nullspace.
+    eff_vel_rms = np.where(coord_vel_rms > 0.0, coord_vel_rms, max_vel)
     weighted_grad_rms = np.sqrt(np.mean(np.sum((dPhi_eff * eff_vel_rms[None, None, :]) ** 2, axis=2), axis=0))
-    scales = np.maximum(weighted_grad_rms, np.maximum(phi_rms[nonconst_mask] * 1e-12, 1e-12))
+    scales = np.where(
+        weighted_grad_rms > 0.0,
+        weighted_grad_rms,
+        np.where(phi_rms[nonconst_mask] > 0.0, phi_rms[nonconst_mask], 1.0),
+    )
 
     # Exact Lie derivative along JetSpaceSample velocity: D[m, p] = (grad phi_p . xdot) / scale_p
     D_raw = np.einsum("mpj,mj->mp", dPhi_eff, Xdot)
@@ -298,9 +316,11 @@ def discover_unnamed_invariants(
 
     def _tier_null_rows(col_idx: list[int]) -> list[tuple[list[int], np.ndarray]]:
         D_sub = D_norm[:, col_idx]
-        # Use full_matrices=True so the right nullspace is never truncated when M < P_sub
+        m_rows, p_sub = D_sub.shape
+        # Refuse to fabricate nullspace invariants on underdetermined datasets without held-out eval
+        if eval_trajectories_xdot is None and m_rows <= p_sub:
+            return []
         _, svals, Vt = np.linalg.svd(D_sub, full_matrices=True)
-        p_sub = D_sub.shape[1]
         svals_full = np.zeros(p_sub, dtype=np.float64)
         svals_full[: len(svals)] = svals
         s_ref = max(float(svals_full[0]), 1e-15) if p_sub > 0 else 1e-15
@@ -381,8 +401,11 @@ def discover_unnamed_invariants(
             max_drift = float(np.max(np.abs(dh_dt)))
             term_scale = np.sum(np.abs(grad_ast * Xdot_eval), axis=-1)
             max_term_scale = float(np.max(term_scale)) if term_scale.size else 0.0
-            rel_drift = (max_drift / max_term_scale) if max_term_scale > 1e-15 else 0.0
-            if not math.isfinite(max_drift) or rel_drift > max_rel_drift_tol:
+            if max_term_scale > 0.0:
+                rel_drift = max_drift / max_term_scale
+            else:
+                rel_drift = 0.0 if max_drift == 0.0 else math.inf
+            if not math.isfinite(max_drift) or not math.isfinite(rel_drift) or rel_drift > max_rel_drift_tol:
                 continue
 
             # Functional independence check strictly on the snapped AST gradient at probe_idx
@@ -391,23 +414,33 @@ def discover_unnamed_invariants(
             else:
                 _, grad_probe = _eval_ast_and_grad(expr_ast, dataset.symbol_names, X[probe_idx])
             grad_norm = np.linalg.norm(grad_probe, axis=1, keepdims=True)
-            if not np.all(np.isfinite(grad_probe)) or float(np.median(grad_norm)) < 1e-12:
+            if not np.all(np.isfinite(grad_probe)) or float(np.median(grad_norm)) <= 0.0:
                 continue
 
             if accepted_grads:
-                is_indep = False
+                n_indep_probes = 0
+                min_indep_probes = max(1, (grad_probe.shape[0] + 3) // 4)
                 for m_idx in range(grad_probe.shape[0]):
-                    G_prev = np.stack([g[m_idx] for g in accepted_grads], axis=1)  # (N, k)
                     g_cur = grad_probe[m_idx]
                     g_c_norm = float(np.linalg.norm(g_cur))
-                    if g_c_norm < 1e-12:
+                    if g_c_norm <= 0.0:
                         continue
-                    proj_coef, _, _, _ = np.linalg.lstsq(G_prev, g_cur, rcond=None)
-                    resid = float(np.linalg.norm(g_cur - G_prev @ proj_coef))
-                    if resid > 1e-4 * g_c_norm:
-                        is_indep = True
-                        break
-                if not is_indep:
+                    g_cur_u = g_cur / g_c_norm
+                    prev_cols: list[np.ndarray] = []
+                    for g_prev_arr in accepted_grads:
+                        gp = g_prev_arr[m_idx]
+                        gp_n = float(np.linalg.norm(gp))
+                        if gp_n > 0.0:
+                            prev_cols.append(gp / gp_n)
+                    if not prev_cols:
+                        n_indep_probes += 1
+                        continue
+                    G_prev_u = np.column_stack(prev_cols)
+                    proj_coef, _, _, _ = np.linalg.lstsq(G_prev_u, g_cur_u, rcond=None)
+                    resid = float(np.linalg.norm(g_cur_u - G_prev_u @ proj_coef))
+                    if resid > 1e-4:
+                        n_indep_probes += 1
+                if n_indep_probes < min_indep_probes:
                     continue
 
             accepted_grads.append(grad_probe)

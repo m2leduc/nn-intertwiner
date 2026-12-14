@@ -197,3 +197,13 @@ def test_sympy_bridge_consistent_nc_symbols_and_pi_e_roundtrip() -> None:
     e_var = ast_to_sympy(Sym("E"))
     assert e_var == sp.Symbol("E")
     assert sp.diff(e_var**2, sp.Symbol("E")) == 2 * sp.Symbol("E")
+
+    # canonicalize_ast & hash_expr_ast handle Sym("pi") and Sym("EulerE") without crashing
+    assert canonicalize_ast(Sym("pi")) == Sym("pi")
+    _, h_pi_e = hash_expr_ast(sympy_to_ast(2 * sp.pi + sp.E))
+    assert len(h_pi_e) == 64
+    canon_x_e = canonicalize_ast(Op("add", Sym("x"), Sym("EulerE")))
+    assert sp.simplify(ast_to_sympy(canon_x_e) - (sp.Symbol("x") + sp.E)) == 0
+    # 0 raised to negative fractional power raises division by zero
+    with pytest.raises(ValueError, match="Division by zero"):
+        canonicalize_ast(Op("pow", Rat(0), Rat(-1, 2)))

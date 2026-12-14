@@ -44,8 +44,12 @@ def compile_bridge_morphism_bundle(payload: dict[str, Any]) -> LeanObligationBun
             raise ValueError("BridgeMorphism symbol_dictionary keys must be non-empty strings.")
         declared_keys.add(s_lbl)
         s_ast = ExprAST.model_validate(s_raw)
-        if _is_poly_expr_ast(s_ast):
-            poly_bindings[s_lbl] = s_ast
+        if not _is_poly_expr_ast(s_ast):
+            raise ValueError(
+                f"BridgeMorphism symbol_dictionary[{s_lbl!r}] is non-polynomial; "
+                "refusing partial FORMALLY_PROVEN that ignores its definition."
+            )
+        poly_bindings[s_lbl] = s_ast
 
     id_list: list[tuple[str, ExprAST, ExprAST]] = []
     covered_keys: set[str] = set()
@@ -104,7 +108,6 @@ def compile_bridge_morphism_bundle(payload: dict[str, Any]) -> LeanObligationBun
                 f"BridgeMorphism validity_constraints[{idx}] shares no symbols with "
                 "symbol_dictionary; refusing decoupled FORMALLY_PROVEN."
             )
-        covered_keys.update(c_syms & declared_keys)
         lhs_sub = _substitute_poly_symbols(c_ast.args[0], poly_bindings)
         rhs_sub = _substitute_poly_symbols(c_ast.args[1], poly_bindings)
         if not (_is_poly_expr_ast(lhs_sub) and _is_poly_expr_ast(rhs_sub)):
@@ -113,7 +116,11 @@ def compile_bridge_morphism_bundle(payload: dict[str, Any]) -> LeanObligationBun
                 "refusing partial FORMALLY_PROVEN."
             )
         if _is_trivial_identity(c_ast.args[0], c_ast.args[1]) or _is_trivial_identity(lhs_sub, rhs_sub):
-            continue
+            raise ValueError(
+                f"BridgeMorphism validity_constraints[{idx}] is syntactically trivial; "
+                "refusing tautological coverage in FORMALLY_PROVEN."
+            )
+        covered_keys.update(c_syms & declared_keys)
         id_list.append((f"constraint_{idx}", lhs_sub, rhs_sub))
 
     uncovered = sorted(declared_keys - covered_keys)

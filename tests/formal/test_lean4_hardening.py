@@ -474,3 +474,123 @@ def test_statement_fidelity_no_tautologies_and_polymorphic_commring() -> None:
     assert scan_lean_source_static(br_b.lean_source, allow_approved_limits=False) == []
     assert "#guard csrProductIsZeroChecked" in LEAN4_CORE_PRELUDE
     assert "#guard checkLieJacobi" in LEAN4_CORE_PRELUDE
+
+
+def test_n1_gate3_gate4_bridge_provenance_and_olean_cache_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from intertwiner.lean4_verifier_plugin.lake_verify import _parse_paranoid_checkers
+    from intertwiner.lean4_verifier_plugin.olean_cache import _ensure_olean_module
+    from intertwiner.lean4_verifier_plugin.plugin import parse_lean_axioms_and_diagnostics
+
+    # 1. parse_lean_axioms_and_diagnostics catches forbidden axioms even when expected_theorems=()
+    found, forb, miss, _ = parse_lean_axioms_and_diagnostics(
+        "'IntertwinerProof_x.t' depends on axioms: [sorryAx, Lean.ofReduceBool, backdoor]\n",
+        "",
+        (),
+    )
+    assert "IntertwinerProof_x.t" in found
+    assert forb["IntertwinerProof_x.t"] == ["Lean.ofReduceBool", "backdoor", "sorryAx"]
+    assert miss == ()
+
+    # 2. Gate 3 fails closed when either PublicationAudit.lean or AuditAxioms.lean is missing
+    missing_aud = _create_minimal_lake_dir(tmp_path / "no_auditor")
+    (missing_aud / "Audit" / "PublicationAudit.lean").unlink()
+    monkeypatch.setattr(lake_verify_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        lake_verify_mod,
+        "run_sandboxed_subprocess",
+        lambda cmd, **_kw: SubprocessExecutionResult(
+            0,
+            "Lean (version 4.35.0)\n"
+            if cmd[1] == "--version"
+            else "'IntertwinerProof_sample.t' does not depend on any axioms\n",
+            "",
+            False,
+        ),
+    )
+    res_no_aud = verify_lake_project(missing_aud, paranoid=False)
+    assert res_no_aud["ok"] is False
+
+    # 3. Gate 4 never fabricates PASS for unobserved kernels
+    k_stat = _parse_paranoid_checkers("leanchecker-paranoid OK\nlean4lean OK\n", overall_ok=True)
+    assert k_stat["leanchecker-paranoid"] == "PASS"
+    assert k_stat["lean4lean"] == "PASS"
+    assert k_stat["nanoda"] == "NOT_OBSERVED"
+    assert k_stat["con-leche"] == "NOT_OBSERVED"
+    assert k_stat["con-ron"] == "NOT_OBSERVED"
+
+    # 4. bridge_compiler rejects non-polynomial symbol_dictionary entries & trivial validity_constraints
+    x, y = sp.symbols("x y")
+    bad_nonpoly_bridge = BridgeMorphism(
+        source_hash="a" * 64,
+        target_hash="b" * 64,
+        morphism_kind="DUALITY_INTERTWINER",
+        symbol_dictionary={"x": Op("trace", Sym("F")), "y": Sym("y")},
+        commuting_checks=[
+            CommutingCheck(
+                source_op="lhs",
+                target_op="rhs",
+                discrepancy_norm=0.0,
+                exact_symbolic_match=True,
+                formal_equation=Op("eq", sympy_to_ast((x + y) ** 2), sympy_to_ast(x**2 + 2 * x * y + y**2)),
+            )
+        ],
+    ).model_dump(mode="json")
+    with pytest.raises(ValueError, match="non-polynomial"):
+        Lean4VerifierPlugin().compile_artifact_bundle("BRIDGE_MORPHISM", bad_nonpoly_bridge)
+
+    bad_triv_vc_bridge = BridgeMorphism(
+        source_hash="a" * 64,
+        target_hash="b" * 64,
+        morphism_kind="DUALITY_INTERTWINER",
+        symbol_dictionary={"x": Sym("x"), "y": Sym("y"), "Fabricated_Mass": Sym("Fabricated_Mass")},
+        commuting_checks=[
+            CommutingCheck(
+                source_op="lhs",
+                target_op="rhs",
+                discrepancy_norm=0.0,
+                exact_symbolic_match=True,
+                formal_equation=Op("eq", sympy_to_ast((x + y) ** 2), sympy_to_ast(x**2 + 2 * x * y + y**2)),
+            )
+        ],
+        validity_constraints=[Op("eq", Sym("Fabricated_Mass"), Sym("Fabricated_Mass"))],
+    ).model_dump(mode="json")
+    with pytest.raises(ValueError, match="syntactically trivial"):
+        Lean4VerifierPlugin().compile_artifact_bundle("BRIDGE_MORPHISM", bad_triv_vc_bridge)
+
+    # 5. ALGEBRAIC_SPEC GAP provenance gate blocks unparented promotion when require_gap_provenance=True
+    res_no_prov = Lean4VerifierPlugin().verify_artifact(
+        canonical_hash="a" * 64,
+        artifact_kind="ALGEBRAIC_SPEC",
+        payload={},
+        current_epistemic_state="SYMBOLIC_PASS",
+        parents=(),
+        require_gap_provenance=True,
+    )
+    assert res_no_prov.verdict == "UNDECIDED"
+    assert res_no_prov.counterexample_witness is not None
+    assert res_no_prov.counterexample_witness["violation"] == "MISSING_GAP_SLA_PROVENANCE"
+
+    # 6. olean_cache rejects tampered .olean via SHA-256 digest mismatch and triggers rebuild
+    import intertwiner.lean4_verifier_plugin.olean_cache as olean_mod
+
+    cache_root = tmp_path / "olean_tamper_test"
+    rebuilds: list[list[str]] = []
+
+    def _fake_compile(cmd: list[str], **_kw: Any) -> SubprocessExecutionResult:
+        rebuilds.append(list(cmd))
+        out_idx = cmd.index("-o") + 1
+        Path(cmd[out_idx]).write_bytes(b"clean_olean_bytes")
+        return SubprocessExecutionResult(0, "", "", False)
+
+    monkeypatch.setattr(olean_mod, "run_sandboxed_subprocess", _fake_compile)
+    p1 = _ensure_olean_module(lean_exe="lean", cache_root=cache_root, module_name="Core", source_text="def ok := 1\n")
+    assert p1 is not None and len(rebuilds) == 1
+    # Cache hit on unmodified .olean does not recompile
+    p2 = _ensure_olean_module(lean_exe="lean", cache_root=cache_root, module_name="Core", source_text="def ok := 1\n")
+    assert p2 == p1 and len(rebuilds) == 1
+    # Tamper Core.olean bytes -> mismatch triggers rebuild
+    p1.write_bytes(b"poisoned_olean_bytes")
+    p3 = _ensure_olean_module(lean_exe="lean", cache_root=cache_root, module_name="Core", source_text="def ok := 1\n")
+    assert p3 == p1 and len(rebuilds) == 2 and p1.read_bytes() == b"clean_olean_bytes"

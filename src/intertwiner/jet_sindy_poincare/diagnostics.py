@@ -324,8 +324,25 @@ def estimate_betti_numbers(
             edge_idx[(u, int(v_arr))] = len(edge_idx)
     E = len(edge_idx)
 
+    if max_dim > 2:
+        raise NotImplementedError(
+            f"NumPy Vietoris-Rips Betti backend supports max_dim <= 2 (got {max_dim}); "
+            "install `ripser` for higher homology dimensions."
+        )
+
+    def _xor_insert_f2(basis: dict[int, int], row_mask: int) -> None:
+        while row_mask:
+            piv = row_mask.bit_length() - 1
+            existing = basis.get(piv)
+            if existing is not None:
+                row_mask ^= existing
+            else:
+                basis[piv] = row_mask
+                return
+
     # Vectorized common-neighbor triangle discovery + incremental XOR F_2 Gaussian elimination
     d2_basis: dict[int, int] = {}
+    tri_idx: dict[tuple[int, int, int], int] = {}
     for u in range(V):
         nbrs_u = np.flatnonzero(adj[u, u + 1 :]) + (u + 1)
         for v_np in nbrs_u:
@@ -334,20 +351,29 @@ def estimate_betti_numbers(
             common = np.flatnonzero(adj[u, v_i + 1 :] & adj[v_i, v_i + 1 :]) + (v_i + 1)
             for w_np in common:
                 w_i = int(w_np)
-                row_mask = (1 << e_uv) | (1 << edge_idx[(u, w_i)]) | (1 << edge_idx[(v_i, w_i)])
-                while row_mask:
-                    piv = row_mask.bit_length() - 1
-                    existing = d2_basis.get(piv)
-                    if existing is not None:
-                        row_mask ^= existing
-                    else:
-                        d2_basis[piv] = row_mask
-                        break
+                if max_dim == 2:
+                    tri_idx[(u, v_i, w_i)] = len(tri_idx)
+                _xor_insert_f2(d2_basis, (1 << e_uv) | (1 << edge_idx[(u, w_i)]) | (1 << edge_idx[(v_i, w_i)]))
 
     rank_d2 = len(d2_basis)
-    dim_ker_d1 = E - V + beta_0
-    beta_1_exact = max(0, dim_ker_d1 - rank_d2)
-    return [beta_0, beta_1_exact] + [0] * max(0, max_dim - 1)
+    beta_1_exact = max(0, (E - V + beta_0) - rank_d2)
+    if max_dim == 1:
+        return [beta_0, beta_1_exact]
+
+    # Exact F_2 boundary-rank computation for beta_2 = dim(ker d_2) - rank_{F_2}(d_3)
+    d3_basis: dict[int, int] = {}
+    for (u, v_i, w_i), t_uvw in tri_idx.items():
+        common3 = np.flatnonzero(adj[u, w_i + 1 :] & adj[v_i, w_i + 1 :] & adj[w_i, w_i + 1 :]) + (w_i + 1)
+        for z_np in common3:
+            z_i = int(z_np)
+            _xor_insert_f2(
+                d3_basis,
+                (1 << t_uvw)
+                | (1 << tri_idx[(u, v_i, z_i)])
+                | (1 << tri_idx[(u, w_i, z_i)])
+                | (1 << tri_idx[(v_i, w_i, z_i)]),
+            )
+    return [beta_0, beta_1_exact, max(0, (len(tri_idx) - rank_d2) - len(d3_basis))]
 
 # =============================================================================
 # 8. Unified Orchestrator: JetSpaceSample -> DynamicalInvariantSpec

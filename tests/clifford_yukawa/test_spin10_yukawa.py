@@ -1306,3 +1306,84 @@ def test_part2_locked_sign_sector_repair_policy_and_io_resonance_guard() -> None
     refined = refine_gut_targets_from_ir(tgt_perturbed, boundary, fake_rt)  # type: ignore[arg-type]
     # Guard damps halfway back toward NuFIT IO reference instead of scaling down by (0.308 / 0.992)
     assert refined.pmns_sin2_12 == pytest.approx(0.5 * (0.40 + tgt_io.pmns_sin2_12), rel=1e-12)
+
+
+def test_ckm_4quadrant_delta_rejects_wrong_quadrant_and_gut_j_consistent() -> None:
+    from intertwiner.clifford_yukawa_generator.codec import encode_gut_target_condition
+    from intertwiner.rg_gauge_yukawa_blackboard import LowEnergyMZBenchmarks, score_mz_observables
+    from intertwiner.spin10_yukawa_observables import (
+        FlavorObservables,
+        GUTTargetBenchmarks,
+        compute_gut_chi2_loss,
+    )
+
+    tgt_uv = GUTTargetBenchmarks.nufit60("NO")
+    c12 = math.sqrt(1.0 - tgt_uv.ckm_s12**2)
+    c23 = math.sqrt(1.0 - tgt_uv.ckm_s23**2)
+    c13_sq = 1.0 - tgt_uv.ckm_s13**2
+    j_expected = c12 * tgt_uv.ckm_s12 * c23 * tgt_uv.ckm_s23 * c13_sq * tgt_uv.ckm_s13 * math.sin(tgt_uv.ckm_delta_rad)
+    assert tgt_uv.ckm_J == pytest.approx(j_expected, rel=2e-3, abs=1e-7)
+
+    # Identical (s12, s23, s13, J_CKM) in wrong quadrant (pi - delta) must be heavily penalized in both UV & IR
+    def _make_obs(delta_val: float) -> FlavorObservables:
+        z1 = torch.tensor([1.0], dtype=torch.float64)
+        return FlavorObservables(
+            ordering="NO",
+            m_u_gev=torch.tensor([tgt_uv.m_u_gev], dtype=torch.float64),
+            m_d_gev=torch.tensor([tgt_uv.m_d_gev], dtype=torch.float64),
+            m_e_gev=torch.tensor([tgt_uv.m_e_gev], dtype=torch.float64),
+            m_nu_ev=torch.tensor([[0.001, 0.0087, 0.0501]], dtype=torch.float64),
+            m_R_gev=torch.tensor([[1e10, 1e11, 1e12]], dtype=torch.float64),
+            dm21_sq_ev2=torch.tensor([tgt_uv.dm21_sq_ev2], dtype=torch.float64),
+            dm31_sq_ev2=torch.tensor([tgt_uv.dm3l_sq_ev2], dtype=torch.float64),
+            dm32_sq_ev2=torch.tensor([tgt_uv.dm3l_sq_ev2 - tgt_uv.dm21_sq_ev2], dtype=torch.float64),
+            dm3l_sq_ev2=torch.tensor([tgt_uv.dm3l_sq_ev2], dtype=torch.float64),
+            dm3l_sq_abs_ev2=torch.tensor([abs(tgt_uv.dm3l_sq_ev2)], dtype=torch.float64),
+            ckm_abs=torch.eye(3, dtype=torch.float64).unsqueeze(0),
+            ckm_s12=torch.tensor([tgt_uv.ckm_s12], dtype=torch.float64),
+            ckm_s23=torch.tensor([tgt_uv.ckm_s23], dtype=torch.float64),
+            ckm_s13=torch.tensor([tgt_uv.ckm_s13], dtype=torch.float64),
+            ckm_J=torch.tensor([tgt_uv.ckm_J], dtype=torch.float64),
+            ckm_delta_rad=torch.tensor([delta_val], dtype=torch.float64),
+            pmns_abs=torch.eye(3, dtype=torch.float64).unsqueeze(0),
+            pmns_sin2_12=torch.tensor([tgt_uv.pmns_sin2_12], dtype=torch.float64),
+            pmns_sin2_23=torch.tensor([tgt_uv.pmns_sin2_23], dtype=torch.float64),
+            pmns_sin2_13=torch.tensor([tgt_uv.pmns_sin2_13], dtype=torch.float64),
+            pmns_J=torch.tensor([-0.02], dtype=torch.float64),
+            pmns_delta_rad=torch.tensor([tgt_uv.pmns_delta_cp_rad], dtype=torch.float64),
+            m_betabeta_ev=z1 * 0.003,
+            majorana_alpha21_rad=z1 * 0.0,
+            majorana_alpha31_rad=z1 * 0.0,
+        )
+
+    _, bd_ok = compute_gut_chi2_loss(_make_obs(tgt_uv.ckm_delta_rad), tgt_uv)
+    _, bd_wrong = compute_gut_chi2_loss(_make_obs(math.pi - tgt_uv.ckm_delta_rad), tgt_uv)
+    assert float(bd_ok["chi2_ckm"].item()) == pytest.approx(0.0, abs=1e-12)
+    assert float(bd_wrong["chi2_ckm"].item()) > 500.0
+
+    tgt_mz = LowEnergyMZBenchmarks.nufit60("NO")
+    base_mz = {
+        "ordering": "NO",
+        "m_u_gev": list(tgt_mz.m_u_mz_gev),
+        "m_d_gev": list(tgt_mz.m_d_mz_gev),
+        "m_e_gev": list(tgt_mz.m_e_mz_gev),
+        "ckm_s12": tgt_mz.ckm_s12,
+        "ckm_s23": tgt_mz.ckm_s23,
+        "ckm_s13": tgt_mz.ckm_s13,
+        "ckm_J": tgt_mz.ckm_J,
+        "ckm_delta_rad": tgt_mz.ckm_delta_rad,
+        "dm21_sq_ev2": tgt_mz.dm21_sq_ev2,
+        "dm3l_sq_ev2": tgt_mz.dm3l_sq_ev2,
+        "pmns_sin2_12": tgt_mz.pmns_sin2_12,
+        "pmns_sin2_23": tgt_mz.pmns_sin2_23,
+        "pmns_sin2_13": tgt_mz.pmns_sin2_13,
+    }
+    _, mz_ok = score_mz_observables(base_mz, tgt_mz, include_gauge_quartic=False)
+    _, mz_wrong = score_mz_observables(
+        {**base_mz, "ckm_delta_rad": math.pi - tgt_mz.ckm_delta_rad}, tgt_mz, include_gauge_quartic=False
+    )
+    assert mz_ok["chi2_ckm"] == pytest.approx(0.0, abs=1e-12)
+    assert mz_wrong["chi2_ckm"] > 500.0
+
+    cond = encode_gut_target_condition(tgt_uv)
+    assert float(cond[12].item()) == pytest.approx(tgt_uv.ckm_delta_rad, abs=1e-12)

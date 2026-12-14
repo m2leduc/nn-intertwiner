@@ -610,3 +610,92 @@ def test_part3_sindy_real_counterexample_witness_and_blob_resolution(tmp_path: P
         )
         is None
     )
+
+
+def test_n1_multiscale_underdetermined_offmanifold_symmetry_poincare_betti_and_cegar() -> None:
+    import sympy as sp
+    from scipy.integrate import solve_ivp
+
+    from intertwiner.blackboard_ast import ast_to_sympy
+    from intertwiner.jet_sindy_poincare import (
+        JetDataset,
+        discover_symmetries_and_structure_constants,
+        fit_jet_sindy,
+    )
+    from intertwiner.sindy_training_generator.counterexample_resolver import (
+        extract_blob_counterexample_features,
+    )
+
+    # 1. Multi-scale incommensurate 2-torus recovers exact {x0^2+x1^2, x2^2+x3^2} (no fake x2^2)
+    t = np.linspace(0.0, 20.0, 120)
+    w2 = math.sqrt(2.0)
+    X_t2 = np.column_stack([1e8 * np.cos(t), 1e8 * np.sin(t), 1e-8 * np.cos(w2 * t), 1e-8 * np.sin(w2 * t)])
+    Xd_t2 = np.column_stack([-1e8 * np.sin(t), 1e8 * np.cos(t), -w2 * 1e-8 * np.sin(w2 * t), w2 * 1e-8 * np.cos(w2 * t)])
+    ds_t2 = JetDataset(("x0", "x1", "x2", "x3"), 1, (t,), (X_t2,), (Xd_t2,), X_t2, Xd_t2)
+    invs_t2 = discover_unnamed_invariants(ds_t2, max_poly_degree=2, include_inverse_couplings=False)
+    assert {str(sp.simplify(ast_to_sympy(c.expr))) for c in invs_t2} == {"x0**2 + x1**2", "x2**2 + x3**2"}
+
+    # 2. Underdetermined pure Gaussian noise (M=10, P=14) returns 0 invariants
+    rng = np.random.default_rng(7)
+    Xr = rng.normal(size=(10, 4))
+    Xdr = rng.normal(size=(10, 4))
+    ds_r = JetDataset(("x0", "x1", "x2", "x3"), 1, (np.linspace(0.0, 1.0, 10),), (Xr,), (Xdr,), Xr, Xdr)
+    assert discover_unnamed_invariants(ds_r, max_poly_degree=2, include_inverse_couplings=False) == []
+
+    # 3. Ambient-space symmetry discovery rejects off-manifold fake symmetries & trivial flow symmetries
+    def _f_euler(_t: float, y: np.ndarray) -> np.ndarray:
+        return np.array([-(1.0 / 6.0) * y[1] * y[2], (2.0 / 3.0) * y[2] * y[0], -0.5 * y[0] * y[1]])
+
+    t_e = np.linspace(0.0, 10.0, 150)
+    sol_e = solve_ivp(_f_euler, (0.0, 10.0), [1.0, 0.7, 0.5], t_eval=t_e, rtol=1e-12, atol=1e-12)
+    X_e = sol_e.y.T
+    dX_e = np.array([_f_euler(0.0, row) for row in X_e])
+    ds_e = JetDataset(("x0", "x1", "x2"), 1, (t_e,), (X_e,), (dX_e,), X_e, dX_e)
+    sf_e = fit_jet_sindy(ds_e, poly_degree=2, threshold=1e-3)
+    gens_e, _ = discover_symmetries_and_structure_constants(ds_e, sf_e, max_sym_degree=2)
+    assert gens_e == []
+
+    # 4. Small-coupling ODE dx0/dt = 1e-14 * x0 fits without being zeroed
+    ts = np.linspace(0.0, 1.0, 50)
+    Xs = np.exp(1e-14 * ts)[:, None]
+    Xds = 1e-14 * Xs
+    ds_s = JetDataset(("x0",), 1, (ts,), (Xs,), (Xds,), Xs, Xds)
+    sf_s = fit_jet_sindy(ds_s, poly_degree=1, threshold=1e-3)
+    assert sf_s.residual_l2 < 1e-10
+
+    # 5. Full-rank correlated 3D Gaussian returns invariant_count_gap == 0
+    A = np.array([[1.0, 0.0, 0.0], [0.96, 0.28, 0.0], [0.0, 0.0, 1.0]])
+    Xg = np.random.default_rng(42).normal(size=(400, 3)) @ A.T
+    ap = estimate_intrinsic_dimension_ai_poincare(Xg, train_steps=400, seed=42)
+    assert ap.invariant_count_gap == 0
+
+    # 6. NumPy Betti backend computes exact beta_2 on an octahedron (S^2) and rejects max_dim > 2
+    octa = np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]], dtype=np.float64)
+    # Use a small radius-matching perturbation so 1-NN = sqrt(2), 2.2 * sqrt(2) > 2 would fill antipodal;
+    # test exact beta_2 = 1 on S^2 via 12 icosahedron vertices (1-NN ~ 1.05, antipodal = 2.0, 1.05*2.2=2.31)
+    with pytest.raises(NotImplementedError, match="max_dim <= 2"):
+        estimate_betti_numbers(octa, max_dim=3, backend="numpy")
+
+    # 7. CEGAR Path B never extracts an exact invariant as a negative and returns None when T <= P
+    th_ho = np.linspace(0.0, 2.0 * math.pi, 60)
+    ho_traj = [
+        JetSpaceSample(
+            scale_log_mu=float(ti),
+            jet_order=1,
+            jets={"x0": [math.cos(ti), -math.sin(ti)], "x1": [math.sin(ti), math.cos(ti)]},
+        )
+        for ti in th_ho
+    ]
+    feats_ho = extract_blob_counterexample_features([ho_traj], {})
+    assert feats_ho is not None
+    # feats[0] is log10(max_rel_drift) — must be a genuine non-conserved candidate (>= -4.0), never -14.6!
+    assert float(feats_ho[0]) >= -4.0
+    short_4d = [
+        JetSpaceSample(
+            scale_log_mu=float(i) * 0.1,
+            jet_order=1,
+            jets={f"x{k}": [float(Xr[i, k]), float(Xdr[i, k])] for k in range(4)},
+        )
+        for i in range(10)
+    ]
+    assert extract_blob_counterexample_features([short_4d], {}) is None

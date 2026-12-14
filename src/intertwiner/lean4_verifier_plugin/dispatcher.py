@@ -82,6 +82,8 @@ class Lean4EnabledGateDispatcher(VerificationGateDispatcher):
                 payload=payload,
                 current_epistemic_state=current_epistemic_state,
                 require_symbolic_pass=True,
+                parents=parents,
+                require_gap_provenance=True,
             )
 
         # Stage 1: run standard fast symbolic/numerical gate
@@ -109,6 +111,8 @@ class Lean4EnabledGateDispatcher(VerificationGateDispatcher):
                 payload=payload,
                 current_epistemic_state=sym_res.granted_state or "SYMBOLIC_PASS",
                 require_symbolic_pass=True,
+                parents=parents,
+                require_gap_provenance=True,
             )
             if lean_res.verdict == "PASS":
                 return replace(

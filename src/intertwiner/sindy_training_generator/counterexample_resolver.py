@@ -133,26 +133,40 @@ def extract_blob_counterexample_features(
             g_ij[:, j] += X[:, i]
             grad_cols.append(g_ij)
     Phi = np.column_stack(phi_cols)
+    # Refuse underdetermined SVD extraction (T <= P cannot separate true laws from interpolation)
+    if T_len <= Phi.shape[1]:
+        return None
     L_mat = np.column_stack([np.sum(gc * dX, axis=-1) for gc in grad_cols])
     col_scales = np.maximum(np.linalg.norm(Phi, axis=0), 1e-12)
     L_scaled = L_mat / col_scales[None, :]
     if not np.all(np.isfinite(L_scaled)):
         return None
     _, _, vt = np.linalg.svd(L_scaled, full_matrices=False)
-    w = vt[-1] / col_scales
-    h_vals = Phi @ w
-    grads = np.tensordot(w, np.stack(grad_cols, axis=0), axes=(0, 0))
-    dh_dt = np.sum(grads * dX, axis=-1)
-    feats, _ = extract_invariant_pruner_features(
-        h_vals,
-        dh_dt,
-        np.linalg.norm(grads, axis=-1),
-        np.linalg.norm(dX, axis=-1),
-        t,
-        complexity_nodes=max(6, D_amb * 3),
-        is_laurent=False,
-    )
-    return feats if np.all(np.isfinite(feats)) else None
+    grad_stack = np.stack(grad_cols, axis=0)
+    # Pick the hardest genuinely NON-CONSERVED candidate (rel_drift >= 1e-4) from the bottom
+    # of the spectrum so exact conservation laws are NEVER labeled as negatives (y = 0).
+    for row_idx in range(vt.shape[0] - 1, -1, -1):
+        w = vt[row_idx] / col_scales
+        h_vals = Phi @ w
+        grads = np.tensordot(w, grad_stack, axes=(0, 0))
+        dh_dt = np.sum(grads * dX, axis=-1)
+        max_drift = float(np.max(np.abs(dh_dt)))
+        term_scale = float(np.max(np.sum(np.abs(grads * dX), axis=-1)))
+        rel_drift = (max_drift / term_scale) if term_scale > 0.0 else (0.0 if max_drift == 0.0 else float("inf"))
+        if rel_drift < 1e-4:
+            continue
+        feats, _ = extract_invariant_pruner_features(
+            h_vals,
+            dh_dt,
+            np.linalg.norm(grads, axis=-1),
+            np.linalg.norm(dX, axis=-1),
+            t,
+            complexity_nodes=max(6, D_amb * 3),
+            is_laurent=False,
+        )
+        if np.all(np.isfinite(feats)):
+            return feats
+    return None
 
 
 __all__ = ["extract_blob_counterexample_features", "resolve_jet_blob_hash"]

@@ -41,14 +41,30 @@ def parseArgs (args : List String) : IO AuditConfig := do
     | [modStr] => pure { cfg with rootModule := modStr.toName }
     | flag :: _ => throw (IO.userError s!"Unknown argument: {flag}")
   let cfg ← go args {}
-  if cfg.prefixes.isEmpty then
-    pure { cfg with prefixes := ["IntertwinerProofs", "IntertwinerProof_", "PhysicsBlackboard"] }
-  else
-    pure cfg
+  pure cfg
 
 def hasMatchingPrefix (prefixes : List String) (n : Name) : Bool :=
   let s := n.toString
   prefixes.any (fun p => s.startsWith p)
+
+def belongsToRootModule (env : Environment) (rootMod : Name) (n : Name) : Bool :=
+  match env.getModuleIdxFor? n with
+  | none => false
+  | some idx =>
+    let i := idx.toNat
+    if h : i < env.header.moduleNames.size then
+      let modName := env.header.moduleNames[i]
+      let rootStr := rootMod.toString
+      let modStr := modName.toString
+      modName == rootMod || modStr.startsWith (rootStr ++ ".")
+    else
+      false
+
+def isSelectedDecl (env : Environment) (cfg : AuditConfig) (n : Name) : Bool :=
+  if cfg.prefixes.isEmpty then
+    belongsToRootModule env cfg.rootModule n
+  else
+    hasMatchingPrefix cfg.prefixes n
 
 def isInternalDecl (n : Name) : Bool :=
   let s := n.toString
@@ -71,35 +87,51 @@ partial def natLit? (e : Expr) : Option Nat :=
     else
       none
 
-partial def isNonZeroLiteral (e : Expr) : Bool :=
+partial def intLit? (e : Expr) : Option Int :=
   let e' := e.consumeMData
   match natLit? e' with
-  | some n => n > 0
+  | some n => some (Int.ofNat n)
   | none =>
     let fn := e'.getAppFn
     let args := e'.getAppArgs
     if fn.isConstOf ``Int.ofNat && args.size == 1 then
-      match natLit? args[0]! with
-      | some n => n > 0
-      | none => false
+      (natLit? args[0]!).map Int.ofNat
     else if fn.isConstOf ``Int.negSucc && args.size == 1 then
-      true
+      (natLit? args[0]!).map Int.negSucc
     else if fn.isConstOf ``Neg.neg && args.size >= 1 then
-      isNonZeroLiteral args[args.size - 1]!
+      (intLit? args[args.size - 1]!).map (fun k => -k)
     else
-      false
+      none
+
+def isNonZeroLiteral (e : Expr) : Bool :=
+  match intLit? e with
+  | some k => k != 0
+  | none => false
+
+def isPosLiteral (e : Expr) : Bool :=
+  match intLit? e with
+  | some k => k > 0
+  | none => false
+
+def isNegLiteral (e : Expr) : Bool :=
+  match intLit? e with
+  | some k => k < 0
+  | none => false
+
+def isNonNegLiteral (e : Expr) : Bool :=
+  match intLit? e with
+  | some k => k >= 0
+  | none => false
+
+def isNonPosLiteral (e : Expr) : Bool :=
+  match intLit? e with
+  | some k => k <= 0
+  | none => false
 
 def isZeroLiteral (e : Expr) : Bool :=
-  let e' := e.consumeMData
-  match natLit? e' with
-  | some n => n == 0
-  | none =>
-    let fn := e'.getAppFn
-    let args := e'.getAppArgs
-    if fn.isConstOf ``Int.ofNat && args.size == 1 then
-      natLit? args[0]! == some 0
-    else
-      false
+  match intLit? e with
+  | some k => k == 0
+  | none => false
 
 partial def splitConj (h : Expr) : List Expr :=
   let h' := h.consumeMData
@@ -131,19 +163,26 @@ def hypGuardsNonZero (denom : Expr) (h : Expr) : Bool :=
       let rhs := iargs[iargs.size - 1]!
       (exprEq lhs denom && isZeroLiteral rhs) || (exprEq rhs denom && isZeroLiteral lhs)
     else false
-  -- LT.lt 0 denom or GT.gt denom 0 or LE.le 1 denom
+  -- LT.lt (0 <= c < denom  OR  denom < c <= 0)
   else if fn.isConstOf ``LT.lt && args.size >= 4 then
     let lhs := args[args.size - 2]!
     let rhs := args[args.size - 1]!
-    exprEq rhs denom && isZeroLiteral lhs
+    (exprEq rhs denom && isNonNegLiteral lhs) || (exprEq lhs denom && isNonPosLiteral rhs)
+  -- GT.gt (denom > c >= 0  OR  0 >= c > denom)
   else if fn.isConstOf ``GT.gt && args.size >= 4 then
     let lhs := args[args.size - 2]!
     let rhs := args[args.size - 1]!
-    exprEq lhs denom && isZeroLiteral rhs
+    (exprEq lhs denom && isNonNegLiteral rhs) || (exprEq rhs denom && isNonPosLiteral lhs)
+  -- LE.le (0 < c <= denom  OR  denom <= c < 0); rejects (-1 : Int) <= denom!
   else if fn.isConstOf ``LE.le && args.size >= 4 then
     let lhs := args[args.size - 2]!
     let rhs := args[args.size - 1]!
-    exprEq rhs denom && isNonZeroLiteral lhs
+    (exprEq rhs denom && isPosLiteral lhs) || (exprEq lhs denom && isNegLiteral rhs)
+  -- GE.ge (denom >= c > 0  OR  0 > c >= denom)
+  else if fn.isConstOf ``GE.ge && args.size >= 4 then
+    let lhs := args[args.size - 2]!
+    let rhs := args[args.size - 1]!
+    (exprEq lhs denom && isPosLiteral rhs) || (exprEq rhs denom && isNegLiteral lhs)
   else
     false
 
@@ -194,10 +233,15 @@ partial def auditExpr (declStr : String) (hyps : List Expr) (e : Expr) : MetaM (
     let fn := e'.getAppFn
     let args := e'.getAppArgs
     let mut findings : List JunkFinding := []
-    if (fn.isConstOf ``HDiv.hDiv && args.size >= 6) || (fn.isConstOf ``Div.div && args.size >= 4) then
+    if (fn.isConstOf ``HDiv.hDiv && args.size >= 6)
+        || (fn.isConstOf ``Div.div && args.size >= 4)
+        || (fn.isConstOf ``Nat.div && args.size >= 2)
+        || (fn.isConstOf ``Int.ediv && args.size >= 2)
+        || (fn.isConstOf ``Int.tdiv && args.size >= 2)
+        || (fn.isConstOf ``HMod.hMod && args.size >= 6) then
       let denom := args[args.size - 1]!
       if !isNonZeroLiteral denom && !hyps.any (hypGuardsNonZero denom) then
-        findings := findings ++ [{ decl := declStr, kind := "UNGUARDED_DIV", detail := s!"division with unguarded denominator: {denom}" }]
+        findings := findings ++ [{ decl := declStr, kind := "UNGUARDED_DIV", detail := s!"division/mod with unguarded denominator: {denom}" }]
     else if (fn.isConstOf ``HSub.hSub && args.size >= 6 && isNatType args[0]!) || (fn.isConstOf ``Nat.sub && args.size >= 2) then
       let lhs := args[args.size - 2]!
       let rhs := args[args.size - 1]!
@@ -206,6 +250,14 @@ partial def auditExpr (declStr : String) (hyps : List Expr) (e : Expr) : MetaM (
         | _, _ => false
       if !litOk && !hyps.any (hypGuardsNatSub lhs rhs) then
         findings := findings ++ [{ decl := declStr, kind := "UNGUARDED_NAT_SUB", detail := s!"Nat subtraction without rhs <= lhs guard: {lhs} - {rhs}" }]
+    else if fn.isConstOf ``Nat.pred && args.size >= 1 then
+      let arg := args[args.size - 1]!
+      if !isPosLiteral arg && !hyps.any (hypGuardsNonZero arg) then
+        findings := findings ++ [{ decl := declStr, kind := "UNGUARDED_NAT_SUB", detail := s!"Nat.pred without positive guard: {arg}" }]
+    else if fn.isConstOf ``Int.toNat && args.size >= 1 then
+      let arg := args[args.size - 1]!
+      if !isNonNegLiteral arg then
+        findings := findings ++ [{ decl := declStr, kind := "UNGUARDED_NAT_SUB", detail := s!"Int.toNat truncates negatives to 0: {arg}" }]
     else if fn.isConstOf `GetElem!.getElem! || fn.isConstOf `List.get! || fn.isConstOf `Array.get! then
       findings := findings ++ [{ decl := declStr, kind := "PARTIAL_GET_BANG", detail := s!"partial panicking lookup `{fn}` in theorem type" }]
     let fnF ← auditExpr declStr hyps fn
@@ -241,10 +293,15 @@ def runAudit (cfg : AuditConfig) : IO UInt32 := do
   let metaState : Core.State := { env := env }
 
   for (name, cinfo) in env.constants.map₁.toList do
-    if !hasMatchingPrefix cfg.prefixes name || isInternalDecl name then
+    if !isSelectedDecl env cfg name || isInternalDecl name then
       continue
     let isThm := match cinfo with | .thmInfo _ => true | _ => false
     let isDef := match cinfo with | .defnInfo _ => true | _ => false
+    let isAxiomOrOpaque := match cinfo with | .axiomInfo _ => true | .opaqueInfo _ => true | _ => false
+    if isAxiomOrOpaque then
+      checkedDecls := checkedDecls + 1
+      forbiddenEntries := forbiddenEntries ++ [(name.toString, [name.toString])]
+      continue
     if !isThm && !isDef then
       continue
     checkedDecls := checkedDecls + 1
@@ -262,8 +319,13 @@ def runAudit (cfg : AuditConfig) : IO UInt32 := do
       checkedTheorems := checkedTheorems + 1
       let (findings, _) ← ((auditExpr name.toString [] cinfo.type).run' {}).toIO metaCtx metaState
       junkFindings := junkFindings ++ findings
+    else if let .defnInfo di := cinfo then
+      let (valFindings, _) ← ((auditExpr name.toString [] di.value).run' {}).toIO metaCtx metaState
+      let nonPrelude := !name.toString.startsWith "PhysicsBlackboard."
+      if nonPrelude then
+        junkFindings := junkFindings ++ valFindings
 
-  let ok := forbiddenEntries.isEmpty && (!cfg.strictGuards || junkFindings.isEmpty)
+  let ok := checkedTheorems > 0 && forbiddenEntries.isEmpty && (!cfg.strictGuards || junkFindings.isEmpty)
   let forbiddenJson :=
     "{" ++ String.intercalate ", " (forbiddenEntries.map fun (k, vs) => s!"{jsonStr k}: {jsonStrList vs}") ++ "}"
   let junkJson :=

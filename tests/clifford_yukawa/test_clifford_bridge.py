@@ -385,3 +385,101 @@ def test_casimirs_abelian_pfaffian_separator_sparse_nullspace_and_sheared_embedd
         CliffordBivectorAlgebra(3, 0), ["E1", "E2", "E3"], sheared_su2, num_restarts=10, seed=5
     )
     assert emb_sh.exact_symbolic_verified and emb_sh.W_rational is not None
+
+
+def test_witten_basis_independent_sheared_noncompact_radical_and_c3_vs_b3() -> None:
+    from intertwiner.clifford_spinor_bridge.witten import _compute_witten_su2_parity
+
+    # 1. Sheared su(2) (+) sl(2, R) mixing compact and non-compact generators must detect parity == 1
+    f = np.zeros((6, 6, 6), dtype=np.float64)
+    for i, j, k in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+        f[i, j, k] = 1.0
+        f[j, i, k] = -1.0
+    f[3, 4, 4] = 2.0
+    f[4, 3, 4] = -2.0
+    f[3, 5, 5] = -2.0
+    f[5, 3, 5] = 2.0
+    f[4, 5, 3] = 1.0
+    f[5, 4, 3] = -1.0
+
+    s1 = np.array([[0, 1], [1, 0]], dtype=np.complex128)
+    s2 = np.array([[0, -1j], [1j, 0]], dtype=np.complex128)
+    s3 = np.array([[1, 0], [0, -1]], dtype=np.complex128)
+    rho = np.zeros((6, 2, 2), dtype=np.complex128)
+    rho[0], rho[1], rho[2] = -0.5j * s1, -0.5j * s2, -0.5j * s3
+    assert _compute_witten_su2_parity(rho, f, False) == 1
+
+    M = np.eye(6, dtype=np.float64)
+    M[0, 4], M[1, 3], M[2, 5] = 2.0, -1.5, 3.0
+    M_inv = np.linalg.inv(M)
+    f_sh = np.einsum("pa,qb,abc,cr->pqr", M, M, f, M_inv, optimize=True)
+    rho_sh = np.einsum("pa,aij->pij", M, rho, optimize=True)
+    assert _compute_witten_su2_parity(rho_sh, f_sh, False) == 1
+
+    # 2. Sheared su(2) (+) Heisenberg (nilpotent radical inside [g, g]) still detects parity == 1
+    f_rad = np.zeros((6, 6, 6), dtype=np.float64)
+    for i, j, k in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+        f_rad[i, j, k] = 1.0
+        f_rad[j, i, k] = -1.0
+    f_rad[3, 4, 5] = 1.0
+    f_rad[4, 3, 5] = -1.0
+    M2 = np.eye(6, dtype=np.float64)
+    M2[0, 5], M2[1, 3], M2[2, 4] = 2.5, -1.0, 0.7
+    M2_inv = np.linalg.inv(M2)
+    f_rad_sh = np.einsum("pa,qb,abc,cr->pqr", M2, M2, f_rad, M2_inv, optimize=True)
+    rho_rad_sh = np.einsum("pa,aij->pij", M2, rho, optimize=True)
+    assert _compute_witten_su2_parity(rho_rad_sh, f_rad_sh, False) == 1
+
+    # 3. Compact C_3 = Sp(6) fundamental (2T = 1, anomalous) vs B_3 = SO(7) vector (anomaly-free)
+    def _algebra_from_skew_mats(mats: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+        d = len(mats)
+        flat = np.column_stack([m.reshape(-1) for m in mats])
+        f_out = np.zeros((d, d, d), dtype=np.float64)
+        for a in range(d):
+            for b in range(a + 1, d):
+                comm = (mats[a] @ mats[b] - mats[b] @ mats[a]).reshape(-1)
+                coef, _, _, _ = np.linalg.lstsq(flat, comm, rcond=None)
+                assert float(np.linalg.norm(flat @ coef - comm)) < 1e-10
+                f_out[a, b] = coef.real
+                f_out[b, a] = -coef.real
+        return np.stack(mats, axis=0), f_out
+
+    # B_3 = so(7) (21 real antisymmetric 7x7 matrices)
+    so7_mats: list[np.ndarray] = []
+    for i in range(7):
+        for j in range(i + 1, 7):
+            m = np.zeros((7, 7), dtype=np.complex128)
+            m[i, j] = 1.0
+            m[j, i] = -1.0
+            so7_mats.append(m)
+    rho_b3, f_b3 = _algebra_from_skew_mats(so7_mats)
+    assert _compute_witten_su2_parity(rho_b3, f_b3, True) == 0
+
+    # C_3 = sp(6) compact form u(6) cap sp(6, C) (21 anti-Hermitian 6x6 matrices satisfying X^T J + J X = 0)
+    J6 = np.block([[np.zeros((3, 3)), np.eye(3)], [-np.eye(3), np.zeros((3, 3))]])
+    sp6_mats: list[np.ndarray] = []
+    # Diagonal & off-diagonal A (skew-Hermitian 3x3) -> block diag(A, A.conj())
+    for i in range(3):
+        A = np.zeros((3, 3), dtype=np.complex128)
+        A[i, i] = 1j
+        sp6_mats.append(np.block([[A, np.zeros((3, 3))], [np.zeros((3, 3)), A.conj()]]))
+    for i in range(3):
+        for j in range(i + 1, 3):
+            for val in (1.0, 1j):
+                A = np.zeros((3, 3), dtype=np.complex128)
+                A[i, j] = val
+                A[j, i] = -val.conjugate()
+                sp6_mats.append(np.block([[A, np.zeros((3, 3))], [np.zeros((3, 3)), A.conj()]]))
+    # Symmetric complex B (6 real + 6 imag = 12 generators) -> [[0, B], [-B.conj(), 0]]
+    for i in range(3):
+        for j in range(i, 3):
+            for val in (1.0, 1j):
+                B = np.zeros((3, 3), dtype=np.complex128)
+                B[i, j] = val
+                B[j, i] = val
+                M_sp = np.block([[np.zeros((3, 3)), B], [-B.conj(), np.zeros((3, 3))]])
+                assert float(np.max(np.abs(M_sp.T @ J6 + J6 @ M_sp))) < 1e-12
+                sp6_mats.append(M_sp)
+    assert len(sp6_mats) == 21
+    rho_c3, f_c3 = _algebra_from_skew_mats(sp6_mats)
+    assert _compute_witten_su2_parity(rho_c3, f_c3, True) == 1

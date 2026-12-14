@@ -124,6 +124,7 @@ def extract_low_energy_observables(
         "ckm_s23": ckm["s23"],
         "ckm_s13": ckm["s13"],
         "ckm_J": ckm["J"],
+        "ckm_delta_rad": ckm["delta_rad"],
         "ckm_delta_deg": ckm["delta_deg"],
         "pmns_sin2_12": pmns["s12"] ** 2,
         "pmns_sin2_23": pmns["s23"] ** 2,

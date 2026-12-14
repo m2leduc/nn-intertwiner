@@ -8,9 +8,9 @@ from .jet_ast import (
     coupled_rg_to_segmented_jet_trajectories,
 )
 from .models import CoupledBetaASTBundle, LowEnergyMZBenchmarks, ObservableSubset, UVToIRRoundTripReport
+from .shooting import refine_gut_targets_from_ir
 from .verifier import (
     extract_ordered_observables,
-    refine_gut_targets_from_ir,
     score_mz_observables,
     verify_gut_boundary_at_mz,
 )

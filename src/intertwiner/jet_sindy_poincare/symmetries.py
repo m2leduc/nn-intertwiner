@@ -62,12 +62,6 @@ def discover_symmetries_and_structure_constants(
     """
     X_full = dataset.x_all
     M_full, N = X_full.shape
-    probe_idx = np.linspace(0, M_full - 1, min(max_probe_points, M_full), dtype=int)
-    X = X_full[probe_idx]
-    M = X.shape[0]
-
-    F_vals, J_F = sindy_field.eval_F_and_J(X)  # (M, N), (M, N, N)
-
     monoms = build_basis_terms(
         N, max_sym_degree, include_constant=include_constant_translations, include_inverse=False
     )
@@ -75,13 +69,30 @@ def discover_symmetries_and_structure_constants(
     if P == 0:
         return [], None
 
+    # Collocate [L, F] = 0 on full-dimensional ambient probe points around the dataset bounding box
+    # (never restricted solely to an invariant level set M, where P|_M = 0 would fabricate fake
+    # symmetries L = P(x) d/dx_k + F(x) that violate [L, F] = 0 off-trajectory).
+    K_basis = N * P
+    M = max(min(max_probe_points, max(M_full, 64)), (2 * K_basis + N - 1) // max(N, 1) + 32)
+    rng_amb = np.random.default_rng(12345)
+    x_mean = np.mean(X_full, axis=0)
+    x_rms = np.maximum(np.sqrt(np.mean(X_full ** 2, axis=0)), 1e-12)
+    x_std = np.maximum(np.std(X_full, axis=0), 0.25 * x_rms)
+    has_inv_terms = any(any(e < 0 for e in t.exponents) for t in sindy_field.terms)
+    if has_inv_terms:
+        base_idx = rng_amb.integers(0, M_full, size=M)
+        X = X_full[base_idx] * (1.0 + 0.30 * rng_amb.uniform(-1.0, 1.0, size=(M, N)))
+        tiny_mask = np.abs(X) < 1e-9 * x_rms[None, :]
+        X = np.where(tiny_mask, np.where(X >= 0.0, 1.0, -1.0) * 0.25 * x_rms[None, :], X)
+    else:
+        X = x_mean[None, :] + x_std[None, :] * rng_amb.normal(size=(M, N))
+
+    F_vals, J_F = sindy_field.eval_F_and_J(X)  # (M, N), (M, N, N)
     Phi_m, dPhi_m = eval_basis_and_jacobian(X, monoms)  # (M, P), (M, P, N)
     # Lie derivative of each monomial along F: (grad m_a . F) -> shape (M, P)
     F_dot_grad_m = np.einsum("mpj,mj->mp", dPhi_m, F_vals)
 
     # Multi-scale row and column normalization:
-    # row_scales[j] scales [L, F]^j by the RMS of F[:, j] (falling back to x_scale * global_rate
-    # on identically zero coordinates so every coordinate block contributes O(1) energy).
     x_scales = np.maximum(np.sqrt(np.mean(X ** 2, axis=0)), 1e-12)
     f_rms = np.sqrt(np.mean(F_vals ** 2, axis=0))
     f_rms_max = float(np.max(f_rms)) if f_rms.size else 0.0
@@ -93,7 +104,6 @@ def discover_symmetries_and_structure_constants(
     )
 
     # Basis index b = k * P + p corresponds to E_{k, p} = m_p(x) * d/dx_k
-    K_basis = N * P
     C_mat = np.zeros((M * N, K_basis), dtype=np.float64)
     col_scales = np.ones(K_basis, dtype=np.float64)
 
@@ -163,6 +173,17 @@ def discover_symmetries_and_structure_constants(
         V_a = Phi_m @ coeff_snapped.T                           # (M, N)
         if float(np.max(np.abs(V_a))) <= 1e-12:
             continue
+        # Reject trivial pointwise flow symmetries L(x) = c(x) F(x) (rank([V_a(x), F(x)]) <= 1 everywhere)
+        v_scaled = V_a / x_scales[None, :]
+        f_scaled = F_vals / x_scales[None, :]
+        f_sq = np.sum(f_scaled * f_scaled, axis=1, keepdims=True)
+        v_sq = np.sum(v_scaled * v_scaled, axis=1, keepdims=True)
+        if float(np.max(f_sq)) > 1e-24 and float(np.max(v_sq)) > 1e-24:
+            proj = np.where(f_sq > 1e-24, np.sum(v_scaled * f_scaled, axis=1, keepdims=True) / np.maximum(f_sq, 1e-24), 0.0)
+            orth_norm = float(np.linalg.norm(v_scaled - proj * f_scaled))
+            v_tot_norm = float(np.linalg.norm(v_scaled))
+            if v_tot_norm > 0.0 and (orth_norm / v_tot_norm) < 1e-6:
+                continue
         J_a = np.einsum("kp,mpj->mkj", coeff_snapped, dPhi_m)   # (M, N, N)
         comm_a = np.einsum("mj,mkj->mk", V_a, J_F) - np.einsum("mj,mkj->mk", F_vals, J_a)
         res_inf = float(np.max(np.abs(comm_a)))
@@ -207,12 +228,13 @@ def discover_symmetries_and_structure_constants(
             br_ab = (br_ab_raw / x_scales[None, :]).reshape(M * N)
 
             br_norm = float(np.linalg.norm(br_ab))
-            if br_norm < 1e-10:
+            br_rms = br_norm / math.sqrt(max(M * N, 1))
+            if br_rms < 1e-10:
                 continue  # Commuting pair
 
             f_vec, _, _, _ = np.linalg.lstsq(basis_flat, br_ab, rcond=None)
             fit_resid = float(np.linalg.norm(basis_flat @ f_vec - br_ab))
-            if fit_resid > closure_tol * max(1.0, br_norm):
+            if fit_resid > closure_tol * br_norm:
                 is_closed = False
                 continue
 
@@ -227,7 +249,7 @@ def discover_symmetries_and_structure_constants(
 
             # Re-verify Lie closure residual strictly AFTER rational snapping
             snapped_resid = float(np.linalg.norm(basis_flat @ f_snapped - br_ab))
-            if not math.isfinite(snapped_resid) or snapped_resid > closure_tol * max(1.0, br_norm):
+            if not math.isfinite(snapped_resid) or snapped_resid > closure_tol * br_norm:
                 is_closed = False
                 continue
 

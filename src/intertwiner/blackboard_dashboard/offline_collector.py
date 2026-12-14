@@ -116,6 +116,15 @@ def _score_gut_boundary_offline(
     else:
         ord_sign_ok = False
 
+    ckm_delta_val = (
+        float(obs["ckm_delta_rad"])
+        if "ckm_delta_rad" in obs
+        else math.radians(float(obs["ckm_delta_deg"]))
+    )
+    ckm_delta_diff = math.atan2(
+        math.sin(ckm_delta_val - tgt.ckm_delta_rad),
+        math.cos(ckm_delta_val - tgt.ckm_delta_rad),
+    )
     chi2 = (
         _log_pull(obs["m_u_gev"], tgt.m_u_gev, tgt.rel_err_u)
         + _log_pull(obs["m_d_gev"], tgt.m_d_gev, tgt.rel_err_d)
@@ -123,7 +132,7 @@ def _score_gut_boundary_offline(
         + ((float(obs["ckm_s12"]) - tgt.ckm_s12) / tgt.err_ckm_s12) ** 2
         + ((float(obs["ckm_s23"]) - tgt.ckm_s23) / tgt.err_ckm_s23) ** 2
         + ((float(obs["ckm_s13"]) - tgt.ckm_s13) / tgt.err_ckm_s13) ** 2
-        + ((float(obs["ckm_J"]) - tgt.ckm_J) / tgt.err_ckm_J) ** 2
+        + (ckm_delta_diff / max(tgt.err_ckm_delta_rad, 1e-6)) ** 2
         + ((math.log(max(dm21_sq, 1e-30)) - math.log(tgt.dm21_sq_ev2)) / (tgt.err_dm21_sq / tgt.dm21_sq_ev2)) ** 2
         + ((math.log(max(abs(dm3l_sq), 1e-30)) - math.log(abs(tgt.dm3l_sq_ev2))) / (tgt.err_dm3l_sq / abs(tgt.dm3l_sq_ev2))) ** 2
         + ((float(obs["pmns_sin2_12"]) - tgt.pmns_sin2_12) / tgt.err_pmns_sin2_12) ** 2

@@ -210,11 +210,14 @@ def compute_gut_chi2_loss(
     chi2_d = _log_pull(obs.m_d_gev, log_m_d, rel_d_t)
     chi2_e = _log_pull(obs.m_e_gev, log_m_e, rel_e_t)
 
+    # Use 4-quadrant circular distance on delta_CKM rather than Jarlskog J alone
+    # to eliminate the delta_CKM <-> pi - delta_CKM quadrant degeneracy (which flips |V_td| by >14 sigma).
+    ckm_delta_diff = _wrap_rad_pi(obs.ckm_delta_rad - target.ckm_delta_rad)
     chi2_ckm = (
         ((obs.ckm_s12 - target.ckm_s12) / target.err_ckm_s12) ** 2
         + ((obs.ckm_s23 - target.ckm_s23) / target.err_ckm_s23) ** 2
         + ((obs.ckm_s13 - target.ckm_s13) / target.err_ckm_s13) ** 2
-        + ((obs.ckm_J - target.ckm_J) / target.err_ckm_J) ** 2
+        + (ckm_delta_diff / max(target.err_ckm_delta_rad, 1e-6)) ** 2
     )
 
     dm3l_tgt_abs = abs(target.dm3l_sq_ev2)

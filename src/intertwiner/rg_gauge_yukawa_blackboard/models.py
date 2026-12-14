@@ -71,10 +71,12 @@ class LowEnergyMZBenchmarks:
     ckm_s23: float = 0.04182
     ckm_s13: float = 0.00369
     ckm_J: float = 3.08e-5
+    ckm_delta_rad: float = 1.144
     err_ckm_s12: float = 0.0010
     err_ckm_s23: float = 0.0010
     err_ckm_s13: float = 0.00018
     err_ckm_J: float = 0.15e-5
+    err_ckm_delta_rad: float = 0.027
 
     # NuFIT 6.0 (IC19 + SK-atm) defaults (NO; call .nufit60("IO") for Inverted Ordering)
     dm21_sq_ev2: float = 7.49e-5

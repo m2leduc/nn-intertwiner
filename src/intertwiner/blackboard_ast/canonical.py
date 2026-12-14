@@ -36,7 +36,7 @@ def _is_commutative_polynomial(node: ExprAST) -> bool:
     if node.op not in POLYNOMIAL_OPS:
         return False
     if node.op == "sym":
-        return node.value != "I"
+        return node.value not in {"I", "pi", "EulerE"}
     if node.op == "rat":
         return True
     if node.op == "pow":
@@ -184,11 +184,12 @@ def canonicalize_ast(node: ExprAST, *, make_monic: bool = True) -> ExprAST:
                 return Rat(1)
             if exp.value.is_one():
                 return base
-            if base.op == "rat" and isinstance(base.value, ExactRational) and exp.value.q == 1:
+            if base.op == "rat" and isinstance(base.value, ExactRational):
                 if base.value.is_zero() and exp.value.p < 0:
                     raise ValueError("Division by zero in AST power: 0 raised to negative exponent.")
-                f = base.value.to_fraction() ** exp.value.p
-                return ExprAST(op="rat", value=ExactRational.from_fraction(f))
+                if exp.value.q == 1:
+                    f = base.value.to_fraction() ** exp.value.p
+                    return ExprAST(op="rat", value=ExactRational.from_fraction(f))
         return Op("pow", base, exp)
 
     if node.op == "mul":
