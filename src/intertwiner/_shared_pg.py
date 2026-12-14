@@ -3,8 +3,29 @@
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import parse_qs, unquote, urlsplit
+
+
+def _extract_dsn_options(dsn: str) -> str | None:
+    if "://" in dsn:
+        qs = parse_qs(urlsplit(dsn).query, keep_blank_values=False)
+        opts = qs.get("options")
+        return " ".join(opts) if opts else None
+    m = re.search(r"(?:^|\s)options\s*=\s*(?:'([^']*)'|\"([^\"]*)\"|(\S+))", dsn)
+    if not m:
+        return None
+    return unquote(next((g for g in m.groups() if g is not None), ""))
+
+
+def _build_pg_options(dsn: str, statement_timeout_ms: int | None) -> str | None:
+    if statement_timeout_ms is None or statement_timeout_ms <= 0:
+        return None
+    timeout_opt = f"-c statement_timeout={int(statement_timeout_ms)}"
+    existing = _extract_dsn_options(dsn)
+    return f"{existing} {timeout_opt}".strip() if existing else timeout_opt
 
 __all__ = [
     "_UninstalledPostgresError",
@@ -63,8 +84,9 @@ async def open_async_pg_connection(
             kwargs["keepalives_idle"] = 30
             kwargs["keepalives_interval"] = 10
             kwargs["keepalives_count"] = 3
-            if statement_timeout_ms is not None and statement_timeout_ms > 0:
-                kwargs["options"] = f"-c statement_timeout={int(statement_timeout_ms)}"
+            opts = _build_pg_options(dsn, statement_timeout_ms)
+            if opts is not None:
+                kwargs["options"] = opts
     except (TypeError, ValueError):
         pass
     return await connect_fn(dsn, **kwargs)
@@ -96,14 +118,16 @@ async def open_async_pg_pool(
         "keepalives_interval": 10,
         "keepalives_count": 3,
     }
-    if statement_timeout_ms is not None and statement_timeout_ms > 0:
-        conn_kwargs["options"] = f"-c statement_timeout={int(statement_timeout_ms)}"
+    opts = _build_pg_options(dsn, statement_timeout_ms)
+    if opts is not None:
+        conn_kwargs["options"] = opts
 
     pool = AsyncConnectionPool(
         conninfo=dsn,
         min_size=min_size,
         max_size=max_size,
         open=False,
+        check=AsyncConnectionPool.check_connection,
         kwargs=conn_kwargs,
     )
     await pool.open()

@@ -88,6 +88,8 @@ BEGIN
         RAISE EXCEPTION 'blackboard_artifacts payloads and envelope metadata are strictly immutable.';
     END IF;
 
+    -- Defense-in-depth: in multi-tenant DBs, also REVOKE UPDATE ON blackboard_artifacts FROM non-owner roles
+    -- so untrusted sessions cannot create pg_temp triggers to raise pg_trigger_depth().
     IF current_setting('blackboard.internal_gate', true) IS DISTINCT FROM 'on'
        OR pg_trigger_depth() <= 1 THEN
         RAISE EXCEPTION 'blackboard_artifacts can only be updated via inserting a verification_certificates record.';
@@ -114,5 +116,36 @@ DROP TRIGGER IF EXISTS t_guard_artifact_immutability ON blackboard_artifacts;
 CREATE TRIGGER t_guard_artifact_immutability
     BEFORE INSERT OR UPDATE OR DELETE ON blackboard_artifacts
     FOR EACH ROW EXECUTE FUNCTION trg_guard_artifact_immutability();
+
+-- 5. Enforce q <> 0 in chk_algebraic_anomaly_free_on_pass and deterministic ARRAY_AGG in v_cross_module_invariant_matches
+ALTER TABLE blackboard_artifacts DROP CONSTRAINT IF EXISTS chk_algebraic_anomaly_free_on_pass;
+ALTER TABLE blackboard_artifacts
+    ADD CONSTRAINT chk_algebraic_anomaly_free_on_pass
+    CHECK (
+        artifact_kind <> 'ALGEBRAIC_SPEC'
+        OR epistemic_state NOT IN ('SYMBOLIC_PASS', 'FORMALLY_PROVEN')
+        OR (
+            COALESCE((payload->'anomaly_cubic_gauge'->>'p')::NUMERIC, 1) = 0
+            AND COALESCE((payload->'anomaly_cubic_gauge'->>'q')::NUMERIC, 0) <> 0
+            AND COALESCE((payload->'anomaly_mixed_grav'->>'p')::NUMERIC, 1) = 0
+            AND COALESCE((payload->'anomaly_mixed_grav'->>'q')::NUMERIC, 0) <> 0
+            AND COALESCE((payload->>'witten_su2_parity')::NUMERIC, 1) = 0
+        )
+    );
+
+CREATE OR REPLACE VIEW v_cross_module_invariant_matches AS
+SELECT
+    e.expr_hash,
+    COUNT(DISTINCT e.artifact_hash)                                              AS artifact_count,
+    ARRAY_AGG(DISTINCT a.artifact_kind::TEXT ORDER BY a.artifact_kind::TEXT)     AS artifact_kinds,
+    ARRAY_AGG(DISTINCT a.producer_module::TEXT ORDER BY a.producer_module::TEXT) AS producers,
+    ARRAY_AGG(DISTINCT e.artifact_hash ORDER BY e.artifact_hash)                 AS artifact_hashes,
+    (ARRAY_AGG(e.canonical_ast ORDER BY e.artifact_hash, e.role, e.label))[1]    AS canonical_ast
+FROM expr_ast_index e
+JOIN blackboard_artifacts a ON a.canonical_hash = e.artifact_hash
+WHERE a.epistemic_state IN ('NUMERICAL_PASS', 'SYMBOLIC_PASS', 'FORMALLY_PROVEN')
+  AND a.invariance_class <> 'GAUGE_FIXED_REP'
+GROUP BY e.expr_hash
+HAVING COUNT(DISTINCT a.producer_module) >= 2;
 
 COMMIT;

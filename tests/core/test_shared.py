@@ -303,3 +303,32 @@ def test_install_shutdown_signal_handlers_cleans_up() -> None:
     added, removed = asyncio.run(_exercise())
     assert added == [int(signal.SIGINT), int(signal.SIGTERM)]
     assert removed == [int(signal.SIGINT), int(signal.SIGTERM)]
+
+
+def test_run_sandboxed_subprocess_strips_sensitive_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INTERTWINER_DSN", "postgresql://u:secret@host/db")
+    monkeypatch.setenv("PGPASSWORD", "topsecret")
+    monkeypatch.setenv("INTERTWINER_TEST_KEEP", "ok")
+    res = _shared.run_sandboxed_subprocess(
+        [
+            sys.executable,
+            "-c",
+            "import os, json; print(json.dumps({k: os.environ.get(k) for k in ['INTERTWINER_DSN', 'PGPASSWORD', 'INTERTWINER_TEST_KEEP']}))",
+        ],
+        timeout_sec=5.0,
+    )
+    assert res.returncode == 0
+    import json
+
+    seen = json.loads(res.stdout.strip())
+    assert seen == {"INTERTWINER_DSN": None, "PGPASSWORD": None, "INTERTWINER_TEST_KEEP": "ok"}
+
+
+def test_build_pg_options_preserves_existing_dsn_options() -> None:
+    from intertwiner._shared_pg import _build_pg_options
+
+    uri = "postgresql://user@localhost/db?options=-c%20search_path%3Dpublic"
+    assert _build_pg_options(uri, 5000) == "-c search_path=public -c statement_timeout=5000"
+    kv = "host=localhost dbname=bb options='-c work_mem=64MB'"
+    assert _build_pg_options(kv, 5000) == "-c work_mem=64MB -c statement_timeout=5000"
+    assert _build_pg_options("postgresql://user@localhost/db", 5000) == "-c statement_timeout=5000"

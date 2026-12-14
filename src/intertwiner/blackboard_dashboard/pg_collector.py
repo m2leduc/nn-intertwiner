@@ -68,7 +68,7 @@ async def _fetch_yukawa_fit_rows(
 
     per_ordering_limit = max(100, int(top_k) * 10)
     await cur.execute(
-        f"""
+        rf"""
         WITH ranked_fits AS (
             SELECT uv.canonical_hash,
                    uv.epistemic_state::TEXT AS epistemic_state,
@@ -85,12 +85,24 @@ async def _fetch_yukawa_fit_rows(
                        PARTITION BY (
                            CASE
                                WHEN COALESCE(
-                                   (uv.payload->'symbol_dictionary'->'Yukawa_Neutrino_Ordering'->'value'->>'p')::NUMERIC,
-                                   (rg.payload->'symbol_dictionary'->'RG_Neutrino_Ordering'->'value'->>'p')::NUMERIC
+                                   CASE
+                                       WHEN (uv.payload->'symbol_dictionary'->'Yukawa_Neutrino_Ordering'->'value'->>'p') ~ '^-?[0-9]+(\.[0-9]+)?$'
+                                       THEN (uv.payload->'symbol_dictionary'->'Yukawa_Neutrino_Ordering'->'value'->>'p')::NUMERIC
+                                   END,
+                                   CASE
+                                       WHEN (rg.payload->'symbol_dictionary'->'RG_Neutrino_Ordering'->'value'->>'p') ~ '^-?[0-9]+(\.[0-9]+)?$'
+                                       THEN (rg.payload->'symbol_dictionary'->'RG_Neutrino_Ordering'->'value'->>'p')::NUMERIC
+                                   END
                                ) < 0 THEN 'IO'
                                WHEN COALESCE(
-                                   (uv.payload->'symbol_dictionary'->'Yukawa_Neutrino_Ordering'->'value'->>'p')::NUMERIC,
-                                   (rg.payload->'symbol_dictionary'->'RG_Neutrino_Ordering'->'value'->>'p')::NUMERIC
+                                   CASE
+                                       WHEN (uv.payload->'symbol_dictionary'->'Yukawa_Neutrino_Ordering'->'value'->>'p') ~ '^-?[0-9]+(\.[0-9]+)?$'
+                                       THEN (uv.payload->'symbol_dictionary'->'Yukawa_Neutrino_Ordering'->'value'->>'p')::NUMERIC
+                                   END,
+                                   CASE
+                                       WHEN (rg.payload->'symbol_dictionary'->'RG_Neutrino_Ordering'->'value'->>'p') ~ '^-?[0-9]+(\.[0-9]+)?$'
+                                       THEN (rg.payload->'symbol_dictionary'->'RG_Neutrino_Ordering'->'value'->>'p')::NUMERIC
+                                   END
                                ) > 0 THEN 'NO'
                                WHEN upper(uv.model_version || '_' || uv.ood_regime_tag) ~ '(^|[|_])IO($|[|_])' THEN 'IO'
                                ELSE 'NO'
@@ -272,7 +284,13 @@ async def collect_postgres_snapshot(
         raise ImportError("Install psycopg v3 (`pip install 'psycopg[binary]'`) for PostgreSQL mode.")
 
     async with _acquire_dashboard_conn(dsn, pool=pool) as conn:
-        async with conn.cursor(row_factory=dict_row) as cur:
+        async with contextlib.AsyncExitStack() as stack:
+            has_tx = callable(getattr(conn, "transaction", None))
+            if has_tx:
+                await stack.enter_async_context(conn.transaction())
+            cur = await stack.enter_async_context(conn.cursor(row_factory=dict_row))
+            if has_tx:
+                await cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             # 1. Artifact epistemic matrix
             await cur.execute(
                 """

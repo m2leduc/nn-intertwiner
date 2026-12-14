@@ -771,3 +771,124 @@ def test_part4_clifford_cli_multi_signature_default_cycle_and_pairs(tmp_path: Pa
         assert m_c["rotor_equivariance_err"] < 1e-12
     assert seen_cycle == [("2,1", "sl2r"), ("3,0", "su2"), ("3,1", "so31")]
 
+
+def test_dashboard_redact_escaped_space_password_and_populated_pg_collector(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+
+    from intertwiner.blackboard_dashboard import pg_collector as pg_coll
+    from intertwiner.blackboard_dashboard.models import _redact_dsn
+
+    redacted = _redact_dsn(r"host=localhost dbname=bb password=foo\ bar user=alice")
+    assert "foo" not in redacted and "bar" not in redacted
+    assert "password=***" in redacted
+
+    h_uv = "a" * 64
+    h_rg = "b" * 64
+    h_x = "c" * 64
+
+    class _PopCur:
+        def __init__(self) -> None:
+            self.last_sql = ""
+
+        async def __aenter__(self) -> _PopCur:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        async def execute(self, sql: str, _params: Any = None) -> None:
+            self.last_sql = sql
+
+        async def fetchone(self) -> dict[str, Any]:
+            if "to_regclass" in self.last_sql:
+                return {"has_blobs": True}
+            if "orphan_cnt" in self.last_sql:
+                return {"orphan_cnt": 2}
+            return {"total": 0}
+
+        async def fetchall(self) -> list[dict[str, Any]]:
+            if "FROM blackboard_artifacts\n" in self.last_sql and "GROUP BY artifact_kind" in self.last_sql:
+                return [{"kind": "BRIDGE_MORPHISM", "state": "SYMBOLIC_PASS", "cnt": 2}]
+            if "FROM verification_jobs" in self.last_sql:
+                return [{"status": "DONE", "cnt": 2}]
+            if "FROM counterexample_feedback" in self.last_sql:
+                return [{"violation_code": "ERR", "cnt": 1}]
+            if "WITH ranked_fits AS" in self.last_sql:
+                return [
+                    {
+                        "ordering": "NO",
+                        "canonical_hash": h_uv,
+                        "epistemic_state": "SYMBOLIC_PASS",
+                        "model_version": "M3_NO",
+                        "ood_regime_tag": "DESI_OK|MBB_OK|PROTON_OK",
+                        "uv_residual_l2": 0.4,
+                        "uv_sym_dict": {"Yukawa_Chi2_Total": {"op": "rat", "value": {"p": 2, "q": 5}}},
+                        "rg_hash": h_rg,
+                        "rg_state": "SYMBOLIC_PASS",
+                        "rg_residual_l2": 0.5,
+                        "rg_sym_dict": {"RG_Chi2_Total": {"op": "rat", "value": {"p": 1, "q": 2}}},
+                        "linked_blobs": 1,
+                    }
+                ]
+            if "FROM verification_certificates" in self.last_sql:
+                return [
+                    {
+                        "cert_id": 1,
+                        "target_hash": h_uv,
+                        "artifact_kind": "BRIDGE_MORPHISM",
+                        "ood_regime_tag": "tag",
+                        "engine": "SYMPY",
+                        "verdict": "PASS",
+                        "granted_state": "SYMBOLIC_PASS",
+                        "axiom_count": 2,
+                        "elapsed_ms": 5,
+                        "created_at": "2026-01-01",
+                    }
+                ]
+            if "FROM v_cross_module_invariant_matches" in self.last_sql:
+                return [
+                    {
+                        "expr_hash": h_x,
+                        "artifact_count": 2,
+                        "artifact_kinds": ["DYNAMICAL_INVARIANT"],
+                        "producers": ["jet_sindy_poincare", "rg_gauge_yukawa"],
+                        "artifact_hashes": [h_uv, h_rg],
+                        "canonical_ast": {"op": "sym", "value": "x"},
+                    }
+                ]
+            if "FROM artifact_blobs" in self.last_sql:
+                return [{"kind": "COUPLED_RG_RESULT", "storage_format": "npz", "cnt": 3, "total_bytes": 1024}]
+            return []
+
+    class _PopConn:
+        async def __aenter__(self) -> _PopConn:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        @contextlib.asynccontextmanager
+        async def transaction(self) -> Any:
+            yield
+
+        def cursor(self, **_kw: Any) -> _PopCur:
+            return _PopCur()
+
+    class _PopPsycopg:
+        class AsyncConnection:
+            @staticmethod
+            async def connect(_dsn: str) -> _PopConn:
+                return _PopConn()
+
+    monkeypatch.setattr(pg_coll, "psycopg", _PopPsycopg)
+    monkeypatch.setattr(pg_coll, "dict_row", object())
+    snap = asyncio.run(pg_coll.collect_postgres_snapshot("postgresql://u:s@localhost/db"))
+    assert len(snap.no_fits) == 1
+    assert snap.no_fits[0].chi2_gut == pytest.approx(0.4)
+    assert snap.no_fits[0].chi2_mz == pytest.approx(0.5)
+    assert len(snap.cross_model_matches) == 1
+    assert snap.blob_summary["total_bytes"] == 1024
+    assert snap.blob_summary["unlinked_blobs"] == 2
+

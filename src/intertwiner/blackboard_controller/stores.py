@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 from collections.abc import AsyncIterator, Sequence
 from typing import Any, Literal, Protocol
 
@@ -398,6 +399,10 @@ class InMemoryBlackboardStore:
         residual_l2: float | None = None,
         precision_floor: float | None = None,
     ) -> str:
+        if residual_l2 is not None and (not math.isfinite(residual_l2) or residual_l2 < 0.0):
+            raise ValueError(f"residual_l2 must be finite and >= 0 (got {residual_l2!r})")
+        if precision_floor is not None and (not math.isfinite(precision_floor) or precision_floor < 0.0):
+            raise ValueError(f"precision_floor must be finite and >= 0 (got {precision_floor!r})")
         c_hash = canonical_payload_hash(artifact_kind, payload)
         if c_hash in self.artifacts:
             return c_hash

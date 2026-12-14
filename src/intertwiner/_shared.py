@@ -261,6 +261,21 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
             proc.kill()
 
 
+_SENSITIVE_ENV_EXACT = frozenset({"INTERTWINER_DSN", "DATABASE_URL", "PGPASSWORD", "BLACKBOARD_TEST_DSN"})
+_SENSITIVE_ENV_SUBSTRS = ("PASSWORD", "_SECRET", "_TOKEN", "_DSN")
+
+
+def sanitize_subprocess_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a subprocess environment stripped of database credentials and secrets."""
+    source = os.environ if env is None else env
+    return {
+        k: v
+        for k, v in source.items()
+        if k.upper() not in _SENSITIVE_ENV_EXACT
+        and not any(tok in k.upper() for tok in _SENSITIVE_ENV_SUBSTRS)
+    }
+
+
 def run_sandboxed_subprocess(
     cmd: Sequence[str],
     *,
@@ -269,10 +284,11 @@ def run_sandboxed_subprocess(
     env: Mapping[str, str] | None = None,
 ) -> SubprocessExecutionResult:
     """Run `cmd` in an isolated session and kill its entire process group on timeout/abort."""
+    effective_env = sanitize_subprocess_env(None) if env is None else dict(env)
     proc = subprocess.Popen(
         list(cmd),
         cwd=str(cwd) if cwd is not None else None,
-        env=dict(env) if env is not None else None,
+        env=effective_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

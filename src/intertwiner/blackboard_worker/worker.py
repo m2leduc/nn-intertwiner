@@ -211,7 +211,11 @@ class AsyncBlackboardWorker:
         violation_code: str,
     ) -> None:
         """Persist immutable certificate and expr_ast_index entries inside a guarded DB transaction."""
-        final_job_status = "FAILED" if gate_res.verdict == "TIMEOUT" else "DONE"
+        is_failed_terminal = gate_res.verdict == "TIMEOUT" or (
+            gate_res.verdict == "UNDECIDED"
+            and violation_code in {"NOT_AT_SYMBOLIC_PASS", "GAP_BINARY_NOT_FOUND"}
+        )
+        final_job_status = "FAILED" if is_failed_terminal else "DONE"
         final_err_text = (violation_code or "VERIFICATION_TIMEOUT") if final_job_status == "FAILED" else None
         try:
             async with conn.transaction():
@@ -262,7 +266,7 @@ class AsyncBlackboardWorker:
                     await self._on_certificate_persisted(
                         cur, job=job, artifact=artifact, gate_res=gate_res
                     )
-        except (PGError, OSError) as exc:
+        except (PGError, OSError, ValueError, TypeError) as exc:
             err_msg = str(exc)
             is_terminal_sqlstate = getattr(exc, "sqlstate", None) == "P0002"
             if is_terminal_sqlstate or any(
@@ -332,7 +336,7 @@ class AsyncBlackboardWorker:
             if isinstance(gate_res.counterexample_witness, dict)
             else ""
         )
-        transient_undecided = violation_code == "NOT_AT_SYMBOLIC_PASS"
+        transient_undecided = violation_code in {"NOT_AT_SYMBOLIC_PASS", "GAP_BINARY_NOT_FOUND"}
         if (
             (gate_res.verdict == "TIMEOUT" or (gate_res.verdict == "UNDECIDED" and transient_undecided))
             and int(job["attempts"]) < int(job["max_attempts"])
@@ -389,7 +393,7 @@ class AsyncBlackboardWorker:
                             break
                 except asyncio.CancelledError:
                     break
-                except (PGError, OSError, TimeoutError) as exc:
+                except (PGError, OSError, TimeoutError, ValueError, TypeError) as exc:
                     if stop_event.is_set():
                         break
                     logger.warning(

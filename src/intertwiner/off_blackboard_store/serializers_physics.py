@@ -320,13 +320,44 @@ class _PhysicsArtifactStoreMixin:
             W_nu = np.array(z["W_nu"], dtype=np.complex128)
 
             fsc = np.array(z["final_scalars"], dtype=np.float64)
+            final_Y_u = np.array(z["final_Y_u"], dtype=np.complex128)
+            final_Y_d = np.array(z["final_Y_d"], dtype=np.complex128)
+            final_Y_e = np.array(z["final_Y_e"], dtype=np.complex128)
+            final_Y_nu = np.array(z["final_Y_nu"], dtype=np.complex128)
+            final_M_R = np.array(z["final_M_R"], dtype=np.complex128)
+            final_W_nu = np.array(z["final_W_nu"], dtype=np.complex128)
+            if verify_hash:
+                raw_arrays: dict[str, np.ndarray] = {
+                    "t_grid": t_grid,
+                    "scalars": scalars,
+                    "n_active_rhn": n_active,
+                    "Y_u": Y_u,
+                    "Y_d": Y_d,
+                    "Y_e": Y_e,
+                    "Y_nu": Y_nu,
+                    "M_R": M_R,
+                    "W_nu": W_nu,
+                    "final_scalars": fsc,
+                    "final_Y_u": final_Y_u,
+                    "final_Y_d": final_Y_d,
+                    "final_Y_e": final_Y_e,
+                    "final_Y_nu": final_Y_nu,
+                    "final_M_R": final_M_R,
+                    "final_W_nu": final_W_nu,
+                }
+                recomputed = self._hash_rg_arrays(raw_arrays, meta)
+                if recomputed != blob_hash:
+                    raise BlobIntegrityError(
+                        f"COUPLED_RG_RESULT hash mismatch: expected {blob_hash}, got {recomputed}"
+                    )
+
             fnr = int(meta["final_n_active_rhn"])
             if len(t_grid) != len(n_active):
                 raise BlobIntegrityError(
                     f"COUPLED_RG_RESULT length mismatch: t_grid={len(t_grid)} vs states={len(n_active)}"
                 )
             max_nr_arr = int(Y_nu.shape[2]) if Y_nu.ndim == 3 else 0
-            if fnr < 0 or fnr > int(z["final_Y_nu"].shape[1]):
+            if fnr < 0 or fnr > int(final_Y_nu.shape[1]):
                 raise BlobIntegrityError(
                     f"Out-of-bounds final_n_active_rhn={fnr} in COUPLED_RG_RESULT {blob_hash}"
                 )
@@ -340,12 +371,12 @@ class _PhysicsArtifactStoreMixin:
                 g2=float(fsc[2]),
                 g3=float(fsc[3]),
                 lam=float(fsc[4]),
-                Y_u=np.array(z["final_Y_u"], dtype=np.complex128),
-                Y_d=np.array(z["final_Y_d"], dtype=np.complex128),
-                Y_e=np.array(z["final_Y_e"], dtype=np.complex128),
-                Y_nu=np.array(z["final_Y_nu"][:, :fnr], dtype=np.complex128),
-                M_R=np.array(z["final_M_R"][:fnr, :fnr], dtype=np.complex128),
-                W_nu=np.array(z["final_W_nu"], dtype=np.complex128),
+                Y_u=final_Y_u,
+                Y_d=final_Y_d,
+                Y_e=final_Y_e,
+                Y_nu=np.array(final_Y_nu[:, :fnr], dtype=np.complex128),
+                M_R=np.array(final_M_R[:fnr, :fnr], dtype=np.complex128),
+                W_nu=final_W_nu,
             )
 
         states = tuple(
@@ -389,11 +420,4 @@ class _PhysicsArtifactStoreMixin:
             hit_landau_pole=bool(meta["hit_landau_pole"]),
         )
 
-        if verify_hash:
-            chk_arrays, chk_meta = self._pack_rg_arrays(res)
-            recomputed = self._hash_rg_arrays(chk_arrays, chk_meta)
-            if recomputed != blob_hash:
-                raise BlobIntegrityError(
-                    f"COUPLED_RG_RESULT hash mismatch: expected {blob_hash}, got {recomputed}"
-                )
         return res

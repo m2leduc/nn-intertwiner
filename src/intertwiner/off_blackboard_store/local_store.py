@@ -184,6 +184,7 @@ class LocalArtifactStore(_DomainArtifactStoreMixin):
                 zlib.error,
                 EOFError,
                 pickle.PickleError,
+                IndexError,
             ) as exc:
                 corrupt[h] = str(exc)
         return {"verified_count": len(ok), "corrupt_count": len(corrupt), "corrupt": corrupt}
@@ -198,6 +199,7 @@ class LocalArtifactStore(_DomainArtifactStoreMixin):
         """Remove local blobs not present in `referenced_hashes` (e.g. from PostgreSQL)."""
         orphans: list[str] = []
         seen_orphans: set[str] = set()
+        now = time.time()
         for h in self.list_blob_hashes():
             try:
                 _validate_blob_hash(h)
@@ -205,6 +207,13 @@ class LocalArtifactStore(_DomainArtifactStoreMixin):
                 logger.warning("Skipping stray non-SHA256 sidecar filename in blobs_dir: %r", h)
                 continue
             if h not in referenced_hashes and h not in seen_orphans:
+                meta_path = self._meta_path(h)
+                try:
+                    age = now - meta_path.stat().st_mtime
+                except OSError:
+                    continue
+                if age < orphan_grace_seconds:
+                    continue
                 orphans.append(h)
                 seen_orphans.add(h)
                 if not dry_run:
@@ -215,9 +224,8 @@ class LocalArtifactStore(_DomainArtifactStoreMixin):
                         pass
                     for fmt in _ALL_STORAGE_FORMATS:
                         self._data_path(h, fmt).unlink(missing_ok=True)
-                    self._meta_path(h).unlink(missing_ok=True)
+                    meta_path.unlink(missing_ok=True)
 
-        now = time.time()
         for fmt in _ALL_STORAGE_FORMATS:
             for dp in self.blobs_dir.rglob(f"*.{fmt}"):
                 stem = dp.name.removesuffix(f".{fmt}")

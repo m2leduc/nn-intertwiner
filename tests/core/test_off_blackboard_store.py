@@ -79,9 +79,9 @@ def test_local_store_sidecar_corruption_and_gc(tmp_path: Path) -> None:
             with pytest.raises(BlobIntegrityError, match=err_msg):
                 store.get_record(h)
 
-    assert store.gc_unreferenced(set(), dry_run=True) == [h]
+    assert store.gc_unreferenced(set(), dry_run=True, orphan_grace_seconds=0.0) == [h]
     assert store.exists(h) is True
-    assert store.gc_unreferenced(set(), dry_run=False) == [h]
+    assert store.gc_unreferenced(set(), dry_run=False, orphan_grace_seconds=0.0) == [h]
     assert store.exists(h) is False
 
 
@@ -215,6 +215,7 @@ def test_sql_ddl_hardening_invariants() -> None:
     schema_sql = (sql_dir / "01_blackboard_schema.sql").read_text(encoding="utf-8")
     blob_sql = (sql_dir / "02_artifact_blobs_migration.sql").read_text(encoding="utf-8")
     mig3_sql = (sql_dir / "03_indexes_and_immutability_migration.sql").read_text(encoding="utf-8")
+    mig4_sql = (sql_dir / "04_schema_parity_and_index_alignment.sql").read_text(encoding="utf-8")
     assert "idx_artifacts_dynamical_gap" not in schema_sql
     for token in (
         "residual_l2 <> 'NaN'::DOUBLE PRECISION",
@@ -233,6 +234,10 @@ def test_sql_ddl_hardening_invariants() -> None:
         "idx_certs_formal_created",
         "USING ERRCODE = 'P0002'",
         "ORDER BY e.artifact_hash, e.role, e.label",
+        "ORDER BY a.artifact_kind::TEXT",
+        "ORDER BY a.producer_module::TEXT",
+        "ORDER BY e.artifact_hash",
+        "COALESCE((payload->'anomaly_cubic_gauge'->>'q')::NUMERIC, 0) <> 0",
         "a.invariance_class <> 'GAUGE_FIXED_REP'",
     ):
         assert token in schema_sql, f"Missing {token!r} in 01_blackboard_schema.sql"
@@ -248,8 +253,18 @@ def test_sql_ddl_hardening_invariants() -> None:
         "DROP INDEX IF EXISTS idx_artifacts_dynamical_gap",
         "idx_jobs_running_locked",
         "t_guard_counterexample_feedback_immutability",
+        "ORDER BY a.artifact_kind::TEXT",
     ):
         assert token in mig3_sql, f"Missing {token!r} in 03_indexes_and_immutability_migration.sql"
+    for token in (
+        "idx_certs_formal_created",
+        "chk_verification_jobs_requested_gate",
+        "t_guard_artifact_immutability",
+        "chk_algebraic_anomaly_free_on_pass",
+        "COALESCE((payload->'anomaly_cubic_gauge'->>'q')::NUMERIC, 0) <> 0",
+        "ORDER BY a.artifact_kind::TEXT",
+    ):
+        assert token in mig4_sql, f"Missing {token!r} in 04_schema_parity_and_index_alignment.sql"
 
 
 def test_neural_checkpoint_roundtrip_and_corruption_detection(tmp_path: Path) -> None:
@@ -384,6 +399,70 @@ def test_neural_checkpoint_handles_0d_scalar_tensors_and_tampered_pickle(tmp_pat
     # Tamper .pt with a corrupt pickle payload; verify_all must record it rather than crash
     pt_path = store.root / rec.rel_path
     pt_path.write_bytes(b"\x80\x04\x95bad_pickle_payload")
+    report = store.verify_all()
+    assert report["corrupt_count"] == 1
+    assert rec.blob_hash in report["corrupt"]
+
+
+def test_gc_unreferenced_respects_grace_period_for_sidecar_blobs(tmp_path: Path) -> None:
+    import os
+    import time
+
+    store = LocalArtifactStore(tmp_path / "gc_grace_sidecar")
+    rec = store.put_jet_trajectories(
+        [[JetSpaceSample(scale_log_mu=0.0, jet_order=0, jets={"g1": [0.5]})]],
+        symbol_order=["g1"],
+        prefer_format="npz",
+    )
+
+    # Freshly written sidecar blob must survive GC within grace period
+    assert store.gc_unreferenced(set(), dry_run=False, orphan_grace_seconds=60.0) == []
+    assert store.exists(rec.blob_hash) is True
+
+    # Age the sidecar past the grace window and confirm GC sweeps it
+    old_ts = time.time() - 120.0
+    os.utime(store.blobs_dir / rec.blob_hash[:2] / rec.blob_hash[2:4] / f"{rec.blob_hash}.meta.json", (old_ts, old_ts))
+    assert store.gc_unreferenced(set(), dry_run=False, orphan_grace_seconds=60.0) == [rec.blob_hash]
+    assert store.exists(rec.blob_hash) is False
+
+
+def test_verify_all_records_corrupt_truncated_coupled_rg_npz(tmp_path: Path) -> None:
+    import numpy as np
+
+    from intertwiner.rg_gauge_yukawa import CoupledRGResult, CoupledRGState
+
+    store = LocalArtifactStore(tmp_path / "rg_corrupt_blobs")
+    st = CoupledRGState(
+        scale_log_mu=2.0,
+        g1=0.45,
+        g2=0.65,
+        g3=1.2,
+        lam=0.13,
+        Y_u=np.eye(3, dtype=np.complex128),
+        Y_d=np.eye(3, dtype=np.complex128),
+        Y_e=np.eye(3, dtype=np.complex128),
+        Y_nu=np.zeros((3, 0), dtype=np.complex128),
+        M_R=np.zeros((0, 0), dtype=np.complex128),
+        W_nu=np.zeros((3, 3), dtype=np.complex128),
+    )
+    rg = CoupledRGResult(
+        loop_order=2,
+        t_grid=np.array([2.0], dtype=np.float64),
+        states=(st,),
+        thresholds=(),
+        final_state=st,
+        final_observables={},
+        hit_landau_pole=False,
+    )
+    rec = store.put_coupled_rg_result(rg)
+
+    # Truncate final_scalars to shape (0,) in the .npz file; verify_all must record corruption, not crash
+    npz_path = store.root / rec.rel_path
+    with np.load(npz_path, allow_pickle=False) as z:
+        arrays = {k: np.array(z[k]) for k in z.files}
+    arrays["final_scalars"] = np.empty((0,), dtype="<f8")
+    np.savez(npz_path, **arrays)
+
     report = store.verify_all()
     assert report["corrupt_count"] == 1
     assert rec.blob_hash in report["corrupt"]

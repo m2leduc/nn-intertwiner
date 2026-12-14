@@ -169,6 +169,7 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
             inv_gradients: list[list[sp.Expr]] = []
             worst_inv_idx = 0
             worst_inv_drift = -1.0
+            worst_failure_kind = "INVARIANT_DRIFT_EXCEEDED"
             for idx, inv in enumerate(spec.conserved_invariants):
                 if _ast_node_count(inv.expr) > _MAX_STAGE1_AST_NODES:
                     failures.append({"violation": "AST_COMPLEXITY_EXCEEDED", "invariant_index": idx})
@@ -280,6 +281,7 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                         comm_j = sp.Add(*c_terms) if c_terms else sp.Integer(0)
                         if not _is_sympy_zero(comm_j):
                             all_exact_zero = False
+                            before_d = max_probe_drift
                             _probe_rel_drift(
                                 sp.expand(comm_j),
                                 c_terms,
@@ -287,6 +289,8 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                                 "SYMMETRY_COMMUTATOR_NONFINITE",
                                 {"generator": gen.name, "component": s_out.name, "generator_index": g_idx},
                             )
+                            if max_probe_drift > before_d:
+                                worst_failure_kind = "SYMMETRY_COMMUTATOR_EXCEEDED"
 
                 if sc_passed and not failures:
                     sym_names_compiled = [n for n, _ in compiled_sym_vfs]
@@ -316,6 +320,7 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                                     diff_ab = sp.Add(*all_t) if all_t else sp.Integer(0)
                                     if not _is_sympy_zero(diff_ab):
                                         all_exact_zero = False
+                                        before_d = max_probe_drift
                                         _probe_rel_drift(
                                             sp.expand(diff_ab),
                                             all_t,
@@ -323,6 +328,8 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                                             "LIE_CLOSURE_NONFINITE",
                                             {"generators": [name_a, name_b], "component": s_out.name},
                                         )
+                                        if max_probe_drift > before_d:
+                                            worst_failure_kind = "LIE_CLOSURE_EXCEEDED"
             if failures:
                 return GateEvaluationResult(
                     target_hash=target_hash,
@@ -358,7 +365,7 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                 )
             drift_witness = enrich_dynamical_drift_witness(
                 {
-                    "violation": "INVARIANT_DRIFT_EXCEEDED",
+                    "violation": worst_failure_kind,
                     "computed_lie_derivative_norm": max_probe_drift,
                     "limit": drift_limit,
                 },

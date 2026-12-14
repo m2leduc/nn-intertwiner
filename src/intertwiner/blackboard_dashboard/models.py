@@ -27,7 +27,7 @@ from intertwiner.spin10_yukawa_observables import NeutrinoOrdering
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b-\x1f\x7f]")
 _KV_PASSWORD_RE = re.compile(
-    r"(?i)\b((?:ssl)?password\s*=\s*)(?:'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|\S+)"
+    r"(?i)\b((?:ssl)?password\s*=\s*)(?:'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|(?:\\.|[^\s'\"])+)"
 )
 _URI_CREDS_RE = re.compile(r"://[^/\s]+@")
 

@@ -112,7 +112,9 @@ CREATE TABLE blackboard_artifacts (
             OR epistemic_state NOT IN ('SYMBOLIC_PASS', 'FORMALLY_PROVEN')
             OR (
                 COALESCE((payload->'anomaly_cubic_gauge'->>'p')::NUMERIC, 1) = 0
+                AND COALESCE((payload->'anomaly_cubic_gauge'->>'q')::NUMERIC, 0) <> 0
                 AND COALESCE((payload->'anomaly_mixed_grav'->>'p')::NUMERIC, 1) = 0
+                AND COALESCE((payload->'anomaly_mixed_grav'->>'q')::NUMERIC, 0) <> 0
                 AND COALESCE((payload->>'witten_su2_parity')::NUMERIC, 1) = 0
             )
         ),
@@ -604,9 +606,9 @@ CREATE VIEW v_cross_module_invariant_matches AS
 SELECT
     e.expr_hash,
     COUNT(DISTINCT e.artifact_hash)                   AS artifact_count,
-    ARRAY_AGG(DISTINCT a.artifact_kind::TEXT)         AS artifact_kinds,
-    ARRAY_AGG(DISTINCT a.producer_module::TEXT)       AS producers,
-    ARRAY_AGG(DISTINCT e.artifact_hash)               AS artifact_hashes,
+    ARRAY_AGG(DISTINCT a.artifact_kind::TEXT ORDER BY a.artifact_kind::TEXT)     AS artifact_kinds,
+    ARRAY_AGG(DISTINCT a.producer_module::TEXT ORDER BY a.producer_module::TEXT) AS producers,
+    ARRAY_AGG(DISTINCT e.artifact_hash ORDER BY e.artifact_hash)                 AS artifact_hashes,
     (ARRAY_AGG(e.canonical_ast ORDER BY e.artifact_hash, e.role, e.label))[1] AS canonical_ast
 FROM expr_ast_index e
 JOIN blackboard_artifacts a ON a.canonical_hash = e.artifact_hash

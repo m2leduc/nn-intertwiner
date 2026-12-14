@@ -158,7 +158,7 @@ def _cmd_search(args: argparse.Namespace) -> None:
         _run_full_shooting_and_blob_test,
     )
 
-    if args.dsn is None:
+    if not args.dsn:
         logger.warning(
             "Running offline in-memory shooting demo (--dsn omitted); all hyperparameter, "
             "chain, device, and storage flags except --rounds are ignored."

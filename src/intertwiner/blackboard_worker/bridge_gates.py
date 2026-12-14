@@ -215,6 +215,19 @@ class _BridgeAndComplexGateMixin:
             except (ValidationError, ValueError, TypeError, OverflowError, RecursionError) as exc:
                 failures.append({"violation": "INVALID_BRIDGE_SYMBOL_AST", "symbol": lbl, "error": str(exc)})
 
+        if sym_subs:
+            for _ in range(len(sym_subs)):
+                updated = {k: v.subs(sym_subs) for k, v in sym_subs.items()}
+                if updated == sym_subs:
+                    break
+                sym_subs = updated
+            else:
+                failures.append({
+                    "violation": "INVALID_BRIDGE_SYMBOL_AST",
+                    "symbol": ",".join(sorted(s.name for s in sym_subs)),
+                    "error": "Cyclic symbol_dictionary definitions detected.",
+                })
+
         # 4. Validate every commuting_check (guard NaN/Inf, negative norms, and formal_equation)
         for chk_idx, chk in enumerate(bridge.commuting_checks):
             norm_ok = math.isfinite(chk.discrepancy_norm) and 0.0 <= chk.discrepancy_norm <= 1e-7

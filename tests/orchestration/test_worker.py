@@ -414,7 +414,7 @@ def test_dispatcher_rejects_trivial_zero_vf_and_fake_symmetry() -> None:
     ).model_dump(mode="json")
     r_sym = disp.evaluate(canonical_hash="b" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=bad_sym)
     assert r_sym.verdict == "FAIL" and r_sym.counterexample_witness is not None
-    assert r_sym.counterexample_witness["violation"] == "INVARIANT_DRIFT_EXCEEDED"
+    assert r_sym.counterexample_witness["violation"] == "SYMMETRY_COMMUTATOR_EXCEEDED"
 
 
 def test_dispatcher_undecided_without_gap_and_fails_missing_anomaly_fields() -> None:
@@ -511,7 +511,7 @@ def test_dispatcher_verifies_abelian_empty_dict_structure_constants() -> None:
     ).model_dump(mode="json")
     r_bad = disp.evaluate(canonical_hash="4" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=abelian_false)
     assert r_bad.verdict == "FAIL" and r_bad.counterexample_witness is not None
-    assert r_bad.counterexample_witness["violation"] == "INVARIANT_DRIFT_EXCEEDED"
+    assert r_bad.counterexample_witness["violation"] == "LIE_CLOSURE_EXCEEDED"
 
 
 def test_pass2_worker_id_strict_jsonb_and_p0002_terminal_handling(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -849,3 +849,202 @@ def test_worker_sql_lock_fencing_and_sandboxed_lake_export(
     assert (out_dir / "Audit" / "PublicationAudit.lean").is_file()
     assert (out_dir / "manifest.json").is_file()
     assert list(out_dir.rglob(".tmp_*")) == []
+
+
+def test_worker_exhausted_undecided_fencing_p0002_and_non_pg_persist_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from intertwiner.blackboard_worker.models import IndexedExpr
+
+    executed, _script, _disp, worker, conn = _install_fake_worker_psycopg(monkeypatch)
+
+    # 1. Exhausted NOT_AT_SYMBOLIC_PASS marks job FAILED with error_text (not DONE/NULL)
+    res_undecided = GateEvaluationResult(
+        target_hash="a" * 64,
+        verifier_engine="LEAN4",
+        verdict="UNDECIDED",
+        granted_state=None,
+        checked_axioms=[],
+        proof_or_log_hash="b" * 64,
+        counterexample_witness={"violation": "NOT_AT_SYMBOLIC_PASS"},
+        elapsed_ms=1,
+    )
+    asyncio.run(
+        worker._persist_certificate_tx(
+            conn,
+            job={"job_id": 10, "requested_gate": "LEAN4", "attempts": 3, "max_attempts": 3},
+            artifact={"artifact_kind": "DISCRETE_COMPLEX", "invariance_class": "STRICT_INVARIANT"},
+            gate_res=res_undecided,
+            violation_code="NOT_AT_SYMBOLIC_PASS",
+        )
+    )
+    close_calls = [p for sql, p in executed if "SET status = %s" in sql and "error_text = %s" in sql]
+    assert close_calls[-1][:3] == ("FAILED", "NOT_AT_SYMBOLIC_PASS", 10)
+
+    # 2. Non-PG ValueError in _persist_certificate_tx (e.g. NaN in derived_expr) marks job failed/retry cleanly
+    bad_expr = IndexedExpr(
+        expr_hash="c" * 64,
+        role="CONSERVED_INVARIANT",
+        label="bad",
+        is_monic=True,
+        canonical_ast={"op": "rat", "value": float("nan")},
+    )
+    res_bad_expr = GateEvaluationResult(
+        target_hash="a" * 64,
+        verifier_engine="SYMPY",
+        verdict="PASS",
+        granted_state="SYMBOLIC_PASS",
+        checked_axioms=["AX"],
+        proof_or_log_hash="b" * 64,
+        counterexample_witness=None,
+        elapsed_ms=1,
+        derived_exprs=(bad_expr,),
+    )
+    asyncio.run(
+        worker._persist_certificate_tx(
+            conn,
+            job={"job_id": 11, "requested_gate": "AUTO", "attempts": 3, "max_attempts": 3},
+            artifact={"artifact_kind": "DYNAMICAL_INVARIANT", "invariance_class": "STRICT_INVARIANT"},
+            gate_res=res_bad_expr,
+            violation_code="",
+        )
+    )
+    fail_calls = [p for sql, p in executed if "UPDATE verification_jobs" in sql and any("DB persistence error:" in str(x) for x in p)]
+    assert any(11 in p for p in fail_calls)
+
+    # 3. Lost lock fencing (rowcount == 0) skips certificate insertion
+    executed2, _script2, _disp2, worker2, conn2 = _install_fake_worker_psycopg(monkeypatch)
+    orig_cursor = conn2.cursor
+
+    class _ZeroRowCursor:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.rowcount = 0
+
+        async def __aenter__(self) -> _ZeroRowCursor:
+            await self._inner.__aenter__()
+            return self
+
+        async def __aexit__(self, *a: Any) -> Any:
+            return await self._inner.__aexit__(*a)
+
+        async def execute(self, sql: str, params: Any = None) -> None:
+            await self._inner.execute(sql, params)
+            self.rowcount = 0
+
+    monkeypatch.setattr(conn2, "cursor", lambda: _ZeroRowCursor(orig_cursor()))
+    asyncio.run(
+        worker2._persist_certificate_tx(
+            conn2,
+            job={"job_id": 12, "requested_gate": "AUTO", "attempts": 1, "max_attempts": 3},
+            artifact={"artifact_kind": "BRIDGE_MORPHISM", "invariance_class": "STRICT_INVARIANT"},
+            gate_res=res_undecided,
+            violation_code="",
+        )
+    )
+    assert not any("INSERT INTO verification_certificates" in sql for sql, _ in executed2)
+
+    # 4. P0002 terminal-conflict closes job via SQL_CLOSE_TERMINAL_CONFLICT_JOB
+    executed3, _script3, _disp3, worker3, conn3 = _install_fake_worker_psycopg(monkeypatch)
+    pg_err_cls = type("_FakePGError", (Exception,), {"sqlstate": "P0002"})
+    import intertwiner.blackboard_worker.worker as worker_mod
+
+    monkeypatch.setattr(worker_mod, "PGError", pg_err_cls)
+    orig_cur3 = conn3.cursor()
+
+    class _ConflictCursor:
+        def __init__(self) -> None:
+            self.rowcount = 1
+
+        async def __aenter__(self) -> _ConflictCursor:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        async def execute(self, sql: str, params: Any = None) -> None:
+            if "INSERT INTO verification_certificates" in sql:
+                raise pg_err_cls("Terminal epistemic_state")
+            await orig_cur3.execute(sql, params)
+
+    monkeypatch.setattr(conn3, "cursor", lambda: _ConflictCursor())
+    asyncio.run(
+        worker3._persist_certificate_tx(
+            conn3,
+            job={"job_id": 13, "requested_gate": "AUTO", "attempts": 1, "max_attempts": 3},
+            artifact={"artifact_kind": "BRIDGE_MORPHISM", "invariance_class": "STRICT_INVARIANT"},
+            gate_res=res_undecided,
+            violation_code="",
+        )
+    )
+    assert any(
+        "SET status = 'DONE', finished_at = now(), error_text = NULL" in sql and p == (13, "w1")
+        for sql, p in executed3
+    )
+
+
+def test_bridge_chained_symbol_dict_and_dynamical_violation_codes() -> None:
+    from intertwiner.blackboard_ast import Op, Rat, Sym
+    from intertwiner.blackboard_worker import VerificationGateDispatcher
+    from intertwiner.clifford_bridge_proposer import BridgeMorphism, CommutingCheck
+    from intertwiner.jet_sindy_poincare import (
+        DynamicalInvariantSpec,
+        SymbolDecl,
+        SymmetryGenerator,
+    )
+
+    disp = VerificationGateDispatcher()
+    # Chained symbol_dictionary: a -> b, b -> 1, so a - 1 == 0
+    bm = BridgeMorphism(
+        source_hash="a" * 64,
+        target_hash="b" * 64,
+        morphism_kind="DUALITY_INTERTWINER",
+        symbol_dictionary={"a": Sym("b"), "b": Rat(1)},
+        commuting_checks=[
+            CommutingCheck(
+                source_op="s",
+                target_op="t",
+                exact_symbolic_match=True,
+                discrepancy_norm=0.0,
+                formal_equation=Op("eq", Sym("a"), Rat(1)),
+            )
+        ],
+        validity_constraints=[Op("eq", Sym("a"), Rat(1))],
+    )
+    res_bm = disp.evaluate(
+        canonical_hash="c" * 64,
+        artifact_kind="BRIDGE_MORPHISM",
+        payload=bm.model_dump(mode="json"),
+        parents=[],
+    )
+    assert res_bm.verdict == "PASS"
+    assert res_bm.granted_state == "SYMBOLIC_PASS"
+
+    # Symmetry commutator exceeding drift limit reports SYMMETRY_COMMUTATOR_EXCEEDED
+    dyn = DynamicalInvariantSpec(
+        phase_symbols=[SymbolDecl(name="x"), SymbolDecl(name="y")],
+        jet_order=1,
+        ambient_dim=2,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=0,
+        noise_scale_plateau=(0.01, 0.1),
+        vector_field_ast={"x": Sym("y"), "y": Op("mul", Rat(-1), Sym("x"))},
+        conserved_invariants=[],
+        symmetry_generators=[
+            SymmetryGenerator(
+                name="bad_sym",
+                vector_field_ast={"x": Sym("x"), "y": Op("mul", Rat(2), Sym("y"))},
+                commutator_residual_inf=0.0,
+            )
+        ],
+        ode_residual_l2=0.0,
+    )
+    res_dyn = disp.evaluate(
+        canonical_hash="d" * 64,
+        artifact_kind="DYNAMICAL_INVARIANT",
+        payload=dyn.model_dump(mode="json"),
+        parents=[],
+    )
+    assert res_dyn.verdict == "FAIL"
+    assert res_dyn.counterexample_witness is not None
+    assert res_dyn.counterexample_witness["violation"] == "SYMMETRY_COMMUTATOR_EXCEEDED"
