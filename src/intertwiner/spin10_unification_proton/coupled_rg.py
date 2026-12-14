@@ -380,6 +380,7 @@ def run_two_stage_coupled_gut_to_ir_rg(
                 loop_order=loop_order,
                 include_msbar_matching=include_msbar_matching,
                 sm_yukawa_alpha_inv_shift=yuk_shift.tolist(),
+                initial_guess=(unif.log10_m_i_gev, unif.log10_m_gut_gev, unif.alpha_gut_inv),
             )
         t_gut = math.log(unif.m_gut_gev) if (math.isfinite(unif.m_gut_gev) and unif.m_gut_gev > 0.0) else float("nan")
         t_mi = math.log(unif.m_i_gev) if (math.isfinite(unif.m_i_gev) and unif.m_i_gev > 0.0) else float("nan")

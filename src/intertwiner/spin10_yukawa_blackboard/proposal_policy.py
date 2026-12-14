@@ -240,11 +240,60 @@ def update_sector_streak(
         sector_streak_by_config[key] = 0
 
 
+def should_abort_stalled_shooting(
+    chi2_mz_hist: Sequence[float],
+    *,
+    s_idx: int,
+    best_mz: float,
+    threshold: float = 5000.0,
+    min_rel_drop: float = 0.15,
+) -> bool:
+    """
+    Return True only for provably stalled/diverged shooting trajectories (s_idx >= 3):
+      - best chi2_mz remains > `threshold` (never aborts near-converging runs),
+      - overall drop from iteration 0 is < `min_rel_drop` (protects initially high
+        trajectories that are actively descending), and
+      - the last two consecutive rounds stayed > `threshold` with < `min_rel_drop`
+        relative improvement over chi2_mz_hist[s_idx - 2].
+    """
+    if s_idx < 3 or len(chi2_mz_hist) <= s_idx:
+        return False
+    if math.isfinite(best_mz) and best_mz <= threshold:
+        return False
+
+    c0 = chi2_mz_hist[0]
+    if (
+        math.isfinite(c0)
+        and c0 > 0.0
+        and math.isfinite(best_mz)
+        and best_mz <= (1.0 - min_rel_drop) * c0
+    ):
+        return False
+
+    c_ref = chi2_mz_hist[s_idx - 2]
+    c_prev = chi2_mz_hist[s_idx - 1]
+    c_curr = chi2_mz_hist[s_idx]
+    if (math.isfinite(c_prev) and c_prev <= threshold) or (
+        math.isfinite(c_curr) and c_curr <= threshold
+    ):
+        return False
+
+    if math.isfinite(c_ref) and c_ref > 0.0:
+        recent_best = min(
+            c_prev if math.isfinite(c_prev) else float("inf"),
+            c_curr if math.isfinite(c_curr) else float("inf"),
+        )
+        if math.isfinite(recent_best) and ((c_ref - recent_best) / c_ref) >= min_rel_drop:
+            return False
+    return True
+
+
 __all__ = [
     "apply_repair_hyperparams",
     "evaluate_rg_and_lepto_step",
     "merge_secondary_fits",
     "resolve_repair_grid_key",
+    "should_abort_stalled_shooting",
     "should_force_cold_start",
     "update_sector_streak",
 ]

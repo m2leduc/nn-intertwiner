@@ -181,3 +181,4 @@ class ExtractedMassMatrices:
     M_L: torch.Tensor            # (..., 3, 3) GeV (symmetric)
     M_nu_light_ev: torch.Tensor  # (..., 3, 3) eV  (symmetric)
     color_universality_err: torch.Tensor  # (...) float64
+    m_R_sv: torch.Tensor | None = None  # optional cached ascending singular values of M_R (..., 3)

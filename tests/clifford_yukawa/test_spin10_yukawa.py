@@ -544,3 +544,264 @@ def test_opt1_parallel_stage2_deterministic_and_restores_threads() -> None:
         assert torch.get_num_threads() == orig_threads
     finally:
         shutdown_cpu_lbfgs_pool()
+
+
+def test_opt3_gpu_jacobi_takagi_adversarial_zero_sync_and_gradcheck(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OPT-3: FP64 Jacobi Takagi handles all degeneracies to 1e-12 with 0 CUDA .item() syncs."""
+    from intertwiner.spin10_yukawa_observables.takagi_torch import (
+        _svd_ascending,
+        _takagi_exact_batch,
+        _takagi_jacobi_refine,
+    )
+
+    rng = np.random.default_rng(2026)
+    Q = np.linalg.qr(rng.normal(size=(3, 3)) + 1j * rng.normal(size=(3, 3)))[0]
+    Q2 = np.linalg.qr(rng.normal(size=(3, 3)) + 1j * rng.normal(size=(3, 3)))[0]
+    A = rng.normal(size=(3, 3)) + 1j * rng.normal(size=(3, 3))
+    adv_np = np.stack(
+        [
+            Q @ np.diag([1.0, 1.0, 1.0]) @ Q.T,  # exact 3-fold degeneracy
+            Q2 @ np.diag([0.001, 0.05, 0.05]) @ Q2.T,  # exact 2-fold IO degeneracy
+            Q @ np.diag([0.05, 0.05 * (1.0 + 1e-12), 0.12]) @ Q.T,  # near-degenerate 1e-12
+            np.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 2.0]], dtype=np.complex128),
+            np.zeros((3, 3), dtype=np.complex128),  # zero matrix
+            0.5 * (A + A.T),  # generic complex symmetric
+        ],
+        axis=0,
+    )
+
+    # 1. Verify _takagi_jacobi_refine directly on CPU (always runs in CI)
+    M_cpu = torch.tensor(adv_np, dtype=torch.complex128)
+    U0, _ = _svd_ascending(M_cpu)
+    S0 = torch.matmul(torch.matmul(U0.conj().transpose(-1, -2), M_cpu), U0.conj())
+    m_fin = torch.ones((M_cpu.shape[0],), dtype=torch.bool)
+    u_j, s_j = _takagi_jacobi_refine(U0, S0, m_fin, n_sweeps=6)
+    _, s_ref = _takagi_exact_batch(M_cpu)
+    recon_j = torch.matmul(torch.matmul(u_j, torch.diag_embed(s_j.to(torch.complex128))), u_j.transpose(-1, -2))
+    torch.testing.assert_close(recon_j, M_cpu, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(
+        torch.matmul(u_j.conj().transpose(-1, -2), u_j),
+        torch.eye(3, dtype=torch.complex128).expand_as(u_j),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    torch.testing.assert_close(s_j, s_ref, rtol=1e-12, atol=1e-12)
+
+    if not torch.cuda.is_available():
+        return
+
+    # 2. Verify CUDA _TakagiAutogradFunction: 0 .item() syncs, 1e-12 accuracy, and gradcheck
+    dev = torch.device("cuda")
+    M_gpu = torch.tensor(adv_np, dtype=torch.complex128, device=dev, requires_grad=True)
+    cuda_item_syncs = 0
+    orig_item = torch.Tensor.item
+
+    def _counted_item(self: torch.Tensor) -> int | float | bool:
+        nonlocal cuda_item_syncs
+        if self.device.type == "cuda":
+            cuda_item_syncs += 1
+        return orig_item(self)
+
+    monkeypatch.setattr(torch.Tensor, "item", _counted_item)
+    try:
+        u_g, s_g = _takagi_ascending(M_gpu)
+    finally:
+        monkeypatch.setattr(torch.Tensor, "item", orig_item)
+
+    assert cuda_item_syncs == 0
+    recon_g = torch.matmul(torch.matmul(u_g, torch.diag_embed(s_g.to(torch.complex128))), u_g.transpose(-1, -2))
+    torch.testing.assert_close(recon_g.cpu(), M_cpu, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(s_g.cpu(), s_ref, rtol=1e-12, atol=1e-12)
+
+    # Gradcheck on CUDA in float64/complex128
+    M_gc = torch.tensor(adv_np[5:6], dtype=torch.complex128, device=dev, requires_grad=True)
+    w_re = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], dtype=torch.float64, device=dev)
+
+    def _gpu_loss(x: torch.Tensor) -> torch.Tensor:
+        u_x, s_x = _takagi_ascending(x)
+        return torch.sum(s_x ** 2) + torch.sum((u_x * u_x).real * w_re)
+
+    assert torch.autograd.gradcheck(_gpu_loss, (M_gc,), eps=1e-6, atol=1e-6, rtol=1e-5)
+
+
+def test_opt3_eigvalsh_spectral_norm_and_stacked_svd_parity() -> None:
+    """OPT-3: eigvalsh spectral norm matches svdvals (incl. Y=0 finite grad) & m_R_sv reuse matches."""
+    import dataclasses
+
+    basis = Spin10YukawaBasis(device=torch.device("cpu"))
+    extractor = DifferentiableSpin10MassExtractor(basis)
+    target = GUTTargetBenchmarks.nufit60("NO")
+    model = BatchedSpin10YukawaTexture(extractor, batch_size=4, mode="M3_10_126_120_scpv", seed=41)
+    masses, d = model.forward_with_yukawas()
+    assert masses.m_R_sv is not None
+
+    obs_cached = compute_flavor_observables(masses, ordering="NO")
+    obs_fresh = compute_flavor_observables(dataclasses.replace(masses, m_R_sv=None), ordering="NO")
+    torch.testing.assert_close(obs_cached.m_R_gev, obs_fresh.m_R_gev, rtol=1e-14, atol=1e-14)
+    torch.testing.assert_close(obs_cached.m_u_gev, obs_fresh.m_u_gev, atol=0.0, rtol=0.0)
+    loss_cached, _ = compute_gut_chi2_loss(obs_cached, target, yukawas=d, reg_weight=10.0)
+    assert torch.isfinite(loss_cached).all()
+
+    # Verify eigvalsh spectral norm penalty matches svdvals on large non-perturbative Y10/Y126 + zero Y
+    rng = np.random.default_rng(99)
+    y_big = torch.tensor(
+        5.0 * (rng.normal(size=(3, 3, 3)) + 1j * rng.normal(size=(3, 3, 3))),
+        dtype=torch.complex128,
+        requires_grad=True,
+    )
+    y_big_ref = y_big.detach().clone().requires_grad_(True)
+    gram = torch.matmul(y_big, y_big.conj().transpose(-1, -2))
+    spec_eig = torch.sqrt(torch.clamp(torch.linalg.eigvalsh(gram)[..., -1], min=0.0) + 1e-30)
+    spec_svd = torch.linalg.svdvals(y_big_ref)[..., 0]
+    torch.testing.assert_close(spec_eig, spec_svd, rtol=1e-13, atol=1e-13)
+    spec_eig.sum().backward()
+    spec_svd.sum().backward()
+    assert y_big.grad is not None and y_big_ref.grad is not None
+    torch.testing.assert_close(y_big.grad, y_big_ref.grad, rtol=1e-12, atol=1e-12)
+
+    # Zero matrix must yield finite zero gradient (no sqrt(0) NaN)
+    y_zero = torch.zeros((2, 3, 3), dtype=torch.complex128, requires_grad=True)
+    g0 = torch.matmul(y_zero, y_zero.conj().transpose(-1, -2))
+    s0 = torch.sqrt(torch.clamp(torch.linalg.eigvalsh(g0)[..., -1], min=0.0) + 1e-30)
+    s0.sum().backward()
+    assert y_zero.grad is not None and torch.isfinite(y_zero.grad).all()
+
+
+def test_stage1_batch_size_cpu_cuda_routing_coverage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify both branches of STAGE1_CPU_MAX_BATCH_SIZE (CPU small-batch & CUDA large-batch)."""
+    from intertwiner.clifford_yukawa_generator import (
+        CONDITION_DIM,
+        ConditionalYukawaFlowPrior,
+        TextureParameterCodec,
+    )
+
+    if not torch.cuda.is_available():
+        return
+
+    cuda_dev = torch.device("cuda")
+    cuda_ex = DifferentiableSpin10MassExtractor(Spin10YukawaBasis(device=cuda_dev)).to(cuda_dev)
+    target = GUTTargetBenchmarks.nufit60("NO")
+    seen_stage1_devices: list[str] = []
+    orig_adam_cls = opt_mod._ScaledBatchAdam
+
+    class _SpyAdam(orig_adam_cls):  # type: ignore[misc,valid-type]
+        def __init__(self, mdl: BatchedSpin10YukawaTexture) -> None:
+            seen_stage1_devices.append(mdl.extractor.device.type)
+            super().__init__(mdl)
+
+    monkeypatch.setattr(opt_mod, "_ScaledBatchAdam", _SpyAdam)
+    monkeypatch.setattr(opt_mod, "STAGE1_CPU_MAX_BATCH_SIZE", 2)
+
+    orig_threads = torch.get_num_threads()
+    codec = TextureParameterCodec(cuda_ex, mode="M1_10_126", include_type_ii=False)
+    flow = ConditionalYukawaFlowPrior(theta_dim=codec.dim, cond_dim=CONDITION_DIM, hidden_dim=16, n_layers=2).to(cuda_dev)
+
+    # 1. Small batch (B=2 <= 2) with CUDA flow_prior routes Stage-1 Adam to CPU & restores threads
+    fit_small = optimize_spin10_yukawa_texture(
+        cuda_ex,
+        OptimizerConfig(
+            mode="M1_10_126", ordering="NO", batch_size=2, adam_steps=3,
+            top_k_polish=1, lbfgs_steps=0, basin_hops=0, seed=11,
+        ),
+        base_target=target,
+        flow_prior=flow,
+    )
+    assert math.isfinite(fit_small.chi2_total)
+    assert torch.get_num_threads() == orig_threads
+
+    # 2. Large batch (B=4 > 2) keeps Stage-1 Adam on CUDA with zero .item() syncs
+    cuda_item_syncs = 0
+    orig_item = torch.Tensor.item
+
+    def _counted_item(self: torch.Tensor) -> int | float | bool:
+        nonlocal cuda_item_syncs
+        if self.device.type == "cuda":
+            cuda_item_syncs += 1
+        return orig_item(self)
+
+    monkeypatch.setattr(torch.Tensor, "item", _counted_item)
+    try:
+        fit_large = optimize_spin10_yukawa_texture(
+            cuda_ex,
+            OptimizerConfig(
+                mode="M1_10_126", ordering="NO", batch_size=4, adam_steps=3,
+                top_k_polish=1, lbfgs_steps=0, basin_hops=0, seed=11,
+            ),
+            base_target=target,
+        )
+    finally:
+        monkeypatch.setattr(torch.Tensor, "item", orig_item)
+
+    assert math.isfinite(fit_large.chi2_total)
+    assert seen_stage1_devices == ["cpu", "cuda"]
+    assert cuda_item_syncs == 0
+
+
+def test_opt4_stalled_shooting_early_abort_policy_and_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OPT-4: stalled >5000 basins abort at s_idx==3; descending basins (incl. M3) never abort."""
+    from types import SimpleNamespace
+
+    from intertwiner.spin10_yukawa_blackboard import proposal as prop_mod
+    from intertwiner.spin10_yukawa_blackboard.proposal import YukawaProposalAddon
+    from intertwiner.spin10_yukawa_blackboard.proposal_policy import should_abort_stalled_shooting
+    from intertwiner.spin10_yukawa_blackboard.shooting_helpers import YukawaAdaptiveHyperparams
+
+    # 1. Direct policy unit checks
+    # Monotonic descent never aborts
+    desc = [5256.0, 2717.0, 283.0, 96.7]
+    assert not any(should_abort_stalled_shooting(desc[: i + 1], s_idx=i, best_mz=min(desc[: i + 1])) for i in range(4))
+
+    # Initially high then descending (m3_no_t1_rand pattern) never aborts at s_idx=3
+    m3_pat = [23829.6, 9718.3, 16893.2, 14587.7]
+    assert not should_abort_stalled_shooting(m3_pat, s_idx=3, best_mz=min(m3_pat))
+
+    # Stalled > 5000 does not abort before s_idx=3, aborts cleanly at s_idx=3
+    stalled = [20000.0, 19800.0, 19750.0, 19700.0]
+    assert not should_abort_stalled_shooting(stalled[:3], s_idx=2, best_mz=19750.0)
+    assert should_abort_stalled_shooting(stalled, s_idx=3, best_mz=19700.0)
+
+    # Diverging > 5000 (m1_io_t1_rand pattern) aborts cleanly at s_idx=3
+    div = [28360.8, 29143.0, 34792.1, 38111.4]
+    assert should_abort_stalled_shooting(div, s_idx=3, best_mz=28360.8)
+
+    # 2. End-to-end shooting loop stops at 4 iterations (s_idx==3) and returns best valid tuple
+    mz_seq = iter([20000.0, 19800.0, 19750.0, 19700.0, 19690.0, 19680.0])
+
+    def _fake_opt(_ex: object, cfg: OptimizerConfig, **_kw: object) -> object:
+        return SimpleNamespace(
+            config=cfg,
+            chi2_total=500.0,
+            state_dict={},
+            secondary_fits=(),
+        )
+
+    def _fake_pkg(_ex: object, _fit: object, **_kw: object) -> object:
+        return SimpleNamespace(accepted=False, boundary_export=object(), bridge=SimpleNamespace(commuting_checks=[]))
+
+    def _fake_rg(_pkg: object, **_kw: object) -> object:
+        c2 = next(mz_seq)
+        return SimpleNamespace(
+            chi2_mz_total=c2,
+            accepted=False,
+            rg_result=SimpleNamespace(hit_landau_pole=False, final_observables={"lam": 0.12}),
+            bridge=SimpleNamespace(commuting_checks=[]),
+        )
+
+    monkeypatch.setattr(prop_mod, "optimize_spin10_yukawa_texture", _fake_opt)
+    monkeypatch.setattr(prop_mod, "package_yukawa_fit_as_bridge", _fake_pkg)
+    monkeypatch.setattr(prop_mod, "evaluate_rg_and_lepto_step", _fake_rg)
+    monkeypatch.setattr(prop_mod, "refine_gut_targets_from_ir", lambda cur, *_a, **_kw: cur)
+    monkeypatch.setattr(prop_mod, "evaluate_secondary_sector_fits", lambda *_a, **_kw: ())
+
+    addon = YukawaProposalAddon(
+        hyperparams=YukawaAdaptiveHyperparams(shooting_rounds=8),
+        device=torch.device("cpu"),
+    )
+    res = addon.propose_with_shooting([], set())
+    assert res.shooting_iterations_run == 4
+    assert res.chi2_mz_history == (20000.0, 19800.0, 19750.0, 19700.0)
+    assert res.round_trip.chi2_mz_total == 19700.0

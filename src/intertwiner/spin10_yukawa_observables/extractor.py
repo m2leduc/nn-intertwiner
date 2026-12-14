@@ -281,4 +281,5 @@ class DifferentiableSpin10MassExtractor(nn.Module):
             M_L=M_L,
             M_nu_light_ev=M_nu_light_ev,
             color_universality_err=color_err,
+            m_R_sv=s_r.flip(-1),
         )

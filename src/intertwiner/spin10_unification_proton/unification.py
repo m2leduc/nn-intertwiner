@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -167,46 +168,48 @@ def _solve_1loop_analytic_seed(
     except np.linalg.LinAlgError:
         return np.array([11.0, 16.0, 44.0], dtype=np.float64)
 
-def solve_two_stage_unification(
-    chain: IntermediateChain = "PS_422",
-    *,
-    complex_bidoublet: bool = True,
-    include_sigma_15_2_2: bool = False,
-    g_mz: tuple[float, float, float] = (0.461425, 0.65184, 1.2143),
-    loop_order: Literal[1, 2] = 2,
-    include_msbar_matching: bool = True,
-    threshold_shifts_gut: Sequence[float] | None = None,
-    threshold_shifts_mi: Sequence[float] | None = None,
-    sm_yukawa_alpha_inv_shift: Sequence[float] | None = None,
-    extra_scalars: Sequence[ProductMultiplet] = (),
-    max_newton_iters: int = 25,
-    tol: float = 1e-10,
-) -> TwoStageUnificationResult:
-    """
-    Solve exact 1-loop or 2-loop two-stage Spin(10) gauge unification:
-        Spin(10) --(M_GUT)--> G_int --(M_I)--> SM --(M_Z)--> g_mz
-    via damped 3x3 Newton-Raphson in (log10 M_I, log10 M_GUT, alpha_GUT^-1).
+@functools.lru_cache(maxsize=1)
+def _cached_sm_beta_system() -> GaugeGroupBetaSystem:
+    return build_sm_gauge_beta_system()
 
-    Pass ``sm_yukawa_alpha_inv_shift`` (length-3 ``Delta alpha_i^{-1}(M_Z)``)
-    to include the integrated 2-loop SM Yukawa feedback on ``alpha_i^{-1}(M_Z)``
-    during self-consistent coupled RG runs.
-    """
-    if any((not math.isfinite(g)) or g <= 0.0 for g in g_mz):
-        raise ValueError(f"g_mz entries must be finite and positive, got {g_mz!r}.")
-    yuk_shift: np.ndarray | None = None
-    if sm_yukawa_alpha_inv_shift is not None:
-        yuk_shift = np.asarray(sm_yukawa_alpha_inv_shift, dtype=np.float64)
-        if yuk_shift.shape != (3,) or not np.all(np.isfinite(yuk_shift)):
-            raise ValueError(
-                f"sm_yukawa_alpha_inv_shift must be 3 finite floats, got {sm_yukawa_alpha_inv_shift!r}."
-            )
 
-    sm_sys = build_sm_gauge_beta_system()
-    int_sys = build_intermediate_beta_system(
+@functools.lru_cache(maxsize=32)
+def _cached_intermediate_beta_system(
+    chain: IntermediateChain,
+    complex_bidoublet: bool,
+    include_sigma_15_2_2: bool,
+    extra_scalars: tuple[ProductMultiplet, ...],
+) -> GaugeGroupBetaSystem:
+    return build_intermediate_beta_system(
         chain,
         complex_bidoublet=complex_bidoublet,
         include_sigma_15_2_2=include_sigma_15_2_2,
         extra_scalars=extra_scalars,
+    )
+
+
+def _solve_two_stage_unification_impl(
+    chain: IntermediateChain,
+    *,
+    complex_bidoublet: bool,
+    include_sigma_15_2_2: bool,
+    g_mz: tuple[float, float, float],
+    loop_order: Literal[1, 2],
+    include_msbar_matching: bool,
+    threshold_shifts_gut: tuple[float, ...] | None,
+    threshold_shifts_mi: tuple[float, ...] | None,
+    yuk_shift: np.ndarray | None,
+    extra_scalars: tuple[ProductMultiplet, ...],
+    initial_guess: tuple[float, float, float] | None,
+    max_newton_iters: int,
+    tol: float,
+) -> TwoStageUnificationResult:
+    sm_sys = _cached_sm_beta_system()
+    int_sys = _cached_intermediate_beta_system(
+        chain,
+        complex_bidoublet,
+        include_sigma_15_2_2,
+        extra_scalars,
     )
     b_sm, B_sm = sm_sys.b_np, sm_sys.B_np
     b_int, B_int = int_sys.b_np, int_sys.B_np
@@ -243,7 +246,17 @@ def solve_two_stage_unification(
             a_sm_mz = a_sm_mz + yuk_shift
         return a_sm_mz, a_int_mi, a_sm_mi
 
-    x = _solve_1loop_analytic_seed(chain, b_sm, b_int, alpha_inv_mz_tgt)
+    if (
+        initial_guess is not None
+        and len(initial_guess) == 3
+        and all(math.isfinite(v) for v in initial_guess)
+        and initial_guess[2] > 2.0
+        and -2.0 < initial_guess[0] < 22.0
+        and 2.0 < initial_guess[1] < 24.0
+    ):
+        x = np.array(initial_guess, dtype=np.float64)
+    else:
+        x = _solve_1loop_analytic_seed(chain, b_sm, b_int, alpha_inv_mz_tgt)
     eps_jac = 1e-6
     res_norm = float("inf")
 
@@ -333,9 +346,107 @@ def solve_two_stage_unification(
         g_sm_at_mi=(g_sm_mi[0], g_sm_mi[1], g_sm_mi[2]),
         intermediate_beta_system=int_sys,
         is_hierarchy_physical=is_phys,
-        threshold_shifts_gut=(
-            tuple(float(v) for v in threshold_shifts_gut)
-            if threshold_shifts_gut is not None
-            else None
-        ),
+        threshold_shifts_gut=threshold_shifts_gut,
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _cached_pure_gauge_unification(
+    chain: IntermediateChain,
+    complex_bidoublet: bool,
+    include_sigma_15_2_2: bool,
+    g_mz: tuple[float, float, float],
+    loop_order: Literal[1, 2],
+    include_msbar_matching: bool,
+    threshold_shifts_gut: tuple[float, ...] | None,
+    threshold_shifts_mi: tuple[float, ...] | None,
+    extra_scalars: tuple[ProductMultiplet, ...],
+    max_newton_iters: int,
+    tol: float,
+) -> TwoStageUnificationResult:
+    return _solve_two_stage_unification_impl(
+        chain,
+        complex_bidoublet=complex_bidoublet,
+        include_sigma_15_2_2=include_sigma_15_2_2,
+        g_mz=g_mz,
+        loop_order=loop_order,
+        include_msbar_matching=include_msbar_matching,
+        threshold_shifts_gut=threshold_shifts_gut,
+        threshold_shifts_mi=threshold_shifts_mi,
+        yuk_shift=None,
+        extra_scalars=extra_scalars,
+        initial_guess=None,
+        max_newton_iters=max_newton_iters,
+        tol=tol,
+    )
+
+
+def solve_two_stage_unification(
+    chain: IntermediateChain = "PS_422",
+    *,
+    complex_bidoublet: bool = True,
+    include_sigma_15_2_2: bool = False,
+    g_mz: tuple[float, float, float] = (0.461425, 0.65184, 1.2143),
+    loop_order: Literal[1, 2] = 2,
+    include_msbar_matching: bool = True,
+    threshold_shifts_gut: Sequence[float] | None = None,
+    threshold_shifts_mi: Sequence[float] | None = None,
+    sm_yukawa_alpha_inv_shift: Sequence[float] | None = None,
+    extra_scalars: Sequence[ProductMultiplet] = (),
+    initial_guess: tuple[float, float, float] | None = None,
+    max_newton_iters: int = 25,
+    tol: float = 1e-11,
+) -> TwoStageUnificationResult:
+    """
+    Solve exact 1-loop or 2-loop two-stage Spin(10) gauge unification:
+        Spin(10) --(M_GUT)--> G_int --(M_I)--> SM --(M_Z)--> g_mz
+    via damped 3x3 Newton-Raphson in (log10 M_I, log10 M_GUT, alpha_GUT^-1).
+
+    Pure-gauge solves (``sm_yukawa_alpha_inv_shift is None`` and ``initial_guess is None``)
+    are memoized via a bounded LRU cache; Yukawa-coupled solves accept ``initial_guess``
+    for warm-starting while enforcing the exact Newton residual ``tol``.
+    """
+    if any((not math.isfinite(g)) or g <= 0.0 for g in g_mz):
+        raise ValueError(f"g_mz entries must be finite and positive, got {g_mz!r}.")
+    g_mz_t = (float(g_mz[0]), float(g_mz[1]), float(g_mz[2]))
+    ts_gut = tuple(float(v) for v in threshold_shifts_gut) if threshold_shifts_gut is not None else None
+    ts_mi = tuple(float(v) for v in threshold_shifts_mi) if threshold_shifts_mi is not None else None
+    extra_t = tuple(extra_scalars)
+
+    if sm_yukawa_alpha_inv_shift is None and initial_guess is None:
+        return _cached_pure_gauge_unification(
+            chain,
+            complex_bidoublet,
+            include_sigma_15_2_2,
+            g_mz_t,
+            loop_order,
+            include_msbar_matching,
+            ts_gut,
+            ts_mi,
+            extra_t,
+            max_newton_iters,
+            tol,
+        )
+
+    yuk_shift: np.ndarray | None = None
+    if sm_yukawa_alpha_inv_shift is not None:
+        yuk_shift = np.asarray(sm_yukawa_alpha_inv_shift, dtype=np.float64)
+        if yuk_shift.shape != (3,) or not np.all(np.isfinite(yuk_shift)):
+            raise ValueError(
+                f"sm_yukawa_alpha_inv_shift must be 3 finite floats, got {sm_yukawa_alpha_inv_shift!r}."
+            )
+    return _solve_two_stage_unification_impl(
+        chain,
+        complex_bidoublet=complex_bidoublet,
+        include_sigma_15_2_2=include_sigma_15_2_2,
+        g_mz=g_mz_t,
+        loop_order=loop_order,
+        include_msbar_matching=include_msbar_matching,
+        threshold_shifts_gut=ts_gut,
+        threshold_shifts_mi=ts_mi,
+        yuk_shift=yuk_shift,
+        extra_scalars=extra_t,
+        initial_guess=initial_guess,
+        max_newton_iters=max_newton_iters,
+        tol=tol,
     )

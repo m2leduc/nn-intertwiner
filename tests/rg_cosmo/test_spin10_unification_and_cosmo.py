@@ -302,3 +302,53 @@ def test_leptogenesis_shape_validation_nonfinite_symbols_and_n2_washout_coupling
         include_n2_contribution=True,
     )
     assert rep_3f_nohiggs.eta_B_n2_est != pytest.approx(rep_3f.eta_B_n2_est, rel=1e-3, abs=0.0)
+
+
+def test_opt6_unification_pure_gauge_cache_and_warm_start_parity() -> None:
+    """OPT-6: pure-gauge cache is exact and warm-started solves match cold-start to <1e-12."""
+    from intertwiner.spin10_unification_proton import (
+        IntermediateChain,
+        compute_proton_decay_e_pi0,
+        solve_two_stage_unification,
+    )
+    from intertwiner.spin10_unification_proton.unification import _cached_pure_gauge_unification
+
+    _cached_pure_gauge_unification.cache_clear()
+    chains: tuple[IntermediateChain, ...] = ("PS_422", "PS_422D", "LR_3221", "LR_3221D")
+    yuk_shift = (-0.18, 0.24, 0.35)
+
+    for chain in chains:
+        pure_1 = solve_two_stage_unification(chain=chain, loop_order=2)
+        pure_2 = solve_two_stage_unification(chain=chain, loop_order=2)
+        assert pure_1 is pure_2
+        assert pure_1.converged and pure_1.residual_norm < 1e-11
+
+        cold = solve_two_stage_unification(
+            chain=chain,
+            loop_order=2,
+            sm_yukawa_alpha_inv_shift=yuk_shift,
+        )
+        warm = solve_two_stage_unification(
+            chain=chain,
+            loop_order=2,
+            sm_yukawa_alpha_inv_shift=yuk_shift,
+            initial_guess=(pure_1.log10_m_i_gev, pure_1.log10_m_gut_gev, pure_1.alpha_gut_inv),
+        )
+        assert warm.converged and warm.residual_norm < 1e-11
+        assert warm.log10_m_i_gev == pytest.approx(cold.log10_m_i_gev, rel=1e-12, abs=1e-12)
+        assert warm.log10_m_gut_gev == pytest.approx(cold.log10_m_gut_gev, rel=1e-12, abs=1e-12)
+        assert warm.alpha_gut_inv == pytest.approx(cold.alpha_gut_inv, rel=1e-12, abs=1e-12)
+        np.testing.assert_allclose(warm.g_sm_at_mi, cold.g_sm_at_mi, rtol=1e-12, atol=1e-12)
+
+        pd_cold = compute_proton_decay_e_pi0(cold)
+        pd_warm = compute_proton_decay_e_pi0(warm)
+        assert pd_warm.tau_e_pi0_yr == pytest.approx(pd_cold.tau_e_pi0_yr, rel=1e-12, abs=0.0)
+
+    # Invalid/non-finite initial_guess falls back cleanly to analytic seed and converges
+    fallback = solve_two_stage_unification(
+        chain="PS_422",
+        loop_order=2,
+        sm_yukawa_alpha_inv_shift=yuk_shift,
+        initial_guess=(float("nan"), 16.0, 40.0),
+    )
+    assert fallback.converged and fallback.residual_norm < 1e-11

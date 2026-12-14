@@ -3,18 +3,23 @@ from __future__ import annotations
 import functools
 import math
 from dataclasses import dataclass
-from typing import Any
 
-import numpy as np
 import torch
 
-from intertwiner.rg_gauge_yukawa import takagi_factorization
-
 from .benchmarks import ExtractedMassMatrices, GUTTargetBenchmarks, NeutrinoOrdering
+from .takagi_torch import (
+    _io_perm_tensor,
+    _svd_ascending,
+    _takagi_ascending,
+    _takagi_exact_batch,
+    _takagi_neutrino_ordered,
+    _TakagiAutogradFunction,
+)
 
 # =============================================================================
 # 4. Phase-Invariant Flavor Observables (CKM, PMNS, Jarlskog, Seesaw) & Chi2
 # =============================================================================
+
 
 @dataclass(frozen=True)
 class FlavorObservables:
@@ -45,147 +50,6 @@ class FlavorObservables:
     majorana_alpha21_rad: torch.Tensor
     majorana_alpha31_rad: torch.Tensor
 
-def _svd_ascending(M: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Differentiable complex SVD returning (U_asc, S_asc) sorted ascending (gen 1, 2, 3)."""
-    U, S, _ = torch.linalg.svd(M)
-    return U.flip(-1), S.flip(-1)
-
-def _takagi_exact_batch(M_sym: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run exact block-Takagi factorization over arbitrary leading batch dims."""
-    orig_shape = M_sym.shape[:-2]
-    n = M_sym.shape[-1]
-    flat = M_sym.detach().reshape(-1, n, n).cpu().numpy()
-    u_list = []
-    s_list = []
-    for idx in range(flat.shape[0]):
-        u_np, s_np = takagi_factorization(flat[idx])
-        u_list.append(u_np)
-        s_list.append(s_np)
-    u_out = torch.from_numpy(np.stack(u_list, axis=0)).to(
-        dtype=torch.complex128, device=M_sym.device
-    ).reshape(*orig_shape, n, n)
-    s_out = torch.from_numpy(np.stack(s_list, axis=0)).to(
-        dtype=torch.float64, device=M_sym.device
-    ).reshape(*orig_shape, n)
-    return u_out, s_out
-
-
-class _TakagiAutogradFunction(torch.autograd.Function):
-    """
-    Differentiable Autonne-Takagi factorization M_sym = U_tak @ diag(s) @ U_tak.T:
-      - Forward uses vectorized complex SVD + diagonal phase alignment on
-        well-separated matrices and delegates degenerate / off-diagonal residual
-        slices to ``rg_gauge_yukawa.takagi_factorization`` so train and eval match
-        to FP64 precision across arbitrary degeneracies.
-      - Backward uses the exact complex-symmetric implicit Wirtinger derivative
-        dM -> U R U^T with scale-invariant Lorentzian broadening at degeneracies.
-    """
-
-    @staticmethod
-    def forward(ctx: Any, M_sym: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        U, s = _svd_ascending(M_sym)
-        S = torch.matmul(torch.matmul(U.conj().transpose(-1, -2), M_sym), U.conj())
-        diag_S = torch.diagonal(S, dim1=-2, dim2=-1)
-        s_scale = torch.clamp(s[..., -1:], min=1e-300)
-        safe_mask = torch.abs(diag_S) > (1e-30 * s_scale)
-        safe_diag = torch.where(safe_mask, diag_S, torch.ones_like(diag_S))
-        half_phase = 0.5 * torch.angle(safe_diag)
-        phase_factor = torch.where(
-            safe_mask,
-            torch.exp(1j * half_phase.to(torch.complex128)),
-            torch.ones_like(diag_S),
-        )
-        U_tak = U * phase_factor.unsqueeze(-2)
-
-        S_tak = torch.matmul(torch.matmul(U_tak.conj().transpose(-1, -2), M_sym), U_tak.conj())
-        target_diag = torch.diag_embed(s.to(torch.complex128))
-        tak_err = torch.amax(torch.abs(S_tak - target_diag), dim=(-2, -1))
-        s_scale_flat = s_scale.squeeze(-1)
-        if s.shape[-1] > 1:
-            deg_gap = torch.amin(torch.abs(s[..., 1:] - s[..., :-1]), dim=-1)
-            is_near_deg = deg_gap <= (1e-10 * s_scale_flat)
-        else:
-            is_near_deg = torch.zeros_like(s_scale_flat, dtype=torch.bool)
-        m_finite = (
-            torch.isfinite(M_sym.real).all(dim=(-2, -1))
-            & torch.isfinite(M_sym.imag).all(dim=(-2, -1))
-        )
-        needs_exact = ((tak_err > (1e-10 * s_scale_flat)) | is_near_deg | (~torch.isfinite(tak_err))) & m_finite
-        if bool(needs_exact.any().item()):
-            orig_shape = M_sym.shape[:-2]
-            n = M_sym.shape[-1]
-            u_flat = U_tak.reshape(-1, n, n).clone()
-            s_flat = s.reshape(-1, n).clone()
-            m_flat = M_sym.reshape(-1, n, n)
-            exact_idx = torch.nonzero(needs_exact.reshape(-1), as_tuple=False).squeeze(-1)
-            u_repl, s_repl = _takagi_exact_batch(m_flat.index_select(0, exact_idx))
-            u_flat.index_copy_(0, exact_idx, u_repl.to(dtype=U_tak.dtype))
-            s_flat.index_copy_(0, exact_idx, s_repl.to(dtype=s.dtype))
-            U_tak = u_flat.reshape(*orig_shape, n, n)
-            s = s_flat.reshape(*orig_shape, n)
-
-        ctx.save_for_backward(U_tak, s)
-        return U_tak, s
-
-    @staticmethod
-    def backward(
-        ctx: Any,
-        grad_U: torch.Tensor | None,
-        grad_s: torch.Tensor | None,
-    ) -> torch.Tensor:
-        U, s = ctx.saved_tensors
-        n = s.shape[-1]
-        s_scale = torch.clamp(s[..., -1:], min=1e-300)
-        s_norm = s / s_scale
-        scale_mat = s_scale.unsqueeze(-1)
-        eps_sq = 1e-24
-
-        if grad_U is not None:
-            A = torch.matmul(U.conj().transpose(-1, -2), grad_U)
-            A_re_skew = 0.5 * (A.real - A.real.transpose(-1, -2))
-            A_im_sym = 0.5 * (A.imag + A.imag.transpose(-1, -2))
-            s_diff = s_norm.unsqueeze(-2) - s_norm.unsqueeze(-1)  # (..., i, j) = (s_j - s_i) / s_scale
-            s_sum = s_norm.unsqueeze(-2) + s_norm.unsqueeze(-1)   # (..., i, j) = (s_j + s_i) / s_scale
-            inv_diff = (s_diff / (s_diff * s_diff + eps_sq)) / scale_mat
-            inv_sum = (s_sum / (s_sum * s_sum + eps_sq)) / scale_mat
-            R_re = A_re_skew * inv_diff
-            R_im = A_im_sym * inv_sum
-        else:
-            R_re = torch.zeros((*s.shape[:-1], n, n), dtype=s.dtype, device=s.device)
-            R_im = torch.zeros_like(R_re)
-
-        if grad_s is not None:
-            R_re = R_re + torch.diag_embed(grad_s)
-
-        R = torch.complex(R_re, R_im)
-        grad_M = torch.matmul(torch.matmul(U, R), U.transpose(-1, -2))
-        return 0.5 * (grad_M + grad_M.transpose(-1, -2))
-
-
-def _takagi_ascending(M: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Scale-invariant Autonne-Takagi factorization M = U_tak @ diag(s) @ U_tak.T
-    with s ascending (s_0 <= s_1 <= s_2).
-      - When autograd is disabled (evaluation), delegates to the exact block-Takagi
-        solver in ``rg_gauge_yukawa.takagi_factorization`` (handles arbitrary
-        degeneracies to FP64 machine precision).
-      - When autograd is enabled (differentiable optimization), runs
-        ``_TakagiAutogradFunction`` which preserves exact block-Takagi factors
-        even on degenerate/near-degenerate blocks and computes exact complex-symmetric
-        implicit gradients.
-    """
-    M_sym = 0.5 * (M + M.transpose(-1, -2))
-    if not torch.is_grad_enabled() or not M_sym.requires_grad:
-        return _takagi_exact_batch(M_sym)
-
-    u_out, s_out = _TakagiAutogradFunction.apply(M_sym)
-    return u_out, s_out
-
-@functools.lru_cache(maxsize=16)
-def _io_perm_tensor(device_str: str) -> torch.Tensor:
-    """Return cached PDG Inverted Ordering permutation [1, 2, 0] on the requested device."""
-    return torch.tensor([1, 2, 0], dtype=torch.long, device=torch.device(device_str))
-
 
 @functools.lru_cache(maxsize=64)
 def _cached_target_log_pulls(
@@ -209,25 +73,10 @@ def _cached_target_log_pulls(
     )
 
 
-def _takagi_neutrino_ordered(
-    M_nu: torch.Tensor, ordering: NeutrinoOrdering
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Return (U_nu_pdg, m_nu_pdg) via Autonne-Takagi factorization in standard PDG
-    eigenstate order (nu_1, nu_2, nu_3):
-      - NO: (s_0, s_1, s_2) -> (m_1, m_2, m_3) with m_1 <= m_2 <= m_3.
-      - IO: permute ascending Takagi by [1, 2, 0] -> (s_1, s_2, s_0) = (m_1, m_2, m_3)
-            so m_3 <= m_1 <= m_2 and U_pmns columns align to PDG (1, 2, 3).
-    """
-    U_asc, s_asc = _takagi_ascending(M_nu)
-    if ordering == "NO":
-        return U_asc, s_asc
-    perm = _io_perm_tensor(str(M_nu.device))
-    return U_asc.index_select(-1, perm), s_asc.index_select(-1, perm)
-
 def _wrap_rad_pi(angle: torch.Tensor) -> torch.Tensor:
     """Wrap angle tensor in radians to (-pi, pi]."""
     return torch.atan2(torch.sin(angle), torch.cos(angle))
+
 
 def _extract_mixing_invariants(U_mix: torch.Tensor) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
@@ -257,17 +106,19 @@ def _extract_mixing_invariants(U_mix: torch.Tensor) -> tuple[
     delta = torch.atan2(J, cos_scaled)
     return abs_U, s12, s23, s13, J, delta
 
+
 def compute_flavor_observables(
     masses: ExtractedMassMatrices,
     *,
     ordering: NeutrinoOrdering = "NO",
 ) -> FlavorObservables:
     """Compute all 18+ flavor & seesaw observables in exact PDG NO or IO convention."""
-    U_u, m_u = _svd_ascending(masses.M_u)
-    U_d, m_d = _svd_ascending(masses.M_d)
-    U_e, m_e = _svd_ascending(masses.M_e)
+    # Single stacked SVD across (M_u, M_d, M_e) avoids 3 separate batched SVD kernel launches
+    U_ude, m_ude = _svd_ascending(torch.stack((masses.M_u, masses.M_d, masses.M_e), dim=0))
+    U_u, U_d, U_e = U_ude[0], U_ude[1], U_ude[2]
+    m_u, m_d, m_e = m_ude[0], m_ude[1], m_ude[2]
     U_nu, m_nu = _takagi_neutrino_ordered(masses.M_nu_light_ev, ordering)
-    _, m_R = _svd_ascending(masses.M_R)
+    m_R = masses.m_R_sv if masses.m_R_sv is not None else _svd_ascending(masses.M_R)[1]
 
     V_ckm = torch.matmul(U_u.transpose(-1, -2), U_d.conj())
     U_pmns = torch.matmul(U_e.transpose(-1, -2), U_nu.conj())
@@ -325,6 +176,7 @@ def compute_flavor_observables(
         majorana_alpha21_rad=alpha21_rad,
         majorana_alpha31_rad=alpha31_rad,
     )
+
 
 def compute_gut_chi2_loss(
     obs: FlavorObservables,
@@ -396,14 +248,18 @@ def compute_gut_chi2_loss(
             Y = yukawas.get(k)
             if Y is not None:
                 pen = pen + torch.sum(torch.relu(torch.abs(Y) - target.max_yukawa_entry) ** 2, dim=(-2, -1))
-                # Basis-invariant spectral norm perturbativity bound ||Y||_2 <= sqrt(4*pi)
-                # For 3x3 skew-symmetric Y120, singular values are degenerate (s, s, 0) with s = ||Y120||_F / sqrt(2)
+                # Basis-invariant spectral norm perturbativity bound ||Y||_2 <= sqrt(4*pi).
+                # For 3x3 skew-symmetric Y120, singular values are (s, s, 0) with s = ||Y120||_F / sqrt(2).
+                # For Y10/Y126, dominant eigenvalue sqrt(lambda_max(Y Y^H)) avoids condition-number loss
+                # (only the largest singular value is needed) and is ~4x faster than svdvals on CUDA.
                 if k == "Y120":
                     spec_norm = torch.sqrt(
                         0.5 * torch.sum(Y.real * Y.real + Y.imag * Y.imag, dim=(-2, -1)) + 1e-30
                     )
                 else:
-                    spec_norm = torch.linalg.svdvals(Y)[..., 0]
+                    gram = torch.matmul(Y, Y.conj().transpose(-1, -2))
+                    eig_max = torch.linalg.eigvalsh(gram)[..., -1]
+                    spec_norm = torch.sqrt(torch.clamp(eig_max, min=0.0) + 1e-30)
                 pen = pen + torch.relu(spec_norm - target.max_yukawa_entry) ** 2
     pen = pen + torch.relu(math.log10(target.min_mr1_gev) - torch.log10(torch.clamp(obs.m_R_gev[..., 0], min=1.0))) ** 2
     pen = pen + torch.relu(torch.log10(torch.clamp(obs.m_R_gev[..., 2], min=1.0)) - math.log10(target.max_mr3_gev)) ** 2
@@ -419,3 +275,16 @@ def compute_gut_chi2_loss(
         "chi2_pmns": chi2_pmns,
         "penalty": pen,
     }
+
+
+__all__ = [
+    "FlavorObservables",
+    "_TakagiAutogradFunction",
+    "_io_perm_tensor",
+    "_svd_ascending",
+    "_takagi_ascending",
+    "_takagi_exact_batch",
+    "_takagi_neutrino_ordered",
+    "compute_flavor_observables",
+    "compute_gut_chi2_loss",
+]

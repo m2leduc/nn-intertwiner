@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import math
+import os
 import time
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -38,6 +39,12 @@ from .packaging import _package_fit_result
 # 5. Main 3-Stage Single-GPU Optimizer & Multi-Config Sweep Driver
 # =============================================================================
 
+# For small/medium FP64 batches (3x3 / 16x16 complex128), multicore AVX LAPACK
+# outperforms cuSOLVER batched SVD on consumer GPUs; larger batches stay on CUDA
+# so datacenter FP64 GPUs (A100/H100) scale naturally.
+STAGE1_CPU_MAX_BATCH_SIZE: int = 256
+
+
 def optimize_spin10_yukawa_texture(
     extractor: DifferentiableSpin10MassExtractor,
     config: OptimizerConfig,
@@ -55,13 +62,17 @@ def optimize_spin10_yukawa_texture(
     """
     t0 = time.perf_counter()
     dev = extractor.device
+    cpu_extractor = extractor.to_cpu_clone()
+    use_cpu_stage1 = dev.type == "cuda" and config.batch_size <= STAGE1_CPU_MAX_BATCH_SIZE
+    stage1_extractor = cpu_extractor if use_cpu_stage1 else extractor
+    stage1_dev = stage1_extractor.device
     base = (
         base_target.with_ordering(config.ordering)
         if base_target is not None
         else GUTTargetBenchmarks.nufit60(config.ordering)
     )
     target = dataclasses.replace(base, weight_pmns_J=config.weight_pmns_J)
-    gen = torch.Generator(device=dev).manual_seed(config.seed + 1009)
+    gen = torch.Generator(device=stage1_dev).manual_seed(config.seed + 1009)
 
     # --- Stage 1: Batched Multi-Start AdamW (Hybrid Top-B when flow_prior provided) ---
     if flow_prior is not None:
@@ -156,64 +167,77 @@ def optimize_spin10_yukawa_texture(
                 m_rand.y126_diag_signs.copy_(y126_keep)
                 m_rand.vL_sign.copy_(vl_keep)
         batched = m_rand
+        if use_cpu_stage1:
+            object.__setattr__(batched, "extractor", stage1_extractor)
+            batched = batched.to(stage1_dev)
     else:
         batched = BatchedSpin10YukawaTexture(
-            extractor,
+            stage1_extractor,
             batch_size=config.batch_size,
             mode=config.mode,
             ordering=config.ordering,
             include_type_ii=config.include_type_ii,
             v_ew_gev=target.v_ew_gev,
             seed=config.seed,
-        ).to(dev)
+        ).to(stage1_dev)
 
     single_warm: BatchedSpin10YukawaTexture | None = None
     if init_state_dict is not None:
         single_warm = BatchedSpin10YukawaTexture(
-            extractor,
+            stage1_extractor,
             batch_size=1,
             mode=config.mode,
             ordering=config.ordering,
             include_type_ii=config.include_type_ii,
             v_ew_gev=target.v_ew_gev,
             seed=config.seed,
-        ).to(dev)
+        ).to(stage1_dev)
         single_warm.load_state_dict(init_state_dict, strict=True)
         _seed_warm_slots(batched, single_warm, max(1, config.batch_size // 2), gen)
 
     opt = _ScaledBatchAdam(batched)
     eta_min = config.adam_lr * 1e-3
-    last_loss_vec = torch.full((config.batch_size,), float("inf"), dtype=torch.float64, device=dev)
+    last_loss_vec = torch.full((config.batch_size,), float("inf"), dtype=torch.float64, device=stage1_dev)
     allow_global_reseed = config.mode != "M3_10_126_120_scpv"
 
-    for step in range(1, config.adam_steps + 1):
-        opt.zero_grad()
-        masses, d = batched.forward_with_yukawas()
-        obs = compute_flavor_observables(masses, ordering=target.ordering)
-        # Mild regularizer ramp during first 20% of Adam lets hierarchy align first
-        ramp = min(1.0, step / max(1.0, 0.2 * config.adam_steps))
-        loss_vec, _ = compute_gut_chi2_loss(
-            obs, target, yukawas=d, reg_weight=config.reg_weight * ramp
-        )
-        last_loss_vec = loss_vec.detach()
-
-        safe_loss = torch.where(torch.isfinite(loss_vec), loss_vec, torch.zeros_like(loss_vec))
-        safe_loss.sum().backward()
-        _clip_grad_per_candidate(batched, config.max_grad_norm, scales=opt.scales)
-        lr_t = eta_min + 0.5 * (config.adam_lr - eta_min) * (
-            1.0 + math.cos(math.pi * (step - 1) / max(1, config.adam_steps))
-        )
-        opt.step(lr_t)
-
-        if (
-            allow_global_reseed
-            and config.reseed_every > 0
-            and (step % config.reseed_every == 0)
-            and step < config.adam_steps
-        ):
-            _reseed_stalled_candidates(
-                batched, opt, last_loss_vec, noise_scale=config.reseed_noise_scale, gen=gen
+    s1_orig_threads: int | None = None
+    if stage1_dev.type == "cpu" and config.adam_steps > 0:
+        s1_threads = min(8, max(1, (os.cpu_count() or 4) // 2))
+        s1_orig_threads = torch.get_num_threads()
+        if s1_orig_threads != s1_threads:
+            torch.set_num_threads(s1_threads)
+    try:
+        for step in range(1, config.adam_steps + 1):
+            opt.zero_grad()
+            masses, d = batched.forward_with_yukawas()
+            obs = compute_flavor_observables(masses, ordering=target.ordering)
+            # Mild regularizer ramp during first 20% of Adam lets hierarchy align first
+            ramp = min(1.0, step / max(1.0, 0.2 * config.adam_steps))
+            loss_vec, _ = compute_gut_chi2_loss(
+                obs, target, yukawas=d, reg_weight=config.reg_weight * ramp
             )
+            last_loss_vec = loss_vec.detach()
+
+            safe_loss = torch.where(torch.isfinite(loss_vec), loss_vec, torch.zeros_like(loss_vec))
+            safe_loss.sum().backward()
+            _clip_grad_per_candidate(batched, config.max_grad_norm, scales=opt.scales)
+            lr_t = eta_min + 0.5 * (config.adam_lr - eta_min) * (
+                1.0 + math.cos(math.pi * (step - 1) / max(1, config.adam_steps))
+            )
+            opt.step(lr_t)
+
+            if (
+                allow_global_reseed
+                and config.reseed_every > 0
+                and (step % config.reseed_every == 0)
+                and step < config.adam_steps
+            ):
+                _reseed_stalled_candidates(
+                    batched, opt, last_loss_vec, noise_scale=config.reseed_noise_scale, gen=gen
+                )
+    finally:
+        if s1_orig_threads is not None and torch.get_num_threads() != s1_orig_threads:
+            torch.set_num_threads(s1_orig_threads)
 
     # Rank final Adam candidates with full regularizer weight
     with torch.no_grad():
@@ -256,7 +280,6 @@ def optimize_spin10_yukawa_texture(
             top_indices = [int(i) for i in order[:k_polish]]
 
     # --- Stage 2: Top-K High-Precision L-BFGS Polish (Offloaded & Parallelized on CPU) ---
-    cpu_extractor = extractor.to_cpu_clone()
     stage2_candidates: list[BatchedSpin10YukawaTexture] = [
         _extract_single_candidate(batched, int(idx), target_extractor=cpu_extractor)
         for idx in top_indices

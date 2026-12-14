@@ -55,6 +55,7 @@ from .proposal_policy import (
     evaluate_rg_and_lepto_step,
     merge_secondary_fits,
     resolve_repair_grid_key,
+    should_abort_stalled_shooting,
     should_force_cold_start,
     update_sector_streak,
 )
@@ -364,10 +365,23 @@ class YukawaProposalAddon:
                 best_next_target = cur_target
                 best_next_lam = cur_lam_gut
 
-            # Stop early if Landau pole hit or already tightly converged at M_Z
+            # Stop early if Landau pole hit, tightly converged at M_Z, or provably stalled
             if rt.rg_result.hit_landau_pole:
                 break
             if pkg.accepted and rt.accepted and rt.chi2_mz_total <= 0.5 * cfg_hp.max_mz_chi2_accept:
+                break
+            cur_best_mz = (
+                best_tuple[2].chi2_mz_total
+                if (best_tuple is not None and math.isfinite(best_tuple[2].chi2_mz_total))
+                else float("inf")
+            )
+            if should_abort_stalled_shooting(chi2_mz_hist, s_idx=s_idx, best_mz=cur_best_mz):
+                logger.info(
+                    "Early-stopping stalled shooting for %s at s_idx=%d (best_mz=%.1f).",
+                    cfg.label,
+                    s_idx,
+                    cur_best_mz,
+                )
                 break
 
             # Shooting update: refine GUT targets using exact 2-loop UV->IR running factors
