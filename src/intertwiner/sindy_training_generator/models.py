@@ -20,17 +20,26 @@ SystemFamily = Literal[
     "sm_rg_2loop_3d",
     "osc_incomm_4d",
     "henon_heiles_4d",
+    "rigid_osc_5d",
     "iso_anharm_6d",
     "osc_incomm_6d",
     "coupled_sm_rg_1loop_7d",
     "coupled_sm_rg_2loop_7d",
+    "iso_osc_8d",
 ]
+
+# Held-out families with genuinely unseen ambient dimensions (D=5, D=8; training uses D in {2,3,4,6,7})
+UNSEEN_DIM_FAMILIES: tuple[SystemFamily, ...] = (
+    "rigid_osc_5d",
+    "iso_osc_8d",
+)
 
 # Genuinely held-out unseen dynamical families (never included in default training families)
 HELD_OUT_FAMILIES: tuple[SystemFamily, ...] = (
     "lotka_volterra_2d",
     "lorenz_3d",
     "osc_incomm_6d",
+    *UNSEEN_DIM_FAMILIES,
 )
 
 MAX_AMBIENT_DIM = 8

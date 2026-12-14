@@ -288,3 +288,96 @@ class _HighDimFamilyMixin:
             X_noisy=X_n, dX_noisy=dX_n, noise_level=nl,
             invariant_items=tuple(inv_items), term_items=term_items,
         )
+
+    def _sample_rigid_osc_5d(self, nl: float) -> SINDyTrajectorySample:
+        """Unseen ambient D=5, d_int=2: 3D Euler rigid body + incommensurate 2D harmonic oscillator."""
+        rng = self.rng
+        invI = np.array([1.0, 0.5, 1.0 / 3.5], dtype=np.float64)
+        w_osc = math.sqrt(2.0)
+        w2 = w_osc * w_osc
+        l0 = rng.uniform(0.5, 1.2, size=3) * rng.choice([-1.0, 1.0], size=3)
+        qp0 = rng.uniform(0.5, 1.2, size=2) * rng.choice([-1.0, 1.0], size=2)
+        x0 = np.concatenate([l0, qp0], axis=0)
+
+        def _rhs_5d(x: np.ndarray) -> np.ndarray:
+            lv = x[:3]
+            d_lv = np.cross(lv, invI * lv)
+            return np.array([d_lv[0], d_lv[1], d_lv[2], x[4], -w2 * x[3]], dtype=np.float64)
+
+        t, X, dX = _rk4_integrate(_rhs_5d, x0, (0.0, 28.0), max(144, self.n_points))
+        X_n, dX_n = self._add_noise(t, X, dX, nl)
+        bad_w = np.array([1.0, 0.58, 0.25], dtype=np.float64)
+        inv_items = [
+            _eval_invariant_item(
+                "C_casimir_5d", True, "exact_casimir",
+                lambda A: np.sum(A[:, :3] ** 2, axis=-1),
+                lambda A: np.column_stack([2.0 * A[:, :3], np.zeros((len(A), 2))]),
+                X_n, dX_n, t, complexity_nodes=9,
+            ),
+            _eval_invariant_item(
+                "H_osc_5d", True, "exact_hamiltonian",
+                lambda A: 0.5 * (A[:, 4] ** 2 + w2 * A[:, 3] ** 2),
+                lambda A: np.column_stack([np.zeros((len(A), 3)), w2 * A[:, 3], A[:, 4]]),
+                X_n, dX_n, t, complexity_nodes=8,
+            ),
+            _eval_invariant_item(
+                "H_rot_broken_5d", False, "cegar_broken_inertia",
+                lambda A: 0.5 * np.sum(bad_w * (A[:, :3] ** 2), axis=-1),
+                lambda A: np.column_stack([bad_w * A[:, :3], np.zeros((len(A), 2))]),
+                X_n, dX_n, t, complexity_nodes=9,
+            ),
+        ]
+        return SINDyTrajectorySample(
+            system_family="rigid_osc_5d", ambient_dim=5, true_intrinsic_dim=2,
+            symbol_names=("L1", "L2", "L3", "q", "p"),
+            t_grid=t, X_clean=X, dX_clean=dX,
+            X_noisy=X_n, dX_noisy=dX_n, noise_level=nl,
+            invariant_items=tuple(inv_items), term_items=(),
+        )
+
+    def _sample_iso_osc_8d(self, nl: float) -> SINDyTrajectorySample:
+        """Unseen ambient D=8, d_int=3: 6D SO(3) isotropic anharmonic oscillator + incommensurate 2D oscillator."""
+        rng = self.rng
+        w2 = 2.0  # omega = sqrt(2)
+        q0 = rng.uniform(0.45, 1.0, size=4) * rng.choice([-1.0, 1.0], size=4)
+        p0 = rng.uniform(0.45, 1.0, size=4) * rng.choice([-1.0, 1.0], size=4)
+
+        def _grad_v_8d(q: np.ndarray) -> np.ndarray:
+            r2 = float(np.dot(q[:3], q[:3]))
+            g3 = (1.0 + r2) * q[:3]
+            return np.array([g3[0], g3[1], g3[2], w2 * q[3]], dtype=np.float64)
+
+        t, X, dX = _verlet_integrate(_grad_v_8d, q0, p0, (0.0, 42.0), max(220, self.n_points), substeps=12)
+        X_n, dX_n = self._add_noise(t, X, dX, nl)
+        inv_items = [
+            _eval_invariant_item(
+                "J1_so3_8d", True, "exact_so3_angular_momentum",
+                lambda A: A[:, 1] * A[:, 6] - A[:, 2] * A[:, 5],
+                lambda A: np.column_stack([
+                    np.zeros(len(A)), A[:, 6], -A[:, 5], np.zeros(len(A)),
+                    np.zeros(len(A)), -A[:, 2], A[:, 1], np.zeros(len(A)),
+                ]),
+                X_n, dX_n, t, complexity_nodes=12,
+            ),
+            _eval_invariant_item(
+                "H_osc_8d", True, "exact_hamiltonian",
+                lambda A: 0.5 * (A[:, 7] ** 2 + w2 * A[:, 3] ** 2),
+                lambda A: np.column_stack([
+                    np.zeros((len(A), 3)), w2 * A[:, 3], np.zeros((len(A), 3)), A[:, 7],
+                ]),
+                X_n, dX_n, t, complexity_nodes=8,
+            ),
+            _eval_invariant_item(
+                "H_iso_harmonic_approx_8d", False, "cegar_harmonic_approx",
+                lambda A: 0.5 * (np.sum(A[:, :3] ** 2, axis=-1) + np.sum(A[:, 4:7] ** 2, axis=-1)),
+                lambda A: np.column_stack([A[:, :3], np.zeros(len(A)), A[:, 4:7], np.zeros(len(A))]),
+                X_n, dX_n, t, complexity_nodes=12,
+            ),
+        ]
+        return SINDyTrajectorySample(
+            system_family="iso_osc_8d", ambient_dim=8, true_intrinsic_dim=3,
+            symbol_names=("q1", "q2", "q3", "q4", "p1", "p2", "p3", "p4"),
+            t_grid=t, X_clean=X, dX_clean=dX,
+            X_noisy=X_n, dX_noisy=dX_n, noise_level=nl,
+            invariant_items=tuple(inv_items), term_items=(),
+        )

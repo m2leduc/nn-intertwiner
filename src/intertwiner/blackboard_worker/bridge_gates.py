@@ -17,6 +17,7 @@ from intertwiner.equivariant_simplicial_gnn import (
     compute_wl_complex_hash,
 )
 
+from .dynamical_witness import build_qec_witness_fields
 from .models import (
     EpistemicState,
     GateEvaluationResult,
@@ -125,6 +126,9 @@ class _BridgeAndComplexGateMixin:
         ).hexdigest()
 
         if failures:
+            cx_witness: dict[str, Any] = {"violation": failures[0]["violation"], "failures": failures}
+            if spec.complex_type == "TANNER_QEC":
+                cx_witness.update(build_qec_witness_fields(spec))
             return GateEvaluationResult(
                 target_hash=target_hash,
                 verifier_engine="CHAIN_COMPLEX",
@@ -132,7 +136,7 @@ class _BridgeAndComplexGateMixin:
                 granted_state=None,
                 checked_axioms=axioms,
                 proof_or_log_hash=log_hash,
-                counterexample_witness={"violation": failures[0]["violation"], "failures": failures},
+                counterexample_witness=cx_witness,
                 elapsed_ms=0,
             )
         return GateEvaluationResult(

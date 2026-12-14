@@ -8,7 +8,6 @@ from collections.abc import Sequence
 from fractions import Fraction
 from typing import Any
 
-import numpy as np
 import sympy as sp
 from pydantic import ValidationError
 
@@ -16,6 +15,7 @@ from pydantic import ValidationError
 from intertwiner.blackboard_ast import ast_to_sympy, canonicalize_ast
 from intertwiner.jet_sindy_poincare import DynamicalInvariantSpec
 
+from .dynamical_witness import check_jacobian_independence, enrich_dynamical_drift_witness
 from .models import (
     _MAX_STAGE1_AST_NODES,
     GateEvaluationResult,
@@ -70,6 +70,11 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                 })
 
         if failures:
+            witness_out: dict[str, Any] = {"violation": failures[0]["violation"], "failures": failures}
+            if failures[0]["violation"] == "INVARIANT_DRIFT_EXCEEDED":
+                witness_out = enrich_dynamical_drift_witness(
+                    witness_out, spec=spec, worst_idx=int(failures[0].get("invariant_index", 0))
+                )
             return GateEvaluationResult(
                 target_hash=target_hash,
                 verifier_engine="SYMPY",
@@ -77,7 +82,7 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                 granted_state=None,
                 checked_axioms=axioms + ["INVARIANT_DRIFT_BOUND"],
                 proof_or_log_hash=_safe_json_sha256(failures),
-                counterexample_witness={"violation": failures[0]["violation"], "failures": failures},
+                counterexample_witness=witness_out,
                 elapsed_ms=0,
             )
         return None
@@ -162,6 +167,8 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                     max_probe_drift = max(max_probe_drift, abs(val) / term_scale)
 
             inv_gradients: list[list[sp.Expr]] = []
+            worst_inv_idx = 0
+            worst_inv_drift = -1.0
             for idx, inv in enumerate(spec.conserved_invariants):
                 if _ast_node_count(inv.expr) > _MAX_STAGE1_AST_NODES:
                     failures.append({"violation": "AST_COMPLEXITY_EXCEEDED", "invariant_index": idx})
@@ -187,6 +194,7 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                 lie_deriv = sp.Add(*term_list) if term_list else sp.Integer(0)
                 if not _is_sympy_zero(lie_deriv):
                     all_exact_zero = False
+                    before_d = max_probe_drift
                     _probe_rel_drift(
                         sp.expand(lie_deriv),
                         term_list,
@@ -194,26 +202,13 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                         "LIE_DERIVATIVE_NONFINITE",
                         {"invariant_index": idx},
                     )
+                    if max_probe_drift >= before_d and max_probe_drift > worst_inv_drift:
+                        worst_inv_drift = max_probe_drift
+                        worst_inv_idx = idx
 
             # Check functional independence of multiple conserved invariants via Jacobian rank
             if not failures and len(inv_gradients) >= 2:
-                max_jac_rank = 0
-                for pt in probe_pts[:4]:
-                    j_mat = np.zeros((len(inv_gradients), len(sym_list)), dtype=np.complex128)
-                    valid_pt = True
-                    for r_idx, grad_row in enumerate(inv_gradients):
-                        for c_idx, g_expr in enumerate(grad_row):
-                            gv = complex(g_expr.evalf(subs=pt))
-                            if not (math.isfinite(gv.real) and math.isfinite(gv.imag)):
-                                valid_pt = False
-                                break
-                            j_mat[r_idx, c_idx] = gv
-                        if not valid_pt:
-                            break
-                    if valid_pt:
-                        sv = np.linalg.svd(j_mat, compute_uv=False)
-                        tol_sv = max(1e-9, 1e-9 * float(sv[0])) if sv.size > 0 else 1e-9
-                        max_jac_rank = max(max_jac_rank, int(np.sum(sv > tol_sv)))
+                max_jac_rank = check_jacobian_independence(inv_gradients, probe_pts[:4])
                 if max_jac_rank < len(inv_gradients):
                     failures.append({
                         "violation": "REDUNDANT_CONSERVED_INVARIANTS",
@@ -361,11 +356,18 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                     counterexample_witness=None,
                     elapsed_ms=0,
                 )
-            drift_witness: dict[str, Any] = {
-                "violation": "INVARIANT_DRIFT_EXCEEDED",
-                "computed_lie_derivative_norm": max_probe_drift,
-                "limit": drift_limit,
-            }
+            drift_witness = enrich_dynamical_drift_witness(
+                {
+                    "violation": "INVARIANT_DRIFT_EXCEEDED",
+                    "computed_lie_derivative_norm": max_probe_drift,
+                    "limit": drift_limit,
+                },
+                spec=spec,
+                worst_idx=worst_inv_idx,
+                vf_sym=vf_sym,
+                sym_list=sym_list,
+                probe_pts=probe_pts,
+            )
             return GateEvaluationResult(
                 target_hash=target_hash,
                 verifier_engine="SYMPY",

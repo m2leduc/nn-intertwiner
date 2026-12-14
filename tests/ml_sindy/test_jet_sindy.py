@@ -365,3 +365,248 @@ def test_jet_sindy_pass6_betti_stlsq_symmetries_poincare_lyapunov_edmd(
         pack_jet_trajectories([trajs_small[0], []])
     with pytest.raises(ValueError, match="manifold_traj_index=5 out of range"):
         analyze_jet_trajectories([trajs_small[0]], manifold_traj_index=5)
+
+
+def test_part3_dimension_agnostic_poincare_invariance_unseen_dims_and_legacy_resume(
+    tmp_path: Path,
+) -> None:
+    """Part 3 (#8): O(D) + padding + isometric embedding invariance, unseen D=5/8 families, and legacy resume skip."""
+    import asyncio
+
+    from intertwiner.cli.train_targets import _train_sindy_target
+    from intertwiner.sindy_training_generator import (
+        POINCARE_ENCODER_TYPE,
+        UNSEEN_DIM_FAMILIES,
+        compute_multiscale_pca_spectrum,
+    )
+
+    rng = np.random.default_rng(123)
+    gen = SINDyTrajectoryGenerator(n_points=72, seed=42, device=torch.device("cpu"))
+    p_net = AmortizedAIPoincareEstimator().eval()
+
+    # 1. Exact O(D) rotation, padding-length, and isometric R^3 -> R^5 / R^8 embedding invariance
+    tr3 = gen.generate_family_sample("euler_rigid_3d", noise_level=0.0)
+    X3 = tr3.X_clean
+    q3, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+    X3_rot = X3 @ q3.T
+
+    X5_emb = np.zeros((len(X3), 5), dtype=np.float64)
+    X5_emb[:, :3] = X3
+    q5, _ = np.linalg.qr(rng.normal(size=(5, 5)))
+    X5_rot = X5_emb @ q5.T
+
+    X8_emb = np.zeros((len(X3), 8), dtype=np.float64)
+    X8_emb[:, :3] = X3
+    q8, _ = np.linalg.qr(rng.normal(size=(8, 8)))
+    X8_rot = X8_emb @ q8.T
+
+    def _ctx_and_dim(X: np.ndarray, pad_to: int | None) -> tuple[torch.Tensor, float]:
+        sp = compute_multiscale_pca_spectrum(X, pad_to=pad_to)
+        with torch.no_grad():
+            tok = torch.tensor(sp.tokens, dtype=torch.float64).unsqueeze(0)
+            msk = torch.tensor(sp.token_mask, dtype=torch.float64).unsqueeze(0)
+            sm = torch.tensor(sp.summaries, dtype=torch.float64).unsqueeze(0)
+            ctx = p_net.encode_context(tok, msk, sm)
+            d_est = float(
+                p_net.predict_intrinsic_dim(tok, msk, sm, torch.tensor([float(X.shape[1])], dtype=torch.float64), ctx=ctx)[0].item()
+            )
+            return ctx, d_est
+
+    ctx_base, d_base = _ctx_and_dim(X3, pad_to=None)
+    ctx_pad8, d_pad8 = _ctx_and_dim(X3, pad_to=8)
+    ctx_pad14, d_pad14 = _ctx_and_dim(X3, pad_to=14)
+    ctx_rot3, d_rot3 = _ctx_and_dim(X3_rot, pad_to=None)
+    ctx_emb5, d_emb5 = _ctx_and_dim(X5_rot, pad_to=None)
+    ctx_emb8, d_emb8 = _ctx_and_dim(X8_rot, pad_to=None)
+
+    for other_ctx, other_d in (
+        (ctx_pad8, d_pad8),
+        (ctx_pad14, d_pad14),
+        (ctx_rot3, d_rot3),
+        (ctx_emb5, d_emb5),
+        (ctx_emb8, d_emb8),
+    ):
+        torch.testing.assert_close(other_ctx, ctx_base, rtol=1e-11, atol=1e-11)
+        assert other_d == pytest.approx(d_base, rel=1e-11, abs=1e-11)
+
+    # Arbitrary ambient dim D=10 > MAX_AMBIENT_DIM=8 works cleanly without crashing
+    X10 = np.zeros((len(X3), 10), dtype=np.float64)
+    X10[:, :3] = X3
+    est10 = p_net.estimate_trajectory_manifold(X10, device=torch.device("cpu"))
+    assert est10["ambient_dim"] == 10
+    assert est10["denoise_mse_ratio"] is None
+    assert math.isfinite(est10["intrinsic_dim_est"])
+
+    # 2. Unseen ambient-dimension families (D=5, D=8) have exact invariants + CEGAR negatives
+    assert UNSEEN_DIM_FAMILIES == ("rigid_osc_5d", "iso_osc_8d")
+    for fam, exp_D, exp_d in (("rigid_osc_5d", 5, 2), ("iso_osc_8d", 8, 3)):
+        sample = gen.generate_family_sample(fam, noise_level=0.0)
+        assert sample.ambient_dim == exp_D
+        assert sample.true_intrinsic_dim == exp_d
+        exact_invs = [it for it in sample.invariant_items if it.is_exact]
+        neg_invs = [it for it in sample.invariant_items if not it.is_exact]
+        assert len(exact_invs) >= 2 and len(neg_invs) >= 1
+        assert all(it.max_rel_drift < 1e-3 for it in exact_invs)
+        assert all(it.max_rel_drift > 1e-2 for it in neg_invs)
+
+    # 3. Training emits unseen_dim_mae + arch_config["encoder_type"] == "set_attention", and skips legacy ckpt on resume
+    ckpt_store = ContentAddressedCheckpointStore(tmp_path / "legacy_sindy")
+    legacy_dummy = torch.nn.Linear(4, 2, dtype=torch.float64)
+    ckpt_store.save(
+        legacy_dummy,
+        model_family="amortized_ai_poincare",
+        producer_module="jet_sindy",
+        step=5,
+        metrics={"final_dim_mae": 0.4},
+        curriculum=gen.curriculum,
+        arch_config={"max_dim": 8, "geom_dim": 72, "ctx_dim": 32, "hidden_dim": 96},
+    )
+    res_dict, _ = asyncio.run(
+        _train_sindy_target(
+            ckpt_store=ckpt_store,
+            blob_store=None,
+            dsn=None,
+            steps=3,
+            batch_size=4,
+            fam_seed=42,
+            device=torch.device("cpu"),
+            feedback_limit=8,
+            resume=True,
+            fam_cursor=0,
+        )
+    )
+    assert math.isfinite(res_dict["metrics"]["unseen_dim_mae"])
+    man_p = res_dict["manifests"]["amortized_poincare"]
+    meta_p = ckpt_store.load_metadata(man_p["checkpoint_hash"])
+    assert meta_p["arch_config"]["encoder_type"] == POINCARE_ENCODER_TYPE
+
+
+def test_part3_sindy_real_counterexample_witness_and_blob_resolution(tmp_path: Path) -> None:
+    """Part 3 (#6): dynamical gate emits 16-D invariant_features & SINDy resolves real JET blobs."""
+    from intertwiner.blackboard_ast import Op, Rat, Sym
+    from intertwiner.blackboard_worker import VerificationGateDispatcher
+    from intertwiner.jet_sindy_poincare import CandidateInvariant, DynamicalInvariantSpec, SymbolDecl
+
+    # 1. Real verifier gate enriches INVARIANT_DRIFT_EXCEEDED with 16-D invariant_features + AST + source hash
+    src_hash = "c" * 64
+    h_bad = Op(
+        "add",
+        Op("pow", Sym("x"), Rat(2)),
+        Op("mul", Rat(2), Op("pow", Sym("y"), Rat(2))),
+    )  # non-conserved under dx=y, dy=-x
+    spec = DynamicalInvariantSpec(
+        source_complex_hash=src_hash,
+        phase_symbols=[SymbolDecl(name="x", domain="real"), SymbolDecl(name="y", domain="real")],
+        jet_order=1,
+        ambient_dim=2,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=1,
+        noise_scale_plateau=(1e-3, 1e-1),
+        vector_field_ast={"x": Sym("y"), "y": Op("mul", Rat(-1), Sym("x"))},
+        conserved_invariants=[CandidateInvariant(expr=h_bad, complexity_nodes=7, max_drift_dh_dt=1e-6)],
+    )
+    disp = VerificationGateDispatcher(drift_tol=1e-3)
+    gate_res = disp.evaluate(
+        artifact_kind="DYNAMICAL_INVARIANT",
+        canonical_hash="a" * 64,
+        payload=spec.model_dump(mode="json"),
+    )
+    assert gate_res.verdict == "FAIL"
+    assert gate_res.counterexample_witness is not None
+    w = gate_res.counterexample_witness
+    assert w["violation"] == "INVARIANT_DRIFT_EXCEEDED"
+    assert w["source_complex_hash"] == src_hash
+    assert w["symbol_names"] == ["x", "y"]
+    assert "failed_invariant_ast" in w
+    assert "invariant_features" in w
+    assert len(w["invariant_features"]) == 16
+    assert all(math.isfinite(v) for v in w["invariant_features"])
+
+    gen = SINDyTrajectoryGenerator(n_points=48, seed=7, device=torch.device("cpu"))
+    cx_direct = gen.format_counterexample_with_store(
+        CounterexampleRow(
+            feedback_id=1,
+            target_hash="a" * 64,
+            target_producer="jet_sindy",
+            violation_code="INVARIANT_DRIFT_EXCEEDED",
+            witness=w,
+        ),
+        blob_store=None,
+    )
+    assert cx_direct is not None
+    assert cx_direct["replay_source"] == "witness"
+    assert cx_direct["invariant_features"] == pytest.approx(w["invariant_features"], rel=1e-12)
+
+    # 2. Strip invariant_features and store a real JET_TRAJECTORY_ENSEMBLE blob linked via target_hash
+    blob_store = LocalArtifactStore(tmp_path / "jet_ce_blobs")
+    t_grid = np.linspace(0.0, 6.0, 48)
+    samples = [
+        JetSpaceSample(
+            scale_log_mu=float(ti),
+            jet_order=1,
+            jets={"x": [float(math.cos(ti)), float(-math.sin(ti))], "y": [float(-math.sin(ti)), float(-math.cos(ti))]},
+        )
+        for ti in t_grid
+    ]
+    rec = blob_store.put_jet_trajectories(samples, extra_metadata={"artifact_hash": "b" * 64})
+
+    # Path A: blob + failed_invariant_ast
+    w_no_feats = {k: v for k, v in w.items() if k != "invariant_features"}
+    cx_blob_ast = gen.format_counterexample_with_store(
+        CounterexampleRow(
+            feedback_id=2,
+            target_hash="b" * 64,
+            target_producer="jet_sindy",
+            violation_code="INVARIANT_DRIFT_EXCEEDED",
+            witness=w_no_feats,
+        ),
+        blob_store=blob_store,
+    )
+    assert cx_blob_ast is not None
+    assert cx_blob_ast["replay_source"] == "blob_store"
+    assert cx_blob_ast["blob_hash"] == rec.blob_hash
+    assert len(cx_blob_ast["invariant_features"]) == 16
+    assert all(math.isfinite(v) for v in cx_blob_ast["invariant_features"])
+
+    # Path B: blob without failed_invariant_ast (SVD candidate extraction on real stored trajectory)
+    cx_blob_svd = gen.format_counterexample_with_store(
+        CounterexampleRow(
+            feedback_id=3,
+            target_hash="b" * 64,
+            target_producer="jet_sindy",
+            violation_code="LEAN4_PROOF_REJECTED",
+            witness={},
+        ),
+        blob_store=blob_store,
+    )
+    assert cx_blob_svd is not None
+    assert cx_blob_svd["replay_source"] == "blob_store"
+    assert cx_blob_svd["blob_hash"] == rec.blob_hash
+    assert len(cx_blob_svd["invariant_features"]) == 16
+    assert all(math.isfinite(v) for v in cx_blob_svd["invariant_features"])
+
+    # Fallback when no matching blob exists and JACOBI_IDENTITY_FAILED returns None
+    cx_fallback = gen.format_counterexample_with_store(
+        CounterexampleRow(
+            feedback_id=4,
+            target_hash="e" * 64,
+            target_producer="jet_sindy",
+            violation_code="LEAN4_PROOF_REJECTED",
+            witness={},
+        ),
+        blob_store=blob_store,
+    )
+    assert cx_fallback is not None and cx_fallback["replay_source"] == "synthetic_violation_augmentation"
+    assert (
+        gen.format_counterexample_with_store(
+            CounterexampleRow(
+                feedback_id=5,
+                target_hash="b" * 64,
+                target_producer="jet_sindy",
+                violation_code="JACOBI_IDENTITY_FAILED",
+                witness={},
+            ),
+            blob_store=blob_store,
+        )
+        is None
+    )

@@ -218,3 +218,87 @@ def test_gnn_mid_trajectory_stalled_flow_preserves_earlier_betas() -> None:
         s.beta_estimates is not None and abs(s.beta_estimates["a_su2_plaq"]) > 1e-6
         for s in art.spec.rg_trajectory
     )
+
+
+def test_part3_qec_real_counterexample_witness_true_error_roundtrip() -> None:
+    """Part 3 (#6): QEC experiment & DISCRETE_COMPLEX gate emit real true_error consumed by QEC generator."""
+    from intertwiner._contracts import CounterexampleRow
+    from intertwiner.blackboard_worker import VerificationGateDispatcher
+    from intertwiner.equivariant_simplicial_gnn import (
+        DiscreteComplexSpec,
+        TorusCellComplex2D,
+        run_qec_tanner_rg_experiment,
+    )
+
+    alg_ref = AlgebraicSpecRef(canonical_hash="z2_toric", cartan_type="U1")
+    qec_art = run_qec_tanner_rg_experiment(
+        alg_ref, L=4, lattice_sizes=(4,), p_bare=0.09, n_shots=64, seed=19, device=torch.device("cpu")
+    )
+    assert qec_art.spec.qec_witness is not None
+    qw = qec_art.spec.qec_witness
+    assert qw["code_name"] == "toric_d4"
+    assert len(qw["true_error"]) == 32
+    assert set(qw["true_error"]).issubset({0, 1})
+
+    # Corrupt d2 so d1 @ d2 != 0 over GF(2) and verify gate emits real true_error + code_name
+    cplx4 = TorusCellComplex2D(4, device=torch.device("cpu"))
+    bad_d2 = SparseMatrixCSR.from_coo(
+        cplx4.d2_gf2.shape, [(0, 0, 1)], field="GF2"
+    )
+    bad_spec_with_qw = DiscreteComplexSpec(
+        complex_type="TANNER_QEC",
+        canonical_graph_hash=cplx4.canonical_graph_hash_gf2,
+        max_dim=2,
+        boundary_ops={1: cplx4.hx_gf2, 2: bad_d2},
+        code_params={"n": cplx4.n1, "k": 2, "d_bound": 4},
+        qec_witness=qw,
+    )
+    disp = VerificationGateDispatcher()
+    res_qw = disp.evaluate(
+        artifact_kind="DISCRETE_COMPLEX",
+        canonical_hash="d" * 64,
+        payload=bad_spec_with_qw.model_dump(mode="json"),
+    )
+    assert res_qw.verdict == "FAIL"
+    assert res_qw.counterexample_witness is not None
+    assert res_qw.counterexample_witness["violation"] == "BOUNDARY_SQUARED_NONZERO"
+    assert res_qw.counterexample_witness["code_name"] == "toric_d4"
+    assert res_qw.counterexample_witness["true_error"] == qw["true_error"]
+
+    # Feed real verifier witness into QECTannerTrainingGenerator -> replay_source == "witness"
+    qec_gen = QECTannerTrainingGenerator(shots_per_batch=16, seed=5, device=torch.device("cpu"))
+    fmt_qw = qec_gen.format_counterexample(
+        CounterexampleRow(
+            feedback_id=10,
+            target_hash="d" * 64,
+            target_producer="equivariant_gnn",
+            violation_code="BOUNDARY_SQUARED_NONZERO",
+            witness=res_qw.counterexample_witness,
+        )
+    )
+    assert fmt_qw is not None
+    assert fmt_qw["replay_source"] == "witness"
+    assert fmt_qw["code_name"] == "toric_d4"
+    assert fmt_qw["true_error"] == qw["true_error"]
+
+    # Also without pre-attached qec_witness: gate derives concrete violating qubit support from d1 @ d2 != 0
+    bad_spec_no_qw = bad_spec_with_qw.model_copy(update={"qec_witness": None})
+    res_derived = disp.evaluate(
+        artifact_kind="DISCRETE_COMPLEX",
+        canonical_hash="e" * 64,
+        payload=bad_spec_no_qw.model_dump(mode="json"),
+    )
+    assert res_derived.verdict == "FAIL" and res_derived.counterexample_witness is not None
+    fmt_derived = qec_gen.format_counterexample(
+        CounterexampleRow(
+            feedback_id=11,
+            target_hash="e" * 64,
+            target_producer="equivariant_gnn",
+            violation_code="BOUNDARY_SQUARED_NONZERO",
+            witness=res_derived.counterexample_witness,
+        )
+    )
+    assert fmt_derived is not None
+    assert fmt_derived["replay_source"] == "witness"
+    assert len(fmt_derived["true_error"]) == 32
+    assert sum(fmt_derived["true_error"]) >= 1

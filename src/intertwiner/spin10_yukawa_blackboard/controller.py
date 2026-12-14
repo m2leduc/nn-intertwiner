@@ -325,7 +325,11 @@ class YukawaOuterSearchController(OuterSearchController):
                 if not jet_segs and rt_anc.jet_samples:
                     jet_segs = [list(rt_anc.jet_samples)]
                 if jet_segs:
-                    rec_j = await asyncio.to_thread(self.blob_store.put_jet_trajectories, jet_segs)
+                    rec_j = await asyncio.to_thread(
+                        self.blob_store.put_jet_trajectories,
+                        jet_segs,
+                        extra_metadata={"artifact_hash": h_rg_pre},
+                    )
                     staged_blobs.append((rec_j, h_rg_pre, "sindy_jets"))
 
         # Submit primary + bonus pairs and all PostgreSQL blob links atomically on one connection

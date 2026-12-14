@@ -13,8 +13,9 @@ from intertwiner.training_generators_base import (
 )
 
 from .generator import SINDyTrajectoryGenerator
-from .models import HELD_OUT_FAMILIES, SINDyTrajectorySample
+from .models import HELD_OUT_FAMILIES, UNSEEN_DIM_FAMILIES, SINDyTrajectorySample
 from .models_nn import (
+    POINCARE_ENCODER_TYPE,
     AmortizedAIPoincareEstimator,
     SINDyPrunerNet,
     compute_multiscale_pca_spectrum,
@@ -54,7 +55,9 @@ def _run_sindy_training_loop(
         trajs = list(mb.synthetic) + list(mb.verified_positives)
 
         # --- Step A: Amortized AI Poincare (Denoising Score on X_clean + Intrinsic Dim) ---
-        geom_list = []
+        tok_list = []
+        tok_mask_list = []
+        sum_list = []
         amb_list = []
         d_true_list = []
         x_clean_list = []
@@ -63,7 +66,10 @@ def _run_sindy_training_loop(
         for tr in trajs:
             # Supervise denoiser strictly on clean manifold coordinates X_clean
             X_clean_pad, mask_np, _, _ = standardize_and_pad_trajectory(tr.X_clean, max_dim=p_net.max_dim)
-            geom_list.append(compute_multiscale_pca_spectrum(tr.X_noisy, max_dim=p_net.max_dim))
+            spec = compute_multiscale_pca_spectrum(tr.X_noisy, pad_to=p_net.max_dim)
+            tok_list.append(spec.tokens)
+            tok_mask_list.append(spec.token_mask)
+            sum_list.append(spec.summaries)
             amb_list.append(float(tr.ambient_dim))
             d_true_list.append(float(tr.true_intrinsic_dim))
             # Sample a random contiguous window across long trajectories (full phase coverage)
@@ -72,13 +78,15 @@ def _run_sindy_training_loop(
             x_clean_list.append(X_clean_pad[start_w : start_w + win_len])
             mask_list.append(mask_np)
 
-        geom_t = torch.tensor(np.stack(geom_list, axis=0), dtype=torch.float64, device=dev)      # (B, G)
-        amb_t = torch.tensor(amb_list, dtype=torch.float64, device=dev)                          # (B,)
-        d_true_t = torch.tensor(d_true_list, dtype=torch.float64, device=dev)                    # (B,)
+        tok_t = torch.tensor(np.stack(tok_list, axis=0), dtype=torch.float64, device=dev)
+        tok_m_t = torch.tensor(np.stack(tok_mask_list, axis=0), dtype=torch.float64, device=dev)
+        sum_t = torch.tensor(np.stack(sum_list, axis=0), dtype=torch.float64, device=dev)
+        amb_t = torch.tensor(amb_list, dtype=torch.float64, device=dev)
+        d_true_t = torch.tensor(d_true_list, dtype=torch.float64, device=dev)
 
         opt_p.zero_grad(set_to_none=True)
-        ctx = p_net.encode_context(geom_t)                                                       # (B, C)
-        d_pred_t = p_net.predict_intrinsic_dim(geom_t, amb_t, ctx=ctx)
+        ctx = p_net.encode_context(tok_t, tok_m_t, sum_t)
+        d_pred_t = p_net.predict_intrinsic_dim(tok_t, tok_m_t, sum_t, amb_t, ctx=ctx)
         dim_mask = d_true_t > 0
         if bool(dim_mask.any()):
             loss_dim = F_nn.smooth_l1_loss(d_pred_t[dim_mask], d_true_t[dim_mask], beta=0.25)
@@ -103,7 +111,7 @@ def _run_sindy_training_loop(
             sig = torch.exp(log_sig)
             eps_n = torch.randn(x_c.shape, dtype=torch.float64, device=dev, generator=t_gen) * m_b
             x_tilde = x_c + sig * eps_n
-            x_hat = p_net.denoise(x_tilde, m_b, log_sig, ctx[b_idx : b_idx + 1].detach().expand(P, -1))
+            x_hat = p_net.denoise(x_tilde, m_b, log_sig, ctx[b_idx : b_idx + 1].expand(P, -1))
             # Scale-normalized denoising score objective: E[ ||(x_hat - x_c)/sigma||^2 ]
             denom = torch.clamp(m_b.sum(dim=-1), min=1.0)
             per_pt = torch.sum(((x_hat - x_c) / sig) ** 2, dim=-1) / denom
@@ -231,9 +239,11 @@ def _evaluate_sindy_validation(
     def _eval_val_denoise(tr_s: SINDyTrajectorySample) -> float:
         with torch.no_grad():
             X_c_pad, m_np, _, _ = standardize_and_pad_trajectory(tr_s.X_clean, max_dim=p_net.max_dim)
-            geom_np = compute_multiscale_pca_spectrum(tr_s.X_noisy, max_dim=p_net.max_dim)
-            geom_v = torch.tensor(geom_np, dtype=torch.float64, device=dev).unsqueeze(0)
-            ctx_v = p_net.encode_context(geom_v)
+            spec_v = compute_multiscale_pca_spectrum(tr_s.X_noisy, pad_to=None)
+            tok_v = torch.tensor(spec_v.tokens, dtype=torch.float64, device=dev).unsqueeze(0)
+            msk_v = torch.tensor(spec_v.token_mask, dtype=torch.float64, device=dev).unsqueeze(0)
+            sum_v = torch.tensor(spec_v.summaries, dtype=torch.float64, device=dev).unsqueeze(0)
+            ctx_v = p_net.encode_context(tok_v, msk_v, sum_v)
             x_c = torch.tensor(X_c_pad[: min(48, len(X_c_pad))], dtype=torch.float64, device=dev)
             m_b = torch.tensor(m_np, dtype=torch.float64, device=dev).unsqueeze(0).expand_as(x_c)
             P = x_c.shape[0]
@@ -277,6 +287,7 @@ def _evaluate_sindy_validation(
                 hi_noise_2l_fps.append(1.0 if float(s_net.predict_invariant_exact_prob(item.features)[0]) > 0.5 else 0.0)
 
     unseen_dim_errs: list[float] = []
+    unseen_ambient_dim_errs: list[float] = []
     unseen_inv_correct: list[float] = []
     unseen_term_correct: list[float] = []
     unseen_fams = [f for f in HELD_OUT_FAMILIES if f not in generator.families]
@@ -284,7 +295,10 @@ def _evaluate_sindy_validation(
         for _ in range(val_draws):
             tr_u = val_gen.generate_family_sample(fam, noise_level=1e-3)
             est_u = p_net.estimate_trajectory_manifold(tr_u.X_noisy, device=dev)
-            unseen_dim_errs.append(abs(float(est_u["intrinsic_dim_est"]) - float(tr_u.true_intrinsic_dim)))
+            err_u = abs(float(est_u["intrinsic_dim_est"]) - float(tr_u.true_intrinsic_dim))
+            unseen_dim_errs.append(err_u)
+            if fam in UNSEEN_DIM_FAMILIES:
+                unseen_ambient_dim_errs.append(err_u)
             for item in tr_u.invariant_items:
                 prob_i = float(s_net.predict_invariant_exact_prob(item.features)[0])
                 unseen_inv_correct.append(1.0 if (prob_i > 0.5) == item.is_exact else 0.0)
@@ -296,6 +310,7 @@ def _evaluate_sindy_validation(
     val_inv_acc = float(np.mean(val_inv_correct)) if val_inv_correct else 0.0
     val_term_acc = float(np.mean(val_term_correct)) if val_term_correct else 0.0
     unseen_family_dim_mae = float(np.mean(unseen_dim_errs)) if unseen_dim_errs else val_dim_mae
+    unseen_dim_mae = float(np.mean(unseen_ambient_dim_errs)) if unseen_ambient_dim_errs else unseen_family_dim_mae
     unseen_family_inv_acc = float(np.mean(unseen_inv_correct)) if unseen_inv_correct else val_inv_acc
     unseen_family_term_acc = float(np.mean(unseen_term_correct)) if unseen_term_correct else val_term_acc
 
@@ -314,6 +329,7 @@ def _evaluate_sindy_validation(
         "val_inv_acc": val_inv_acc,
         "val_term_acc": val_term_acc,
         "unseen_family_dim_mae": unseen_family_dim_mae,
+        "unseen_dim_mae": unseen_dim_mae,
         "unseen_family_inv_acc": unseen_family_inv_acc,
         "unseen_family_term_acc": unseen_family_term_acc,
         "final_dim_mae": final_dim_mae,
@@ -402,6 +418,7 @@ def train_sindy_and_amortized_poincare(
         generator, p_net, s_net, dev, dim_mae_hist, denoise_hist
     )
     unseen_family_dim_mae = val_metrics['unseen_family_dim_mae']
+    unseen_dim_mae = val_metrics['unseen_dim_mae']
     unseen_family_inv_acc = val_metrics['unseen_family_inv_acc']
     unseen_family_term_acc = val_metrics['unseen_family_term_acc']
     final_dim_mae = val_metrics['final_dim_mae']
@@ -425,12 +442,15 @@ def train_sindy_and_amortized_poincare(
             metrics={
                 "final_dim_mae": final_dim_mae,
                 "unseen_family_dim_mae": unseen_family_dim_mae,
+                "unseen_dim_mae": unseen_dim_mae,
                 "final_denoise_loss": final_denoise_loss,
             },
             curriculum=generator.curriculum,
             arch_config={
+                "encoder_type": POINCARE_ENCODER_TYPE,
                 "max_dim": p_net.max_dim,
-                "geom_dim": p_net.geom_dim,
+                "tok_dim": p_net.tok_dim,
+                "summary_dim": p_net.summary_dim,
                 "ctx_dim": p_net.ctx_dim,
                 "hidden_dim": p_net.hidden_dim,
             },
@@ -462,6 +482,7 @@ def train_sindy_and_amortized_poincare(
         "initial_dim_mae": initial_dim_mae,
         "final_dim_mae": final_dim_mae,
         "unseen_family_dim_mae": unseen_family_dim_mae,
+        "unseen_dim_mae": unseen_dim_mae,
         "unseen_family_inv_acc": unseen_family_inv_acc,
         "unseen_family_term_acc": unseen_family_term_acc,
         "final_denoise_loss": final_denoise_loss,

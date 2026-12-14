@@ -266,10 +266,12 @@ class _FamilyGeneratorMixin(_HighDimFamilyMixin):
             "sm_rg_2loop_3d": lambda: self._sample_sm_rg_3d(nl, is_2l=True),
             "osc_incomm_4d": lambda: self._sample_osc_incomm_4d(nl),
             "henon_heiles_4d": lambda: self._sample_henon_heiles_4d(nl),
+            "rigid_osc_5d": lambda: self._sample_rigid_osc_5d(nl),
             "iso_anharm_6d": lambda: self._sample_iso_anharm_6d(nl),
             "osc_incomm_6d": lambda: self._sample_osc_incomm_6d(nl),
             "coupled_sm_rg_1loop_7d": lambda: self._sample_coupled_sm_rg_7d(nl, loop_ord=1),
             "coupled_sm_rg_2loop_7d": lambda: self._sample_coupled_sm_rg_7d(nl, loop_ord=2),
+            "iso_osc_8d": lambda: self._sample_iso_osc_8d(nl),
         }
         fn = dispatch[family]
         return fn()

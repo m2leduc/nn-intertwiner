@@ -5,7 +5,7 @@ import json
 from array import array
 from collections import deque
 from collections.abc import Sequence
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -151,9 +151,12 @@ class DiscreteComplexSpec(BaseModel):
     code_params: dict[str, int] | None = None
     observables: list[GaugeObservable] = Field(default_factory=list)
     rg_trajectory: list[RGFlowSample] = Field(default_factory=list)
+    qec_witness: dict[str, Any] | None = None
 
 def hash_discrete_complex_spec(spec: DiscreteComplexSpec) -> str:
     payload = spec.model_dump(mode="json")
+    if payload.get("qec_witness") is None:
+        payload.pop("qec_witness", None)
     raw = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
     ).encode("utf-8")

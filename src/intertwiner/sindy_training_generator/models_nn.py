@@ -9,98 +9,140 @@ import torch.nn as nn
 import torch.nn.functional as F_nn
 
 from .models import INVARIANT_FEATURE_DIM, MAX_AMBIENT_DIM, TERM_FEATURE_DIM
+from .spectral_tokens import (
+    LOCAL_PCA_SCALES,
+    NUM_PCA_SCALES,
+    POINCARE_ENCODER_TYPE,
+    SCALE_SUMMARY_DIM,
+    SPECTRAL_TOKEN_DIM,
+    TRAJ_GEOM_FEATURE_DIM,
+    MultiscalePCASpectrum,
+    compute_multiscale_pca_spectrum,
+    standardize_and_pad_trajectory,
+)
 
 # =============================================================================
-# 4. Amortized AI Poincare Score & Intrinsic-Dimension Estimator
+# 4. Dimension-Agnostic Amortized AI Poincare Score & Intrinsic-Dim Estimator
 # =============================================================================
 
-LOCAL_PCA_SCALES = (6, 12, 24)
-# For each scale (global + 3 local kNN):
-#   variance ratios (MAX_AMBIENT_DIM) + singular-value ratios (MAX_AMBIENT_DIM)
-#   + participation ratio (1) + effective Shannon-rank exp(H) (1).
-# Strictly O(D)-rotation-invariant; trailing zeros beyond D reflect the ambient subspace embedding.
-_PER_SCALE_DIM = 2 * MAX_AMBIENT_DIM + 2
-TRAJ_GEOM_FEATURE_DIM = (1 + len(LOCAL_PCA_SCALES)) * _PER_SCALE_DIM
+__all__ = [
+    "LOCAL_PCA_SCALES",
+    "NUM_PCA_SCALES",
+    "POINCARE_ENCODER_TYPE",
+    "SCALE_SUMMARY_DIM",
+    "SPECTRAL_TOKEN_DIM",
+    "TRAJ_GEOM_FEATURE_DIM",
+    "AmortizedAIPoincareEstimator",
+    "MultiscalePCASpectrum",
+    "SINDyPrunerNet",
+    "SpectralSetAttentionEncoder",
+    "compute_multiscale_pca_spectrum",
+    "standardize_and_pad_trajectory",
+]
 
-def standardize_and_pad_trajectory(
-    X: np.ndarray, *, max_dim: int = MAX_AMBIENT_DIM
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Standardize each active coordinate of X (T, D) to zero mean & unit std,
-    and zero-pad to (T, max_dim). Returns (X_pad, mask, mean, std).
-    """
-    T, D = X.shape
-    if D > max_dim:
-        raise ValueError(f"Ambient dim {D} exceeds MAX_AMBIENT_DIM={max_dim}.")
-    mean = np.mean(X, axis=0)
-    std = np.maximum(np.std(X, axis=0), 1e-8)
-    X_std = (X - mean) / std
 
-    X_pad = np.zeros((T, max_dim), dtype=np.float64)
-    X_pad[:, :D] = X_std
-    mask = np.zeros(max_dim, dtype=np.float64)
-    mask[:D] = 1.0
-    return X_pad, mask, mean, std
-
-def compute_multiscale_pca_spectrum(
-    X: np.ndarray, *, max_dim: int = MAX_AMBIENT_DIM
-) -> np.ndarray:
+class SpectralSetAttentionEncoder(nn.Module):
     """
-    Strictly O(D)-rotation-invariant multi-scale local-PCA singular-value spectrum
-    used to condition AmortizedAIPoincareEstimator across unseen systems.
-    Uses isotropic scalar RMS normalization (preserving exact orthogonal invariance);
-    note that spectra for D < max_dim are zero-padded in entries [D:max_dim].
+    Dimension-agnostic masked set/attention encoder over active singular-value tokens.
+    Produces identical embeddings regardless of `K >= D` padding length and exact O(D)
+    rotation invariance across arbitrary ambient dimensions `D`.
     """
-    T, D = X.shape
-    if D > max_dim:
-        raise ValueError(f"Ambient dim {D} exceeds MAX_AMBIENT_DIM={max_dim}.")
-    X_c = X - np.mean(X, axis=0, keepdims=True)
-    rms = float(np.sqrt(np.mean(np.sum(X_c * X_c, axis=-1)) / max(1, D)))
-    X_iso = X_c / max(rms, 1e-12)
 
-    def _spectrum_block(pts: np.ndarray) -> np.ndarray:
-        c = pts - np.mean(pts, axis=0, keepdims=True)
-        s = np.linalg.svd(c, compute_uv=False)
-        ev = s * s
-        tot_ev = float(np.sum(ev)) + 1e-18
-        p_ev = ev / tot_ev
-        tot_s = float(np.sum(s)) + 1e-18
-        p_s = s / tot_s
-        # Participation ratio (sum ev)^2 / sum(ev^2) and spectral entropy effective rank
-        pr = 1.0 / max(float(np.sum(p_ev * p_ev)), 1e-12)
-        p_pos = p_ev[p_ev > 1e-15]
-        ent_rank = float(math.exp(-float(np.sum(p_pos * np.log(p_pos))))) if p_pos.size > 0 else 1.0
-        out = np.zeros(2 * max_dim + 2, dtype=np.float64)
-        out[: len(ev)] = p_ev
-        out[max_dim : max_dim + len(s)] = p_s
-        out[2 * max_dim] = pr / float(max_dim)
-        out[2 * max_dim + 1] = ent_rank / float(max_dim)
+    def __init__(
+        self,
+        tok_dim: int = SPECTRAL_TOKEN_DIM,
+        summary_dim: int = SCALE_SUMMARY_DIM,
+        n_scales: int = NUM_PCA_SCALES,
+        embed_dim: int = 32,
+        ctx_dim: int = 32,
+    ) -> None:
+        super().__init__()
+        self.tok_dim = tok_dim
+        self.summary_dim = summary_dim
+        self.n_scales = n_scales
+        self.embed_dim = embed_dim
+        self.ctx_dim = ctx_dim
+
+        self.tok_mlp = nn.Sequential(
+            nn.Linear(tok_dim, embed_dim, dtype=torch.float64),
+            nn.SiLU(),
+            nn.Linear(embed_dim, embed_dim, dtype=torch.float64),
+        )
+        self.q_proj = nn.Linear(embed_dim, embed_dim, dtype=torch.float64)
+        self.k_proj = nn.Linear(embed_dim, embed_dim, dtype=torch.float64)
+        self.v_proj = nn.Linear(embed_dim, embed_dim, dtype=torch.float64)
+        self.attn_norm = nn.LayerNorm(embed_dim, dtype=torch.float64)
+
+        self.pool_score = nn.Linear(embed_dim, 1, dtype=torch.float64)
+        self.count_gate = nn.Linear(embed_dim, 1, dtype=torch.float64)
+
+        self.scale_mlp = nn.Sequential(
+            nn.Linear(2 * embed_dim + summary_dim, embed_dim, dtype=torch.float64),
+            nn.SiLU(),
+        )
+        self.ctx_proj = nn.Sequential(
+            nn.Linear(n_scales * (embed_dim + summary_dim), ctx_dim, dtype=torch.float64),
+            nn.SiLU(),
+        )
+
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        token_mask: torch.Tensor,
+        summaries: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Args:
+            tokens: (B, S, K, tok_dim)
+            token_mask: (B, S, K) with 1.0 for active modes and 0.0 for padded slots
+            summaries: (B, S, summary_dim)
+        Returns:
+            ctx: (B, ctx_dim)
+        """
+        B, S, K, _ = tokens.shape
+        bs = B * S
+        tok_flat = tokens.reshape(bs, K, self.tok_dim)
+        mask_flat = token_mask.reshape(bs, K)
+        # Spectral-energy gate g_zero = p_ev / (p_ev + 1e-4) vanishes identically for
+        # zero singular values, guaranteeing exact invariance under isometric embeddings R^D -> R^(D+k).
+        p_ev_flat = torch.clamp(tok_flat[..., 0], min=0.0)
+        energy_gate = (p_ev_flat / (p_ev_flat + 1e-4)) * mask_flat
+        eff_mask_u = energy_gate.unsqueeze(-1)
+        inactive = (mask_flat < 0.5) | (p_ev_flat <= 1e-12)
+        # Guarantee at least slot 0 remains active in degenerate all-zero inputs
+        all_inactive = inactive.all(dim=-1, keepdim=True)
+        inactive = torch.where(all_inactive, torch.arange(K, device=tokens.device).unsqueeze(0) > 0, inactive)
+
+        h0 = self.tok_mlp(tok_flat) * eff_mask_u
+        q = self.q_proj(h0)
+        k = self.k_proj(h0)
+        v = self.v_proj(h0)
+        scale_inv = 1.0 / math.sqrt(float(self.embed_dim))
+        attn_logits = torch.bmm(q, k.transpose(1, 2)) * scale_inv
+        attn_logits = attn_logits.masked_fill(inactive.unsqueeze(1), -1e9)
+        attn_w = torch.softmax(attn_logits, dim=-1)
+        h = self.attn_norm(h0 + torch.bmm(attn_w, v)) * eff_mask_u
+
+        # Masked attention pooling (spectral shape/gaps) + energy-gated sum pooling (active mode counts)
+        pool_logits = self.pool_score(h).squeeze(-1).masked_fill(inactive, -1e9)
+        pool_w = torch.softmax(pool_logits, dim=-1).unsqueeze(-1)
+        pooled_attn = torch.sum(pool_w * h, dim=1)
+        cnt_gate = torch.sigmoid(self.count_gate(h)) * eff_mask_u
+        pooled_cnt = torch.sum(cnt_gate * h, dim=1)
+
+        sum_flat = summaries.reshape(bs, self.summary_dim)
+        scale_emb = self.scale_mlp(torch.cat([pooled_attn, pooled_cnt, sum_flat], dim=-1))
+        scale_cat = torch.cat([scale_emb, sum_flat], dim=-1).reshape(B, S * (self.embed_dim + self.summary_dim))
+        out: torch.Tensor = self.ctx_proj(scale_cat)
         return out
 
-    # 1. Global explained-variance, singular-value & effective-rank block
-    feats = [_spectrum_block(X_iso)]
-
-    # 2. Local k-NN tangent-space spectra across 3 neighborhood scales (averaged over anchors)
-    sq = np.sum(X_iso * X_iso, axis=-1, keepdims=True)
-    d2 = np.maximum(sq + sq.T - 2.0 * (X_iso @ X_iso.T), 0.0)
-    n_anchors = min(24, T)
-    anchor_idxs = np.linspace(0, T - 1, n_anchors, dtype=int)
-
-    for k_req in LOCAL_PCA_SCALES:
-        k = min(max(3, k_req), T)
-        acc = np.zeros(2 * max_dim + 2, dtype=np.float64)
-        for a in anchor_idxs:
-            nbrs = np.argpartition(d2[a], k - 1)[:k]
-            acc += _spectrum_block(X_iso[nbrs])
-        feats.append(acc / n_anchors)
-
-    return np.concatenate(feats, axis=0)  # (TRAJ_GEOM_FEATURE_DIM,)
 
 class AmortizedAIPoincareEstimator(nn.Module):
     """
-    Amortized AI Poincare architecture combining:
-      1. Geometric trajectory encoder (`geom_encoder`) mapping multi-scale local-PCA
-         spectra into a latent manifold context c_traj.
+    Dimension-agnostic Amortized AI Poincare architecture combining:
+      1. `SpectralSetAttentionEncoder` (`geom_encoder`) mapping active-mode multi-scale
+         local-PCA spectral tokens into a latent manifold context `c_traj` without any
+         ambient-dimension zero-padding leakage.
       2. Conditional multi-scale denoising score network (`denoiser`):
            x_hat = x_tilde + mask * net([x_tilde, mask, log_sigma, c_traj])
          trained across log-spaced noise scales sigma in [1e-3, 0.35].
@@ -110,25 +152,29 @@ class AmortizedAIPoincareEstimator(nn.Module):
     def __init__(
         self,
         max_dim: int = MAX_AMBIENT_DIM,
-        geom_dim: int = TRAJ_GEOM_FEATURE_DIM,
+        tok_dim: int = SPECTRAL_TOKEN_DIM,
+        summary_dim: int = SCALE_SUMMARY_DIM,
         ctx_dim: int = 32,
         hidden_dim: int = 96,
     ) -> None:
         super().__init__()
         self.max_dim = max_dim
-        self.geom_dim = geom_dim
+        self.tok_dim = tok_dim
+        self.summary_dim = summary_dim
         self.ctx_dim = ctx_dim
         self.hidden_dim = hidden_dim
+        self.encoder_type = POINCARE_ENCODER_TYPE
 
-        self.geom_encoder = nn.Sequential(
-            nn.LayerNorm(geom_dim, dtype=torch.float64),
-            nn.Linear(geom_dim, hidden_dim, dtype=torch.float64),
-            nn.SiLU(),
-            nn.Linear(hidden_dim, ctx_dim, dtype=torch.float64),
-            nn.SiLU(),
+        self.geom_encoder = SpectralSetAttentionEncoder(
+            tok_dim=tok_dim,
+            summary_dim=summary_dim,
+            n_scales=NUM_PCA_SCALES,
+            embed_dim=ctx_dim,
+            ctx_dim=ctx_dim,
         )
+        dim_in = ctx_dim + NUM_PCA_SCALES * summary_dim
         self.dim_head = nn.Sequential(
-            nn.Linear(ctx_dim + geom_dim, hidden_dim, dtype=torch.float64),
+            nn.Linear(dim_in, hidden_dim, dtype=torch.float64),
             nn.SiLU(),
             nn.Linear(hidden_dim, hidden_dim // 2, dtype=torch.float64),
             nn.SiLU(),
@@ -142,7 +188,7 @@ class AmortizedAIPoincareEstimator(nn.Module):
             nn.Linear(hidden_dim, max_dim, dtype=torch.float64),
         )
         self.nbr_gate = nn.Sequential(
-            nn.Linear(1 + ctx_dim, hidden_dim // 2, dtype=torch.float64),
+            nn.Linear(2 + ctx_dim, hidden_dim // 2, dtype=torch.float64),
             nn.SiLU(),
             nn.Linear(hidden_dim // 2, 1, dtype=torch.float64),
         )
@@ -154,26 +200,33 @@ class AmortizedAIPoincareEstimator(nn.Module):
                 last_lin.bias.zero_()
             gate_lin = self.nbr_gate[-1]
             if isinstance(gate_lin, nn.Linear):
-                gate_lin.bias.fill_(2.0)
+                gate_lin.bias.zero_()
 
-    def encode_context(self, geom_feats: torch.Tensor) -> torch.Tensor:
-        out: torch.Tensor = self.geom_encoder(geom_feats)
+    def encode_context(
+        self,
+        tokens: torch.Tensor,
+        token_mask: torch.Tensor,
+        summaries: torch.Tensor,
+    ) -> torch.Tensor:
+        out: torch.Tensor = self.geom_encoder(tokens, token_mask, summaries)
         return out
 
     def predict_intrinsic_dim(
         self,
-        geom_feats: torch.Tensor,
+        tokens: torch.Tensor,
+        token_mask: torch.Tensor,
+        summaries: torch.Tensor,
         ambient_dim: torch.Tensor,
         *,
         ctx: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
-        Predict continuous intrinsic dimension directly via non-saturating softplus
-        (independent of ambient_dim so dim_head has a canonical scale across D=2..7),
-        upper-bounded by ambient_dim.
+        Predict continuous intrinsic dimension directly from dimension-agnostic
+        set-attention context + scale summaries, upper-bounded by `ambient_dim`.
         """
-        c = self.encode_context(geom_feats) if ctx is None else ctx
-        raw = self.dim_head(torch.cat([c, geom_feats], dim=-1)).squeeze(-1)
+        c = self.encode_context(tokens, token_mask, summaries) if ctx is None else ctx
+        sum_flat = summaries.reshape(summaries.shape[0], -1)
+        raw = self.dim_head(torch.cat([c, sum_flat], dim=-1)).squeeze(-1)
         d_pred = 0.5 + F_nn.softplus(raw + 1.0)
         return torch.minimum(d_pred, ambient_dim)
 
@@ -193,9 +246,6 @@ class AmortizedAIPoincareEstimator(nn.Module):
         sigma = torch.exp(log_sigma)
         P = x_tilde.shape[0]
         if P >= 8 and x_tilde.ndim == 2:
-            # O(D)-equivariant local Wiener-PCA tangent-plane projection on x_tilde itself:
-            # preserves tangent directions (S_j^2 >> k*sigma^2) while shrinking normal noise!
-            # Detach inside no_grad() so zero-padded columns never cause 0/0 SVD backward NaNs.
             with torch.no_grad():
                 x_det = x_tilde.detach()
                 sig_det = sigma.detach()
@@ -217,7 +267,11 @@ class AmortizedAIPoincareEstimator(nn.Module):
         else:
             delta_nbr = torch.zeros_like(x_tilde)
 
-        gate = torch.sigmoid(self.nbr_gate(torch.cat([log_sig_norm, ctx], dim=-1)))
+        nbr_rel = torch.log1p(
+            torch.sqrt(torch.sum(delta_nbr * delta_nbr, dim=-1, keepdim=True) + 1e-18)
+            / torch.clamp(sigma, min=1e-6)
+        )
+        gate = torch.sigmoid(self.nbr_gate(torch.cat([log_sig_norm, nbr_rel, ctx], dim=-1)))
         inp = torch.cat([x_tilde, x_tilde * x_tilde, delta_nbr, mask, log_sig_norm, ctx], dim=-1)
         delta = gate * delta_nbr + sigma * self.denoiser(inp)
         out: torch.Tensor = (x_tilde + delta * mask) * mask
@@ -227,31 +281,36 @@ class AmortizedAIPoincareEstimator(nn.Module):
     def estimate_trajectory_manifold(
         self, X: np.ndarray, *, device: torch.device | None = None
     ) -> dict[str, Any]:
-        """Single-pass amortized intrinsic-dimension & invariant-count gap estimate."""
+        """Single-pass dimension-agnostic intrinsic-dimension & invariant-count gap estimate."""
         was_training = self.training
         self.eval()
         try:
             dev = device or next(self.parameters()).device
             D = X.shape[1]
-            X_pad, mask_np, _, _ = standardize_and_pad_trajectory(X, max_dim=self.max_dim)
-            geom_np = compute_multiscale_pca_spectrum(X, max_dim=self.max_dim)
-
-            geom_t = torch.tensor(geom_np, dtype=torch.float64, device=dev).unsqueeze(0)
+            # Unpadded exact active-D spectral tokens (works for arbitrary ambient dim D)
+            spec = compute_multiscale_pca_spectrum(X, pad_to=None)
+            tok_t = torch.tensor(spec.tokens, dtype=torch.float64, device=dev).unsqueeze(0)
+            msk_t = torch.tensor(spec.token_mask, dtype=torch.float64, device=dev).unsqueeze(0)
+            sum_t = torch.tensor(spec.summaries, dtype=torch.float64, device=dev).unsqueeze(0)
             amb_t = torch.tensor([float(D)], dtype=torch.float64, device=dev)
-            ctx = self.encode_context(geom_t)
-            d_est = float(self.predict_intrinsic_dim(geom_t, amb_t)[0].item())
 
-            # Also audit score-denoising pullback quality at probe sigma = 0.08
-            x_t = torch.tensor(X_pad, dtype=torch.float64, device=dev)
-            m_t = torch.tensor(mask_np, dtype=torch.float64, device=dev).unsqueeze(0).expand_as(x_t)
-            sigma = 0.08
-            gen = torch.Generator(device=dev).manual_seed(0)
-            eps_n = torch.randn(x_t.shape, dtype=torch.float64, device=dev, generator=gen) * m_t
-            x_noisy = x_t + sigma * eps_n
-            ls_t = torch.full((x_t.shape[0], 1), math.log(sigma), dtype=torch.float64, device=dev)
-            x_hat = self.denoise(x_noisy, m_t, ls_t, ctx.expand(x_t.shape[0], -1))
-            mse_noisy = float(torch.mean((x_noisy - x_t) ** 2).item())
-            mse_denoised = float(torch.mean((x_hat - x_t) ** 2).item())
+            ctx = self.encode_context(tok_t, msk_t, sum_t)
+            d_est = float(self.predict_intrinsic_dim(tok_t, msk_t, sum_t, amb_t, ctx=ctx)[0].item())
+
+            denoise_ratio: float | None = None
+            if D <= self.max_dim:
+                X_pad, mask_np, _, _ = standardize_and_pad_trajectory(X, max_dim=self.max_dim)
+                x_t = torch.tensor(X_pad, dtype=torch.float64, device=dev)
+                m_t = torch.tensor(mask_np, dtype=torch.float64, device=dev).unsqueeze(0).expand_as(x_t)
+                sigma = 0.08
+                gen = torch.Generator(device=dev).manual_seed(0)
+                eps_n = torch.randn(x_t.shape, dtype=torch.float64, device=dev, generator=gen) * m_t
+                x_noisy = x_t + sigma * eps_n
+                ls_t = torch.full((x_t.shape[0], 1), math.log(sigma), dtype=torch.float64, device=dev)
+                x_hat = self.denoise(x_noisy, m_t, ls_t, ctx.expand(x_t.shape[0], -1))
+                mse_noisy = float(torch.mean((x_noisy - x_t) ** 2).item())
+                mse_denoised = float(torch.mean((x_hat - x_t) ** 2).item())
+                denoise_ratio = mse_denoised / max(mse_noisy, 1e-18)
 
             d_round = max(1, min(D, int(round(d_est))))
             return {
@@ -259,11 +318,12 @@ class AmortizedAIPoincareEstimator(nn.Module):
                 "intrinsic_dim_est": d_est,
                 "intrinsic_dim_rounded": d_round,
                 "invariant_count_gap": max(0, D - d_round),
-                "denoise_mse_ratio": mse_denoised / max(mse_noisy, 1e-18),
+                "denoise_mse_ratio": denoise_ratio,
             }
         finally:
             if was_training:
                 self.train()
+
 
 # =============================================================================
 # 5. Dual-Head SINDy Invariant & Term Pruner (CEGAR Exact vs. Approximate)

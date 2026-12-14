@@ -14,6 +14,10 @@ from intertwiner.training_generators_base import (
     ReplaySample,
 )
 
+from .counterexample_resolver import (
+    extract_blob_counterexample_features,
+    resolve_jet_blob_hash,
+)
 from .families import _FamilyGeneratorMixin
 from .features import _estimate_fd_derivatives
 from .models import (
@@ -299,6 +303,46 @@ class SINDyTrajectoryGenerator(_FamilyGeneratorMixin, BaseTrainingGenerator[SIND
             "cegar_tag": f"pg_{row.violation_code.lower()}",
             "replay_source": "synthetic_violation_augmentation",
         }
+
+    def format_counterexample_with_store(
+        self,
+        row: CounterexampleRow,
+        blob_store: LocalArtifactStore | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Resolve refuted JET_TRAJECTORY_ENSEMBLE blobs by `target_hash` / `source_complex_hash`
+        before falling back to synthetic violation augmentation.
+        """
+        if row.violation_code not in {
+            "INVARIANT_DRIFT_EXCEEDED",
+            "LEAN4_PROOF_REJECTED",
+            "JACOBI_IDENTITY_FAILED",
+            "SINDY_SPURIOUS_TERM",
+        }:
+            return None
+        if "invariant_features" in row.witness:
+            return self.format_counterexample(row)
+        if row.violation_code == "JACOBI_IDENTITY_FAILED":
+            return None
+
+        if blob_store is not None:
+            matched_hash = resolve_jet_blob_hash(row, blob_store)
+            if matched_hash is not None:
+                try:
+                    trajs = blob_store.load_jet_trajectories(matched_hash, verify_hash=True)
+                except (ValueError, OSError):
+                    trajs = []
+                if trajs:
+                    feats = extract_blob_counterexample_features(trajs, row.witness)
+                    if feats is not None:
+                        return {
+                            "violation_code": row.violation_code,
+                            "invariant_features": feats.tolist(),
+                            "cegar_tag": f"pg_blob_{row.violation_code.lower()}",
+                            "replay_source": "blob_store",
+                            "blob_hash": matched_hash,
+                        }
+        return self.format_counterexample(row)
 
     def decode_positive_replay(self, sample: ReplaySample) -> SINDyTrajectorySample:
         p = sample.payload

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -108,6 +108,7 @@ class _JetArtifactStoreMixin(_PhysicsArtifactStoreMixin):
         *,
         symbol_order: Sequence[str] | None = None,
         prefer_format: StorageFormat = "parquet",
+        extra_metadata: Mapping[str, Any] | None = None,
     ) -> BlobRecord:
         from intertwiner.rg_beta_generator import JetSpaceSample
 
@@ -121,6 +122,12 @@ class _JetArtifactStoreMixin(_PhysicsArtifactStoreMixin):
         blob_hash = self._hash_jet_ensemble(arrays, meta)
         if self.exists(blob_hash):
             return self.get_record(blob_hash)
+
+        sidecar_meta = dict(meta)
+        if extra_metadata:
+            for k, v in extra_metadata.items():
+                if k not in sidecar_meta:
+                    sidecar_meta[k] = v
 
         use_parquet = (prefer_format == "parquet") and (pa is not None) and (pq is not None)
         fmt: StorageFormat = "parquet" if use_parquet else "npz"
@@ -155,7 +162,7 @@ class _JetArtifactStoreMixin(_PhysicsArtifactStoreMixin):
             blob_kind="JET_TRAJECTORY_ENSEMBLE",
             storage_format=fmt,
             data_path=data_path,
-            metadata=meta,
+            metadata=sidecar_meta,
         )
         if rec.already_existed and rec.storage_format != fmt:
             data_path.unlink(missing_ok=True)

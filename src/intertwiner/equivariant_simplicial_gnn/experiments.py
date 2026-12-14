@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -310,6 +310,7 @@ def run_qec_tanner_rg_experiment(
     best_series: dict[str, list[float]] = {"K_z2_eff": [], "syn_clear_eff": []}
     best_score = (-1, -1.0)  # (n_unsaturated, K_eff dynamic range)
     best_clamped = False
+    best_qec_witness: dict[str, Any] | None = None
 
     try:
         with torch.no_grad():
@@ -319,6 +320,7 @@ def run_qec_tanner_rg_experiment(
                 cand_k: list[float] = []
                 cand_syn: list[float] = []
                 cand_obs: list[GaugeObservable] = []
+                cand_witness: dict[str, Any] | None = None
                 n_unsat = 0
                 hit_clamp = False
 
@@ -340,6 +342,21 @@ def run_qec_tanner_rg_experiment(
                     log_fail = np.any(((residual @ cplx_s.logical_z_ops.T) % 2) != 0, axis=1) | np.any(
                         syn_res != 0, axis=1
                     )
+                    if ell == L and cand_witness is None and bool(np.any(log_fail)):
+                        syn_unsat = np.any(syn_res != 0, axis=1)
+                        fail_idxs = np.flatnonzero(syn_unsat)
+                        if fail_idxs.size > 0:
+                            f_idx = int(fail_idxs[0])
+                            f_kind = "QEC_BP_STALLED_SYNDROME"
+                        else:
+                            f_idx = int(np.flatnonzero(log_fail)[0])
+                            f_kind = "QEC_LOGICAL_COSET_FLIP"
+                        cand_witness = {
+                            "code_name": f"toric_d{L}",
+                            "p_phys": float(p_fixed),
+                            "true_error": [int(b) for b in errors[f_idx].tolist()],
+                            "failure_kind": f_kind,
+                        }
                     p_log = float(np.mean(log_fail))
                     if p_log <= 1e-4 or p_log >= 0.49:
                         hit_clamp = True
@@ -380,6 +397,7 @@ def run_qec_tanner_rg_experiment(
                     best_series = {"K_z2_eff": cand_k, "syn_clear_eff": cand_syn}
                     best_clamped = hit_clamp
                     observables = cand_obs
+                    best_qec_witness = cand_witness
     finally:
         if was_training:
             bp.train()
@@ -405,6 +423,7 @@ def run_qec_tanner_rg_experiment(
         code_params={"n": cplx_primary.n1, "k": 2, "d_bound": L},
         observables=observables,
         rg_trajectory=rg_trajectory,
+        qec_witness=best_qec_witness,
     )
     return DiscreteComplexRunArtifacts(
         spec=spec,

@@ -384,8 +384,10 @@ async def _train_sindy_target(
     from intertwiner.sindy_training_generator import (
         INVARIANT_FEATURE_DIM,
         MAX_AMBIENT_DIM,
+        POINCARE_ENCODER_TYPE,
+        SCALE_SUMMARY_DIM,
+        SPECTRAL_TOKEN_DIM,
         TERM_FEATURE_DIM,
-        TRAJ_GEOM_FEATURE_DIM,
         AmortizedAIPoincareEstimator,
         SINDyPrunerNet,
         SINDyTrajectoryGenerator,
@@ -406,14 +408,17 @@ async def _train_sindy_target(
 
         def _build_p(arch_p: dict[str, Any]) -> AmortizedAIPoincareEstimator | None:
             if (
-                int(arch_p.get("max_dim", MAX_AMBIENT_DIM)) != MAX_AMBIENT_DIM
-                or int(arch_p.get("geom_dim", TRAJ_GEOM_FEATURE_DIM)) != TRAJ_GEOM_FEATURE_DIM
+                arch_p.get("encoder_type") != POINCARE_ENCODER_TYPE
+                or int(arch_p.get("max_dim", MAX_AMBIENT_DIM)) != MAX_AMBIENT_DIM
+                or int(arch_p.get("tok_dim", SPECTRAL_TOKEN_DIM)) != SPECTRAL_TOKEN_DIM
+                or int(arch_p.get("summary_dim", SCALE_SUMMARY_DIM)) != SCALE_SUMMARY_DIM
             ):
-                logger.warning("Skipping amortized_ai_poincare: arch mismatch %s", arch_p)
+                logger.warning("Skipping legacy/incompatible amortized_ai_poincare: %s", arch_p)
                 return None
             return AmortizedAIPoincareEstimator(
                 max_dim=MAX_AMBIENT_DIM,
-                geom_dim=TRAJ_GEOM_FEATURE_DIM,
+                tok_dim=SPECTRAL_TOKEN_DIM,
+                summary_dim=SCALE_SUMMARY_DIM,
                 ctx_dim=int(arch_p.get("ctx_dim", 32)),
                 hidden_dim=int(arch_p.get("hidden_dim", 96)),
             )
@@ -468,6 +473,7 @@ async def _train_sindy_target(
         "term_precision",
         "term_recall",
         "unseen_family_dim_mae",
+        "unseen_dim_mae",
         "unseen_family_inv_acc",
         "unseen_family_term_acc",
     ):
