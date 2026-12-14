@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import functools
 import math
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -181,6 +181,34 @@ def _takagi_ascending(M: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     u_out, s_out = _TakagiAutogradFunction.apply(M_sym)
     return u_out, s_out
 
+@functools.lru_cache(maxsize=16)
+def _io_perm_tensor(device_str: str) -> torch.Tensor:
+    """Return cached PDG Inverted Ordering permutation [1, 2, 0] on the requested device."""
+    return torch.tensor([1, 2, 0], dtype=torch.long, device=torch.device(device_str))
+
+
+@functools.lru_cache(maxsize=64)
+def _cached_target_log_pulls(
+    m_u: tuple[float, ...],
+    rel_u: tuple[float, ...],
+    m_d: tuple[float, ...],
+    rel_d: tuple[float, ...],
+    m_e: tuple[float, ...],
+    rel_e: tuple[float, ...],
+    device_str: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return cached FP64 (log_m, rel_err) target tensors on `device_str`."""
+    dev = torch.device(device_str)
+    return (
+        torch.log(torch.tensor(m_u, dtype=torch.float64, device=dev)),
+        torch.tensor(rel_u, dtype=torch.float64, device=dev),
+        torch.log(torch.tensor(m_d, dtype=torch.float64, device=dev)),
+        torch.tensor(rel_d, dtype=torch.float64, device=dev),
+        torch.log(torch.tensor(m_e, dtype=torch.float64, device=dev)),
+        torch.tensor(rel_e, dtype=torch.float64, device=dev),
+    )
+
+
 def _takagi_neutrino_ordered(
     M_nu: torch.Tensor, ordering: NeutrinoOrdering
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -194,7 +222,7 @@ def _takagi_neutrino_ordered(
     U_asc, s_asc = _takagi_ascending(M_nu)
     if ordering == "NO":
         return U_asc, s_asc
-    perm = torch.tensor([1, 2, 0], dtype=torch.long, device=M_nu.device)
+    perm = _io_perm_tensor(str(M_nu.device))
     return U_asc.index_select(-1, perm), s_asc.index_select(-1, perm)
 
 def _wrap_rad_pi(angle: torch.Tensor) -> torch.Tensor:
@@ -313,14 +341,22 @@ def compute_gut_chi2_loss(
     dev = obs.m_u_gev.device
     eps = 1e-18
 
-    def _log_pull(pred: torch.Tensor, tgt: Sequence[float], rel_err: Sequence[float]) -> torch.Tensor:
-        t = torch.tensor(tgt, dtype=torch.float64, device=dev)
-        s = torch.tensor(rel_err, dtype=torch.float64, device=dev)
-        return torch.sum(((torch.log(torch.clamp(pred, min=eps)) - torch.log(t)) / s) ** 2, dim=-1)
+    log_m_u, rel_u_t, log_m_d, rel_d_t, log_m_e, rel_e_t = _cached_target_log_pulls(
+        tuple(target.m_u_gev),
+        tuple(target.rel_err_u),
+        tuple(target.m_d_gev),
+        tuple(target.rel_err_d),
+        tuple(target.m_e_gev),
+        tuple(target.rel_err_e),
+        str(dev),
+    )
 
-    chi2_u = _log_pull(obs.m_u_gev, target.m_u_gev, target.rel_err_u)
-    chi2_d = _log_pull(obs.m_d_gev, target.m_d_gev, target.rel_err_d)
-    chi2_e = _log_pull(obs.m_e_gev, target.m_e_gev, target.rel_err_e)
+    def _log_pull(pred: torch.Tensor, log_t: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+        return torch.sum(((torch.log(torch.clamp(pred, min=eps)) - log_t) / s) ** 2, dim=-1)
+
+    chi2_u = _log_pull(obs.m_u_gev, log_m_u, rel_u_t)
+    chi2_d = _log_pull(obs.m_d_gev, log_m_d, rel_d_t)
+    chi2_e = _log_pull(obs.m_e_gev, log_m_e, rel_e_t)
 
     chi2_ckm = (
         ((obs.ckm_s12 - target.ckm_s12) / target.err_ckm_s12) ** 2

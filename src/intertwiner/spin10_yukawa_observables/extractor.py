@@ -85,6 +85,72 @@ class DifferentiableSpin10MassExtractor(nn.Module):
     def device(self) -> torch.device:
         return self.phase_u.device
 
+    def to_cpu_clone(self) -> DifferentiableSpin10MassExtractor:
+        """
+        Return a cached read-only CPU copy of this extractor's Clifford & SM buffers
+        with zero recomputation of Spin10YukawaBasis or Spin10SMMassAnalyzer.
+        """
+        if self.device.type == "cpu":
+            return self
+        cached = self.__dict__.get("_cpu_clone")
+        if isinstance(cached, DifferentiableSpin10MassExtractor):
+            return cached
+        clone = object.__new__(type(self))
+        nn.Module.__init__(clone)
+        clone.basis = self.basis
+        clone.u_L_slots = self.u_L_slots
+        clone.u_Rc_slots = self.u_Rc_slots
+        clone.d_L_slots = self.d_L_slots
+        clone.d_Rc_slots = self.d_Rc_slots
+        clone.e_L_slot = self.e_L_slot
+        clone.e_Rc_slot = self.e_Rc_slot
+        clone.nu_L_slot = self.nu_L_slot
+        clone.nu_Rc_slot = self.nu_Rc_slot
+        non_persistent = self._non_persistent_buffers_set
+        for name, buf in self.named_buffers(recurse=False):
+            clone.register_buffer(
+                name,
+                buf.detach().to(device="cpu").clone(),
+                persistent=(name not in non_persistent),
+            )
+        object.__setattr__(self, "_cpu_clone", clone)
+        return clone
+
+    def export_cpu_snapshot(self) -> dict[str, object]:
+        """Serialize read-only CPU buffers & slot indices as plain NumPy arrays for worker init."""
+        cpu_self = self.to_cpu_clone()
+        return {
+            "slots": {
+                "u_L_slots": cpu_self.u_L_slots,
+                "u_Rc_slots": cpu_self.u_Rc_slots,
+                "d_L_slots": cpu_self.d_L_slots,
+                "d_Rc_slots": cpu_self.d_Rc_slots,
+                "e_L_slot": cpu_self.e_L_slot,
+                "e_Rc_slot": cpu_self.e_Rc_slot,
+                "nu_L_slot": cpu_self.nu_L_slot,
+                "nu_Rc_slot": cpu_self.nu_Rc_slot,
+            },
+            "buffers": {
+                name: (buf.detach().numpy().copy(), name not in cpu_self._non_persistent_buffers_set)
+                for name, buf in cpu_self.named_buffers(recurse=False)
+            },
+        }
+
+    @classmethod
+    def from_cpu_snapshot(cls, snapshot: dict[str, object]) -> DifferentiableSpin10MassExtractor:
+        """Reconstruct a CPU extractor directly from `export_cpu_snapshot()` without basis rebuild."""
+        clone = object.__new__(cls)
+        nn.Module.__init__(clone)
+        slots = snapshot["slots"]
+        assert isinstance(slots, dict)
+        for k, v in slots.items():
+            setattr(clone, k, v)
+        buffers = snapshot["buffers"]
+        assert isinstance(buffers, dict)
+        for name, (arr, persistent) in buffers.items():
+            clone.register_buffer(name, torch.from_numpy(arr.copy()), persistent=bool(persistent))
+        return clone
+
     def _contract_vev_local(
         self,
         *,

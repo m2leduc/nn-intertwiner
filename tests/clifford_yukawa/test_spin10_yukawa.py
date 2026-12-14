@@ -388,3 +388,159 @@ def test_m3_type_i_canonical_vl_sign_and_secondary_sector_harvesting(
     assert primary_sec not in sec_keys
     assert len(set(sec_keys)) == len(sec_keys)
     assert all(k[3] == 1 for k in sec_keys)
+
+
+def test_opt2_cached_target_and_io_perm_bit_exact(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OPT-2: cached target log-pulls and IO permutation are bit-identical with 0 warm allocations."""
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+
+    orig_tensor = torch.tensor
+    for dev in devices:
+        basis = Spin10YukawaBasis(device=dev)
+        extractor = DifferentiableSpin10MassExtractor(basis).to(dev)
+        for ordering in ("NO", "IO"):
+            target = GUTTargetBenchmarks.nufit60(ordering)  # type: ignore[arg-type]
+            m1 = BatchedSpin10YukawaTexture(
+                extractor, batch_size=4, mode="M1_10_126", ordering=ordering, seed=31  # type: ignore[arg-type]
+            ).to(dev)
+            masses, d = m1.forward_with_yukawas()
+            obs = compute_flavor_observables(masses, ordering=ordering)  # type: ignore[arg-type]
+            loss_cached, brk_cached = compute_gut_chi2_loss(obs, target, yukawas=d, reg_weight=10.0)
+
+            # Compare bit-exact against uncached formula
+            eps = 1e-18
+            for key, pred, tgt_vals, rel_vals in (
+                ("chi2_u", obs.m_u_gev, target.m_u_gev, target.rel_err_u),
+                ("chi2_d", obs.m_d_gev, target.m_d_gev, target.rel_err_d),
+                ("chi2_e", obs.m_e_gev, target.m_e_gev, target.rel_err_e),
+            ):
+                t_ref = torch.tensor(tgt_vals, dtype=torch.float64, device=dev)
+                s_ref = torch.tensor(rel_vals, dtype=torch.float64, device=dev)
+                ref_pull = torch.sum(((torch.log(torch.clamp(pred, min=eps)) - torch.log(t_ref)) / s_ref) ** 2, dim=-1)
+                torch.testing.assert_close(brk_cached[key], ref_pull, atol=0.0, rtol=0.0)
+
+            loss_cached.sum().backward()
+            assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in m1.parameters() if p.requires_grad)
+
+            # Warm second call must perform 0 torch.tensor allocations inside chi2 + IO ordering
+            alloc_count = 0
+
+            def _counting_tensor(*args: object, **kwargs: object) -> torch.Tensor:
+                nonlocal alloc_count
+                alloc_count += 1
+                return orig_tensor(*args, **kwargs)  # type: ignore[arg-type]
+
+            monkeypatch.setattr(torch, "tensor", _counting_tensor)
+            try:
+                m2, d2 = m1.forward_with_yukawas()
+                obs2 = compute_flavor_observables(m2, ordering=ordering)  # type: ignore[arg-type]
+                loss_warm, _ = compute_gut_chi2_loss(obs2, target, yukawas=d2, reg_weight=10.0)
+            finally:
+                monkeypatch.setattr(torch, "tensor", orig_tensor)
+
+            assert alloc_count == 0
+            torch.testing.assert_close(loss_warm, loss_cached, atol=0.0, rtol=0.0)
+
+
+def test_opt1_cpu_clone_evaluator_and_lbfgs_parity() -> None:
+    """OPT-1: cached CPU extractor clone matches CUDA to 1e-12 and L-BFGS parity holds (<1e-6)."""
+    from intertwiner.spin10_yukawa_optimizer.helpers import _polish_lbfgs
+
+    cpu_basis = Spin10YukawaBasis(device=torch.device("cpu"))
+    cpu_ex = DifferentiableSpin10MassExtractor(cpu_basis)
+    assert cpu_ex.to_cpu_clone() is cpu_ex
+
+    if not torch.cuda.is_available():
+        return
+
+    cuda_dev = torch.device("cuda")
+    cuda_basis = Spin10YukawaBasis(device=cuda_dev)
+    cuda_ex = DifferentiableSpin10MassExtractor(cuda_basis).to(cuda_dev)
+    orig_keys = set(cuda_ex.state_dict().keys())
+    cloned = cuda_ex.to_cpu_clone()
+    assert cloned is cuda_ex.to_cpu_clone()
+    assert cloned.device.type == "cpu"
+    assert set(cuda_ex.state_dict().keys()) == orig_keys
+
+    target = GUTTargetBenchmarks.nufit60("NO")
+    m_cuda = BatchedSpin10YukawaTexture(
+        cuda_ex, batch_size=1, mode="M3_10_126_120_scpv", ordering="NO", include_type_ii=True, seed=19
+    ).to(cuda_dev)
+    m_cpu = BatchedSpin10YukawaTexture(
+        cloned, batch_size=1, mode="M3_10_126_120_scpv", ordering="NO", include_type_ii=True, seed=19
+    )
+    m_cpu.load_state_dict({k: v.detach().cpu().clone() for k, v in m_cuda.state_dict().items()}, strict=True)
+
+    # 1. Single-step evaluator & gradient parity to 1e-12
+    masses_g, d_g = m_cuda.forward_with_yukawas()
+    loss_g, _ = compute_gut_chi2_loss(
+        compute_flavor_observables(masses_g, ordering="NO"), target, yukawas=d_g, reg_weight=10.0
+    )
+    loss_g.sum().backward()
+
+    masses_c, d_c = m_cpu.forward_with_yukawas()
+    loss_c, _ = compute_gut_chi2_loss(
+        compute_flavor_observables(masses_c, ordering="NO"), target, yukawas=d_c, reg_weight=10.0
+    )
+    loss_c.sum().backward()
+
+    torch.testing.assert_close(masses_c.M_u, masses_g.M_u.cpu(), rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(masses_c.M_nu_light_ev, masses_g.M_nu_light_ev.cpu(), rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(loss_c, loss_g.cpu(), rtol=1e-12, atol=1e-12)
+    for (_, pg), (_, pc) in zip(m_cuda.named_parameters(), m_cpu.named_parameters(), strict=True):
+        if pg.requires_grad:
+            assert pg.grad is not None and pc.grad is not None
+            torch.testing.assert_close(pc.grad, pg.grad.cpu(), rtol=1e-11, atol=1e-11)
+
+    # 2. Direct _polish_lbfgs CPU vs CUDA parity on identical state_dict
+    val_cuda = _polish_lbfgs(m_cuda, target, max_iter=20, reg_weight=10.0)
+    val_cpu = _polish_lbfgs(m_cpu, target, max_iter=20, reg_weight=10.0)
+    assert math.isfinite(val_cuda) and math.isfinite(val_cpu)
+    assert abs(val_cpu - val_cuda) / max(1.0, abs(val_cuda)) < 1e-6
+
+
+def test_opt1_parallel_stage2_deterministic_and_restores_threads() -> None:
+    """OPT-1: parallel CPU process-pool Stage-2 matches serial bit-for-bit and cleans up."""
+    from intertwiner.spin10_yukawa_optimizer.cpu_pool import shutdown_cpu_lbfgs_pool
+    from intertwiner.spin10_yukawa_optimizer.helpers import (
+        _extract_single_candidate,
+        _polish_lbfgs,
+        _polish_stage2_candidates,
+    )
+
+    basis = Spin10YukawaBasis(device=torch.device("cpu"))
+    extractor = DifferentiableSpin10MassExtractor(basis)
+    target = GUTTargetBenchmarks.nufit60("NO")
+    batched = BatchedSpin10YukawaTexture(
+        extractor, batch_size=4, mode="M1_10_126", ordering="NO", seed=23
+    )
+
+    cands_a = [_extract_single_candidate(batched, i) for i in range(4)]
+    cands_b = [_extract_single_candidate(batched, i) for i in range(4)]
+    cands_s = [_extract_single_candidate(batched, i) for i in range(4)]
+
+    orig_threads = torch.get_num_threads()
+    try:
+        res_a = _polish_stage2_candidates(cands_a, target, max_iter=10, reg_weight=10.0)
+        res_b = _polish_stage2_candidates(cands_b, target, max_iter=10, reg_weight=10.0)
+        res_s = [(_polish_lbfgs(c, target, max_iter=10, reg_weight=10.0), c) for c in cands_s]
+        assert torch.get_num_threads() == orig_threads
+        assert len(res_a) == len(res_b) == len(res_s) == 4
+        for (va, ma), (vb, mb), (vs, ms) in zip(res_a, res_b, res_s, strict=True):
+            assert va == vb == vs
+            for k, ta in ma.state_dict().items():
+                torch.testing.assert_close(ta, mb.state_dict()[k], atol=0.0, rtol=0.0)
+                torch.testing.assert_close(ta, ms.state_dict()[k], atol=0.0, rtol=0.0)
+
+        # Exception propagation on custom polish_fn must still restore thread count cleanly
+        def _boom(*_args: object, **_kwargs: object) -> float:
+            raise RuntimeError("injected polish failure")
+
+        cands_err = [_extract_single_candidate(batched, i) for i in range(2)]
+        with pytest.raises(RuntimeError, match="injected polish failure"):
+            _polish_stage2_candidates(cands_err, target, max_iter=5, reg_weight=10.0, polish_fn=_boom)
+        assert torch.get_num_threads() == orig_threads
+    finally:
+        shutdown_cpu_lbfgs_pool()

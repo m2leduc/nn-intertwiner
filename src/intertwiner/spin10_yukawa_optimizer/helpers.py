@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Callable, Sequence
 
 import numpy as np
 import torch
@@ -9,11 +10,13 @@ from scipy.optimize import minimize as scipy_minimize
 
 from intertwiner.spin10_yukawa_observables import (
     BatchedSpin10YukawaTexture,
+    DifferentiableSpin10MassExtractor,
     GUTTargetBenchmarks,
     compute_flavor_observables,
     compute_gut_chi2_loss,
 )
 
+from .cpu_pool import polish_candidates_in_cpu_pool
 from .models import _NonFiniteLossError
 
 logger = logging.getLogger(__name__)
@@ -220,22 +223,27 @@ def _reseed_stalled_candidates(
         return int(replace_idx.numel())
 
 def _extract_single_candidate(
-    batched: BatchedSpin10YukawaTexture, idx: int
+    batched: BatchedSpin10YukawaTexture,
+    idx: int,
+    *,
+    target_extractor: DifferentiableSpin10MassExtractor | None = None,
 ) -> BatchedSpin10YukawaTexture:
     """Slice candidate `idx` from a batched texture into a batch_size=1 model."""
+    ex = target_extractor if target_extractor is not None else batched.extractor
+    dev = ex.device
     single = BatchedSpin10YukawaTexture(
-        batched.extractor,
+        ex,
         batch_size=1,
         mode=batched.mode,
         ordering=batched.ordering,
         include_type_ii=batched.include_type_ii,
         v_ew_gev=batched.v_ew_gev,
-    ).to(batched.extractor.device)
+    ).to(dev)
     with torch.no_grad():
-        single.y126_diag_signs.copy_(batched.y126_diag_signs[idx : idx + 1])
-        single.vL_sign.copy_(batched.vL_sign[idx : idx + 1])
+        single.y126_diag_signs.copy_(batched.y126_diag_signs[idx : idx + 1].to(dev))
+        single.vL_sign.copy_(batched.vL_sign[idx : idx + 1].to(dev))
         for p_dst, p_src in zip(single.parameters(), batched.parameters(), strict=True):
-            p_dst.data.copy_(p_src.data[idx : idx + 1])
+            p_dst.data.copy_(p_src.data[idx : idx + 1].to(dev))
             p_dst.requires_grad_(p_src.requires_grad)
     return single
 
@@ -338,7 +346,11 @@ def _polish_lbfgs(
                 offset = 0
                 for (_, p), p0, sc in zip(active_named, _p0, _sc, strict=True):
                     n_el = p.numel()
-                    z_t = torch.tensor(z_np[offset : offset + n_el], dtype=p.dtype, device=dev).reshape(p.shape)
+                    z_slice = z_np[offset : offset + n_el]
+                    if dev.type == "cpu":
+                        z_t = torch.from_numpy(z_slice).to(dtype=p.dtype).reshape(p.shape)
+                    else:
+                        z_t = torch.tensor(z_slice, dtype=p.dtype, device=dev).reshape(p.shape)
                     p.data.copy_(p0 + sc * z_t)
                     offset += n_el
             for _, p in active_named:
@@ -353,7 +365,18 @@ def _polish_lbfgs(
             g_parts = [
                 np.zeros(p.numel(), dtype=np.float64)
                 if p.grad is None
-                else (p.grad.nan_to_num(nan=0.0, posinf=0.0, neginf=0.0) * sc).detach().cpu().numpy().reshape(-1)
+                else (
+                    (p.grad.nan_to_num(nan=0.0, posinf=0.0, neginf=0.0) * sc)
+                    .detach()
+                    .numpy()
+                    .reshape(-1)
+                    if dev.type == "cpu"
+                    else (p.grad.nan_to_num(nan=0.0, posinf=0.0, neginf=0.0) * sc)
+                    .detach()
+                    .cpu()
+                    .numpy()
+                    .reshape(-1)
+                )
                 for (_, p), sc in zip(active_named, _sc, strict=True)
             ]
             grad_np = np.concatenate(g_parts).astype(np.float64, copy=False)
@@ -382,6 +405,40 @@ def _polish_lbfgs(
 
     single.load_state_dict(best_state)
     return best_val
+
+
+def _polish_stage2_candidates(
+    candidates: Sequence[BatchedSpin10YukawaTexture],
+    target: GUTTargetBenchmarks,
+    *,
+    max_iter: int,
+    reg_weight: float,
+    polish_fn: Callable[..., float] | None = None,
+) -> list[tuple[float, BatchedSpin10YukawaTexture]]:
+    """Polish Stage-2 CPU candidates in parallel across spawned CPU processes in exact slot order."""
+    n_cands = len(candidates)
+    if n_cands == 0:
+        return []
+    fn = polish_fn if polish_fn is not None else _polish_lbfgs
+    all_cpu = all(c.extractor.device.type == "cpu" for c in candidates)
+    if all_cpu and n_cands >= 2 and max_iter > 0 and fn is _polish_lbfgs:
+        pooled = polish_candidates_in_cpu_pool(
+            candidates, target, max_iter=max_iter, reg_weight=reg_weight
+        )
+        if pooled is not None:
+            return pooled
+
+    orig_threads = torch.get_num_threads() if all_cpu else None
+    if orig_threads is not None and orig_threads != 1:
+        torch.set_num_threads(1)
+    try:
+        return [
+            (fn(cand, target, max_iter=max_iter, reg_weight=reg_weight), cand)
+            for cand in candidates
+        ]
+    finally:
+        if orig_threads is not None and orig_threads != 1:
+            torch.set_num_threads(orig_threads)
 
 # =============================================================================
 # 4. Physical Viability Gate & Fit-Result Packaging

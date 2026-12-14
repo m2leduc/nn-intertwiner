@@ -26,6 +26,7 @@ from .helpers import (
     _extract_single_candidate,
     _perturb_single_model,
     _polish_lbfgs,
+    _polish_stage2_candidates,
     _reseed_stalled_candidates,
     _ScaledBatchAdam,
     _seed_warm_slots,
@@ -254,55 +255,65 @@ def optimize_spin10_yukawa_texture(
         else:
             top_indices = [int(i) for i in order[:k_polish]]
 
-    # --- Stage 2: Top-K High-Precision L-BFGS Polish ---
-    best_model: BatchedSpin10YukawaTexture | None = None
-    best_loss = float("inf")
-    polished_survivors: list[tuple[float, BatchedSpin10YukawaTexture]] = []
-
-    for idx in top_indices:
-        cand = _extract_single_candidate(batched, int(idx))
-        val = _polish_lbfgs(cand, target, max_iter=config.lbfgs_steps, reg_weight=config.reg_weight)
-        polished_survivors.append((val, cand))
-        if val < best_loss or best_model is None:
-            best_loss = val
-            best_model = cand
-
+    # --- Stage 2: Top-K High-Precision L-BFGS Polish (Offloaded & Parallelized on CPU) ---
+    cpu_extractor = extractor.to_cpu_clone()
+    stage2_candidates: list[BatchedSpin10YukawaTexture] = [
+        _extract_single_candidate(batched, int(idx), target_extractor=cpu_extractor)
+        for idx in top_indices
+    ]
     if single_warm is not None and (config.adam_steps > 0 or config.batch_size > 1):
-        warm_cand = _extract_single_candidate(single_warm, 0)
-        val_w = _polish_lbfgs(warm_cand, target, max_iter=config.lbfgs_steps, reg_weight=config.reg_weight)
-        polished_survivors.append((val_w, warm_cand))
-        if val_w < best_loss or best_model is None:
-            best_loss = val_w
-            best_model = warm_cand
+        stage2_candidates.append(
+            _extract_single_candidate(single_warm, 0, target_extractor=cpu_extractor)
+        )
 
-    assert best_model is not None
+    polished_survivors = _polish_stage2_candidates(
+        stage2_candidates,
+        target,
+        max_iter=config.lbfgs_steps,
+        reg_weight=config.reg_weight,
+        polish_fn=_polish_lbfgs,
+    )
+    assert polished_survivors
 
     best_rank: tuple[Any, ...] | None = None
-    if candidate_ranker is not None and polished_survivors:
+    if candidate_ranker is not None:
+        ranked_s2 = [
+            (candidate_ranker(cand, val), slot_idx, val, cand)
+            for slot_idx, (val, cand) in enumerate(polished_survivors)
+        ]
+        best_rank, _, best_loss, best_model = min(ranked_s2, key=lambda item: (item[0], item[1]))
+    else:
         best_loss, best_model = min(
-            polished_survivors,
-            key=lambda item: candidate_ranker(item[1], item[0]),
-        )
-        best_rank = candidate_ranker(best_model, best_loss)
+            enumerate(polished_survivors),
+            key=lambda kv: (kv[1][0] if math.isfinite(kv[1][0]) else float("inf"), kv[0]),
+        )[1]
 
-    # --- Stage 3: Basin-Hopping Perturbation + L-BFGS Re-Polish ---
+    # --- Stage 3: Basin-Hopping Perturbation + L-BFGS Re-Polish (on CPU) ---
     hop_lbfgs_steps = 0 if config.lbfgs_steps <= 0 else max(20, config.lbfgs_steps // 2)
-    for hop in range(config.basin_hops):
-        hop_scale = config.hop_noise_scale * (0.7 ** hop)
-        hopped = _perturb_single_model(best_model, hop_scale, gen)
-        val = _polish_lbfgs(
-            hopped, target, max_iter=hop_lbfgs_steps, reg_weight=config.reg_weight
-        )
-        polished_survivors.append((val, hopped))
-        if candidate_ranker is not None and best_rank is not None:
-            hop_rank = candidate_ranker(hopped, val)
-            if hop_rank < best_rank:
-                best_rank = hop_rank
+    hop_gen = torch.Generator(device="cpu").manual_seed(config.seed + 2027)
+    orig_threads = torch.get_num_threads() if config.basin_hops > 0 else None
+    if orig_threads is not None and orig_threads != 1:
+        torch.set_num_threads(1)
+    try:
+        for hop in range(config.basin_hops):
+            hop_scale = config.hop_noise_scale * (0.7 ** hop)
+            hopped = _perturb_single_model(best_model, hop_scale, hop_gen)
+            val = _polish_lbfgs(
+                hopped, target, max_iter=hop_lbfgs_steps, reg_weight=config.reg_weight
+            )
+            polished_survivors.append((val, hopped))
+            if candidate_ranker is not None and best_rank is not None:
+                hop_rank = candidate_ranker(hopped, val)
+                if hop_rank < best_rank:
+                    best_rank = hop_rank
+                    best_loss = val
+                    best_model = hopped
+            elif val < best_loss:
                 best_loss = val
                 best_model = hopped
-        elif val < best_loss:
-            best_loss = val
-            best_model = hopped
+    finally:
+        if orig_threads is not None and orig_threads != 1:
+            torch.set_num_threads(orig_threads)
 
     elapsed = time.perf_counter() - t0
     primary_fit = _package_fit_result(best_model, config, target, elapsed)
@@ -322,19 +333,19 @@ def optimize_spin10_yukawa_texture(
         best_sec = _sector_key(best_model)
         ranked_pool = sorted(
             (
-                (val_s, cand_s)
-                for val_s, cand_s in polished_survivors
+                (slot_idx, val_s, cand_s)
+                for slot_idx, (val_s, cand_s) in enumerate(polished_survivors)
                 if math.isfinite(val_s) and val_s <= 50.0
             ),
             key=(
-                (lambda item: candidate_ranker(item[1], item[0]))
+                (lambda item: (candidate_ranker(item[2], item[1]), item[0]))
                 if candidate_ranker is not None
-                else (lambda item: (0, item[0]))
+                else (lambda item: (0, item[1], item[0]))
             ),
         )
         seen_sec: set[tuple[int, int, int, int]] = {best_sec}
         sec_fits: list[YukawaFitResult] = []
-        for _, cand_s in ranked_pool:
+        for _, _, cand_s in ranked_pool:
             sec_k = _sector_key(cand_s)
             if sec_k in seen_sec:
                 continue
