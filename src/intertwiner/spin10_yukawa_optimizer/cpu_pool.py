@@ -5,6 +5,7 @@ import atexit
 import logging
 import multiprocessing as mp
 import os
+import sys
 import threading
 from collections.abc import Sequence
 from multiprocessing.pool import Pool as MPProcessPool
@@ -139,6 +140,9 @@ def polish_candidates_in_cpu_pool(
     """
     n_cands = len(candidates)
     if n_cands < 2 or max_iter <= 0:
+        return None
+    main_file = getattr(sys.modules.get("__main__"), "__file__", None)
+    if not isinstance(main_file, str) or main_file in ("", "<stdin>", "<string>"):
         return None
     target_workers = min(8, max(2, (os.cpu_count() or 4) // 2))
     payloads: list[_WorkerPayload] = [

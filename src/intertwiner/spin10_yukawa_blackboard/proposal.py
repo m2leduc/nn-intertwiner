@@ -60,6 +60,7 @@ from .proposal_policy import (
     evaluate_rg_and_lepto_step,
     merge_secondary_fits,
     resolve_repair_grid_key,
+    select_repair_sign_sector,
     should_abort_stalled_shooting,
     should_force_cold_start,
     update_sector_streak,
@@ -187,11 +188,19 @@ class YukawaProposalAddon:
             apply_repair_hyperparams(
                 cfg_hp, code, key=key, lam_gut_by_config=self.lam_gut_by_config
             )
+            repair_locked = select_repair_sign_sector(
+                mode=mode,
+                ordering=ordering,
+                include_type_ii=use_t2,
+                violation_code=code,
+                repair_count=self._repairs_by_config.get(key, 1),
+            )
         else:
             key = self._grid[self._cursor % len(self._grid)]
             mode, ordering, use_t2, w_cp = key
             cfg_hp = self.get_config_hp(key)
             self._cursor += 1
+            repair_locked = None
 
         self._seed_step += 1
         self._last_config_key = key
@@ -208,7 +217,9 @@ class YukawaProposalAddon:
             basin_hops=cfg_hp.basin_hops,
             reg_weight=cfg_hp.reg_weight,
             seed=self.seed + 53 * self._seed_step,
-            locked_sign_sector=cfg_hp.locked_sign_sector,
+            locked_sign_sector=(
+                repair_locked if repair_locked is not None else cfg_hp.locked_sign_sector
+            ),
         )
         gates = YukawaAcceptanceGates(max_chi2_accept=cfg_hp.max_chi2_accept)
         return cfg, key, gates

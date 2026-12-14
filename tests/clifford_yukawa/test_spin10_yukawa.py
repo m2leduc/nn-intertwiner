@@ -1146,3 +1146,139 @@ def test_portfolio_shooting_skips_when_primary_accepted_and_keeps_primary_if_wor
     assert res_keep.uv_package is fail_pkg
     assert [c.uv_package.bridge_hash for c in res_keep.extras] == ["h_sib"]
     assert res_keep.evaluated_sectors == frozenset({(-1, 1, 1, 1)})
+
+
+def test_part2_locked_sign_sector_repair_policy_and_io_resonance_guard() -> None:
+    """Part 2 (#3b/#4): locked_sign_sector, productive s1*s2=-1 repair cycling, and IO s12 resonance guard."""
+    from types import SimpleNamespace
+
+    from intertwiner.blackboard_controller import RepairTicket
+    from intertwiner.rg_gauge_yukawa_blackboard import refine_gut_targets_from_ir
+    from intertwiner.spin10_yukawa_blackboard.proposal import YukawaProposalAddon
+    from intertwiner.spin10_yukawa_blackboard.proposal_policy import (
+        M3_NO_PRODUCTIVE_SIGN_SECTORS,
+        select_repair_sign_sector,
+    )
+    from intertwiner.spin10_yukawa_blackboard.shooting_helpers import extract_fit_sign_sector
+
+    # 1. All empirically productive sectors satisfy s1 * s2 == -1
+    assert len(M3_NO_PRODUCTIVE_SIGN_SECTORS) == 4
+    assert all(s1 * s2 == -1 for _, s1, s2 in M3_NO_PRODUCTIVE_SIGN_SECTORS)
+
+    # 2. Repair sector cycling for M3|NO leptogenesis repairs vs None elsewhere
+    t1_cycle = [
+        select_repair_sign_sector(
+            mode="M3_10_126_120_scpv",
+            ordering="NO",
+            include_type_ii=False,
+            violation_code="LEPTOGENESIS_WRONG_BARYON_SIGN",
+            repair_count=r,
+        )
+        for r in (1, 2, 3, 4)
+    ]
+    assert t1_cycle == [(*sec, 1) for sec in M3_NO_PRODUCTIVE_SIGN_SECTORS]
+
+    t2_sec = select_repair_sign_sector(
+        mode="M3_10_126_120_scpv",
+        ordering="NO",
+        include_type_ii=True,
+        violation_code="LEPTOGENESIS_INSUFFICIENT_ETA_B",
+        repair_count=1,
+    )
+    assert t2_sec == (-1, 1, -1, -1)
+
+    assert (
+        select_repair_sign_sector(
+            mode="M3_10_126_120_scpv",
+            ordering="IO",
+            include_type_ii=True,
+            violation_code="LEPTOGENESIS_WRONG_BARYON_SIGN",
+            repair_count=1,
+        )
+        is None
+    )
+    assert (
+        select_repair_sign_sector(
+            mode="M1_10_126",
+            ordering="NO",
+            include_type_ii=False,
+            violation_code="LEPTOGENESIS_WRONG_BARYON_SIGN",
+            repair_count=1,
+        )
+        is None
+    )
+
+    # 3. build_config_for_round passes locked repair sector only on leptogenesis repair tickets
+    addon = YukawaProposalAddon(device=torch.device("cpu"))
+    ticket = RepairTicket(
+        source_feedback_id=1,
+        failed_hash="deadbeef" * 8,
+        violation_code="LEPTOGENESIS_WRONG_BARYON_SIGN",
+        target_arm="higgs_vev",
+        patch_hint={"mode": "M3_10_126_120_scpv", "ordering": "NO", "include_type_ii": True, "weight_pmns_J": 0.0},
+    )
+    cfg_rep, _, _ = addon.build_config_for_round(repair=ticket)
+    assert cfg_rep.locked_sign_sector == (-1, 1, -1, -1)
+    cfg_norm, _, _ = addon.build_config_for_round(repair=None)
+    assert cfg_norm.locked_sign_sector is None
+
+    # 4. Optimizer honors locked_sign_sector on M3
+    basis = Spin10YukawaBasis(device=torch.device("cpu"))
+    extractor = DifferentiableSpin10MassExtractor(basis).to(torch.device("cpu"))
+    cfg_lock = OptimizerConfig(
+        mode="M3_10_126_120_scpv",
+        ordering="NO",
+        include_type_ii=True,
+        batch_size=4,
+        adam_steps=2,
+        top_k_polish=1,
+        lbfgs_steps=0,
+        basin_hops=0,
+        seed=77,
+        locked_sign_sector=(-1, 1, -1, -1),
+    )
+    fit_lock = optimize_spin10_yukawa_texture(extractor, cfg_lock)
+    assert extract_fit_sign_sector(fit_lock) == (-1, 1, -1, -1)
+
+    # 5. IO refine_gut_targets_from_ir guards nonlinear theta_12 resonance (ir_s12 > 0.75 or < 0.05)
+    from intertwiner.rg_gauge_yukawa import CoupledRGState
+
+    tgt_io = GUTTargetBenchmarks.nufit60("IO")
+    # Build an IO-ordered boundary + resonant IR observables (ir_s12 = 0.992)
+    dummy_state = CoupledRGState(
+        scale_log_mu=0.0,
+        g1=0.5,
+        g2=0.5,
+        g3=0.5,
+        lam=0.05,
+        Y_u=np.diag([1e-5, 1e-3, 0.5]).astype(np.complex128),
+        Y_d=np.diag([1e-5, 1e-3, 1e-2]).astype(np.complex128),
+        Y_e=np.diag([1e-5, 1e-3, 1e-2]).astype(np.complex128),
+        Y_nu=np.zeros((3, 0), dtype=np.complex128),
+        M_R=np.zeros((0, 0), dtype=np.complex128),
+        W_nu=np.diag([0.0500, 0.0507, 0.005]).astype(np.complex128) * (-1e-9 / (174.104 ** 2)),
+    )
+    boundary = SimpleNamespace(v_ew_gev=174.104, Y_u=dummy_state.Y_u, Y_d=dummy_state.Y_d, Y_e=dummy_state.Y_e)
+    ir_obs = {
+        "ordering": "IO",
+        "m_u_gev": [0.001, 0.6, 170.0],
+        "m_d_gev": [0.003, 0.05, 2.8],
+        "m_e_gev": [0.0005, 0.1, 1.7],
+        "ckm_s12": 0.225,
+        "ckm_s23": 0.041,
+        "ckm_s13": 0.0037,
+        "ckm_J": 3.1e-5,
+        "m_nu_ev": [0.050, 0.0507, 0.005],
+        "dm21_sq_ev2": 7.5e-5,
+        "dm3l_sq_ev2": -2.5e-3,
+        "pmns_sin2_12": 0.992,
+        "pmns_sin2_23": 0.55,
+        "pmns_sin2_13": 0.022,
+    }
+    fake_rt = SimpleNamespace(
+        rg_result=SimpleNamespace(hit_landau_pole=False, final_observables=ir_obs, states=[dummy_state])
+    )
+    tgt_perturbed = dataclasses.replace(tgt_io, pmns_sin2_12=0.40)
+    refined = refine_gut_targets_from_ir(tgt_perturbed, boundary, fake_rt)  # type: ignore[arg-type]
+    # Guard damps halfway back toward NuFIT IO reference instead of scaling down by (0.308 / 0.992)
+    assert refined.pmns_sin2_12 == pytest.approx(0.5 * (0.40 + tgt_io.pmns_sin2_12), rel=1e-12)

@@ -15,6 +15,16 @@ from intertwiner.spin10_leptogenesis_cosmo import (
 
 from .shooting_helpers import YukawaAdaptiveHyperparams, extract_fit_sign_sector
 
+# Empirically verified productive Sylvester inertia sectors for M3_10_126_120_scpv|NO
+# (all-8 scan in blackboard_checkpoints/reports/m3_sign_sector_scan.md):
+# 100% of chi2_MZ <= 35 and full-gate eta_B > 0 solutions satisfy s1 * s2 = -1.
+M3_NO_PRODUCTIVE_SIGN_SECTORS: tuple[tuple[int, int, int], ...] = (
+    (-1, 1, -1),
+    (1, 1, -1),
+    (1, -1, 1),
+    (-1, -1, 1),
+)
+
 if TYPE_CHECKING:
     from intertwiner.blackboard_controller import RepairTicket
     from intertwiner.spin10_yukawa_observables import (
@@ -102,6 +112,32 @@ def apply_repair_hyperparams(
             cfg_hp.intermediate_chain = "PS_422"
         else:
             cfg_hp.intermediate_chain = "LR_3221"
+
+
+def select_repair_sign_sector(
+    *,
+    mode: TextureMode,
+    ordering: NeutrinoOrdering,
+    include_type_ii: bool,
+    violation_code: str,
+    repair_count: int,
+) -> tuple[int, int, int, int] | None:
+    """
+    On M3|NO leptogenesis sign/magnitude repairs, cycle deterministically through
+    the empirically productive s1 * s2 = -1 Sylvester sectors rather than wasting
+    budget on definite / s1 * s2 = +1 sectors. Returns None outside that scope.
+    """
+    if (
+        mode != "M3_10_126_120_scpv"
+        or ordering != "NO"
+        or violation_code not in {"LEPTOGENESIS_WRONG_BARYON_SIGN", "LEPTOGENESIS_INSUFFICIENT_ETA_B"}
+    ):
+        return None
+    idx = max(0, repair_count - 1) % len(M3_NO_PRODUCTIVE_SIGN_SECTORS)
+    s0, s1, s2 = M3_NO_PRODUCTIVE_SIGN_SECTORS[idx]
+    # All-8 Type-I+II scan achieved 3/4 full-gate passes at vL_sign = -1; Type-I fixes vL_sign = +1.
+    vl_sign = -1 if include_type_ii else 1
+    return (s0, s1, s2, vl_sign)
 
 
 def should_force_cold_start(
@@ -289,10 +325,12 @@ def should_abort_stalled_shooting(
 
 
 __all__ = [
+    "M3_NO_PRODUCTIVE_SIGN_SECTORS",
     "apply_repair_hyperparams",
     "evaluate_rg_and_lepto_step",
     "merge_secondary_fits",
     "resolve_repair_grid_key",
+    "select_repair_sign_sector",
     "should_abort_stalled_shooting",
     "should_force_cold_start",
     "update_sector_streak",

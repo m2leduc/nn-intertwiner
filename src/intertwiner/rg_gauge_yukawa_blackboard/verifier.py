@@ -457,7 +457,13 @@ def refine_gut_targets_from_ir(
         dm21_new = _damped_scale(base_t.dm21_sq_ev2, obs_uv["dm21_sq_ev2"], obs_ir["dm21_sq_ev2"], tgt_mz.dm21_sq_ev2, damp=nu_d1, max_step=nu_s1)
         dm3l_mag_new = _damped_scale(abs(base_t.dm3l_sq_ev2), abs(float(obs_uv["dm3l_sq_ev2"])), abs(float(obs_ir["dm3l_sq_ev2"])), abs(tgt_mz.dm3l_sq_ev2), damp=nu_d2, max_step=nu_s2)
         dm3l_signed_new = dm3l_mag_new if ordering == "NO" else -dm3l_mag_new
-        p12_new = min(0.95, _damped_scale(base_t.pmns_sin2_12, obs_uv["pmns_sin2_12"], obs_ir["pmns_sin2_12"], tgt_mz.pmns_sin2_12, damp=nu_d1, max_step=nu_s1))
+        ir_s12 = float(obs_ir["pmns_sin2_12"])
+        if ordering == "IO" and ((not math.isfinite(ir_s12)) or ir_s12 < 0.05 or ir_s12 > 0.75):
+            # Guard quasi-degenerate IO nonlinear theta_12 RG resonance against target corruption.
+            ref_t = GUTTargetBenchmarks.nufit60(ordering)
+            p12_new = 0.5 * (base_t.pmns_sin2_12 + ref_t.pmns_sin2_12)
+        else:
+            p12_new = min(0.95, _damped_scale(base_t.pmns_sin2_12, obs_uv["pmns_sin2_12"], obs_ir["pmns_sin2_12"], tgt_mz.pmns_sin2_12, damp=nu_d1, max_step=nu_s1))
         p23_new = min(0.95, _damped_scale(base_t.pmns_sin2_23, obs_uv["pmns_sin2_23"], obs_ir["pmns_sin2_23"], tgt_mz.pmns_sin2_23, damp=nu_d2, max_step=nu_s2))
         p13_new = min(0.50, _damped_scale(base_t.pmns_sin2_13, obs_uv["pmns_sin2_13"], obs_ir["pmns_sin2_13"], tgt_mz.pmns_sin2_13, damp=nu_d2, max_step=nu_s2))
 
