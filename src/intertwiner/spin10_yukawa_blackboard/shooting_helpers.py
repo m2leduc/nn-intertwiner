@@ -5,6 +5,7 @@ import dataclasses
 import json
 import logging
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -175,6 +176,34 @@ def _fmt_finite(val: float | None, fmt: str = ".2f") -> str:
     return format(val, fmt)
 
 
+def _ast_rat_float(sym_dict: Any, *keys: str) -> float | None:
+    """Decode an ExprAST rational/numeric entry from a bridge symbol_dictionary."""
+    if not isinstance(sym_dict, Mapping):
+        return None
+    for key in keys:
+        entry = sym_dict.get(key)
+        if entry is None or isinstance(entry, bool):
+            continue
+        if isinstance(entry, (int, float)):
+            fv = float(entry)
+            if math.isfinite(fv):
+                return fv
+            continue
+        if hasattr(entry, "model_dump"):
+            entry = entry.model_dump()
+        if isinstance(entry, Mapping):
+            op, val = entry.get("op"), entry.get("value")
+            if op == "rat" and isinstance(val, Mapping) and val.get("p") is not None and val.get("q"):
+                fv = float(val["p"]) / float(val["q"])
+                if math.isfinite(fv):
+                    return fv
+            elif op in {"int", "float"} and isinstance(val, (int, float)):
+                fv = float(val)
+                if math.isfinite(fv):
+                    return fv
+    return None
+
+
 def format_shooting_telemetry(
     best_pkg: Any,
     best_fit: Any,
@@ -183,16 +212,33 @@ def format_shooting_telemetry(
     max_mz_chi2_accept: float,
 ) -> str:
     """Format one finite-safe structured telemetry line for a completed shooting round."""
-    eta_b = getattr(best_pkg, "eta_b", None)
+    rt_sym = getattr(getattr(best_rt, "bridge", None), "symbol_dictionary", None)
+    eta_e10 = _ast_rat_float(rt_sym, "Lepto_Eta_B_x1e10")
+    eta_b: float | None = eta_e10 * 1e-10 if eta_e10 is not None else getattr(best_pkg, "eta_b", None)
     if eta_b is None:
         lepto = getattr(best_pkg, "leptogenesis", None)
         eta_b = getattr(lepto, "eta_B_total", None)
-    sum_mnu = getattr(best_rt, "sum_mnu_ev", None)
+    sum_mev = _ast_rat_float(rt_sym, "Cosmo_Sum_Mnu_meV", "RG_IR_Sum_Mnu_meV")
+    sum_mnu: float | None = sum_mev * 1e-3 if sum_mev is not None else getattr(best_rt, "sum_mnu_ev", None)
     if sum_mnu is None:
-        obs_mz = getattr(best_rt, "observables_mz", None)
-        sum_mnu = getattr(obs_mz, "sum_mnu_ev", None)
-    uv_ok = bool(getattr(best_pkg, "gates_passed", getattr(best_fit, "gates_passed", False)))
-    rt_ok = math.isfinite(best_rt.chi2_mz_total) and best_rt.chi2_mz_total <= max_mz_chi2_accept
+        rg_obs = getattr(getattr(best_rt, "rg_result", None), "final_observables", None)
+        if isinstance(rg_obs, Mapping) and "m_nu_ev" in rg_obs:
+            sum_mnu = float(sum(float(x) for x in rg_obs["m_nu_ev"]))
+        else:
+            obs_mz = getattr(best_rt, "observables_mz", None)
+            sum_mnu = getattr(obs_mz, "sum_mnu_ev", None)
+    uv_ok = bool(
+        getattr(
+            best_pkg,
+            "accepted",
+            getattr(best_pkg, "gates_passed", getattr(best_fit, "gates_passed", False)),
+        )
+    )
+    rt_ok = (
+        bool(best_rt.accepted)
+        if hasattr(best_rt, "accepted")
+        else (math.isfinite(best_rt.chi2_mz_total) and best_rt.chi2_mz_total <= max_mz_chi2_accept)
+    )
     failing = sorted(
         (c for c in best_rt.bridge.commuting_checks if not c.exact_symbolic_match),
         key=lambda c: c.discrepancy_norm,
@@ -267,6 +313,114 @@ def extract_fit_sign_sector(fit: YukawaFitResult) -> tuple[int, int, int, int]:
     return (ys_flat[0], ys_flat[1], ys_flat[2], vl_i)
 
 
+def _polish_secondary_sector_fit(
+    extractor: DifferentiableSpin10MassExtractor,
+    *,
+    initial_pkg: Any,
+    sec_fit: YukawaFitResult,
+    sec_tgt: GUTTargetBenchmarks,
+    sec_lam: float,
+    gates: YukawaAcceptanceGates,
+    src_hash: str,
+    cfg_hp: YukawaAdaptiveHyperparams,
+    n_polish: int,
+) -> SecondaryYukawaCandidate | None:
+    """Run up to `n_polish` local L-BFGS + 2-loop RG shooting iterations on one bonus sector."""
+    from intertwiner.clifford_bridge_proposer import hash_bridge_morphism
+    from intertwiner.rg_gauge_yukawa_blackboard import (
+        LowEnergyMZBenchmarks,
+        refine_gut_targets_from_ir,
+        verify_gut_boundary_at_mz,
+    )
+    from intertwiner.spin10_leptogenesis_cosmo import (
+        LeptogenesisCosmoGateConfig,
+        evaluate_leptogenesis_and_cosmo,
+    )
+    from intertwiner.spin10_yukawa_optimizer import optimize_spin10_yukawa_texture
+
+    cur_fit, cur_tgt, cur_lam = sec_fit, sec_tgt, sec_lam
+    mz_tgt = LowEnergyMZBenchmarks.nufit60(sec_fit.config.ordering)
+    lc_cfg = LeptogenesisCosmoGateConfig(
+        enforce_leptogenesis_sign=cfg_hp.enforce_leptogenesis,
+        enforce_leptogenesis_magnitude=cfg_hp.enforce_leptogenesis,
+        eta_b_min_ratio=cfg_hp.eta_b_min_ratio,
+        eta_b_max_ratio=cfg_hp.eta_b_max_ratio,
+        sum_mnu_policy=(
+            cfg_hp.sum_mnu_policy_io if sec_fit.config.ordering == "IO" else cfg_hp.sum_mnu_policy
+        ),
+        enforce_kamland_zen_strict=cfg_hp.enforce_kamland_zen_strict,
+    )
+    best_cand: SecondaryYukawaCandidate | None = None
+    best_score: tuple[int, float] = (9, float("inf"))
+
+    for p_idx in range(n_polish):
+        if p_idx == 0:
+            sec_pkg = initial_pkg
+        else:
+            if cur_fit.config.lbfgs_steps <= 0:
+                break
+            local_cfg = dataclasses.replace(
+                cur_fit.config, batch_size=1, adam_steps=0, top_k_polish=1,
+                lbfgs_steps=min(120, max(40, cur_fit.config.lbfgs_steps)),
+                basin_hops=0, seed=sec_fit.config.seed + 17 * p_idx,
+            )
+            cur_fit = optimize_spin10_yukawa_texture(
+                extractor, local_cfg, base_target=cur_tgt, flow_prior=None,
+                init_state_dict=cur_fit.state_dict,
+            )
+            sec_pkg = package_yukawa_fit_as_bridge(
+                extractor, cur_fit, target=cur_tgt, gates=gates, source_hash=src_hash
+            )
+            if not sec_pkg.accepted:
+                break
+
+        sec_rt = verify_gut_boundary_at_mz(
+            sec_pkg.boundary_export,
+            ordering=cur_fit.config.ordering,
+            g_gut=cfg_hp.g_gut,
+            lam_gut=cur_lam,
+            loop_order=cfg_hp.rg_loop_order,
+            points_per_segment=cfg_hp.rg_points_per_segment,
+            jet_subset="full_flavor_invariants",
+            max_mz_chi2_accept=cfg_hp.max_mz_chi2_accept,
+            min_higgs_lambda_bound=cfg_hp.min_higgs_lambda_bound,
+            intermediate_chain=cfg_hp.intermediate_chain,
+            enforce_hyper_k_10yr=cfg_hp.enforce_hyper_k_10yr,
+        )
+        if sec_rt.rg_result.hit_landau_pole:
+            break
+        _, _, lc_checks, lc_syms = evaluate_leptogenesis_and_cosmo(
+            sec_pkg.boundary_export, rg_result=sec_rt.rg_result,
+            ordering=cur_fit.config.ordering, gate_cfg=lc_cfg,
+        )
+        merged = sec_rt.bridge.model_copy(update={
+            "commuting_checks": list(sec_rt.bridge.commuting_checks) + lc_checks,
+            "symbol_dictionary": {**sec_rt.bridge.symbol_dictionary, **lc_syms},
+        })
+        sec_rt = dataclasses.replace(
+            sec_rt, bridge=merged, bridge_hash=hash_bridge_morphism(merged),
+            accepted=(sec_rt.accepted and all(c.exact_symbolic_match for c in lc_checks)),
+        )
+        tier = 0 if (sec_pkg.accepted and sec_rt.accepted) else (1 if sec_rt.accepted else 2)
+        score = (tier, sec_rt.chi2_mz_total if math.isfinite(sec_rt.chi2_mz_total) else 1e30)
+        if score < best_score or best_cand is None:
+            best_score = score
+            best_cand = SecondaryYukawaCandidate(uv_package=sec_pkg, fit=cur_fit, round_trip=sec_rt)
+        if sec_pkg.accepted and sec_rt.accepted and sec_rt.chi2_mz_total <= 0.65 * cfg_hp.max_mz_chi2_accept:
+            break
+        if p_idx + 1 < n_polish:
+            cur_tgt = refine_gut_targets_from_ir(
+                cur_tgt, sec_pkg.boundary_export, sec_rt, damping=cfg_hp.shooting_damping
+            )
+            final_obs = getattr(sec_rt.rg_result, "final_observables", None) or {}
+            ir_lam = float(final_obs.get("lam", cur_lam))
+            if math.isfinite(ir_lam):
+                lam_floor = cfg_hp.min_higgs_lambda_bound + 0.005
+                cur_lam = min(0.5, max(lam_floor, cur_lam + 0.7 * (mz_tgt.lam_mz - ir_lam)))
+
+    return best_cand
+
+
 def evaluate_secondary_sector_fits(
     extractor: DifferentiableSpin10MassExtractor,
     pool: dict[tuple[int, int, int, int], tuple[int, YukawaFitResult, GUTTargetBenchmarks, float]],
@@ -277,16 +431,11 @@ def evaluate_secondary_sector_fits(
     cfg_hp: YukawaAdaptiveHyperparams,
     max_exports: int = 2,
     max_mz_export: float = 250.0,
+    polish_shooting_rounds: int = 3,
 ) -> tuple[SecondaryYukawaCandidate, ...]:
-    """Run 2-loop RG + leptogenesis/cosmo verification on distinct Stage-2 bonus sectors."""
+    """Run local L-BFGS shooting + 2-loop RG verification on distinct Stage-2 bonus sectors."""
     if max_exports <= 0 or not pool:
         return ()
-    from intertwiner.clifford_bridge_proposer import hash_bridge_morphism
-    from intertwiner.rg_gauge_yukawa_blackboard import verify_gut_boundary_at_mz
-    from intertwiner.spin10_leptogenesis_cosmo import (
-        LeptogenesisCosmoGateConfig,
-        evaluate_leptogenesis_and_cosmo,
-    )
 
     uv_cap = max(cfg_hp.max_chi2_accept * 1.5, 35.0)
     ranked = sorted(
@@ -300,6 +449,7 @@ def evaluate_secondary_sector_fits(
         key=lambda item: (-item[0], item[1].chi2_total),
     )
 
+    n_polish = max(1, min(polish_shooting_rounds, max(1, cfg_hp.shooting_rounds)))
     out: list[SecondaryYukawaCandidate] = []
     rg_evals = 0
     for _, sec_fit, sec_tgt, sec_lam in ranked:
@@ -311,53 +461,16 @@ def evaluate_secondary_sector_fits(
         if not sec_pkg.accepted:
             continue
         rg_evals += 1
-        sec_rt = verify_gut_boundary_at_mz(
-            sec_pkg.boundary_export,
-            ordering=sec_fit.config.ordering,
-            g_gut=cfg_hp.g_gut,
-            lam_gut=sec_lam,
-            loop_order=cfg_hp.rg_loop_order,
-            points_per_segment=cfg_hp.rg_points_per_segment,
-            jet_subset="full_flavor_invariants",
-            max_mz_chi2_accept=cfg_hp.max_mz_chi2_accept,
-            min_higgs_lambda_bound=cfg_hp.min_higgs_lambda_bound,
-            intermediate_chain=cfg_hp.intermediate_chain,
-            enforce_hyper_k_10yr=cfg_hp.enforce_hyper_k_10yr,
+        best_cand = _polish_secondary_sector_fit(
+            extractor, initial_pkg=sec_pkg, sec_fit=sec_fit, sec_tgt=sec_tgt,
+            sec_lam=sec_lam, gates=gates, src_hash=src_hash, cfg_hp=cfg_hp, n_polish=n_polish,
         )
-        if sec_rt.rg_result.hit_landau_pole:
-            continue
-        lc_cfg = LeptogenesisCosmoGateConfig(
-            enforce_leptogenesis_sign=cfg_hp.enforce_leptogenesis,
-            enforce_leptogenesis_magnitude=cfg_hp.enforce_leptogenesis,
-            eta_b_min_ratio=cfg_hp.eta_b_min_ratio,
-            eta_b_max_ratio=cfg_hp.eta_b_max_ratio,
-            sum_mnu_policy=(
-                cfg_hp.sum_mnu_policy_io
-                if sec_fit.config.ordering == "IO"
-                else cfg_hp.sum_mnu_policy
-            ),
-            enforce_kamland_zen_strict=cfg_hp.enforce_kamland_zen_strict,
-        )
-        _, _, lc_checks, lc_syms = evaluate_leptogenesis_and_cosmo(
-            sec_pkg.boundary_export,
-            rg_result=sec_rt.rg_result,
-            ordering=sec_fit.config.ordering,
-            gate_cfg=lc_cfg,
-        )
-        merged = sec_rt.bridge.model_copy(
-            update={
-                "commuting_checks": list(sec_rt.bridge.commuting_checks) + lc_checks,
-                "symbol_dictionary": {**sec_rt.bridge.symbol_dictionary, **lc_syms},
-            }
-        )
-        sec_rt = dataclasses.replace(
-            sec_rt,
-            bridge=merged,
-            bridge_hash=hash_bridge_morphism(merged),
-            accepted=(sec_rt.accepted and all(c.exact_symbolic_match for c in lc_checks)),
-        )
-        if math.isfinite(sec_rt.chi2_mz_total) and sec_rt.chi2_mz_total <= max_mz_export:
-            out.append(SecondaryYukawaCandidate(uv_package=sec_pkg, fit=sec_fit, round_trip=sec_rt))
+        if (
+            best_cand is not None
+            and math.isfinite(best_cand.round_trip.chi2_mz_total)
+            and best_cand.round_trip.chi2_mz_total <= max_mz_export
+        ):
+            out.append(best_cand)
     return tuple(out)
 
 

@@ -593,3 +593,160 @@ def test_search_memory_bounded_eviction_and_graceful_shutdown(
     assert cursor_file.is_file()
     assert json.loads(cursor_file.read_text(encoding="utf-8")) == {"last_seen_feedback_id": 3}
     assert list((tmp_path / "ckpt_ctrl").glob("*.tmp")) == []
+
+
+def test_step9c_telemetry_decoding_and_secondary_polish(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify format_shooting_telemetry AST decoding and multi-round secondary L-BFGS polish."""
+    from types import SimpleNamespace
+
+    import torch
+
+    import intertwiner.rg_gauge_yukawa_blackboard as rg_bb_mod
+    import intertwiner.spin10_leptogenesis_cosmo as lc_mod
+    import intertwiner.spin10_yukawa_blackboard.shooting_helpers as sh_mod
+    import intertwiner.spin10_yukawa_optimizer as opt_mod
+    from intertwiner.blackboard_ast import Rat
+    from intertwiner.clifford_bridge_proposer import BridgeMorphism
+    from intertwiner.spin10_yukawa_blackboard.models import (
+        YukawaAcceptanceGates,
+        YukawaBridgePackage,
+    )
+    from intertwiner.spin10_yukawa_blackboard.shooting_helpers import (
+        YukawaAdaptiveHyperparams,
+        evaluate_secondary_sector_fits,
+        format_shooting_telemetry,
+    )
+    from intertwiner.spin10_yukawa_observables import GUTTargetBenchmarks
+    from intertwiner.spin10_yukawa_optimizer import OptimizerConfig, YukawaFitResult
+
+    def _fit(chi2: float) -> YukawaFitResult:
+        z3 = np.zeros((3, 3), dtype=np.complex128)
+        return YukawaFitResult(
+            config=OptimizerConfig(
+                mode="M3_10_126_120_scpv", ordering="NO", include_type_ii=True, lbfgs_steps=60
+            ),
+            chi2_total=chi2,
+            loss_total=chi2,
+            n_observables=18,
+            n_free_params=17,
+            chi2_breakdown={},
+            viability=SimpleNamespace(all_gates_passed=True),  # type: ignore[arg-type]
+            Y10=z3, Y126=z3, Y120=None,
+            v10=np.zeros(10, dtype=np.complex128),
+            v126=np.zeros(126, dtype=np.complex128),
+            v120=None,
+            M_u=z3, M_d=z3, M_e=z3, M_nu_D=z3, M_R=z3, M_L=z3, M_nu_light_ev=z3,
+            observables_summary={},
+            state_dict={
+                "y126_diag_signs": torch.tensor([[1.0, -1.0, 1.0]], dtype=torch.float64),
+                "vL_sign": torch.tensor([1.0], dtype=torch.float64),
+            },
+            elapsed_sec=0.0,
+            n_effective_params=17,
+        )
+
+    # 1. format_shooting_telemetry decodes symbol_dictionary entries and accepted flags
+    rt_bridge = BridgeMorphism(
+        source_hash="a" * 64,
+        target_hash=None,
+        morphism_kind="RG_FLOW_LIFT",
+        symbol_dictionary={
+            "Lepto_Eta_B_x1e10": Rat(612, 100),
+            "Cosmo_Sum_Mnu_meV": Rat(59, 1),
+        },
+        commuting_checks=[],
+    )
+    pkg = SimpleNamespace(accepted=True)
+    rt = SimpleNamespace(bridge=rt_bridge, chi2_mz_total=12.34, accepted=False)
+    line = format_shooting_telemetry(pkg, _fit(5.5), rt, max_mz_chi2_accept=35.0)
+    assert "eta_B=6.12e-10" in line
+    assert "sum_mnu=0.0590" in line
+    assert "uv_ok=True | rt_ok=False" in line
+
+    # 2. evaluate_secondary_sector_fits polishes a secondary candidate until chi2_mz <= 0.65 * max_mz
+    opt_calls: list[OptimizerConfig] = []
+    rg_call_idx = 0
+
+    def _fake_pkg(_ext: object, f: YukawaFitResult, **_kw: object) -> YukawaBridgePackage:
+        return YukawaBridgePackage(
+            bridge=BridgeMorphism(
+                source_hash="a" * 64,
+                target_hash=None,
+                morphism_kind="UV_TO_IR_SYMMETRY_BREAKING",
+                symbol_dictionary={"c": Rat(1)},
+                commuting_checks=[],
+            ),
+            bridge_hash="b" * 64,
+            higgs_report=SimpleNamespace(unbroken_dim=9),  # type: ignore[arg-type]
+            boundary_export=SimpleNamespace(v_ew_gev=174.104),  # type: ignore[arg-type]
+            boundary_hash="c" * 64,
+            niche=("yukawa_fit",),
+            accepted=(f.chi2_total < 20.0),
+        )
+
+    def _fake_opt(
+        _ext: object,
+        cfg: OptimizerConfig,
+        **_kw: object,
+    ) -> YukawaFitResult:
+        opt_calls.append(cfg)
+        return _fit(4.2)
+
+    def _fake_rg(*_a: object, **_kw: object) -> object:
+        nonlocal rg_call_idx
+        from dataclasses import dataclass
+
+        @dataclass(frozen=True)
+        class _FakeRT:
+            rg_result: object
+            bridge: BridgeMorphism
+            bridge_hash: str
+            chi2_mz_total: float
+            accepted: bool
+
+        rg_call_idx += 1
+        chi2_mz = 120.0 if rg_call_idx == 1 else 15.0
+        return _FakeRT(
+            rg_result=SimpleNamespace(hit_landau_pole=False, final_observables={"lam": 0.12}),
+            bridge=BridgeMorphism(
+                source_hash="a" * 64,
+                target_hash=None,
+                morphism_kind="RG_FLOW_LIFT",
+                symbol_dictionary={"c": Rat(1)},
+                commuting_checks=[],
+            ),
+            bridge_hash="d" * 64,
+            chi2_mz_total=chi2_mz,
+            accepted=(chi2_mz <= 35.0),
+        )
+
+    def _fake_lc(*_a: object, **_kw: object) -> tuple[object, object, list[object], dict[str, Rat]]:
+        return None, None, [], {"Lepto_Eta_B_x1e10": Rat(6, 1)}
+
+    monkeypatch.setattr(sh_mod, "package_yukawa_fit_as_bridge", _fake_pkg)
+    monkeypatch.setattr(opt_mod, "optimize_spin10_yukawa_texture", _fake_opt)
+    monkeypatch.setattr(rg_bb_mod, "verify_gut_boundary_at_mz", _fake_rg)
+    monkeypatch.setattr(rg_bb_mod, "refine_gut_targets_from_ir", lambda tgt, *_a, **_kw: tgt)
+    monkeypatch.setattr(lc_mod, "evaluate_leptogenesis_and_cosmo", _fake_lc)
+
+    tgt = GUTTargetBenchmarks.nufit60("NO")
+    hp = YukawaAdaptiveHyperparams(max_mz_chi2_accept=35.0, shooting_rounds=8)
+    cands = evaluate_secondary_sector_fits(
+        SimpleNamespace(),  # type: ignore[arg-type]
+        {(1, -1, 1, 1): (1, _fit(8.0), tgt, 0.04)},
+        primary_sector=(-1, -1, 1, 1),
+        gates=YukawaAcceptanceGates(),
+        src_hash="a" * 64,
+        cfg_hp=hp,
+        polish_shooting_rounds=3,
+    )
+    assert len(cands) == 1
+    assert cands[0].round_trip.accepted is True
+    assert cands[0].round_trip.chi2_mz_total == 15.0
+    assert rg_call_idx == 2
+    assert len(opt_calls) == 1
+    assert opt_calls[0].batch_size == 1
+    assert opt_calls[0].adam_steps == 0
+    assert opt_calls[0].basin_hops == 0
+    assert opt_calls[0].lbfgs_steps == 60
+
