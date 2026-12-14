@@ -892,3 +892,161 @@ def test_live_lean4_dynkin_label_sm_ps_su5_anomalies_and_negative_controls() -> 
     )
     assert r_bad.verdict == "FAIL"
 
+
+@pytest.mark.postgres
+def test_live_postgres_negative_immutability_dag_and_constraints() -> None:
+    import psycopg
+
+    dsn = os.environ["BLACKBOARD_TEST_DSN"]
+    h_a = uuid.uuid4().hex + uuid.uuid4().hex
+    h_b = uuid.uuid4().hex + uuid.uuid4().hex
+    h_bad_alg_q0 = uuid.uuid4().hex + uuid.uuid4().hex
+    h_bad_alg_missing = uuid.uuid4().hex + uuid.uuid4().hex
+
+    with psycopg.connect(dsn) as conn:
+        with conn.cursor() as cur:
+            for h in (h_a, h_b):
+                cur.execute(
+                    """
+                    INSERT INTO blackboard_artifacts (
+                        artifact_id, canonical_hash, artifact_kind, producer_module, model_version,
+                        precision_mode, ood_regime_tag, invariance_class, epistemic_state, payload
+                    ) VALUES (
+                        %s, %s, 'DYNAMICAL_INVARIANT', 'jet_sindy', 'pg_neg_v1',
+                        'fp64', 'pytest_neg', 'STRICT_INVARIANT', 'CONJECTURED', '{"x": 1}'::jsonb
+                    )
+                    """,
+                    (str(uuid.uuid4()), h),
+                )
+        conn.commit()
+
+        # 1. t_guard_artifact_immutability rejects direct UPDATE and DELETE
+        with pytest.raises(psycopg.errors.RaiseException, match="immutable|UPDATE|DELETE"):
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE blackboard_artifacts SET payload = '{\"x\": 2}'::jsonb WHERE canonical_hash = %s",
+                    (h_a,),
+                )
+        conn.rollback()
+
+        with pytest.raises(psycopg.errors.RaiseException, match="immutable|DELETE|append-only"):
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM blackboard_artifacts WHERE canonical_hash = %s", (h_a,))
+        conn.rollback()
+
+        # 2. t_enforce_provenance_dag rejects 2-cycles
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO artifact_provenance (child_hash, parent_hash) VALUES (%s, %s)",
+                (h_b, h_a),
+            )
+        conn.commit()
+
+        with pytest.raises(psycopg.errors.RaiseException, match="Provenance cycle detected"):
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO artifact_provenance (child_hash, parent_hash) VALUES (%s, %s)",
+                    (h_a, h_b),
+                )
+        conn.rollback()
+
+        # 3. chk_algebraic_anomaly_free_on_pass rejects q=0 and missing fields upon promotion
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO blackboard_artifacts (
+                    artifact_id, canonical_hash, artifact_kind, producer_module, model_version,
+                    precision_mode, ood_regime_tag, invariance_class, epistemic_state, payload
+                ) VALUES (
+                    %s, %s, 'ALGEBRAIC_SPEC', 'clifford_gatr', 'pg_neg_v1',
+                    'exact', 'pytest_neg', 'STRICT_INVARIANT', 'CONJECTURED',
+                    '{"anomaly_cubic_gauge": {"p": 0, "q": 0}, "anomaly_mixed_grav": {"p": 0, "q": 1}, "witten_su2_parity": 0}'::jsonb
+                )
+                """,
+                (str(uuid.uuid4()), h_bad_alg_q0),
+            )
+            cur.execute(
+                """
+                INSERT INTO blackboard_artifacts (
+                    artifact_id, canonical_hash, artifact_kind, producer_module, model_version,
+                    precision_mode, ood_regime_tag, invariance_class, epistemic_state, payload
+                ) VALUES (
+                    %s, %s, 'ALGEBRAIC_SPEC', 'clifford_gatr', 'pg_neg_v1',
+                    'exact', 'pytest_neg', 'STRICT_INVARIANT', 'CONJECTURED',
+                    '{"witten_su2_parity": 0}'::jsonb
+                )
+                """,
+                (str(uuid.uuid4()), h_bad_alg_missing),
+            )
+        conn.commit()
+
+        for h_bad in (h_bad_alg_q0, h_bad_alg_missing):
+            with pytest.raises(psycopg.errors.CheckViolation, match="chk_algebraic_anomaly_free_on_pass"):
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO verification_certificates (
+                            target_hash, verifier_engine, verdict, granted_state,
+                            checked_axioms, proof_or_log_hash, elapsed_ms
+                        ) VALUES (
+                            %s, 'SYMPY', 'PASS', 'SYMBOLIC_PASS',
+                            ARRAY['test_axiom'], %s, 1
+                        )
+                        """,
+                        (h_bad, "0" * 64),
+                    )
+            conn.rollback()
+
+        # 4. chk_formally_proven_requires_lean4 rejects non-LEAN4 promotion
+        with pytest.raises(psycopg.errors.CheckViolation, match="chk_formally_proven_requires_lean4"):
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO verification_certificates (
+                        target_hash, verifier_engine, verdict, granted_state,
+                        checked_axioms, proof_or_log_hash, elapsed_ms
+                    ) VALUES (
+                        %s, 'SYMPY', 'PASS', 'FORMALLY_PROVEN',
+                        ARRAY['test_axiom'], %s, 1
+                    )
+                    """,
+                    (h_a, "0" * 64),
+                )
+        conn.rollback()
+
+        # 5. t_guard_counterexample_feedback_immutability blocks witness mutation and DELETE
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO verification_certificates (
+                    target_hash, verifier_engine, verdict, granted_state,
+                    checked_axioms, proof_or_log_hash, counterexample_witness, elapsed_ms
+                ) VALUES (
+                    %s, 'SYMPY', 'FAIL', NULL,
+                    ARRAY['test_axiom'], %s, '{"violation": "TEST_FAIL"}'::jsonb, 1
+                ) RETURNING cert_id
+                """,
+                (h_a, "0" * 64),
+            )
+            cert_id = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT feedback_id FROM counterexample_feedback WHERE cert_id = %s",
+                (cert_id,),
+            )
+            fb_id = int(cur.fetchone()[0])
+        conn.commit()
+
+        with pytest.raises(psycopg.errors.RaiseException, match="immutable"):
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE counterexample_feedback SET violation_code = 'TAMPERED' WHERE feedback_id = %s",
+                    (fb_id,),
+                )
+        conn.rollback()
+
+        with pytest.raises(psycopg.errors.RaiseException, match="DELETE forbidden|append-only"):
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM counterexample_feedback WHERE feedback_id = %s", (fb_id,))
+        conn.rollback()
+
+

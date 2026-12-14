@@ -565,3 +565,33 @@ def test_real_uv_scalars_reality_validation_kinetic_mixing_and_secondary_proton_
     assert pd_so10.br_ratio_nu_piplus_over_e_pi0 > 1.8 * pd_su5.br_ratio_nu_piplus_over_e_pi0
     assert pd_so10.tau_mu_pi0_yr > 10.0 * pd_so10.tau_e_pi0_yr
     assert math.isfinite(pd_so10.tau_nu_piplus_yr) and pd_so10.tau_nu_piplus_yr > 0.0
+
+
+def test_so6_d3_exact_quadratic_casimirs() -> None:
+    from fractions import Fraction
+
+    from intertwiner.gap_sla_branching.anomalies import fundamental_weight_gram_matrix
+    from intertwiner.rg_beta_generator.casimirs import (
+        bourbaki_bilinear_matrix,
+        dual_coxeter_number,
+        exact_quadratic_casimir,
+    )
+
+    gram_d3 = fundamental_weight_gram_matrix(bourbaki_bilinear_matrix("D", 3))
+    gram_a3 = fundamental_weight_gram_matrix(bourbaki_bilinear_matrix("A", 3))
+
+    assert dual_coxeter_number("D", 3) == 4
+    assert exact_quadratic_casimir((0, 0, 0), gram_d3) == Fraction(0)
+    assert exact_quadratic_casimir((1, 0, 0), gram_d3) == Fraction(5, 2)
+    assert exact_quadratic_casimir((0, 1, 0), gram_d3) == Fraction(15, 8)
+    assert exact_quadratic_casimir((0, 0, 1), gram_d3) == Fraction(15, 8)
+    assert exact_quadratic_casimir((0, 1, 1), gram_d3) == Fraction(4)
+    assert exact_quadratic_casimir((0, 2, 0), gram_d3) == Fraction(9, 2)
+    assert exact_quadratic_casimir((2, 0, 0), gram_d3) == Fraction(6)
+
+    # Lie isomorphism so(6) = D3 ~= A3 = su(4)
+    assert exact_quadratic_casimir((0, 1, 0), gram_a3) == exact_quadratic_casimir((1, 0, 0), gram_d3)
+    assert exact_quadratic_casimir((1, 0, 0), gram_a3) == exact_quadratic_casimir((0, 1, 0), gram_d3)
+    assert exact_quadratic_casimir((1, 0, 1), gram_a3) == exact_quadratic_casimir((0, 1, 1), gram_d3)
+    assert exact_quadratic_casimir((2, 0, 0), gram_a3) == exact_quadratic_casimir((0, 2, 0), gram_d3)
+    assert exact_quadratic_casimir((0, 2, 0), gram_a3) == exact_quadratic_casimir((2, 0, 0), gram_d3)

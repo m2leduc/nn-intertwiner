@@ -1018,3 +1018,210 @@ def test_proposal_rg_degree_2_isolation(monkeypatch: pytest.MonkeyPatch) -> None
     assert captured_degs == [2]
 
 
+def test_postgres_blackboard_store_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
+
+    import intertwiner.blackboard_controller.stores as stores_mod
+    from intertwiner._contracts import CounterexampleRow
+    from intertwiner.blackboard_controller.models import BlackboardArtifactRow, CrossModelMatchRow
+    from intertwiner.blackboard_controller.stores import PostgresBlackboardStore
+
+    orig_pg = stores_mod.psycopg
+    monkeypatch.setattr(stores_mod, "psycopg", None)
+    with pytest.raises(ImportError, match="Install psycopg v3"):
+        PostgresBlackboardStore("postgresql://fake")
+    monkeypatch.setattr(stores_mod, "psycopg", orig_pg if orig_pg is not None else object())
+
+    executed: list[tuple[str, Any]] = []
+    rows_queue: list[list[dict[str, Any]]] = []
+    tx_count = 0
+
+    class _FakeCursor:
+        async def __aenter__(self) -> _FakeCursor:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        async def execute(self, sql: str, params: Any = None) -> None:
+            executed.append((sql, params))
+
+        async def fetchall(self) -> list[dict[str, Any]]:
+            return rows_queue.pop(0) if rows_queue else []
+
+    class _FakeConn:
+        def cursor(self, **_kw: Any) -> _FakeCursor:
+            return _FakeCursor()
+
+        @contextlib.asynccontextmanager
+        async def transaction(self) -> Any:
+            nonlocal tx_count
+            tx_count += 1
+            yield self
+
+    class _FakePool:
+        @contextlib.asynccontextmanager
+        async def connection(self) -> Any:
+            yield _FakeConn()
+
+    async def _fake_open_conn(_pg: Any, _dsn: str) -> Any:
+        @contextlib.asynccontextmanager
+        async def _cm() -> Any:
+            yield _FakeConn()
+
+        return _cm()
+
+    monkeypatch.setattr(stores_mod, "open_async_pg_connection", _fake_open_conn)
+    monkeypatch.setattr(stores_mod, "dict_row", object())
+
+    async def _exercise() -> None:
+        store_pool = PostgresBlackboardStore("postgresql://fake", pool=_FakePool())
+        store_direct = PostgresBlackboardStore("postgresql://fake")
+
+        # 1. fetch_artifacts without filters and with kinds+states filters
+        rows_queue.append(
+            [
+                {
+                    "canonical_hash": " " + ("a" * 64) + " ",
+                    "artifact_kind": "DYNAMICAL_INVARIANT",
+                    "producer_module": "jet_sindy",
+                    "epistemic_state": "SYMBOLIC_PASS",
+                    "ood_regime_tag": "regime_a",
+                    "payload": {"k": 1},
+                }
+            ]
+        )
+        arts = await store_pool.fetch_artifacts(limit=15)
+        assert arts == [
+            BlackboardArtifactRow(
+                canonical_hash="a" * 64,
+                artifact_kind="DYNAMICAL_INVARIANT",
+                producer_module="jet_sindy",
+                epistemic_state="SYMBOLIC_PASS",
+                ood_regime_tag="regime_a",
+                payload={"k": 1},
+            )
+        ]
+        assert "WHERE" not in executed[-1][0]
+        assert executed[-1][1] == (15,)
+
+        rows_queue.append([])
+        arts_filt = await store_direct.fetch_artifacts(
+            kinds=["ALGEBRAIC_SPEC"], states=["FORMALLY_PROVEN"], limit=7
+        )
+        assert arts_filt == []
+        assert "artifact_kind = ANY(%s::artifact_kind_enum[])" in executed[-1][0]
+        assert "epistemic_state = ANY(%s::epistemic_state_enum[])" in executed[-1][0]
+        assert executed[-1][1] == (["ALGEBRAIC_SPEC"], ["FORMALLY_PROVEN"], 7)
+
+        # 2. fetch_artifacts_by_hashes (empty fast-path + non-empty deduplication)
+        n_before = len(executed)
+        assert await store_pool.fetch_artifacts_by_hashes(["", ""]) == {}
+        assert len(executed) == n_before
+
+        rows_queue.append(
+            [
+                {
+                    "canonical_hash": ("b" * 64) + " ",
+                    "artifact_kind": "HIGGS_SPECTRUM",
+                    "producer_module": "clifford_higgs",
+                    "epistemic_state": "NUMERICAL_PASS",
+                    "ood_regime_tag": "regime_b",
+                    "payload": {"v": 2},
+                }
+            ]
+        )
+        by_h = await store_pool.fetch_artifacts_by_hashes([" " + ("b" * 64), "b" * 64, "c" * 64])
+        assert by_h == {
+            "b" * 64: BlackboardArtifactRow(
+                canonical_hash="b" * 64,
+                artifact_kind="HIGGS_SPECTRUM",
+                producer_module="clifford_higgs",
+                epistemic_state="NUMERICAL_PASS",
+                ood_regime_tag="regime_b",
+                payload={"v": 2},
+            )
+        }
+        assert executed[-1][1] == (["b" * 64, "c" * 64],)
+
+        # 3. fetch_cross_model_matches
+        rows_queue.append(
+            [
+                {
+                    "expr_hash": " " + ("d" * 64),
+                    "artifact_count": 3,
+                    "producers": ["jet_sindy", "clifford_higgs"],
+                    "artifact_hashes": [("e" * 64) + " ", "f" * 64],
+                }
+            ]
+        )
+        matches = await store_pool.fetch_cross_model_matches(limit=10)
+        assert matches == [
+            CrossModelMatchRow(
+                expr_hash="d" * 64,
+                artifact_count=3,
+                producers=("jet_sindy", "clifford_higgs"),
+                artifact_hashes=("e" * 64, "f" * 64),
+            )
+        ]
+        assert executed[-1][1] == (10,)
+
+        # 4. claim_counterexamples: mark_consumed=False (no transaction, no SKIP LOCKED)
+        rows_queue.append(
+            [
+                {
+                    "feedback_id": 11,
+                    "target_hash": ("a" * 64) + " ",
+                    "target_producer": "jet_sindy",
+                    "violation_code": "RESIDUAL_TOO_HIGH",
+                    "witness": {"err": 0.5},
+                }
+            ]
+        )
+        ce_ro = await store_pool.claim_counterexamples(
+            producers=["jet_sindy"], limit=5, mark_consumed=False, after_id=4
+        )
+        assert ce_ro == [
+            CounterexampleRow(
+                feedback_id=11,
+                target_hash="a" * 64,
+                target_producer="jet_sindy",
+                violation_code="RESIDUAL_TOO_HIGH",
+                witness={"err": 0.5},
+            )
+        ]
+        assert tx_count == 0
+        assert "FOR UPDATE SKIP LOCKED" not in executed[-1][0]
+        assert executed[-1][1] == (4, ["jet_sindy"], 5)
+
+        # 5. claim_counterexamples: mark_consumed=True (transaction + SKIP LOCKED)
+        rows_queue.append(
+            [
+                {
+                    "feedback_id": 12,
+                    "target_hash": "c" * 64,
+                    "target_producer": "clifford_higgs",
+                    "violation_code": "ANOMALY",
+                    "witness": {"q": 1},
+                }
+            ]
+        )
+        ce_rw = await store_pool.claim_counterexamples(
+            producers=None, limit=8, mark_consumed=True, after_id=10
+        )
+        assert ce_rw == [
+            CounterexampleRow(
+                feedback_id=12,
+                target_hash="c" * 64,
+                target_producer="clifford_higgs",
+                violation_code="ANOMALY",
+                witness={"q": 1},
+            )
+        ]
+        assert tx_count == 1
+        assert "FOR UPDATE SKIP LOCKED" in executed[-1][0]
+        assert executed[-1][1] == (10, 8)
+
+    asyncio.run(_exercise())
+
+

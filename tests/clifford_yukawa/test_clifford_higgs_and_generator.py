@@ -580,3 +580,28 @@ def test_opt5_texture_parameter_codec_caches_probe_metadata(
     assert c1.param_names == c2.param_names
     assert c1.dim == c3.dim + 1
     assert c4.param_specs == c5.param_specs and c4.dim == c5.dim
+
+
+def test_120a_clebsch_gordan_ratios_and_so6_casimirs() -> None:
+    basis = Spin10YukawaBasis(device=torch.device("cpu"))
+    analyzer = Spin10SMMassAnalyzer(basis)
+
+    m_u1 = analyzer.extract_fermion_masses(analyzer.M_Phi_u_1_120)
+    assert complex(m_u1.M_u[0, 0]) != 0.0
+    assert complex(m_u1.M_nu_D[0, 0]) / complex(m_u1.M_u[0, 0]) == pytest.approx(1.0, rel=0.0, abs=1e-12)
+    assert abs(complex(m_u1.M_d[0, 0])) < 1e-12 and abs(complex(m_u1.M_e[0, 0])) < 1e-12
+
+    m_u15 = analyzer.extract_fermion_masses(analyzer.M_Phi_u_15_120)
+    assert complex(m_u15.M_u[0, 0]) != 0.0
+    assert complex(m_u15.M_nu_D[0, 0]) / complex(m_u15.M_u[0, 0]) == pytest.approx(-3.0, rel=0.0, abs=1e-12)
+    assert abs(complex(m_u15.M_d[0, 0])) < 1e-12 and abs(complex(m_u15.M_e[0, 0])) < 1e-12
+
+    m_d1 = analyzer.extract_fermion_masses(analyzer.M_Phi_d_1_120)
+    assert complex(m_d1.M_d[0, 0]) != 0.0
+    assert complex(m_d1.M_e[0, 0]) / complex(m_d1.M_d[0, 0]) == pytest.approx(1.0, rel=0.0, abs=1e-12)
+    assert abs(complex(m_d1.M_u[0, 0])) < 1e-12 and abs(complex(m_d1.M_nu_D[0, 0])) < 1e-12
+
+    m_d15 = analyzer.extract_fermion_masses(analyzer.M_Phi_d_15_120)
+    assert complex(m_d15.M_d[0, 0]) != 0.0
+    assert complex(m_d15.M_e[0, 0]) / complex(m_d15.M_d[0, 0]) == pytest.approx(-3.0, rel=0.0, abs=1e-12)
+    assert abs(complex(m_d15.M_u[0, 0])) < 1e-12 and abs(complex(m_d15.M_nu_D[0, 0])) < 1e-12

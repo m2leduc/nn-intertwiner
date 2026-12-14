@@ -964,3 +964,164 @@ async def test_qec_bp_resume_preserves_n_iters_12(tmp_path: Path) -> None:
     )
     assert res2["metrics"]["n_iters"] == 12
 
+
+def test_cli_export_and_verify_lean_dispatch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    import intertwiner.lean4_verifier_plugin.dispatcher as l4_disp
+    import intertwiner.lean4_verifier_plugin.lake_verify as l4_lv
+
+    export_calls: list[dict[str, Any]] = []
+
+    async def _fake_export(**kwargs: Any) -> dict[str, Any]:
+        export_calls.append(kwargs)
+        ok = kwargs.get("limit", 10) != 99
+        return {
+            "exported_count": 1,
+            "out_dir": str(kwargs["out_dir"]),
+            "toolchain": kwargs["toolchain"],
+            "modules": [{"module_name": "ModA", "artifact_kind": "ALGEBRAIC_SPEC", "theorems": ["thm1"]}],
+            "lake_build_ok": ok,
+            "verified_theorems_count": 1 if ok else 0,
+        }
+
+    monkeypatch.setattr(l4_disp, "export_formally_proven_to_lake", _fake_export)
+
+    out_dir = tmp_path / "lake_out"
+    cli_cmds.main(["export-lean", "--dsn", "postgresql://fake", "--out-dir", str(out_dir), "--verify", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["exported_count"] == 1
+    assert payload["lake_build_ok"] is True
+    assert export_calls[-1]["verify"] is True
+    assert export_calls[-1]["paranoid"] is True
+
+    cli_cmds.main(["export-lean", "--dsn", "postgresql://fake", "--out-dir", str(out_dir), "--verify"])
+    text_out = capsys.readouterr().out
+    assert "Exported 1 FORMALLY_PROVEN artifact(s)" in text_out
+    assert "4-gate verify: ok=True" in text_out
+
+    with pytest.raises(SystemExit, match="1"):
+        cli_cmds.main(["export-lean", "--dsn", "postgresql://fake", "--out-dir", str(out_dir), "--verify", "--limit", "99"])
+    capsys.readouterr()
+
+    # verify-lean text + json + failure exit
+    def _fake_verify_lake(lake_dir: str | Path, **_kw: Any) -> dict[str, Any]:
+        ok = "fail" not in str(lake_dir)
+        return {
+            "lake_dir": str(lake_dir),
+            "ok": ok,
+            "verified_theorems_count": 3 if ok else 0,
+            "gates": {"gate4_paranoid": {"status": "PASS" if ok else "FAIL"}},
+        }
+
+    monkeypatch.setattr(l4_lv, "verify_lake_project", _fake_verify_lake)
+    cli_cmds.main(["verify-lean", str(tmp_path / "good"), "--no-paranoid", "--json"])
+    v_json = json.loads(capsys.readouterr().out)
+    assert v_json["ok"] is True
+    assert v_json["verified_theorems_count"] == 3
+
+    cli_cmds.main(["verify-lean", str(tmp_path / "good")])
+    assert "ok=True (theorems=3, paranoid=PASS)" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit, match="1"):
+        cli_cmds.main(["verify-lean", str(tmp_path / "fail_dir")])
+    capsys.readouterr()
+
+
+def test_cli_search_with_dsn_and_dashboard_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import contextlib
+    import json
+    from dataclasses import asdict
+
+    import intertwiner._shared as shared_mod
+    import intertwiner.blackboard_controller as bc_mod
+    import intertwiner.blackboard_dashboard.render as dash_render
+    import intertwiner.spin10_yukawa_blackboard as syb_mod
+
+    captured: dict[str, Any] = {}
+
+    @contextlib.asynccontextmanager
+    async def _fake_pool(_dsn: str, **_kw: Any) -> Any:
+        yield object()
+
+    class _FakeStore:
+        def __init__(self, dsn: str, *, pool: Any = None) -> None:
+            captured["dsn"] = dsn
+            captured["pool"] = pool
+
+    class _FakeCtrl:
+        def __init__(self, store: Any, **kwargs: Any) -> None:
+            captured["store"] = store
+            captured["ctrl_kwargs"] = kwargs
+
+        async def run(self, *, max_rounds: int | None, sleep_sec: float) -> None:
+            captured["max_rounds"] = max_rounds
+            captured["sleep_sec"] = sleep_sec
+
+    monkeypatch.setattr(shared_mod, "open_async_pg_pool", _fake_pool)
+    monkeypatch.setattr(bc_mod, "PostgresBlackboardStore", _FakeStore)
+    monkeypatch.setattr(syb_mod, "YukawaOuterSearchController", _FakeCtrl)
+
+    cli_cmds.main(
+        [
+            "search",
+            "--dsn",
+            "postgresql://fake",
+            "--rounds",
+            "0",
+            "--chain",
+            "none",
+            "--blob-dir",
+            str(tmp_path / "blobs"),
+            "--ckpt-dir",
+            str(tmp_path / "ckpts"),
+            "--sleep",
+            "0.25",
+            "--seed",
+            "77",
+        ]
+    )
+    assert captured["dsn"] == "postgresql://fake"
+    assert captured["max_rounds"] is None
+    assert captured["sleep_sec"] == pytest.approx(0.25)
+    assert captured["ctrl_kwargs"]["yukawa_hyperparams"].intermediate_chain is None
+    assert captured["ctrl_kwargs"]["seed"] == 77
+
+    # Dashboard CLI --json via both --blob-dir and --dsn
+    from intertwiner.blackboard_dashboard.models import DashboardSnapshot
+
+    fake_snap = DashboardSnapshot(
+        mode="offline_blobs",
+        source_label="test_blobs",
+        generated_at_utc="2026-01-01T00:00:00Z",
+        artifact_matrix={"HIGGS_SPECTRUM": {"SYMBOLIC_PASS": 1}},
+        job_queue_counts={},
+        unconsumed_feedback_by_code={},
+        no_fits=[],
+        io_fits=[],
+        no_vs_io_verdict={"no_count": 1, "io_count": 0},
+        pheno_gate_rollup={},
+        recent_certificates=[],
+        cross_model_matches=[],
+        blob_summary={"total": 1, "corrupt_count": 0},
+    )
+    monkeypatch.setattr(dash_render, "collect_offline_blob_snapshot", lambda *_a, **_kw: fake_snap)
+
+    async def _fake_pg_snap(*_a: Any, **_kw: Any) -> DashboardSnapshot:
+        return fake_snap
+
+    monkeypatch.setattr(dash_render, "collect_postgres_snapshot", _fake_pg_snap)
+
+    cli_cmds.main(["dashboard", "--blob-dir", str(tmp_path), "--json"])
+    blob_json = json.loads(capsys.readouterr().out)
+    assert blob_json == asdict(fake_snap)
+
+    cli_cmds.main(["dashboard", "--dsn", "postgresql://fake", "--json"])
+    pg_json = json.loads(capsys.readouterr().out)
+    assert pg_json["mode"] == "offline_blobs"
+    assert pg_json["artifact_matrix"] == {"HIGGS_SPECTRUM": {"SYMBOLIC_PASS": 1}}
+

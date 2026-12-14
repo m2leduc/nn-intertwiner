@@ -1633,3 +1633,53 @@ def test_rep_aware_perturbativity_sm_yukawas_and_gauge_covariant_m1_inversion() 
         torch.testing.assert_close(obs_rec.ckm_abs, obs_ok.ckm_abs, rtol=1e-6, atol=1e-8)
         torch.testing.assert_close(obs_rec.pmns_abs, obs_ok.pmns_abs, rtol=1e-6, atol=1e-8)
         torch.testing.assert_close(obs_rec.m_betabeta_ev, obs_ok.m_betabeta_ev, rtol=1e-6, atol=1e-12)
+
+
+def test_pdg_m_betabeta_and_four_quadrant_delta_cp_reconstruction() -> None:
+    from intertwiner.spin10_yukawa_observables import ExtractedMassMatrices, compute_flavor_observables
+
+    th12, th23, th13 = 0.58, 0.82, 0.15
+    c12, s12 = math.cos(th12), math.sin(th12)
+    c23, s23 = math.cos(th23), math.sin(th23)
+    c13, s13 = math.cos(th13), math.sin(th13)
+    a21, a31 = 0.7, -1.1
+    m_vals = np.array([0.005, 0.010, 0.050], dtype=np.float64)
+
+    for delta_true in (-0.75 * math.pi, -0.25 * math.pi, 0.25 * math.pi, 0.75 * math.pi):
+        emd = complex(math.cos(-delta_true), math.sin(-delta_true))
+        epd = complex(math.cos(delta_true), math.sin(delta_true))
+        u_dirac = np.array(
+            [
+                [c12 * c13, s12 * c13, s13 * emd],
+                [-s12 * c23 - c12 * s23 * s13 * epd, c12 * c23 - s12 * s23 * s13 * epd, s23 * c13],
+                [s12 * s23 - c12 * c23 * s13 * epd, -c12 * s23 - s12 * c23 * s13 * epd, c23 * c13],
+            ],
+            dtype=np.complex128,
+        )
+        maj = np.diag([1.0, complex(math.cos(0.5 * a21), math.sin(0.5 * a21)), complex(math.cos(0.5 * a31), math.sin(0.5 * a31))])
+        u_pmns = u_dirac @ maj
+        # M_nu = U^* diag(m_nu) U^\dagger so U^T M_nu U = diag(m_nu)
+        m_nu_mat = u_pmns.conj() @ np.diag(m_vals) @ u_pmns.conj().T
+
+        eye3 = torch.eye(3, dtype=torch.complex128).unsqueeze(0)
+        masses = ExtractedMassMatrices(
+            M_u=eye3 * 1.0,
+            M_d=eye3 * 1.0,
+            M_e=torch.diag(torch.tensor([0.5e-3, 0.105, 1.776], dtype=torch.complex128)).unsqueeze(0),
+            M_nu_D=eye3 * 1e-3,
+            M_R=eye3 * 1e12,
+            M_L=torch.zeros((1, 3, 3), dtype=torch.complex128),
+            M_nu_light_ev=torch.tensor(m_nu_mat, dtype=torch.complex128).unsqueeze(0),
+            color_universality_err=torch.zeros((1,), dtype=torch.float64),
+        )
+        obs = compute_flavor_observables(masses, ordering="NO")
+        assert float(obs.pmns_delta_rad[0].item()) == pytest.approx(delta_true, rel=0.0, abs=1e-10)
+        assert float(obs.majorana_alpha21_rad[0].item()) == pytest.approx(a21, rel=0.0, abs=1e-10)
+        assert float(obs.majorana_alpha31_rad[0].item()) == pytest.approx(a31, rel=0.0, abs=1e-10)
+
+        m_bb_analytic = abs(
+            (c12**2) * (c13**2) * m_vals[0]
+            + (s12**2) * (c13**2) * m_vals[1] * complex(math.cos(a21), math.sin(a21))
+            + (s13**2) * m_vals[2] * complex(math.cos(a31 - 2.0 * delta_true), math.sin(a31 - 2.0 * delta_true))
+        )
+        assert float(obs.m_betabeta_ev[0].item()) == pytest.approx(m_bb_analytic, rel=1e-10, abs=1e-12)
