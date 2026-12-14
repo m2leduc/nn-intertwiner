@@ -50,6 +50,11 @@ from .models import (
     YukawaBridgePackage,
     package_yukawa_fit_as_bridge,
 )
+from .portfolio_shooting import (
+    merge_secondary_candidates,
+    resolve_portfolio_promotion,
+    score_shooting_candidate,
+)
 from .proposal_policy import (
     apply_repair_hyperparams,
     evaluate_rg_and_lepto_step,
@@ -285,6 +290,7 @@ class YukawaProposalAddon:
         secondary_pool: dict[
             tuple[int, int, int, int], tuple[int, YukawaFitResult, GUTTargetBenchmarks, float]
         ] = {}
+        final_global_portfolio: tuple[tuple[YukawaFitResult, GUTTargetBenchmarks, float], ...] = ()
         prev_fit_state = self.best_state_by_config.get(key) if reuse_prior_basin else None
         prev_chi2_gut = float("inf")
         best_next_target, best_next_lam = cur_target, cur_lam_gut
@@ -329,6 +335,10 @@ class YukawaProposalAddon:
             if math.isfinite(fit.chi2_total):
                 prev_fit_state = fit.state_dict
                 prev_chi2_gut = fit.chi2_total
+            if (not is_local) and fit.secondary_fits:
+                final_global_portfolio = tuple(
+                    (sec_f, cur_target, cur_lam_gut) for sec_f in fit.secondary_fits
+                )
             merge_secondary_fits(
                 secondary_pool,
                 fit.secondary_fits,
@@ -353,11 +363,7 @@ class YukawaProposalAddon:
             chi2_mz_hist.append(rt.chi2_mz_total)
 
             # Rank by (UV+IR acceptance, IR acceptance, finite non-Landau, lowest M_Z chi2)
-            rank_tier = (
-                0 if (pkg.accepted and rt.accepted)
-                else (1 if rt.accepted else (2 if not rt.rg_result.hit_landau_pole else 3))
-            )
-            score = (rank_tier, rt.chi2_mz_total if math.isfinite(rt.chi2_mz_total) else 1e30)
+            score = score_shooting_candidate(pkg, rt)
             is_new_best = score < best_score or best_tuple is None
             if is_new_best:
                 best_score = score
@@ -406,6 +412,15 @@ class YukawaProposalAddon:
 
         assert best_tuple is not None
         best_pkg, best_fit, best_rt = best_tuple
+        port_res = resolve_portfolio_promotion(
+            extractor,
+            best_pkg=best_pkg, best_fit=best_fit, best_rt=best_rt, best_score=best_score,
+            best_next_target=best_next_target, best_next_lam=best_next_lam,
+            final_global_portfolio=final_global_portfolio, secondary_pool=secondary_pool,
+            gates=gates, src_hash=src_hash, cfg_hp=cfg_hp,
+        )
+        best_pkg, best_fit, best_rt = port_res.uv_package, port_res.fit, port_res.round_trip
+        best_next_target, best_next_lam = port_res.next_target, port_res.next_lam
         best_mz = best_rt.chi2_mz_total if math.isfinite(best_rt.chi2_mz_total) else float("inf")
         if best_mz < 500.0 and best_mz < self.best_chi2_mz_by_config.get(key, float("inf")):
             self.best_chi2_mz_by_config[key] = best_mz
@@ -428,14 +443,22 @@ class YukawaProposalAddon:
             sector_streak_by_config=self._sector_streak_by_config,
         )
 
-        secondary_cands = evaluate_secondary_sector_fits(
+        remaining_pool = {
+            sec_k: entry
+            for sec_k, entry in secondary_pool.items()
+            if sec_k not in port_res.evaluated_sectors
+        }
+        bonus_cands = evaluate_secondary_sector_fits(
             extractor,
-            secondary_pool,
+            remaining_pool,
             primary_sector=primary_sec,
             gates=gates,
             src_hash=src_hash,
             cfg_hp=cfg_hp,
             max_exports=cfg_hp.max_secondary_sector_exports,
+        )
+        secondary_cands = merge_secondary_candidates(
+            getattr(best_pkg, "bridge_hash", ""), port_res.extras, bonus_cands
         )
 
         logger.info(

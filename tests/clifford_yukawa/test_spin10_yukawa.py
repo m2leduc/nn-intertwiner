@@ -805,3 +805,344 @@ def test_opt4_stalled_shooting_early_abort_policy_and_loop(
     assert res.shooting_iterations_run == 4
     assert res.chi2_mz_history == (20000.0, 19800.0, 19750.0, 19700.0)
     assert res.round_trip.chi2_mz_total == 19700.0
+
+
+def test_harvest_distinct_survivors_m3_sectors_and_m1_basins() -> None:
+    """Part 1: harvest top-3 distinct Stage-2/3 survivors across M3 sectors and M1 basins."""
+    from intertwiner.spin10_yukawa_observables import BatchedSpin10YukawaTexture
+    from intertwiner.spin10_yukawa_optimizer.survivors import harvest_distinct_survivors
+
+    basis = Spin10YukawaBasis(device=torch.device("cpu"))
+    extractor = DifferentiableSpin10MassExtractor(basis).to(torch.device("cpu"))
+    target = GUTTargetBenchmarks.nufit60("NO")
+
+    # 1. M3: distinct sign sectors prioritized in Pass 1, distant same-sector basin fills Pass 2
+    cfg_m3 = OptimizerConfig(
+        mode="M3_10_126_120_scpv", ordering="NO", include_type_ii=False, batch_size=1, seed=11
+    )
+
+    def _make_m3(signs: tuple[float, float, float], shift: float) -> BatchedSpin10YukawaTexture:
+        m = BatchedSpin10YukawaTexture(
+            extractor, batch_size=1, mode="M3_10_126_120_scpv", include_type_ii=False, seed=11
+        )
+        with torch.no_grad():
+            m.y126_diag_signs.copy_(torch.tensor([list(signs)], dtype=torch.float64))
+            m.y10_re.add_(shift)
+        return m
+
+    m3_best = _make_m3((1.0, 1.0, 1.0), 0.0)
+    m3_dup = _make_m3((1.0, 1.0, 1.0), 1e-4)           # near-duplicate of best -> rejected
+    m3_sec2 = _make_m3((-1.0, 1.0, 1.0), 0.0)          # distinct sector A (rank tier 0)
+    m3_sec3 = _make_m3((1.0, -1.0, 1.0), 0.0)          # distinct sector B (rank tier 2)
+    m3_same_far = _make_m3((1.0, 1.0, 1.0), 2.5)       # same sector as best, far continuous basin
+    m3_bad = _make_m3((-1.0, -1.0, -1.0), 0.0)         # loss > 60 -> filtered out
+
+    m3_records = [
+        ((4, 8.0), 0, 8.0, m3_best),
+        ((4, 8.1), 1, 8.1, m3_dup),
+        ((0, 12.0), 2, 12.0, m3_sec2),
+        ((2, 14.0), 3, 14.0, m3_sec3),
+        ((1, 16.0), 4, 16.0, m3_same_far),
+        ((0, 75.0), 5, 75.0, m3_bad),
+    ]
+    m3_sec_fits = harvest_distinct_survivors(
+        m3_records, best_model=m3_best, config=cfg_m3, target=target, max_secondary=3
+    )
+    assert len(m3_sec_fits) == 3
+    sectors = [
+        tuple(int(1 if x >= 0 else -1) for x in f.state_dict["y126_diag_signs"][0].tolist())
+        for f in m3_sec_fits
+    ]
+    assert sectors == [(-1, 1, 1), (1, -1, 1), (1, 1, 1)]
+
+    # 2. M1: no discrete sign sectors; Pass 2 still harvests top-3 distinct continuous basins
+    cfg_m1 = OptimizerConfig(mode="M1_10_126", ordering="NO", include_type_ii=False, batch_size=1, seed=17)
+
+    def _make_m1(shift: float) -> BatchedSpin10YukawaTexture:
+        m = BatchedSpin10YukawaTexture(
+            extractor, batch_size=1, mode="M1_10_126", include_type_ii=False, seed=17
+        )
+        with torch.no_grad():
+            m.y10_re.add_(shift)
+        return m
+
+    m1_best = _make_m1(0.0)
+    m1_c1 = _make_m1(1.5)
+    m1_c1_dup = _make_m1(1.5001)
+    m1_c2 = _make_m1(-1.5)
+    m1_c3 = _make_m1(3.5)
+    m1_records = [
+        ((4, 6.0), 0, 6.0, m1_best),
+        ((0, 10.0), 1, 10.0, m1_c1),
+        ((0, 10.2), 2, 10.2, m1_c1_dup),
+        ((1, 11.0), 3, 11.0, m1_c2),
+        ((2, 12.0), 4, 12.0, m1_c3),
+    ]
+    m1_sec_fits = harvest_distinct_survivors(
+        m1_records, best_model=m1_best, config=cfg_m1, target=target, max_secondary=3
+    )
+    assert len(m1_sec_fits) == 3
+    shifts = [
+        float((f.state_dict["y10_re"] - m1_best.state_dict()["y10_re"]).mean().item())
+        for f in m1_sec_fits
+    ]
+    assert shifts == pytest.approx([1.5, -1.5, 3.5], abs=1e-9)
+
+
+def test_portfolio_shooting_promotes_positive_eta_b_sibling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Part 1: when #1 chi2_mz <= 35 fails leptogenesis, shoot eta_B > 0 siblings and promote winner."""
+    from types import SimpleNamespace
+
+    from intertwiner.spin10_yukawa_blackboard import portfolio_shooting as port_mod
+    from intertwiner.spin10_yukawa_blackboard import proposal as prop_mod
+    from intertwiner.spin10_yukawa_blackboard.proposal import YukawaProposalAddon
+    from intertwiner.spin10_yukawa_blackboard.shooting_helpers import YukawaAdaptiveHyperparams
+    from intertwiner.spin10_yukawa_optimizer.models import ViabilityReport
+
+    def _make_fit(
+        cfg: OptimizerConfig,
+        tag: str,
+        chi2: float,
+        signs: tuple[float, float, float],
+        mr1: float,
+        secondary: tuple[object, ...] = (),
+    ) -> object:
+        z3 = np.eye(3, dtype=np.complex128)
+        return SimpleNamespace(
+            config=cfg,
+            chi2_total=chi2,
+            viability=ViabilityReport(
+                max_yukawa_abs=0.8,
+                is_perturbative=True,
+                color_universality_err=0.0,
+                mr1_gev=mr1,
+                mr3_gev=1e14,
+                leptogenesis_ok=True,
+                sub_gut_mr_ok=True,
+                type_ii_fraction=0.0,
+                sum_m_nu_ev=0.06,
+                all_gates_passed=True,
+            ),
+            M_u=z3,
+            M_d=z3,
+            M_e=z3,
+            M_nu_D=z3 * mr1,  # encode tag via mr1 for screen lookup
+            M_R=z3 * mr1,
+            M_L=np.zeros((3, 3), dtype=np.complex128),
+            M_nu_light_ev=np.zeros((3, 3), dtype=np.complex128),
+            state_dict={
+                "tag_val": torch.tensor([mr1], dtype=torch.float64),
+                "y126_diag_signs": torch.tensor([list(signs)], dtype=torch.float64),
+            },
+            secondary_fits=secondary,
+            _tag=tag,
+        )
+
+    eta_by_mr1 = {
+        1.0e10: -3.0e-10,  # primary: eta_B < 0
+        2.0e10: -1.5e-10,  # sibling A: eta_B < 0 (must NOT be shot!)
+        3.0e10: +4.8e-10,  # sibling B: eta_B > 0 in window -> promoted winner
+        4.0e10: +1.0e-10,  # sibling C: eta_B > 0 out of window -> evaluated secondary
+    }
+    shot_tags: list[str] = []
+
+    def _fake_lepto(boundary: object, **_kw: object) -> object:
+        mr1 = float(np.real(boundary.M_R_gev[0, 0]))  # type: ignore[attr-defined]
+        return SimpleNamespace(eta_B_total=eta_by_mr1[mr1])
+
+    def _fake_opt(_ex: object, cfg: OptimizerConfig, **kw: object) -> object:
+        init_sd = kw.get("init_state_dict")
+        if init_sd is not None and isinstance(init_sd, dict) and "tag_val" in init_sd:
+            mr1 = float(init_sd["tag_val"][0].item())
+            if mr1 == 3.0e10:
+                return _make_fit(cfg, "sib_B", 10.5, (-1.0, 1.0, 1.0), 3.0e10)
+            if mr1 == 4.0e10:
+                return _make_fit(cfg, "sib_C", 13.5, (1.0, -1.0, 1.0), 4.0e10)
+            return _make_fit(cfg, "primary", 9.0, (1.0, 1.0, 1.0), 1.0e10)
+        sib_a = _make_fit(cfg, "sib_A", 9.5, (-1.0, -1.0, 1.0), 2.0e10)
+        sib_b = _make_fit(cfg, "sib_B", 11.0, (-1.0, 1.0, 1.0), 3.0e10)
+        sib_c = _make_fit(cfg, "sib_C", 14.0, (1.0, -1.0, 1.0), 4.0e10)
+        return _make_fit(cfg, "primary", 9.0, (1.0, 1.0, 1.0), 1.0e10, secondary=(sib_a, sib_b, sib_c))
+
+    def _fake_pkg(_ex: object, fit: object, **_kw: object) -> object:
+        tag = getattr(fit, "_tag", "unknown")
+        return SimpleNamespace(
+            accepted=True,
+            bridge_hash=f"hash_{tag}",
+            boundary_export=SimpleNamespace(_tag=tag),
+            bridge=SimpleNamespace(commuting_checks=[], symbol_dictionary={}),
+        )
+
+    def _fake_rg(pkg: object, **_kw: object) -> object:
+        tag = pkg.boundary_export._tag  # type: ignore[attr-defined]
+        shot_tags.append(tag)
+        if tag == "primary":
+            return SimpleNamespace(
+                chi2_mz_total=18.0,
+                accepted=False,  # failed leptogenesis despite chi2_mz <= 35
+                rg_result=SimpleNamespace(hit_landau_pole=False, final_observables={"lam": 0.12}),
+                bridge=SimpleNamespace(commuting_checks=[], symbol_dictionary={}),
+            )
+        if tag == "sib_B":
+            return SimpleNamespace(
+                chi2_mz_total=14.5,
+                accepted=True,
+                rg_result=SimpleNamespace(hit_landau_pole=False, final_observables={"lam": 0.12}),
+                bridge=SimpleNamespace(commuting_checks=[], symbol_dictionary={}),
+            )
+        return SimpleNamespace(
+            chi2_mz_total=24.0,
+            accepted=False,
+            rg_result=SimpleNamespace(hit_landau_pole=False, final_observables={"lam": 0.12}),
+            bridge=SimpleNamespace(commuting_checks=[], symbol_dictionary={}),
+        )
+
+    monkeypatch.setattr(prop_mod, "optimize_spin10_yukawa_texture", _fake_opt)
+    monkeypatch.setattr(port_mod, "optimize_spin10_yukawa_texture", _fake_opt)
+    monkeypatch.setattr(prop_mod, "package_yukawa_fit_as_bridge", _fake_pkg)
+    monkeypatch.setattr(port_mod, "package_yukawa_fit_as_bridge", _fake_pkg)
+    monkeypatch.setattr(prop_mod, "evaluate_rg_and_lepto_step", _fake_rg)
+    monkeypatch.setattr(port_mod, "evaluate_rg_and_lepto_step", _fake_rg)
+    monkeypatch.setattr(port_mod, "evaluate_flavored_leptogenesis", _fake_lepto)
+    monkeypatch.setattr(prop_mod, "refine_gut_targets_from_ir", lambda cur, *_a, **_kw: cur)
+    monkeypatch.setattr(port_mod, "refine_gut_targets_from_ir", lambda cur, *_a, **_kw: cur)
+    monkeypatch.setattr(prop_mod, "evaluate_secondary_sector_fits", lambda *_a, **_kw: ())
+
+    addon = YukawaProposalAddon(
+        hyperparams=YukawaAdaptiveHyperparams(shooting_rounds=2, enforce_leptogenesis=True),
+        device=torch.device("cpu"),
+    )
+    res = addon.propose_with_shooting([], set())
+
+    # Sibling B promoted over failing primary; negative-eta_B Sibling A was never shot
+    assert res.uv_package.bridge_hash == "hash_sib_B"
+    assert res.round_trip.accepted is True
+    assert res.round_trip.chi2_mz_total == pytest.approx(14.5)
+    assert "sib_A" not in shot_tags
+    assert "sib_B" in shot_tags
+    assert "sib_C" in shot_tags
+
+    # Promoted sibling's state persisted for future rounds; demoted primary + sib_C in secondaries
+    key = addon._last_config_key
+    assert key is not None
+    assert float(addon.best_state_by_config[key]["tag_val"][0].item()) == pytest.approx(3.0e10)
+    sec_hashes = [c.uv_package.bridge_hash for c in res.secondary_candidates]
+    assert sec_hashes == ["hash_primary", "hash_sib_C"]
+
+
+def test_portfolio_shooting_skips_when_primary_accepted_and_keeps_primary_if_worse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Part 1: zero portfolio overhead when primary passes; retain primary if siblings do not beat it."""
+    from types import SimpleNamespace
+
+    from intertwiner.spin10_yukawa_blackboard import portfolio_shooting as port_mod
+    from intertwiner.spin10_yukawa_blackboard.models import YukawaAcceptanceGates
+    from intertwiner.spin10_yukawa_blackboard.shooting_helpers import YukawaAdaptiveHyperparams
+    from intertwiner.spin10_yukawa_optimizer.models import ViabilityReport
+
+    cfg = OptimizerConfig(mode="M3_10_126_120_scpv", ordering="NO", include_type_ii=False, lbfgs_steps=0)
+    tgt = GUTTargetBenchmarks.nufit60("NO")
+    hp = YukawaAdaptiveHyperparams(shooting_rounds=2, enforce_leptogenesis=True)
+    gates = YukawaAcceptanceGates()
+    z3 = np.eye(3, dtype=np.complex128)
+    sib_fit = SimpleNamespace(
+        config=cfg,
+        chi2_total=12.0,
+        viability=ViabilityReport(
+            max_yukawa_abs=0.8,
+            is_perturbative=True,
+            color_universality_err=0.0,
+            mr1_gev=2e10,
+            mr3_gev=1e14,
+            leptogenesis_ok=True,
+            sub_gut_mr_ok=True,
+            type_ii_fraction=0.0,
+            sum_m_nu_ev=0.06,
+            all_gates_passed=True,
+        ),
+        M_u=z3,
+        M_d=z3,
+        M_e=z3,
+        M_nu_D=z3,
+        M_R=z3 * 2e10,
+        M_L=np.zeros((3, 3), dtype=np.complex128),
+        M_nu_light_ev=np.zeros((3, 3), dtype=np.complex128),
+        state_dict={"y126_diag_signs": torch.tensor([[-1.0, 1.0, 1.0]], dtype=torch.float64)},
+    )
+    prim_fit = SimpleNamespace(
+        config=cfg,
+        chi2_total=9.0,
+        state_dict={"y126_diag_signs": torch.tensor([[1.0, 1.0, 1.0]], dtype=torch.float64)},
+    )
+
+    # Case A: primary already accepted -> shoot_portfolio_siblings_parallel must not be called
+    def _fail_if_called(*_a: object, **_kw: object) -> object:
+        raise AssertionError("Portfolio shooting should not run when primary is already accepted")
+
+    monkeypatch.setattr(port_mod, "shoot_portfolio_siblings_parallel", _fail_if_called)
+    ok_pkg = SimpleNamespace(accepted=True, bridge_hash="h_ok")
+    ok_rt = SimpleNamespace(accepted=True, chi2_mz_total=10.0)
+    res_skip = port_mod.resolve_portfolio_promotion(
+        extractor=object(),  # type: ignore[arg-type]
+        best_pkg=ok_pkg,  # type: ignore[arg-type]
+        best_fit=prim_fit,  # type: ignore[arg-type]
+        best_rt=ok_rt,
+        best_score=(0, 10.0),
+        best_next_target=tgt,
+        best_next_lam=0.04,
+        final_global_portfolio=((sib_fit, tgt, 0.04),),  # type: ignore[arg-type]
+        secondary_pool={},
+        gates=gates,
+        src_hash="uv",
+        cfg_hp=hp,
+    )
+    assert res_skip.promoted is False
+    assert res_skip.uv_package is ok_pkg
+    assert res_skip.extras == ()
+
+    # Case B: primary fails leptogenesis (tier=2, chi2_mz=18), sibling is worse (tier=2, chi2_mz=42)
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        port_mod,
+        "evaluate_flavored_leptogenesis",
+        lambda *_a, **_kw: SimpleNamespace(eta_B_total=5.0e-10),
+    )
+    monkeypatch.setattr(
+        port_mod,
+        "package_yukawa_fit_as_bridge",
+        lambda *_a, **_kw: SimpleNamespace(accepted=True, bridge_hash="h_sib", boundary_export=object()),
+    )
+    monkeypatch.setattr(
+        port_mod,
+        "evaluate_rg_and_lepto_step",
+        lambda *_a, **_kw: SimpleNamespace(
+            accepted=False,
+            chi2_mz_total=42.0,
+            rg_result=SimpleNamespace(hit_landau_pole=False, final_observables={"lam": 0.12}),
+        ),
+    )
+    monkeypatch.setattr(port_mod, "refine_gut_targets_from_ir", lambda cur, *_a, **_kw: cur)
+
+    fail_pkg = SimpleNamespace(accepted=True, bridge_hash="h_prim")
+    fail_rt = SimpleNamespace(accepted=False, chi2_mz_total=18.0)
+    res_keep = port_mod.resolve_portfolio_promotion(
+        extractor=object(),  # type: ignore[arg-type]
+        best_pkg=fail_pkg,  # type: ignore[arg-type]
+        best_fit=prim_fit,  # type: ignore[arg-type]
+        best_rt=fail_rt,
+        best_score=(2, 18.0),
+        best_next_target=tgt,
+        best_next_lam=0.04,
+        final_global_portfolio=((sib_fit, tgt, 0.04),),  # type: ignore[arg-type]
+        secondary_pool={},
+        gates=gates,
+        src_hash="uv",
+        cfg_hp=hp,
+    )
+    assert res_keep.promoted is False
+    assert res_keep.uv_package is fail_pkg
+    assert [c.uv_package.bridge_hash for c in res_keep.extras] == ["h_sib"]
+    assert res_keep.evaluated_sectors == frozenset({(-1, 1, 1, 1)})

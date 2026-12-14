@@ -34,6 +34,7 @@ from .helpers import (
 )
 from .models import OptimizerConfig, YukawaFitResult
 from .packaging import _package_fit_result
+from .survivors import harvest_distinct_survivors
 
 # =============================================================================
 # 5. Main 3-Stage Single-GPU Optimizer & Multi-Config Sweep Driver
@@ -298,18 +299,18 @@ def optimize_spin10_yukawa_texture(
     )
     assert polished_survivors
 
-    best_rank: tuple[Any, ...] | None = None
+    survivor_records: list[tuple[tuple[Any, ...], int, float, BatchedSpin10YukawaTexture]]
     if candidate_ranker is not None:
-        ranked_s2 = [
+        survivor_records = [
             (candidate_ranker(cand, val), slot_idx, val, cand)
             for slot_idx, (val, cand) in enumerate(polished_survivors)
         ]
-        best_rank, _, best_loss, best_model = min(ranked_s2, key=lambda item: (item[0], item[1]))
     else:
-        best_loss, best_model = min(
-            enumerate(polished_survivors),
-            key=lambda kv: (kv[1][0] if math.isfinite(kv[1][0]) else float("inf"), kv[0]),
-        )[1]
+        survivor_records = [
+            ((0, val if math.isfinite(val) else float("inf")), slot_idx, val, cand)
+            for slot_idx, (val, cand) in enumerate(polished_survivors)
+        ]
+    best_rank, _, _, best_model = min(survivor_records, key=lambda item: (item[0], item[1]))
 
     # --- Stage 3: Basin-Hopping Perturbation + L-BFGS Re-Polish (on CPU) ---
     hop_lbfgs_steps = 0 if config.lbfgs_steps <= 0 else max(20, config.lbfgs_steps // 2)
@@ -324,15 +325,14 @@ def optimize_spin10_yukawa_texture(
             val = _polish_lbfgs(
                 hopped, target, max_iter=hop_lbfgs_steps, reg_weight=config.reg_weight
             )
-            polished_survivors.append((val, hopped))
-            if candidate_ranker is not None and best_rank is not None:
-                hop_rank = candidate_ranker(hopped, val)
-                if hop_rank < best_rank:
-                    best_rank = hop_rank
-                    best_loss = val
-                    best_model = hopped
-            elif val < best_loss:
-                best_loss = val
+            hop_rank: tuple[Any, ...] = (
+                candidate_ranker(hopped, val)
+                if candidate_ranker is not None
+                else (0, val if math.isfinite(val) else float("inf"))
+            )
+            survivor_records.append((hop_rank, len(survivor_records), val, hopped))
+            if hop_rank < best_rank:
+                best_rank = hop_rank
                 best_model = hopped
     finally:
         if orig_threads is not None and orig_threads != 1:
@@ -341,43 +341,16 @@ def optimize_spin10_yukawa_texture(
     elapsed = time.perf_counter() - t0
     primary_fit = _package_fit_result(best_model, config, target, elapsed)
 
-    # Harvest up to 3 distinct non-winning M3 sign-sector survivors from Stage-2 polish
-    if config.mode == "M3_10_126_120_scpv" and len(polished_survivors) > 1:
-        def _sector_key(mdl: BatchedSpin10YukawaTexture) -> tuple[int, int, int, int]:
-            ys = mdl.y126_diag_signs[0].detach().cpu().tolist()
-            vl = float(mdl.vL_sign[0].item()) if config.include_type_ii else 1.0
-            return (
-                1 if ys[0] >= 0.0 else -1,
-                1 if ys[1] >= 0.0 else -1,
-                1 if ys[2] >= 0.0 else -1,
-                1 if vl >= 0.0 else -1,
-            )
-
-        best_sec = _sector_key(best_model)
-        ranked_pool = sorted(
-            (
-                (slot_idx, val_s, cand_s)
-                for slot_idx, (val_s, cand_s) in enumerate(polished_survivors)
-                if math.isfinite(val_s) and val_s <= 50.0
-            ),
-            key=(
-                (lambda item: (candidate_ranker(item[2], item[1]), item[0]))
-                if candidate_ranker is not None
-                else (lambda item: (0, item[1], item[0]))
-            ),
-        )
-        seen_sec: set[tuple[int, int, int, int]] = {best_sec}
-        sec_fits: list[YukawaFitResult] = []
-        for _, _, cand_s in ranked_pool:
-            sec_k = _sector_key(cand_s)
-            if sec_k in seen_sec:
-                continue
-            seen_sec.add(sec_k)
-            sec_fits.append(_package_fit_result(cand_s, config, target, 0.0))
-            if len(sec_fits) >= 3:
-                break
-        if sec_fits:
-            return dataclasses.replace(primary_fit, secondary_fits=tuple(sec_fits))
+    # Harvest up to 3 distinct non-winning Stage-2/3 polished basins
+    sec_fits = harvest_distinct_survivors(
+        survivor_records,
+        best_model=best_model,
+        config=config,
+        target=target,
+        max_secondary=3,
+    )
+    if sec_fits:
+        return dataclasses.replace(primary_fit, secondary_fits=sec_fits)
 
     return primary_fit
 
