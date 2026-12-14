@@ -37,7 +37,10 @@ class OptimizerConfig:
     hop_noise_scale: float = 0.08
     reg_weight: float = 10.0
     seed: int = 42
+    # Diagnostic-only single-sector lock (used by controlled scan scripts, never set by automatic repairs)
     locked_sign_sector: tuple[int, int, int, int] | None = None
+    # Soft M3 batch-slot enrichment: preserves full 8-sector (x vL=+-1) coverage floor in leading slots
+    priority_sign_sectors: tuple[tuple[int, int, int], ...] = ()
 
     @property
     def label(self) -> str:

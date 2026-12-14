@@ -46,6 +46,58 @@ from .survivors import harvest_distinct_survivors
 STAGE1_CPU_MAX_BATCH_SIZE: int = 256
 
 
+def _apply_m3_sign_sector_policy(
+    batched: BatchedSpin10YukawaTexture,
+    config: OptimizerConfig,
+    stage1_dev: torch.device,
+) -> None:
+    """Apply either diagnostic `locked_sign_sector` or soft `priority_sign_sectors` enrichment."""
+    if config.locked_sign_sector is not None:
+        s0, s1, s2, svl = config.locked_sign_sector
+        y_vec = [1.0 if s >= 0 else -1.0 for s in (s0, s1, s2)]
+        vl_val = (1.0 if svl >= 0 else -1.0) if config.include_type_ii else 1.0
+        with torch.no_grad():
+            batched.y126_diag_signs.copy_(
+                torch.tensor([y_vec], dtype=torch.float64, device=stage1_dev).expand(config.batch_size, 3)
+            )
+            batched.vL_sign.fill_(vl_val)
+        return
+
+    if not config.priority_sign_sectors:
+        return
+
+    # Preserve uniform coverage of all 8 y126 sectors (x both vL=+-1 for Type-I+II)
+    # in leading slots; enrich only the remaining tail slots evenly across priority sectors & vL=+-1.
+    n_full = 16 if config.include_type_ii else 8
+    n_uniform = min(
+        config.batch_size,
+        max(n_full, (config.batch_size // 2 // n_full) * n_full),
+    )
+    n_extra = config.batch_size - n_uniform
+    if n_extra <= 0:
+        return
+
+    prio = tuple(
+        (1.0 if s0 >= 0 else -1.0, 1.0 if s1 >= 0 else -1.0, 1.0 if s2 >= 0 else -1.0)
+        for s0, s1, s2 in config.priority_sign_sectors
+    )
+    n_prio = len(prio)
+    tail_y: list[list[float]] = []
+    tail_vl: list[float] = []
+    for i in range(n_extra):
+        s_vec = prio[i % n_prio]
+        vl_s = (1.0 if ((i // n_prio) % 2 == 0) else -1.0) if config.include_type_ii else 1.0
+        tail_y.append(list(s_vec))
+        tail_vl.append(vl_s)
+    with torch.no_grad():
+        batched.y126_diag_signs[n_uniform:].copy_(
+            torch.tensor(tail_y, dtype=torch.float64, device=stage1_dev)
+        )
+        batched.vL_sign[n_uniform:].copy_(
+            torch.tensor(tail_vl, dtype=torch.float64, device=stage1_dev)
+        )
+
+
 def optimize_spin10_yukawa_texture(
     extractor: DifferentiableSpin10MassExtractor,
     config: OptimizerConfig,
@@ -196,15 +248,8 @@ def optimize_spin10_yukawa_texture(
         single_warm.load_state_dict(init_state_dict, strict=True)
         _seed_warm_slots(batched, single_warm, max(1, config.batch_size // 2), gen)
 
-    if config.mode == "M3_10_126_120_scpv" and config.locked_sign_sector is not None:
-        s0, s1, s2, svl = config.locked_sign_sector
-        y_vec = [1.0 if s >= 0 else -1.0 for s in (s0, s1, s2)]
-        vl_val = (1.0 if svl >= 0 else -1.0) if config.include_type_ii else 1.0
-        with torch.no_grad():
-            batched.y126_diag_signs.copy_(
-                torch.tensor([y_vec], dtype=torch.float64, device=stage1_dev).expand(config.batch_size, 3)
-            )
-            batched.vL_sign.fill_(vl_val)
+    if config.mode == "M3_10_126_120_scpv":
+        _apply_m3_sign_sector_policy(batched, config, stage1_dev)
 
     opt = _ScaledBatchAdam(batched)
     eta_min = config.adam_lr * 1e-3

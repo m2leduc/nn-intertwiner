@@ -114,30 +114,24 @@ def apply_repair_hyperparams(
             cfg_hp.intermediate_chain = "LR_3221"
 
 
-def select_repair_sign_sector(
+def select_repair_priority_sectors(
     *,
     mode: TextureMode,
     ordering: NeutrinoOrdering,
-    include_type_ii: bool,
     violation_code: str,
-    repair_count: int,
-) -> tuple[int, int, int, int] | None:
+) -> tuple[tuple[int, int, int], ...]:
     """
-    On M3|NO leptogenesis sign/magnitude repairs, cycle deterministically through
-    the empirically productive s1 * s2 = -1 Sylvester sectors rather than wasting
-    budget on definite / s1 * s2 = +1 sectors. Returns None outside that scope.
+    On M3|NO leptogenesis sign/magnitude repairs, return the empirically productive
+    s1 * s2 = -1 Sylvester sectors as a soft batch-enrichment hint (preserving full
+    8-sector x vL=+-1 coverage in leading batch slots; never locking out any sector).
     """
     if (
         mode != "M3_10_126_120_scpv"
         or ordering != "NO"
         or violation_code not in {"LEPTOGENESIS_WRONG_BARYON_SIGN", "LEPTOGENESIS_INSUFFICIENT_ETA_B"}
     ):
-        return None
-    idx = max(0, repair_count - 1) % len(M3_NO_PRODUCTIVE_SIGN_SECTORS)
-    s0, s1, s2 = M3_NO_PRODUCTIVE_SIGN_SECTORS[idx]
-    # All-8 Type-I+II scan achieved 3/4 full-gate passes at vL_sign = -1; Type-I fixes vL_sign = +1.
-    vl_sign = -1 if include_type_ii else 1
-    return (s0, s1, s2, vl_sign)
+        return ()
+    return M3_NO_PRODUCTIVE_SIGN_SECTORS
 
 
 def should_force_cold_start(
@@ -330,7 +324,7 @@ __all__ = [
     "evaluate_rg_and_lepto_step",
     "merge_secondary_fits",
     "resolve_repair_grid_key",
-    "select_repair_sign_sector",
+    "select_repair_priority_sectors",
     "should_abort_stalled_shooting",
     "should_force_cold_start",
     "update_sector_streak",

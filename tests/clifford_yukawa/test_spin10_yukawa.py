@@ -1149,7 +1149,8 @@ def test_portfolio_shooting_skips_when_primary_accepted_and_keeps_primary_if_wor
 
 
 def test_part2_locked_sign_sector_repair_policy_and_io_resonance_guard() -> None:
-    """Part 2 (#3b/#4): locked_sign_sector, productive s1*s2=-1 repair cycling, and IO s12 resonance guard."""
+    """Part 2 (#3b/#4): soft priority-sector enrichment (zero lockout), diagnostic lock, and IO s12 guard."""
+    from collections import Counter
     from types import SimpleNamespace
 
     from intertwiner.blackboard_controller import RepairTicket
@@ -1157,58 +1158,50 @@ def test_part2_locked_sign_sector_repair_policy_and_io_resonance_guard() -> None
     from intertwiner.spin10_yukawa_blackboard.proposal import YukawaProposalAddon
     from intertwiner.spin10_yukawa_blackboard.proposal_policy import (
         M3_NO_PRODUCTIVE_SIGN_SECTORS,
-        select_repair_sign_sector,
+        select_repair_priority_sectors,
     )
     from intertwiner.spin10_yukawa_blackboard.shooting_helpers import extract_fit_sign_sector
+    from intertwiner.spin10_yukawa_optimizer.optimizer import _apply_m3_sign_sector_policy
 
     # 1. All empirically productive sectors satisfy s1 * s2 == -1
     assert len(M3_NO_PRODUCTIVE_SIGN_SECTORS) == 4
     assert all(s1 * s2 == -1 for _, s1, s2 in M3_NO_PRODUCTIVE_SIGN_SECTORS)
 
-    # 2. Repair sector cycling for M3|NO leptogenesis repairs vs None elsewhere
-    t1_cycle = [
-        select_repair_sign_sector(
+    # 2. Soft repair priority hint applies only to M3|NO leptogenesis repairs
+    assert (
+        select_repair_priority_sectors(
             mode="M3_10_126_120_scpv",
             ordering="NO",
-            include_type_ii=False,
             violation_code="LEPTOGENESIS_WRONG_BARYON_SIGN",
-            repair_count=r,
         )
-        for r in (1, 2, 3, 4)
-    ]
-    assert t1_cycle == [(*sec, 1) for sec in M3_NO_PRODUCTIVE_SIGN_SECTORS]
-
-    t2_sec = select_repair_sign_sector(
-        mode="M3_10_126_120_scpv",
-        ordering="NO",
-        include_type_ii=True,
-        violation_code="LEPTOGENESIS_INSUFFICIENT_ETA_B",
-        repair_count=1,
+        == M3_NO_PRODUCTIVE_SIGN_SECTORS
     )
-    assert t2_sec == (-1, 1, -1, -1)
-
     assert (
-        select_repair_sign_sector(
+        select_repair_priority_sectors(
+            mode="M3_10_126_120_scpv",
+            ordering="NO",
+            violation_code="LEPTOGENESIS_INSUFFICIENT_ETA_B",
+        )
+        == M3_NO_PRODUCTIVE_SIGN_SECTORS
+    )
+    assert (
+        select_repair_priority_sectors(
             mode="M3_10_126_120_scpv",
             ordering="IO",
-            include_type_ii=True,
             violation_code="LEPTOGENESIS_WRONG_BARYON_SIGN",
-            repair_count=1,
         )
-        is None
+        == ()
     )
     assert (
-        select_repair_sign_sector(
+        select_repair_priority_sectors(
             mode="M1_10_126",
             ordering="NO",
-            include_type_ii=False,
             violation_code="LEPTOGENESIS_WRONG_BARYON_SIGN",
-            repair_count=1,
         )
-        is None
+        == ()
     )
 
-    # 3. build_config_for_round passes locked repair sector only on leptogenesis repair tickets
+    # 3. build_config_for_round NEVER sets locked_sign_sector automatically; sets soft priority hint on repair
     addon = YukawaProposalAddon(device=torch.device("cpu"))
     ticket = RepairTicket(
         source_feedback_id=1,
@@ -1218,13 +1211,44 @@ def test_part2_locked_sign_sector_repair_policy_and_io_resonance_guard() -> None
         patch_hint={"mode": "M3_10_126_120_scpv", "ordering": "NO", "include_type_ii": True, "weight_pmns_J": 0.0},
     )
     cfg_rep, _, _ = addon.build_config_for_round(repair=ticket)
-    assert cfg_rep.locked_sign_sector == (-1, 1, -1, -1)
+    assert cfg_rep.locked_sign_sector is None
+    assert cfg_rep.priority_sign_sectors == M3_NO_PRODUCTIVE_SIGN_SECTORS
     cfg_norm, _, _ = addon.build_config_for_round(repair=None)
     assert cfg_norm.locked_sign_sector is None
+    assert cfg_norm.priority_sign_sectors == ()
 
-    # 4. Optimizer honors locked_sign_sector on M3
+    # 4. Soft enrichment preserves ALL 8 y126 sectors x both vL=+-1 (zero lockout) while enriching s1*s2=-1
     basis = Spin10YukawaBasis(device=torch.device("cpu"))
     extractor = DifferentiableSpin10MassExtractor(basis).to(torch.device("cpu"))
+    for include_t2, bsz in ((False, 72), (True, 72)):
+        cfg_soft = OptimizerConfig(
+            mode="M3_10_126_120_scpv",
+            ordering="NO",
+            include_type_ii=include_t2,
+            batch_size=bsz,
+            priority_sign_sectors=M3_NO_PRODUCTIVE_SIGN_SECTORS,
+        )
+        batched = BatchedSpin10YukawaTexture(
+            extractor, batch_size=bsz, mode="M3_10_126_120_scpv", include_type_ii=include_t2, seed=77
+        )
+        _apply_m3_sign_sector_policy(batched, cfg_soft, torch.device("cpu"))
+        y_rows = [
+            tuple(1 if x >= 0.0 else -1 for x in row)
+            for row in batched.y126_diag_signs.tolist()
+        ]
+        vl_rows = [1 if x >= 0.0 else -1 for x in batched.vL_sign.tolist()]
+        full_counts = Counter(zip(y_rows, vl_rows, strict=True))
+        expected_vls = (-1, 1) if include_t2 else (1,)
+        assert len(full_counts) == 8 * len(expected_vls)
+        for sec_y, vl_s in full_counts:
+            if sec_y in M3_NO_PRODUCTIVE_SIGN_SECTORS:
+                assert full_counts[(sec_y, vl_s)] == (7 if include_t2 else 14)
+            else:
+                assert full_counts[(sec_y, vl_s)] == (2 if include_t2 else 4)
+        if include_t2:
+            assert sum(1 for v in vl_rows if v == 1) == sum(1 for v in vl_rows if v == -1)
+
+    # 5. Explicit diagnostic locked_sign_sector still works when requested directly
     cfg_lock = OptimizerConfig(
         mode="M3_10_126_120_scpv",
         ordering="NO",
