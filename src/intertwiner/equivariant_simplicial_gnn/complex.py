@@ -221,8 +221,9 @@ def compute_wl_complex_hash(
 ) -> str:
     """
     Permutation-invariant oriented 1-WL + topological invariant digest of a 2D cell
-    complex (C_2 -> C_1 -> C_0). Preserves exact invariance under arbitrary vertex,
-    edge, and plaquette relabelings while distinguishing:
+    complex (C_2 -> C_1 -> C_0) under cell relabelings with fixed cell orientation.
+    Preserves exact invariance under arbitrary vertex, edge, and plaquette permutations
+    (for fixed +/-1 incidence signs) while distinguishing:
       - Orientable vs non-orientable complexes (e.g. torus vs Klein bottle via ker_R(d2) and signs)
       - Non-isomorphic regular lattices (e.g. 4x4 vs 2x8 torus via 1-skeleton distance spectra)
       - Disconnected vs connected complexes (via beta_0, beta_1, beta_2).

@@ -155,7 +155,7 @@ def verify_gut_boundary_at_mz(
     mz_target: LowEnergyMZBenchmarks | None = None,
     mu_gut_gev: float = 2.0e16,
     g_gut: tuple[float, float, float] = (0.58071, 0.52302, 0.52400),
-    lam_gut: float = 0.0,
+    lam_gut: float = 0.04,
     loop_order: Literal[1, 2] = 2,
     points_per_segment: int = 50,
     jet_subset: ObservableSubset = "loop_traces",

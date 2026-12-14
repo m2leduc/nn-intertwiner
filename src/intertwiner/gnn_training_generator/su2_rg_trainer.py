@@ -23,6 +23,7 @@ from intertwiner.training_generators_base import (
 from .su2_rg import (
     SU2LatticeBatchSample,
     SU2LatticeRGGenerator,
+    estimate_integrated_autocorr,
 )
 
 
@@ -131,13 +132,23 @@ def train_gauge_equivariant_simplicial_rg(
         smooth_pass = float(np.clip(1.0 - excess_err / 0.25, 0.0, 1.0))
         generator.curriculum.update(loss=l_val, pass_rate=smooth_pass)
 
-    # Exact post-training SU(2) gauge-equivariance audit & zero-shot OOD lattice transfer
+    # Exact post-training SU(2) gauge-equivariance audit, constant-rate baseline & OOD transfer
     model.eval()
+    const_baseline = GaugeEquivariantSimplicialLayer(
+        hidden_dim=16, base_rate=float(torch.exp(model.log_rate.detach()).item())
+    ).to(dev)
+    linear_gates = [m for m in const_baseline.gate_net if isinstance(m, nn.Linear)]
+    assert linear_gates
+    linear_gates[-1].weight.data.zero_()
+    linear_gates[-1].bias.data.zero_()
+    const_baseline.eval()
     with torch.no_grad():
         cplx_ood = generator.get_complex(ood_eval_L)
         ood_betas = (2.4, 3.0, 3.6)
         ood_errs: list[float] = []
+        ood_base_errs: list[float] = []
         ood_floors: list[float] = []
+        ood_tau_ints: list[float] = []
         last_ood_sample: SU2LatticeBatchSample | None = None
         for b_ood in ood_betas:
             ood_sample = generator._build_sample(ood_eval_L, beta=b_ood, n_cfgs=24)
@@ -145,8 +156,24 @@ def train_gauge_equivariant_simplicial_rg(
             ood_errs.append(rel_b)
             ood_floors.append(floor_b)
             last_ood_sample = ood_sample
+            # Burn-in / ensemble autocorrelation diagnostic & constant-rate smearing baseline
+            _, w11_fine = compute_plaquette_holonomies(cplx_ood, ood_sample.U_fine)
+            ood_tau_ints.append(
+                estimate_integrated_autocorr(w11_fine.mean(dim=-1).cpu().numpy())
+            )
+            u_base = ood_sample.U_fine
+            for _ in range(n_smear_steps):
+                u_base = const_baseline(cplx_ood, u_base, dt=smear_dt)
+            _, u_base_c = coarse_grain_su2_2x2(
+                cplx_ood, u_base, coarse_complex=generator.get_complex(ood_eval_L // 2)
+            )
+            _, p_base_c = compute_plaquette_holonomies(generator.get_complex(ood_eval_L // 2), u_base_c)
+            a_base = max(1e-8, (1.0 - float(p_base_c.mean().item())) / (6.0 * (math.pi ** 2)))
+            ood_base_errs.append(abs(a_base - ood_sample.a_target_coarse) / max(ood_sample.a_target_coarse, 1e-6))
         ood_rel_err = float(np.mean(ood_errs))
+        baseline_const_rel_err = float(np.mean(ood_base_errs))
         ood_mc_floor = float(np.mean(ood_floors))
+        mc_plaq_tau_int = float(np.mean(ood_tau_ints))
         assert last_ood_sample is not None
         _, mean_smear_weight = model.step_with_mean_weight(cplx_ood, last_ood_sample.U_fine, dt=smear_dt)
 
@@ -172,7 +199,9 @@ def train_gauge_equivariant_simplicial_rg(
                 "final_loss": loss_hist[-1] if loss_hist else 0.0,
                 "train_rel_rg_err": last_rel_err,
                 "ood_rel_rg_err": ood_rel_err,
+                "baseline_const_rel_rg_err": baseline_const_rel_err,
                 "mc_noise_floor_rel": mean_mc_floor,
+                "mc_plaq_autocorr_tau_int": mc_plaq_tau_int,
                 "gauge_equivariance_err": eq_err,
                 "mean_smear_weight": mean_smear_weight,
             },
@@ -190,7 +219,9 @@ def train_gauge_equivariant_simplicial_rg(
         "train_rel_rg_err": last_rel_err,
         "ood_eval_L": ood_eval_L,
         "ood_rel_rg_err": ood_rel_err,
+        "baseline_const_rel_rg_err": baseline_const_rel_err,
         "mc_noise_floor_rel": mean_mc_floor,
+        "mc_plaq_autocorr_tau_int": mc_plaq_tau_int,
         "gauge_equivariance_err": eq_err,
         "mean_smear_weight": mean_smear_weight,
         "manifest": manifest,

@@ -43,6 +43,25 @@ def su2_2d_wilson_plaquette(beta: float) -> float:
     return float(ive(2, b) / max(float(ive(1, b)), 1e-300))
 
 
+def estimate_integrated_autocorr(series: np.ndarray, *, max_lag: int = 16) -> float:
+    """Estimate Madras-Sokal integrated autocorrelation time tau_int >= 0.5 for a 1D MC series."""
+    x = np.asarray(series, dtype=np.float64).ravel()
+    n = int(x.size)
+    if n < 4:
+        return 0.5
+    xc = x - float(np.mean(x))
+    var = float(np.dot(xc, xc))
+    if var <= 1e-30:
+        return 0.5
+    tau_int = 0.5
+    for lag in range(1, min(max_lag, n // 2) + 1):
+        rho = float(np.dot(xc[:-lag], xc[lag:])) / var
+        if rho <= 0.0:
+            break
+        tau_int += rho
+    return float(max(0.5, tau_int))
+
+
 def su2_2d_exact_blocking_targets(beta: float) -> tuple[float, float, float]:
     """
     Exact 2D pure SU(2) Wilson area-law 2x2 block-spin RG targets:

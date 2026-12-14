@@ -241,9 +241,17 @@ class _TakagiAutogradFunction(torch.autograd.Function):
         )
 
         if M_sym.device.type == "cuda":
-            U_ref, s_ref = _takagi_jacobi_refine(U_tak, S_tak, m_finite, n_sweeps=6)
+            n_sw = max(6, 2 * M_sym.shape[-1])
+            U_ref, s_ref = _takagi_jacobi_refine(U_tak, S_tak, m_finite, n_sweeps=n_sw)
             U_tak = torch.where(m_finite.unsqueeze(-1).unsqueeze(-1), U_ref, U_tak)
             s = torch.where(m_finite.unsqueeze(-1), s_ref, s)
+            # Branchless residual guard: run a deeper Jacobi pass if any slice exceeds tol
+            S_chk = torch.matmul(torch.matmul(U_tak.conj().transpose(-1, -2), M_sym), U_tak.conj())
+            tak_err = torch.amax(torch.abs(S_chk - torch.diag_embed(s.to(torch.complex128))), dim=(-2, -1))
+            needs_extra = (tak_err > (1e-10 * s_scale.squeeze(-1))) & m_finite
+            U_ref2, s_ref2 = _takagi_jacobi_refine(U_tak, S_chk, needs_extra, n_sweeps=max(10, 3 * M_sym.shape[-1]))
+            U_tak = torch.where(needs_extra.unsqueeze(-1).unsqueeze(-1), U_ref2, U_tak)
+            s = torch.where(needs_extra.unsqueeze(-1), s_ref2, s)
         else:
             target_diag = torch.diag_embed(s.to(torch.complex128))
             tak_err = torch.amax(torch.abs(S_tak - target_diag), dim=(-2, -1))

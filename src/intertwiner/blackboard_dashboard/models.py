@@ -4,7 +4,6 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from fractions import Fraction
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
@@ -114,26 +113,10 @@ class DashboardSnapshot:
     cross_model_matches: list[dict[str, Any]]
     blob_summary: dict[str, Any]
 
-def _ast_rat_float(sym_dict: dict[str, Any], key: str) -> float | None:
-    """Decode a canonical {'op': 'rat', 'value': {'p': ..., 'q': ...}} ExprAST entry safely."""
-    entry = sym_dict.get(key)
-    if not isinstance(entry, dict) or entry.get("op") != "rat":
-        return None
-    val = entry.get("value")
-    if not isinstance(val, dict):
-        return None
-    p, q = val.get("p"), val.get("q", 1)
-    if p is None or not q:
-        return None
-    try:
-        out = float(Fraction(int(p), int(q)))
-    except (OverflowError, ZeroDivisionError, ValueError, TypeError):
-        return None
-    return out if math.isfinite(out) else None
-
 _LOG10_SUPER_K = math.log10(SUPER_K_TAU_E_PI0_YR)
 _LOG10_HYPER_K_10YR = math.log10(HYPER_K_10YR_TAU_E_PI0_YR)
 _LOG10_HYPER_K_20YR = math.log10(HYPER_K_20YR_TAU_E_PI0_YR)
+
 
 def _classify_proton_tag(log10_tau_yr: float | None) -> str:
     if log10_tau_yr is None or not math.isfinite(log10_tau_yr):

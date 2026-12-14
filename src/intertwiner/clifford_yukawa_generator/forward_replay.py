@@ -167,14 +167,19 @@ class _YukawaBlobIngestionMixin:
                 m_probe = probe()
                 ref_d = torch.tensor(b.Y_d * b.v_ew_gev, dtype=torch.complex128, device=self.device)
                 ref_e = torch.tensor(b.Y_e * b.v_ew_gev, dtype=torch.complex128, device=self.device)
-                err = torch.sum(torch.abs(m_probe.M_d - ref_d.unsqueeze(0)), dim=(-2, -1)) + torch.sum(
-                    torch.abs(m_probe.M_e - ref_e.unsqueeze(0)), dim=(-2, -1)
+                ref_mr = torch.tensor(b.M_R_gev, dtype=torch.complex128, device=self.device)
+                mr_scale = max(float(torch.linalg.norm(ref_mr).item()), 1.0)
+                err = (
+                    torch.sum(torch.abs(m_probe.M_d - ref_d.unsqueeze(0)), dim=(-2, -1))
+                    + torch.sum(torch.abs(m_probe.M_e - ref_e.unsqueeze(0)), dim=(-2, -1))
+                    + torch.sum(torch.abs(m_probe.M_R - ref_mr.unsqueeze(0)), dim=(-2, -1)) / mr_scale
                 )
                 if self.include_type_ii:
                     ref_l = torch.tensor(b.M_L_gev, dtype=torch.complex128, device=self.device)
-                    err = err + 1e9 * torch.sum(
+                    ml_scale = max(float(torch.linalg.norm(ref_l).item()), 1e-12)
+                    err = err + torch.sum(
                         torch.abs(m_probe.M_L - ref_l.unsqueeze(0)), dim=(-2, -1)
-                    )
+                    ) / ml_scale
                 best_sec = int(torch.argmin(err).item())
             if signs_meta is None:
                 single.y126_diag_signs.copy_(probe.y126_diag_signs[best_sec : best_sec + 1])

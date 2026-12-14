@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 __all__ = [
     "PGError",
     "SubprocessExecutionResult",
+    "ast_rat_float",
     "atomic_write_binary",
     "atomic_write_bytes",
     "atomic_write_text",
@@ -51,6 +52,7 @@ __all__ = [
     "non_negative_int",
     "open_async_pg_connection",
     "open_async_pg_pool",
+    "parse_neutrino_ordering_tag",
     "positive_float",
     "positive_int",
     "run_gap_json_script",
@@ -415,3 +417,40 @@ def non_negative_float(value: str) -> float:
     if not math.isfinite(fv) or fv < 0.0:
         raise argparse.ArgumentTypeError(f"Expected a finite non-negative float (>= 0.0), got {value!r}.")
     return fv
+
+
+def ast_rat_float(sym_dict: Any, *keys: str) -> float | None:
+    """Decode a canonical ExprAST rational/numeric entry from a symbol_dictionary safely."""
+    if not isinstance(sym_dict, Mapping):
+        return None
+    for key in keys:
+        entry = sym_dict.get(key)
+        if entry is None or isinstance(entry, bool):
+            continue
+        if isinstance(entry, (int, float)):
+            fv = float(entry)
+            if math.isfinite(fv):
+                return fv
+            continue
+        if hasattr(entry, "model_dump"):
+            entry = entry.model_dump()
+        if isinstance(entry, Mapping):
+            op, val = entry.get("op"), entry.get("value")
+            if op == "rat" and isinstance(val, Mapping) and val.get("p") is not None and val.get("q"):
+                try:
+                    fv = float(Fraction(int(val["p"]), int(val["q"])))
+                except (OverflowError, ZeroDivisionError, ValueError, TypeError):
+                    continue
+                if math.isfinite(fv):
+                    return fv
+            elif op in {"int", "float"} and isinstance(val, (int, float)) and not isinstance(val, bool):
+                fv = float(val)
+                if math.isfinite(fv):
+                    return fv
+    return None
+
+
+def parse_neutrino_ordering_tag(tag: str) -> Literal["NO", "IO"]:
+    """Infer 'NO' vs 'IO' from a model_version / ood_regime_tag / config_label string."""
+    tokens = {t.upper() for t in str(tag).replace("|", "_").replace("-", "_").split("_") if t}
+    return "IO" if "IO" in tokens else "NO"

@@ -129,7 +129,7 @@ def test_controller_catalog_claim_and_cursor_persistence(tmp_path: Path) -> None
     assert new_fb == 0
 
 
-def test_pass2_pass3_inmemory_gauge_fixed_coset_cap_and_yukawa_niche_window() -> None:
+def test_inmemory_gauge_fixed_coset_cap_and_yukawa_niche_window() -> None:
     import numpy as np
 
     from intertwiner.blackboard_ast import Rat, Sym
@@ -595,7 +595,7 @@ def test_search_memory_bounded_eviction_and_graceful_shutdown(
     assert list((tmp_path / "ckpt_ctrl").glob("*.tmp")) == []
 
 
-def test_step9c_telemetry_decoding_and_secondary_polish(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_shooting_telemetry_decoding_and_secondary_polish(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify format_shooting_telemetry AST decoding and multi-round secondary L-BFGS polish."""
     from types import SimpleNamespace
 
@@ -751,7 +751,7 @@ def test_step9c_telemetry_decoding_and_secondary_polish(monkeypatch: pytest.Monk
     assert opt_calls[0].lbfgs_steps == 60
 
 
-def test_part4_sindy_pruner_and_amortized_poincare_live_advisory_wiring(tmp_path: Path) -> None:
+def test_sindy_pruner_and_amortized_poincare_live_advisory_wiring(tmp_path: Path) -> None:
     """
     Verify Task #7:
       1. ProposalEngine loads verified sindy_cegar_pruner & amortized_ai_poincare in .eval() mode,
@@ -970,5 +970,51 @@ def test_part4_sindy_pruner_and_amortized_poincare_live_advisory_wiring(tmp_path
     torch.save(bundle, pt_path)
     with pytest.raises(CheckpointIntegrityError, match="hash mismatch|mismatch|integrity"):
         prop._load_trained_sindy_pruner()
+
+
+def test_proposal_rg_degree_2_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    import random
+
+    import torch
+
+    from intertwiner.blackboard_controller.proposal_rg import _RgAndSindyProposalMixin
+
+    captured_degs: list[int] = []
+
+    class _DummyDynArt:
+        class _Spec:
+            invariant_count_gap = 1
+            symmetry_generators: list[Any] = []
+
+        spec = _Spec()
+
+    def _fake_analyze(*_args: Any, **kwargs: Any) -> Any:
+        captured_degs.append(int(kwargs["sindy_poly_degree"]))
+        return _DummyDynArt()
+
+    monkeypatch.setattr("intertwiner.blackboard_controller.proposal_rg.analyze_jet_trajectories", _fake_analyze)
+    monkeypatch.setattr(
+        "intertwiner.blackboard_controller.proposal_rg.attach_sindy_vector_field",
+        lambda d: d,
+    )
+
+    class _DummyRG(_RgAndSindyProposalMixin):
+        def __init__(self) -> None:
+            self.rng = random.Random(42)
+            self.np_rng = np.random.default_rng(42)
+            self.device = torch.device("cpu")
+            self._last_rg_model_version = "test"
+
+        def _load_trained_su2_layer(self) -> tuple[Any, str]:
+            return None, "test_su2"
+
+        def _load_trained_qec_decoder(self) -> tuple[Any, str]:
+            return None, "test_qec"
+
+    dummy = _DummyRG()
+    dummy._rg_mode_cursor = 5  # selects "exact_rg_1loop"
+    mem = SearchMemory(sindy_poly_degree=3)
+    dummy.build_rg_and_sindy_experiment(mem, [])
+    assert captured_degs == [2]
 
 

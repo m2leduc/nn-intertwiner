@@ -305,14 +305,10 @@ def optimize_spin10_yukawa_texture(
             )
             opt.step(lr_t)
 
-            if (
-                allow_global_reseed
-                and config.reseed_every > 0
-                and (step % config.reseed_every == 0)
-                and step < config.adam_steps
-            ):
+            if config.reseed_every > 0 and (step % config.reseed_every == 0) and step < config.adam_steps:
                 _reseed_stalled_candidates(
-                    batched, opt, last_loss_vec, noise_scale=config.reseed_noise_scale, gen=gen
+                    batched, opt, last_loss_vec, noise_scale=config.reseed_noise_scale,
+                    gen=gen, nan_only_intrasector=(not allow_global_reseed),
                 )
     finally:
         if s1_orig_threads is not None and torch.get_num_threads() != s1_orig_threads:

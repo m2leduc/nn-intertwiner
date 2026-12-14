@@ -344,6 +344,7 @@ def test_unified_gate_rejects_nonzero_boundary_squared_and_symmetric_bracket(
         parents=(),
     )
     assert res_dyn.verdict == "FAIL" and res_dyn.granted_state is None and res_dyn.counterexample_witness is not None
+    assert res_dyn.counterexample_witness["violation"] == "INVALID_DYNAMICAL_INVARIANT_SPEC"
 
 
 def test_dispatcher_rejects_forged_spec_and_nan_bridge() -> None:
@@ -514,7 +515,7 @@ def test_dispatcher_verifies_abelian_empty_dict_structure_constants() -> None:
     assert r_bad.counterexample_witness["violation"] == "LIE_CLOSURE_EXCEEDED"
 
 
-def test_pass2_worker_id_strict_jsonb_and_p0002_terminal_handling(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_worker_id_strict_jsonb_and_p0002_terminal_handling(monkeypatch: pytest.MonkeyPatch) -> None:
     from intertwiner._shared import default_worker_id, strict_jsonb
 
     w1 = default_worker_id("gate-worker")
@@ -550,7 +551,7 @@ def test_pass2_worker_id_strict_jsonb_and_p0002_terminal_handling(monkeypatch: p
     assert cert_inserts[0][6] == {"jsonb": {"violation": "ERR", "val": None}}
 
 
-def test_pass3_bridge_validity_dynamical_closure_and_coset_invariants() -> None:
+def test_bridge_validity_dynamical_closure_and_coset_invariants() -> None:
     import sympy as sp
 
     from intertwiner.blackboard_ast import ExactRational, Op, Rat, Sym, sympy_to_ast
@@ -1048,3 +1049,116 @@ def test_bridge_chained_symbol_dict_and_dynamical_violation_codes() -> None:
     assert res_dyn.verdict == "FAIL"
     assert res_dyn.counterexample_witness is not None
     assert res_dyn.counterexample_witness["violation"] == "SYMMETRY_COMMUTATOR_EXCEEDED"
+
+
+@pytest.mark.asyncio
+async def test_inmemory_store_submit_rejects_unknown_parent_and_skips_gauge_fixed_derived() -> None:
+    from intertwiner.blackboard_ast import ExprAST
+    from intertwiner.blackboard_controller.stores import InMemoryBlackboardStore
+
+    store = InMemoryBlackboardStore()
+    unknown = "0" * 64
+    with pytest.raises(ValueError, match="Unknown parent_hashes"):
+        await store.submit(
+            artifact_kind="ALGEBRAIC_SPEC",
+            payload={"cartan_type": "A1"},
+            producer_module="clifford_gatr",
+            model_version="v1",
+            precision_mode="exact",
+            ood_regime_tag="test",
+            invariance_class="STRICT_INVARIANT",
+            parent_hashes=(unknown,),
+        )
+    assert store.artifacts == {}
+
+    class _FakeDispatcher:
+        def evaluate(self, **_kw: Any) -> Any:
+            from intertwiner.blackboard_worker import GateEvaluationResult
+
+            expr = ExprAST(op="sym", value="x")
+            return GateEvaluationResult(
+                target_hash=_kw["canonical_hash"],
+                verifier_engine="SYMPY",
+                verdict="PASS",
+                granted_state="SYMBOLIC_PASS",
+                checked_axioms=["TEST"],
+                proof_or_log_hash="1" * 64,
+                counterexample_witness=None,
+                elapsed_ms=0,
+                derived_exprs=[
+                    type(
+                        "_Idx",
+                        (),
+                        {"expr_hash": "a" * 64, "role": "TEST", "label": "x", "canonical_ast": expr},
+                    )()
+                ],
+            )
+
+    store_gf = InMemoryBlackboardStore(dispatcher=_FakeDispatcher())  # type: ignore[arg-type]
+    await store_gf.submit(
+        artifact_kind="ALGEBRAIC_SPEC",
+        payload={"cartan_type": "A1"},
+        producer_module="clifford_gatr",
+        model_version="v1",
+        precision_mode="exact",
+        ood_regime_tag="test",
+        invariance_class="GAUGE_FIXED_REP",
+    )
+    assert store_gf.expr_index == {}
+
+
+def test_bridge_gate_verifies_formal_equation_and_fails_closed() -> None:
+    from intertwiner.blackboard_ast import ExactRational, ExprAST
+    from intertwiner.blackboard_worker.dispatcher import VerificationGateDispatcher
+
+    dispatcher = VerificationGateDispatcher(enable_spinor_screen=False)
+    bad_bridge = {
+        "source_hash": None,
+        "target_hash": None,
+        "source_label": "src",
+        "target_label": "tgt",
+        "morphism_kind": "DUALITY_INTERTWINER",
+        "symbol_dictionary": {"a": ExprAST(op="rat", value=ExactRational(p=2, q=1)).model_dump(mode="json")},
+        "commuting_checks": [
+            {
+                "source_op": "X",
+                "target_op": "Y",
+                "discrepancy_norm": 0.0,
+                "exact_symbolic_match": True,
+                "formal_equation": ExprAST(
+                    op="eq",
+                    args=(
+                        ExprAST(op="sym", value="a"),
+                        ExprAST(op="rat", value=ExactRational(p=3, q=1)),
+                    ),
+                ).model_dump(mode="json"),
+            }
+        ],
+        "validity_constraints": [],
+        "metric_axioms": [],
+    }
+    res = dispatcher._verify_bridge_morphism("a" * 64, bad_bridge)
+    assert res.verdict == "FAIL"
+    assert res.counterexample_witness is not None
+    assert res.counterexample_witness["violation"] == "COMMUTING_FORMAL_EQUATION_CONTRADICTION"
+
+    good_bridge = {
+        **bad_bridge,
+        "commuting_checks": [
+            {
+                "source_op": "X",
+                "target_op": "Y",
+                "discrepancy_norm": 0.0,
+                "exact_symbolic_match": True,
+                "formal_equation": ExprAST(
+                    op="eq",
+                    args=(
+                        ExprAST(op="sym", value="a"),
+                        ExprAST(op="rat", value=ExactRational(p=2, q=1)),
+                    ),
+                ).model_dump(mode="json"),
+            }
+        ],
+    }
+    res_ok = dispatcher._verify_bridge_morphism("b" * 64, good_bridge)
+    assert res_ok.verdict == "PASS"

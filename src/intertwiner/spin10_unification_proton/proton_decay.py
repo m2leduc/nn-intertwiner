@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 
@@ -72,6 +73,27 @@ def _short_distance_rg_factor(
             prod_val *= ratio ** (-gi / bi)
     return float(prod_val)
 
+LATTICE_W0_PRESETS: dict[str, tuple[float, float]] = {
+    "aoki_2017": (0.131, 0.013),
+    "yoo_2022": (0.151, 0.026),
+}
+
+
+def compute_long_distance_qcd_factor(alpha_s_mz: float) -> float:
+    """
+    Compute 1-loop QCD long-distance enhancement A_L from M_Z -> mu_had = 2 GeV
+    across the bottom-quark threshold m_b = 4.18 GeV (gamma_QCD = -2, b3 = -23/3 -> -25/3).
+    """
+    m_b = 4.18
+    mu_had = 2.0
+    a_mz_inv = 1.0 / max(alpha_s_mz, 1e-6)
+    a_mb_inv = a_mz_inv - (-23.0 / 3.0) / (2.0 * math.pi) * math.log(m_b / M_Z_GEV)
+    a_2_inv = a_mb_inv - (-25.0 / 3.0) / (2.0 * math.pi) * math.log(mu_had / m_b)
+    r_5 = max(a_mz_inv / max(a_mb_inv, 1e-6), 1e-6)
+    r_4 = max(a_mb_inv / max(a_2_inv, 1e-6), 1e-6)
+    return float((r_5 ** (6.0 / 23.0)) * (r_4 ** (6.0 / 25.0)))
+
+
 def compute_proton_decay_e_pi0(
     unif: TwoStageUnificationResult,
     *,
@@ -80,7 +102,8 @@ def compute_proton_decay_e_pi0(
     m_xprime_ratio: float = 1.0,
     w0_lattice_gev2: float = 0.131,
     w0_err_gev2: float = 0.013,
-    A_L: float = 1.247,
+    lattice_preset: Literal["aoki_2017", "yoo_2022"] | None = None,
+    A_L: float | None = None,
     super_k_bound_yr: float = SUPER_K_TAU_E_PI0_YR,
 ) -> ProtonDecayReport:
     """
@@ -98,10 +121,19 @@ def compute_proton_decay_e_pi0(
          updated Yoo et al. 2022 lattice value is W_0 = 0.151(26) GeV^2).
       4. Evaluates Super-K (2.4e34 yr) & Hyper-K (7.8e34 / 1.3e35 yr) gates.
     """
+    if lattice_preset is not None:
+        w0_lattice_gev2, w0_err_gev2 = LATTICE_W0_PRESETS[lattice_preset]
     if (not math.isfinite(m_x_ratio)) or m_x_ratio <= 0.0:
         raise ValueError(f"m_x_ratio must be finite and > 0, got {m_x_ratio!r}.")
     if (not math.isfinite(m_xprime_ratio)) or m_xprime_ratio <= 0.0:
         raise ValueError(f"m_xprime_ratio must be finite and > 0, got {m_xprime_ratio!r}.")
+
+    a_inv_mz_3 = float(unif.alpha_inv_at_mz_pred[2]) if len(unif.alpha_inv_at_mz_pred) == 3 else 8.5
+    resolved_A_L = (
+        float(A_L)
+        if A_L is not None
+        else compute_long_distance_qcd_factor(1.0 / max(a_inv_mz_3, 1e-6))
+    )
 
     unif_valid = (
         unif.converged
@@ -121,7 +153,7 @@ def compute_proton_decay_e_pi0(
             chain=unif.chain,
             m_gut_gev=unif.m_gut_gev,
             alpha_gut_inv=unif.alpha_gut_inv,
-            A_L=A_L,
+            A_L=resolved_A_L,
             A_SL=nan,
             A_SR=nan,
             v_ud_eff=0.9742,
@@ -222,7 +254,7 @@ def compute_proton_decay_e_pi0(
 
     kin = (M_PROTON_GEV / (32.0 * math.pi)) * ((1.0 - (M_PI0_GEV / M_PROTON_GEV) ** 2) ** 2)
     g2_over_m2 = (4.0 * math.pi * unif.alpha_gut) / (unif.m_gut_gev ** 2)
-    wilson_sq = (A_L ** 2) * (g2_over_m2 ** 2) * ((A_SR * c_SR) ** 2 + (A_SL * c_SL) ** 2)
+    wilson_sq = (resolved_A_L ** 2) * (g2_over_m2 ** 2) * ((A_SR * c_SR) ** 2 + (A_SL * c_SL) ** 2)
 
     gamma_central = kin * (w0_lattice_gev2 ** 2) * wilson_sq
     gamma_hi = kin * ((w0_lattice_gev2 + w0_err_gev2) ** 2) * wilson_sq
@@ -248,7 +280,7 @@ def compute_proton_decay_e_pi0(
         chain=unif.chain,
         m_gut_gev=unif.m_gut_gev,
         alpha_gut_inv=unif.alpha_gut_inv,
-        A_L=A_L,
+        A_L=resolved_A_L,
         A_SL=A_SL,
         A_SR=A_SR,
         v_ud_eff=v_ud,

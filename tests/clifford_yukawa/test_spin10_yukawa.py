@@ -1520,3 +1520,43 @@ def test_n2_jacobian_rank_matches_effective_param_count_and_m3_flow_warm_policy(
         for r in batch_signs.tolist()
     }
     assert len(distinct_sectors) == 8
+
+
+def test_higgs_breaking_bridge_uses_labels_not_slug_hashes() -> None:
+    from intertwiner._shared import validate_sha256_hex
+    from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis, analyze_higgs_breaking_pattern
+
+    basis = Spin10YukawaBasis()
+    rep = analyze_higgs_breaking_pattern(basis, stage_name="test_stage")
+    assert rep.bridge.source_hash is None
+    assert rep.bridge.target_hash is None
+    assert rep.bridge.source_label == "uv_spin10_cl10_0"
+    assert rep.bridge.target_label is not None and "test_stage" in rep.bridge.target_label
+    validate_sha256_hex(rep.bridge_hash, label="bridge_hash")
+
+
+def test_m3_y126_diag_signs_restoration_and_chi2_mz_sorting() -> None:
+    from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis
+
+    extractor = DifferentiableSpin10MassExtractor(Spin10YukawaBasis(device=torch.device("cpu")))
+    mdl = BatchedSpin10YukawaTexture(
+        extractor, batch_size=1, mode="M3_10_126_120_scpv", include_type_ii=True
+    ).cpu()
+    custom_signs = torch.tensor([[1.0, -1.0, 1.0]], dtype=torch.float64)
+    mdl.y126_diag_signs.copy_(custom_signs)
+    assert mdl.y126_diag_signs.shape == (1, 3)
+    torch.testing.assert_close(mdl.y126_diag_signs, custom_signs)
+
+    rows = [
+        {"chi2_mz": 18.0, "chi2_gut": 2.0, "label": "worse_mz"},
+        {"chi2_mz": 4.5, "chi2_gut": 9.0, "label": "best_mz"},
+        {"chi2_mz": float("nan"), "chi2_gut": 0.1, "label": "nan_mz"},
+    ]
+    sorted_rows = sorted(
+        rows,
+        key=lambda r: (
+            r["chi2_mz"] if math.isfinite(float(r["chi2_mz"])) else float("inf"),
+            r["chi2_gut"] if math.isfinite(float(r["chi2_gut"])) else float("inf"),
+        ),
+    )
+    assert [r["label"] for r in sorted_rows] == ["best_mz", "worse_mz", "nan_mz"]

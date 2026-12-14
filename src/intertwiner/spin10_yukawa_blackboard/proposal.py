@@ -29,6 +29,7 @@ from intertwiner.spin10_yukawa_blackboard.shooting_helpers import (
     format_shooting_telemetry,
     load_gated_flow_prior,
     rank_lepto_candidate,
+    update_lam_gut_shooting,
 )
 from intertwiner.spin10_yukawa_observables import (
     BatchedSpin10YukawaTexture,
@@ -199,6 +200,8 @@ class YukawaProposalAddon:
             cfg_hp = self.get_config_hp(key)
             self._cursor += 1
             repair_priority = ()
+            if key in self._repairs_by_config and self._repairs_by_config[key] > 0:
+                self._repairs_by_config[key] -= 1
 
         self._seed_step += 1
         self._last_config_key = key
@@ -407,11 +410,9 @@ class YukawaProposalAddon:
                 damping=cfg_hp.shooting_damping,
             )
             ir_lam = float(rt.rg_result.final_observables.get("lam", cur_lam_gut))
-            if math.isfinite(ir_lam):
-                lam_floor = cfg_hp.min_higgs_lambda_bound + 0.005
-                next_lam = min(0.5, max(lam_floor, cur_lam_gut + 0.7 * (mz_tgt.lam_mz - ir_lam)))
-            else:
-                next_lam = cur_lam_gut
+            next_lam = update_lam_gut_shooting(
+                cur_lam_gut, ir_lam, mz_tgt.lam_mz, cfg_hp.min_higgs_lambda_bound
+            )
             if is_new_best:
                 best_next_target = next_target
                 best_next_lam = next_lam

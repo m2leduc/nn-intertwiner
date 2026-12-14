@@ -218,6 +218,8 @@ def _evaluate_sindy_validation(
     dev: torch.device,
     dim_mae_hist: list[float],
     denoise_hist: list[float],
+    *,
+    val_draws: int = 8,
 ) -> dict[str, float]:
     # Evaluate held-out validation metrics (fresh seeds on training families + unseen families)
     p_net.eval()
@@ -225,7 +227,7 @@ def _evaluate_sindy_validation(
     val_gen = SINDyTrajectoryGenerator(
         families=generator.families, n_points=generator.n_points, seed=generator.seed + 7919, device=dev
     )
-    val_draws = 3
+    val_draws = max(1, int(val_draws))
     val_dim_errs: list[float] = []
     val_denoise_losses: list[float] = []
     val_inv_correct: list[float] = []
@@ -324,9 +326,21 @@ def _evaluate_sindy_validation(
     term_recall = (val_tp / max(1.0, val_tp + val_fn)) if (val_tp + val_fn) > 0.0 else 0.0
     cegar_2loop_fp_rate = float(np.mean(val_cegar_2l_fps)) if val_cegar_2l_fps else 0.0
     high_noise_cegar_2loop_fp_rate = float(np.mean(hi_noise_2l_fps)) if hi_noise_2l_fps else 0.0
+    dim_mae_ci95 = (
+        1.96 * float(np.std(val_dim_errs, ddof=1)) / math.sqrt(len(val_dim_errs))
+        if len(val_dim_errs) > 1
+        else 0.0
+    )
+    inv_acc_ci95 = (
+        1.96 * float(np.std(val_inv_correct, ddof=1)) / math.sqrt(len(val_inv_correct))
+        if len(val_inv_correct) > 1
+        else 0.0
+    )
     return {
         "val_dim_mae": val_dim_mae,
+        "val_dim_mae_ci95": dim_mae_ci95,
         "val_inv_acc": val_inv_acc,
+        "val_inv_acc_ci95": inv_acc_ci95,
         "val_term_acc": val_term_acc,
         "unseen_family_dim_mae": unseen_family_dim_mae,
         "unseen_dim_mae": unseen_dim_mae,
@@ -353,6 +367,7 @@ def train_sindy_and_amortized_poincare(
     lr_pruner: float = 8e-3,
     cegar_neg_weight: float = 4.0,
     term_loss_weight: float = 1.5,
+    val_draws: int = 8,
     checkpoint_store: ContentAddressedCheckpointStore | None = None,
 ) -> tuple[AmortizedAIPoincareEstimator, SINDyPrunerNet, dict[str, Any]]:
     """
@@ -415,21 +430,9 @@ def train_sindy_and_amortized_poincare(
         cegar_2l_fp_hist=cegar_2l_fp_hist,
     )
     val_metrics = _evaluate_sindy_validation(
-        generator, p_net, s_net, dev, dim_mae_hist, denoise_hist
+        generator, p_net, s_net, dev, dim_mae_hist, denoise_hist, val_draws=val_draws
     )
-    unseen_family_dim_mae = val_metrics['unseen_family_dim_mae']
-    unseen_dim_mae = val_metrics['unseen_dim_mae']
-    unseen_family_inv_acc = val_metrics['unseen_family_inv_acc']
-    unseen_family_term_acc = val_metrics['unseen_family_term_acc']
-    final_dim_mae = val_metrics['final_dim_mae']
-    final_denoise_loss = val_metrics['final_denoise_loss']
-    final_inv_acc = val_metrics['final_inv_acc']
-    final_term_acc = val_metrics['final_term_acc']
-    term_precision = val_metrics['term_precision']
-    term_recall = val_metrics['term_recall']
-    cegar_2loop_fp_rate = val_metrics['cegar_2loop_fp_rate']
-    high_noise_cegar_2loop_fp_rate = val_metrics['high_noise_cegar_2loop_fp_rate']
-    initial_dim_mae = dim_mae_hist[0] if dim_mae_hist else final_dim_mae
+    initial_dim_mae = dim_mae_hist[0] if dim_mae_hist else val_metrics["final_dim_mae"]
 
     manifests: dict[str, CheckpointManifest] = {}
     if checkpoint_store is not None and steps > 0:
@@ -440,10 +443,11 @@ def train_sindy_and_amortized_poincare(
             producer_module="jet_sindy",
             step=cum_step,
             metrics={
-                "final_dim_mae": final_dim_mae,
-                "unseen_family_dim_mae": unseen_family_dim_mae,
-                "unseen_dim_mae": unseen_dim_mae,
-                "final_denoise_loss": final_denoise_loss,
+                "final_dim_mae": val_metrics["final_dim_mae"],
+                "val_dim_mae_ci95": val_metrics["val_dim_mae_ci95"],
+                "unseen_family_dim_mae": val_metrics["unseen_family_dim_mae"],
+                "unseen_dim_mae": val_metrics["unseen_dim_mae"],
+                "final_denoise_loss": val_metrics["final_denoise_loss"],
             },
             curriculum=generator.curriculum,
             arch_config={
@@ -461,14 +465,15 @@ def train_sindy_and_amortized_poincare(
             producer_module="jet_sindy",
             step=cum_step,
             metrics={
-                "final_inv_acc": final_inv_acc,
-                "final_term_acc": final_term_acc,
-                "term_precision": term_precision,
-                "term_recall": term_recall,
-                "cegar_2loop_fp_rate": cegar_2loop_fp_rate,
-                "high_noise_cegar_2loop_fp_rate": high_noise_cegar_2loop_fp_rate,
-                "unseen_family_inv_acc": unseen_family_inv_acc,
-                "unseen_family_term_acc": unseen_family_term_acc,
+                "final_inv_acc": val_metrics["final_inv_acc"],
+                "val_inv_acc_ci95": val_metrics["val_inv_acc_ci95"],
+                "final_term_acc": val_metrics["final_term_acc"],
+                "term_precision": val_metrics["term_precision"],
+                "term_recall": val_metrics["term_recall"],
+                "cegar_2loop_fp_rate": val_metrics["cegar_2loop_fp_rate"],
+                "high_noise_cegar_2loop_fp_rate": val_metrics["high_noise_cegar_2loop_fp_rate"],
+                "unseen_family_inv_acc": val_metrics["unseen_family_inv_acc"],
+                "unseen_family_term_acc": val_metrics["unseen_family_term_acc"],
             },
             curriculum=generator.curriculum,
             arch_config={
@@ -480,17 +485,6 @@ def train_sindy_and_amortized_poincare(
 
     return p_net, s_net, {
         "initial_dim_mae": initial_dim_mae,
-        "final_dim_mae": final_dim_mae,
-        "unseen_family_dim_mae": unseen_family_dim_mae,
-        "unseen_dim_mae": unseen_dim_mae,
-        "unseen_family_inv_acc": unseen_family_inv_acc,
-        "unseen_family_term_acc": unseen_family_term_acc,
-        "final_denoise_loss": final_denoise_loss,
-        "final_inv_acc": final_inv_acc,
-        "final_term_acc": final_term_acc,
-        "term_precision": term_precision,
-        "term_recall": term_recall,
-        "cegar_2loop_fp_rate": cegar_2loop_fp_rate,
-        "high_noise_cegar_2loop_fp_rate": high_noise_cegar_2loop_fp_rate,
+        **{k: v for k, v in val_metrics.items() if k not in {"val_dim_mae", "val_inv_acc", "val_term_acc"}},
         "manifests": manifests,
     }

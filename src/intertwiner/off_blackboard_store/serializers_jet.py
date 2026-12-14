@@ -119,15 +119,14 @@ class _JetArtifactStoreMixin(_PhysicsArtifactStoreMixin):
             ensemble = cast(Sequence[Sequence[JetSpaceSample]], trajectories)
 
         arrays, meta = self._pack_jet_ensemble(ensemble, symbol_order=symbol_order)
-        blob_hash = self._hash_jet_ensemble(arrays, meta)
-        if self.exists(blob_hash):
-            return self.get_record(blob_hash)
-
         sidecar_meta = dict(meta)
         if extra_metadata:
             for k, v in extra_metadata.items():
                 if k not in sidecar_meta:
                     sidecar_meta[k] = v
+        blob_hash = self._hash_jet_ensemble(arrays, sidecar_meta)
+        if self.exists(blob_hash):
+            return self.get_record(blob_hash)
 
         use_parquet = (prefer_format == "parquet") and (pa is not None) and (pq is not None)
         fmt: StorageFormat = "parquet" if use_parquet else "npz"
@@ -220,7 +219,7 @@ class _JetArtifactStoreMixin(_PhysicsArtifactStoreMixin):
                 "jet_order": jet_order,
                 "jet_tensor": jet_tensor,
             }
-            recomputed = self._hash_jet_ensemble(arrays, meta)
+            recomputed = self._hash_jet_ensemble(arrays, rec.metadata)
             if recomputed != blob_hash:
                 raise BlobIntegrityError(
                     f"JET_TRAJECTORY_ENSEMBLE hash mismatch: expected {blob_hash}, got {recomputed}"

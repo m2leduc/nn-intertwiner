@@ -9,6 +9,7 @@ from intertwiner._contracts import GUTYukawaBoundaryExport
 from intertwiner.blackboard_ast import ExprAST, Rat, rat_ast_bounded
 from intertwiner.clifford_bridge_proposer import CommutingCheck
 from intertwiner.rg_gauge_yukawa import CoupledRGResult
+from intertwiner.rg_gauge_yukawa.models import _safe_mr_solve
 from intertwiner.spin10_yukawa_observables import NeutrinoOrdering
 
 from .constants import (
@@ -81,10 +82,9 @@ def evaluate_cosmology_and_0nubb(
         M_nu_ev = boundary.M_nu_light_ev
         if float(np.max(np.abs(M_nu_ev))) < 1e-25 and float(np.linalg.norm(boundary.M_R_gev)) > 0:
             M_nu_D = boundary.v_ew_gev * boundary.Y_nu
-            U_r, s_r, Vh_r = np.linalg.svd(boundary.M_R_gev.astype(np.complex128))
-            s_inv = s_r / (s_r * s_r + 1e-12)
-            M_R_inv = (Vh_r.conj().T * s_inv[np.newaxis, :]) @ U_r.conj().T
-            M_nu_gev = boundary.M_L_gev - M_nu_D @ M_R_inv @ M_nu_D.T
+            M_nu_gev = boundary.M_L_gev - M_nu_D @ _safe_mr_solve(
+                boundary.M_R_gev.astype(np.complex128), M_nu_D.T
+            )
             M_nu_ev = 1e9 * 0.5 * (M_nu_gev + M_nu_gev.T)
 
         Ue_desc, _, _ = np.linalg.svd(boundary.Y_e)

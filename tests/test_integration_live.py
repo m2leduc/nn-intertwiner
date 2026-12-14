@@ -380,6 +380,8 @@ def test_live_lean4_soundness_theorems_independence_and_scoped_specs(tmp_path: P
         canonical_hash="d" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=alg_bad
     )
     assert res_alg_bad.verdict == "FAIL"
+    assert res_alg_bad.counterexample_witness is not None
+    assert res_alg_bad.counterexample_witness["violation"] == "UNTRUSTED_AXIOM_DETECTED"
 
     # 4. BRIDGE_MORPHISM with bound symbol_dictionary and formal_equation passes; false binding fails
     ok_bridge = BridgeMorphism(
@@ -407,6 +409,8 @@ def test_live_lean4_soundness_theorems_independence_and_scoped_specs(tmp_path: P
         canonical_hash="f" * 64, artifact_kind="BRIDGE_MORPHISM", payload=bad_bridge
     )
     assert res_br_bad.verdict == "FAIL"
+    assert res_br_bad.counterexample_witness is not None
+    assert res_br_bad.counterexample_witness["violation"] == "UNTRUSTED_AXIOM_DETECTED"
 
     # 5. Functional independence: independent pair passes, redundant [H, H^2] fails Lean 4
     z = sp.Symbol("z")

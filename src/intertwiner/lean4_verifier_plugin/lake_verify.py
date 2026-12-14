@@ -10,10 +10,12 @@ from typing import Any
 
 from intertwiner._shared import run_sandboxed_subprocess
 
+from .auditor import LEAN4_PUBLICATION_AUDITOR_SOURCE
 from .plugin import parse_lean_axioms_and_diagnostics
 from .security import (
     LEAN_TOOLCHAIN,
     STRICT_LEAN_CLI_FLAGS,
+    render_lakefile_toml,
     scan_lean_source_static,
     verify_umbrella_imports,
 )
@@ -82,12 +84,25 @@ def _run_gate1_static(lake_dir: Path, *, lib_name: str = "IntertwinerProofs") ->
         violations.extend(scan_lean_source_static(src, allow_approved_limits=True, file_label=rel))
 
     missing_imports = verify_umbrella_imports(lake_dir, lib_name=lib_name)
-    ok = bool(targets) and not violations and not missing_imports
+    template_violations: list[str] = []
+    lakefile_path = lake_dir / "lakefile.toml"
+    expected_toml = render_lakefile_toml(lib_name=lib_name, include_auditor=True)
+    if not lakefile_path.is_file():
+        template_violations.append("lakefile.toml missing")
+    elif lakefile_path.read_text(encoding="utf-8") != expected_toml:
+        template_violations.append("lakefile.toml differs from canonical strict template")
+
+    auditor_path = lake_dir / "Audit" / "PublicationAudit.lean"
+    if auditor_path.is_file() and auditor_path.read_text(encoding="utf-8") != LEAN4_PUBLICATION_AUDITOR_SOURCE:
+        template_violations.append("Audit/PublicationAudit.lean differs from canonical auditor template")
+
+    ok = bool(targets) and not violations and not missing_imports and not template_violations
     return {
         "ok": ok,
         "scanned_files": len(targets),
         "static_violations": violations,
         "missing_umbrella_imports": missing_imports,
+        "template_violations": template_violations,
     }
 
 
@@ -405,11 +420,8 @@ def verify_lake_project(
     lake_exe = shutil.which("lake")
     if lake_exe is None:
         report.update({
-            "ok": False,
-            "lake_build_ok": False,
-            "verified_theorems_count": 0,
-            "forbidden_axioms": {},
-            "missing_theorems": list(expected_theorems or ()),
+            "ok": False, "lake_build_ok": False, "verified_theorems_count": 0,
+            "forbidden_axioms": {}, "missing_theorems": list(expected_theorems or ()),
             "error": "`lake` binary not found on PATH.",
         })
         return report
@@ -418,31 +430,21 @@ def verify_lake_project(
     report["gates"]["gate2_build"] = gate2
     if not gate2["ok"]:
         report.update({
-            "ok": False,
-            "lake_build_ok": False,
-            "lake_returncode": gate2.get("returncode", -1),
-            "verified_theorems_count": 0,
-            "forbidden_axioms": {},
-            "missing_theorems": list(expected_theorems or ()),
-            "diagnostics": gate2.get("diagnostics", []),
+            "ok": False, "lake_build_ok": False, "lake_returncode": gate2.get("returncode", -1),
+            "verified_theorems_count": 0, "forbidden_axioms": {},
+            "missing_theorems": list(expected_theorems or ()), "diagnostics": gate2.get("diagnostics", []),
             **({"error": gate2["error"]} if "error" in gate2 else {}),
         })
         return report
 
     gate3 = _run_gate3_audit(
-        lake_exe,
-        out_path,
-        strict_guards=strict_guards,
-        timeout_sec=timeout_sec,
-        expected_theorems=expected_theorems,
-        lib_name=lib_name,
+        lake_exe, out_path, strict_guards=strict_guards, timeout_sec=timeout_sec,
+        expected_theorems=expected_theorems, lib_name=lib_name,
     )
     report["gates"]["gate3_audit"] = gate3
     if not gate3["ok"]:
         report.update({
-            "ok": False,
-            "lake_build_ok": False,
-            "lake_returncode": gate3.get("axiom_print_returncode", 1),
+            "ok": False, "lake_build_ok": False, "lake_returncode": gate3.get("axiom_print_returncode", 1),
             "verified_theorems_count": gate3.get("verified_theorems_count", 0),
             "forbidden_axioms": gate3.get("forbidden_axioms", {}),
             "missing_theorems": gate3.get("missing_theorems", []),

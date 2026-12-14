@@ -386,6 +386,11 @@ def propose_clifford_bridge_morphism(
     gen_names, tensor_1b, antisym_witness = normalize_structure_constants(
         dynamical_spec.structure_constants, generator_names=gen_names_opt
     )
+    if gen_names_opt is not None and list(gen_names) != list(gen_names_opt):
+        raise ValueError(
+            f"normalize_structure_constants generator order {gen_names!r} != "
+            f"symmetry_generators order {gen_names_opt!r}."
+        )
     if antisym_witness is not None:
         raise ValueError(f"Invalid structure_constants (antisymmetry error): {antisym_witness}")
 

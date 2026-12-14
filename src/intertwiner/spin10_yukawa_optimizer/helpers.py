@@ -17,7 +17,6 @@ from intertwiner.spin10_yukawa_observables import (
 )
 
 from .cpu_pool import polish_candidates_in_cpu_pool
-from .models import _NonFiniteLossError
 
 logger = logging.getLogger(__name__)
 
@@ -128,10 +127,13 @@ def _reseed_stalled_candidates(
     *,
     noise_scale: float,
     gen: torch.Generator,
+    nan_only_intrasector: bool = False,
 ) -> int:
     """
-    Replace NaN and worst-quartile candidates with perturbed clones of top elites,
-    resetting Adam moments strictly on replaced batch indices.
+    Replace NaN (and, when `nan_only_intrasector=False`, worst-quartile) candidates
+    with perturbed clones of top elites, resetting Adam moments on replaced slots.
+    When `nan_only_intrasector=True`, only non-finite slots are reseeded and each
+    slot is matched to the best finite elite sharing its exact Sylvester sign sector.
     """
     B = model.batch_size
     if B < 4:
@@ -152,8 +154,9 @@ def _reseed_stalled_candidates(
                 v_ew_gev=model.v_ew_gev,
                 seed=fresh_seed,
             ).to(model.extractor.device)
-            model.y126_diag_signs.copy_(fresh.y126_diag_signs)
-            model.vL_sign.copy_(fresh.vL_sign)
+            if not nan_only_intrasector:
+                model.y126_diag_signs.copy_(fresh.y126_diag_signs)
+                model.vL_sign.copy_(fresh.vL_sign)
             for p_dst, p_src in zip(model.parameters(), fresh.parameters(), strict=True):
                 if p_dst.requires_grad:
                     p_dst.data.copy_(p_src.data)
@@ -170,26 +173,43 @@ def _reseed_stalled_candidates(
         n_elites = max(1, min(finite_idx.numel(), B // 8))
         elites = finite_idx[sorted_order[:n_elites]]
 
-        # Identify candidates to replace: all non-finite + worst remaining up to B // 4
         bad_idx = torch.nonzero(~finite_mask, as_tuple=False).squeeze(-1)
-        n_target = max(bad_idx.numel(), B // 4)
-        n_extra = max(0, n_target - bad_idx.numel())
-        if n_extra > 0 and finite_idx.numel() > n_elites:
-            worst_finite = finite_idx[sorted_order[-min(n_extra, finite_idx.numel() - n_elites) :]]
-            replace_idx = torch.cat([bad_idx, worst_finite], dim=0)
-        else:
+        if nan_only_intrasector:
             replace_idx = bad_idx
+        else:
+            n_target = max(bad_idx.numel(), B // 4)
+            n_extra = max(0, n_target - bad_idx.numel())
+            if n_extra > 0 and finite_idx.numel() > n_elites:
+                worst_finite = finite_idx[sorted_order[-min(n_extra, finite_idx.numel() - n_elites) :]]
+                replace_idx = torch.cat([bad_idx, worst_finite], dim=0)
+            else:
+                replace_idx = bad_idx
 
         if replace_idx.numel() == 0:
             return 0
 
         dev = loss_vec.device
-        src_choices = elites[
-            torch.randint(0, elites.numel(), (replace_idx.numel(),), device=dev, generator=gen)
-        ]
-
-        model.y126_diag_signs[replace_idx] = model.y126_diag_signs[src_choices]
-        model.vL_sign[replace_idx] = model.vL_sign[src_choices]
+        if nan_only_intrasector:
+            # Match each NaN slot to the best finite candidate in the SAME Sylvester sign sector
+            fin_list = finite_idx[sorted_order].tolist()
+            y_all = model.y126_diag_signs.detach().cpu().tolist()
+            v_all = model.vL_sign.detach().cpu().tolist()
+            best_by_sec: dict[tuple[float, float, float, float], int] = {}
+            for fi in fin_list:
+                sec = (y_all[fi][0], y_all[fi][1], y_all[fi][2], v_all[fi])
+                best_by_sec.setdefault(sec, int(fi))
+            fallback_src = int(fin_list[0])
+            src_list = [
+                best_by_sec.get((y_all[ri][0], y_all[ri][1], y_all[ri][2], v_all[ri]), fallback_src)
+                for ri in replace_idx.tolist()
+            ]
+            src_choices = torch.tensor(src_list, dtype=torch.long, device=dev)
+        else:
+            src_choices = elites[
+                torch.randint(0, elites.numel(), (replace_idx.numel(),), device=dev, generator=gen)
+            ]
+            model.y126_diag_signs[replace_idx] = model.y126_diag_signs[src_choices]
+            model.vL_sign[replace_idx] = model.vL_sign[src_choices]
 
         for name, p in model.named_parameters():
             if not p.requires_grad:
@@ -399,7 +419,7 @@ def _polish_lbfgs(
                 jac=True,
                 options={"maxiter": n_it, "maxfun": max(4 * n_it, 60), "maxcor": 30, "ftol": 1e-13, "gtol": 1e-9},
             )
-        except (_NonFiniteLossError, ValueError):
+        except ValueError:
             pass
         except RuntimeError as exc:
             if "out of memory" in str(exc).lower():

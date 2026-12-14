@@ -217,7 +217,7 @@ def test_no_catchall_test_filenames() -> None:
     bad = [
         p.relative_to(tests_root).as_posix()
         for p in sorted(tests_root.rglob("test_*.py"))
-        if p.name.startswith(("test_review_pass_", "test_coverage_"))
+        if p.name.startswith(("test_review_pass_", "test_coverage_", "test_section"))
     ]
     assert bad == [], f"Found forbidden catch-all test files: {bad}"
 

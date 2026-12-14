@@ -34,9 +34,12 @@ from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 def test_proton_decay_anomalous_dims_and_nonfinite_unification_checks() -> None:
     unif = solve_two_stage_unification("PS_422")
     pd_rep = compute_proton_decay_e_pi0(unif)
-    assert pd_rep.tau_e_pi0_yr == pytest.approx(7.02e34, rel=0.02, abs=0.0)
+    assert pd_rep.tau_e_pi0_yr == pytest.approx(7.216e34, rel=0.02, abs=0.0)
     assert pd_rep.hyper_k_status == "TESTABLE_BY_HYPER_K_10YR"
     assert pd_rep.A_SR > pd_rep.A_SL
+    pd_yoo = compute_proton_decay_e_pi0(unif, lattice_preset="yoo_2022")
+    assert pd_yoo.w0_lattice_gev2 == pytest.approx(0.151, rel=1e-12, abs=0.0)
+    assert pd_yoo.tau_e_pi0_yr < pd_rep.tau_e_pi0_yr
 
     a_hi = np.array([40.0, 40.0, 40.0])
     a_lo = np.array([59.0, 29.6, 8.5])
@@ -540,3 +543,32 @@ def test_n2_leptogenesis_m1_scale_bdp_dl2_nnrr_delta_loop_and_expm() -> None:
     n2_raw = np.array([-eps2_3[a] * _bdp_efficiency_analytic(abs(c3[a, a]) * k2_eff[a]) for a in range(3)])
     expected_expm_eta = ETA_B_CONVERSION * float(np.sum(expm(-sep * (3.0 * math.pi / 8.0) * np.diag(k1_3) @ c3) @ n2_raw))
     assert rep_n2.eta_B_n2_est == pytest.approx(expected_expm_eta, rel=1e-11, abs=1e-30)
+
+
+def test_leptogenesis_report_arithmetic_and_nonfinite_sanitize() -> None:
+    import json
+
+    from intertwiner._shared import sanitize_json
+
+    eye3 = np.eye(3, dtype=np.complex128)
+    boundary = GUTYukawaBoundaryExport(
+        bridge_hash="0" * 64,
+        config_label="reg_test",
+        v_ew_gev=174.0,
+        Y_u=0.01 * eye3,
+        Y_d=0.02 * eye3,
+        Y_e=0.03 * eye3,
+        Y_nu=0.05 * eye3,
+        M_R_gev=np.diag([1e10, 1e12, 1e14]).astype(np.complex128),
+        M_L_gev=np.zeros((3, 3), dtype=np.complex128),
+        M_nu_light_ev=1e-2 * eye3,
+    )
+    lep = evaluate_flavored_leptogenesis(boundary, include_n2_contribution=True)
+    assert math.isfinite(lep.eta_B_total)
+    assert lep.eta_B_total == pytest.approx(lep.eta_B_n1 + lep.eta_B_n2_est, rel=1e-12, abs=1e-30)
+    assert lep.eta_B_ratio == pytest.approx(lep.eta_B_total / lep.eta_B_obs, rel=1e-12, abs=1e-12)
+
+    # Non-finite stall telemetry sanitization must never emit NaN/Infinity into JSON
+    sanitized = sanitize_json({"chi2_gut": float("nan"), "chi2_mz": float("inf"), "step": 5})
+    dumped = json.dumps(sanitized, allow_nan=False)
+    assert json.loads(dumped) == {"chi2_gut": None, "chi2_mz": None, "step": 5}

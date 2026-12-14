@@ -189,12 +189,12 @@ def run_su2_simplicial_rg_experiment(
                     t_log_mu = -0.5 * math.log(8.0 * tau_eff)
                     flow_scale = tau_eff * tau_eff
                     a_plaq = max(1e-8, flow_scale * max(1e-8, 1.0 - mean_11) / (6.0 * (math.pi**2)))
-                    a_rect = max(1e-8, flow_scale * max(1e-8, 1.0 - mean_21) / (12.0 * (math.pi**2)))
+                    a_rect = max(1e-8, flow_scale * max(1e-8, 1.0 - mean_21) / (24.0 * (math.pi**2)))
                     raw_points.append((tau_eff, t_log_mu, a_plaq, a_rect))
                 else:
                     # Zero smearing: do not fabricate a running flow time or negative beta
                     a_plaq = max(1e-8, max(1e-8, 1.0 - mean_11) / (6.0 * (math.pi**2)))
-                    a_rect = max(1e-8, max(1e-8, 1.0 - mean_21) / (12.0 * (math.pi**2)))
+                    a_rect = max(1e-8, max(1e-8, 1.0 - mean_21) / (24.0 * (math.pi**2)))
                     raw_points.append((0.0, 0.0, a_plaq, a_rect))
 
             # 2. Hierarchical 2x2 block-spin coarse-graining observables

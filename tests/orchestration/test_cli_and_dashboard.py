@@ -649,7 +649,7 @@ def test_ack_watermarks_multifamily_yukawa_and_train_stop_event(
     assert list(report["results"].keys()) == ["clifford"]
 
 
-def test_part4_clifford_cli_multi_signature_default_cycle_and_pairs(tmp_path: Path) -> None:
+def test_clifford_cli_multi_signature_default_cycle_and_pairs(tmp_path: Path) -> None:
     """
     Verify Task #9:
       1. CLI parser accepts default (omitted), --clifford-sig cycle, and explicit p,q pairs.
@@ -891,4 +891,76 @@ def test_dashboard_redact_escaped_space_password_and_populated_pg_collector(
     assert len(snap.cross_model_matches) == 1
     assert snap.blob_summary["total_bytes"] == 1024
     assert snap.blob_summary["unlinked_blobs"] == 2
+
+
+@pytest.mark.asyncio
+async def test_ack_feedback_watermarks_seeds_legacy_cursor_timestamps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    import intertwiner.training_generators_base as tgb
+    from intertwiner.cli.train_helpers import _ack_feedback_watermarks, _load_feedback_cursor_timestamps
+
+    (tmp_path / "feedback_cursors.json").write_text(
+        json.dumps({"clifford": 10, "yukawa_flow_legacy": 5}), encoding="utf-8"
+    )
+    acked: list[dict[str, int]] = []
+
+    async def _fake_ack(_dsn: str, wms: dict[str, int]) -> int:
+        acked.append(dict(wms))
+        return 0
+
+    monkeypatch.setattr(tgb, "ack_feedback_watermark_in_postgres", _fake_ack)
+    cursors = {"clifford": 10, "yukawa_flow_legacy": 5}
+    await _ack_feedback_watermarks(
+        "postgresql://fake",
+        cursors,
+        "yukawa_flow_M1_10_126_t1",
+        ckpt_dir=tmp_path,
+        active_families=("clifford",),
+        stale_ttl_sec=60.0,
+        now=1000.0,
+    )
+    ts = _load_feedback_cursor_timestamps(tmp_path)
+    assert ts["yukawa_flow_legacy"] == pytest.approx(1000.0)
+
+
+@pytest.mark.asyncio
+async def test_qec_bp_resume_preserves_n_iters_12(tmp_path: Path) -> None:
+    import torch
+
+    from intertwiner.cli.train_targets import _train_qec_bp_target
+    from intertwiner.training_generators_base import ContentAddressedCheckpointStore
+
+    ckpt_store = ContentAddressedCheckpointStore(tmp_path)
+    res1, _ = await _train_qec_bp_target(
+        ckpt_store=ckpt_store,
+        blob_store=None,
+        dsn=None,
+        steps=2,
+        batch_size=2,
+        fam_seed=11,
+        device=torch.device("cpu"),
+        feedback_limit=8,
+        resume=False,
+        qec_iters=12,
+        fam_cursor=0,
+    )
+    assert res1["metrics"]["n_iters"] == 12
+
+    res2, _ = await _train_qec_bp_target(
+        ckpt_store=ckpt_store,
+        blob_store=None,
+        dsn=None,
+        steps=2,
+        batch_size=2,
+        fam_seed=12,
+        device=torch.device("cpu"),
+        feedback_limit=8,
+        resume=True,
+        qec_iters=None,
+        fam_cursor=0,
+    )
+    assert res2["metrics"]["n_iters"] == 12
 

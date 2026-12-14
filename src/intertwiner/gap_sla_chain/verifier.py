@@ -53,7 +53,7 @@ def verify_symmetry_breaking_chain(
     checks_branching = bool(spec.chiral_spectrum) or any(
         st.expected_branching_rules for st in spec.steps
     )
-    checks_anomalies = bool(spec.chiral_spectrum) and any(st.require_anomaly_free for st in spec.steps)
+    checks_anomalies = bool(spec.chiral_spectrum) and all(st.require_anomaly_free for st in spec.steps)
     checked_axioms = [
         "CHAIN_SUBALGEBRA_CARTAN_MATCH",
         "PROJECTION_MATRIX_COMPOSITION_CONSISTENCY",
@@ -183,10 +183,26 @@ def verify_symmetry_breaking_chain(
             break
 
         st.log_chunks.append(step_res.gap_script + "\n---\n" + step_res.raw_json)
+        expected_parent_type = f"{fam_a}{rk_a}"
+        if step_res.parent_type != expected_parent_type:
+            st.failures.append({
+                "step": step.step_name,
+                "violation": "STEP_PARENT_TYPE_MISMATCH",
+                "expected_parent_type": expected_parent_type,
+                "got_parent_type": step_res.parent_type,
+            })
+            break
         if s_idx == 1:
             st.uv_coroot_metric = coroot_metric_matrix(step_res.parent_bilinear_mat)
             st.active_bilinear_mats = [step_res.parent_bilinear_mat]
             st.uv_parent_dims = dict(step_res.parent_dims_by_hw)
+        elif step_res.parent_bilinear_mat != st.active_bilinear_mats[a]:
+            st.failures.append({
+                "step": step.step_name,
+                "violation": "STEP_PARENT_BILINEAR_MISMATCH",
+                "expected_parent_type": expected_parent_type,
+            })
+            break
 
         if not _verify_step_cartan_and_dynkin(step, step_res, st.failures):
             break

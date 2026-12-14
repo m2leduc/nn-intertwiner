@@ -699,3 +699,24 @@ def test_n1_multiscale_underdetermined_offmanifold_symmetry_poincare_betti_and_c
         for i in range(10)
     ]
     assert extract_blob_counterexample_features([short_4d], {}) is None
+
+
+def test_sindy_bool_true_intrinsic_dim_guard(tmp_path: Path) -> None:
+    from intertwiner.off_blackboard_store import LocalArtifactStore
+    from intertwiner.rg_beta_generator import JetSpaceSample
+    from intertwiner.sindy_training_generator import SINDyTrajectoryGenerator
+
+    store = LocalArtifactStore(tmp_path)
+    t_grid = np.linspace(0.0, 1.0, 16, dtype=np.float64)
+    trajs = [
+        [
+            JetSpaceSample(scale_log_mu=float(t), jet_order=1, jets={"x": [float(t), 1.0], "y": [float(-t), -1.0]})
+            for t in t_grid
+        ]
+    ]
+    store.put_jet_trajectories(trajs, symbol_order=["x", "y"], extra_metadata={"true_intrinsic_dim": True})
+
+    gen = SINDyTrajectoryGenerator(families=("harmonic_2d",), n_points=8, seed=7)
+    stats = gen.ingest_feedback((), blob_store=store, blob_limit=4)
+    assert stats["positives_ingested"] == 1
+    assert gen.replay.sample_positives(1)[0].payload["true_intrinsic_dim"] == 0

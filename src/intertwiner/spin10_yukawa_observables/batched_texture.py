@@ -17,8 +17,10 @@ class BatchedSpin10YukawaTexture(nn.Module):
     the holomorphic Peccei-Quinn U(1)_PQ symmetry (coupling 16_i 16_j to complex
     10_H, 126bar_H, and 120_H without conjugate 10_H^* / 120_H^* couplings):
       - M1_10_126          : Diagonal positive Y126 + complex symmetric Y10 + 4 EW/seesaw VEVs
-      - M3_10_126_120_scpv : Real symmetric Y10 + diagonal positive Y126 + imaginary antisym Y120
-                             (spontaneous CP violation; yields strictly Hermitian M_f)
+      - M3_10_126_120_scpv : Real symmetric Y10 + diagonal signed Y126 (all 8 Sylvester
+                             inertia sectors via y126_diag_signs, plus vL_sign for Type-I+II)
+                             + imaginary antisymmetric Y120 (exact CP transformation law
+                             CP: psi -> C bar(psi)^T, giving Hermitian M_f = M_f^dag)
       - full_10_126_120    : General complex symmetric Y10, Y126 + complex antisymmetric Y120
 
     All VEVs are strictly linear combinations of the unit-Frobenius-norm

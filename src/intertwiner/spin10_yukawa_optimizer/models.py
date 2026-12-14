@@ -11,10 +11,6 @@ from intertwiner.spin10_yukawa_observables import (
     TextureMode,
 )
 
-
-class _NonFiniteLossError(Exception):
-    """Internal sentinel raised inside L-BFGS closure on non-finite loss."""
-
 # =============================================================================
 # 1. Optimizer Configuration, Viability Gate & Result Dataclasses
 # =============================================================================

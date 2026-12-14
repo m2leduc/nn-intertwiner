@@ -466,3 +466,75 @@ def test_verify_all_records_corrupt_truncated_coupled_rg_npz(tmp_path: Path) -> 
     report = store.verify_all()
     assert report["corrupt_count"] == 1
     assert rec.blob_hash in report["corrupt"]
+
+
+def test_backfill_blob_metadata_dry_run_and_apply(tmp_path: Path) -> None:
+    import sys
+
+    from intertwiner._shared import canonical_json_bytes
+    from intertwiner.rg_beta_generator import JetSpaceSample
+
+    scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+    sys.path.insert(0, str(scripts_dir))
+    try:
+        from backfill_blob_metadata import backfill_blob_metadata  # type: ignore[import-not-found]
+    finally:
+        sys.path.pop(0)
+
+    store = LocalArtifactStore(tmp_path)
+    t_grid = np.linspace(0.0, 1.0, 6, dtype=np.float64)
+    trajs = [[JetSpaceSample(scale_log_mu=float(t), jet_order=1, jets={"x": [float(t), 1.0]}) for t in t_grid]]
+    rec = store.put_jet_trajectories(trajs, symbol_order=["x"])
+
+    meta_path = store._meta_path(rec.blob_hash)
+    legacy = json.loads(meta_path.read_text(encoding="utf-8"))
+    legacy.pop("schema_version", None)
+    meta_path.write_bytes(canonical_json_bytes(legacy))
+
+    dry = backfill_blob_metadata(tmp_path, apply=False)
+    assert dry["updated_count"] == 1
+    assert "schema_version" not in json.loads(meta_path.read_text(encoding="utf-8"))
+
+    applied = backfill_blob_metadata(tmp_path, apply=True)
+    assert applied["updated_count"] == 1
+    assert applied["verify"]["corrupt_count"] == 0
+    assert json.loads(meta_path.read_text(encoding="utf-8"))["schema_version"] == 1
+
+
+def test_sidecar_extra_metadata_authenticated_in_blob_hash(tmp_path: Path) -> None:
+    """H2.1: Tampering with sidecar extra_metadata on NPZ/Parquet blobs triggers BlobIntegrityError."""
+    from intertwiner._contracts import GUTYukawaBoundaryExport
+    from intertwiner._shared import canonical_json_bytes
+    from intertwiner.rg_beta_generator import JetSpaceSample
+
+    store = LocalArtifactStore(tmp_path)
+    eye3 = np.eye(3, dtype=np.complex128)
+    b = GUTYukawaBoundaryExport(
+        bridge_hash="a" * 64,
+        config_label="M1|NO|TypeI",
+        v_ew_gev=174.104,
+        Y_u=0.01 * eye3,
+        Y_d=0.02 * eye3,
+        Y_e=0.03 * eye3,
+        Y_nu=0.04 * eye3,
+        M_R_gev=1e10 * eye3,
+        M_L_gev=np.zeros((3, 3), dtype=np.complex128),
+        M_nu_light_ev=1e-2 * eye3,
+    )
+    rec_b = store.put_gut_boundary(b, extra_metadata={"chi2_mz": 1.5, "y126_diag_signs": [1.0, -1.0, 1.0]})
+    meta_b_path = store._meta_path(rec_b.blob_hash)
+    side_b = json.loads(meta_b_path.read_text(encoding="utf-8"))
+    side_b["metadata"]["chi2_mz"] = 999.0
+    meta_b_path.write_bytes(canonical_json_bytes(side_b))
+    with pytest.raises(BlobIntegrityError, match="hash mismatch"):
+        store.load_gut_boundary(rec_b.blob_hash, verify_hash=True)
+
+    t_grid = np.linspace(0.0, 1.0, 6, dtype=np.float64)
+    trajs = [[JetSpaceSample(scale_log_mu=float(t), jet_order=1, jets={"x": [float(t), 1.0]}) for t in t_grid]]
+    rec_j = store.put_jet_trajectories(trajs, symbol_order=["x"], extra_metadata={"family": "harmonic_2d"})
+    meta_j_path = store._meta_path(rec_j.blob_hash)
+    side_j = json.loads(meta_j_path.read_text(encoding="utf-8"))
+    side_j["metadata"]["family"] = "tampered"
+    meta_j_path.write_bytes(canonical_json_bytes(side_j))
+    with pytest.raises(BlobIntegrityError, match="hash mismatch"):
+        store.load_jet_trajectories(rec_j.blob_hash, verify_hash=True)

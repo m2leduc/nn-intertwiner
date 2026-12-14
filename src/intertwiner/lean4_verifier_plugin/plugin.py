@@ -14,7 +14,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from intertwiner._shared import run_sandboxed_subprocess
+from intertwiner._shared import run_sandboxed_subprocess, sanitize_subprocess_env
 from intertwiner.blackboard_worker import (
     ArtifactKind,
     GateEvaluationResult,
@@ -200,7 +200,7 @@ class Lean4VerifierPlugin:
                 cmd = [lean_exe, *STRICT_LEAN_CLI_FLAGS, str(lean_file)]
                 cwd = tmpdir
                 if cache_root is not None:
-                    sub_env = dict(os.environ)
+                    sub_env = sanitize_subprocess_env()
                     prev_lp = sub_env.get("LEAN_PATH", "")
                     sub_env["LEAN_PATH"] = f"{cache_root}{os.pathsep}{prev_lp}" if prev_lp else str(cache_root)
 

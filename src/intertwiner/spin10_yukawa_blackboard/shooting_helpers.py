@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import torch
 
 from intertwiner._contracts import GUTYukawaBoundaryExport
+from intertwiner._shared import ast_rat_float as _ast_rat_float
 from intertwiner.clifford_yukawa_generator import (
     CONDITION_DIM,
     ConditionalYukawaFlowPrior,
@@ -176,32 +177,20 @@ def _fmt_finite(val: float | None, fmt: str = ".2f") -> str:
     return format(val, fmt)
 
 
-def _ast_rat_float(sym_dict: Any, *keys: str) -> float | None:
-    """Decode an ExprAST rational/numeric entry from a bridge symbol_dictionary."""
-    if not isinstance(sym_dict, Mapping):
-        return None
-    for key in keys:
-        entry = sym_dict.get(key)
-        if entry is None or isinstance(entry, bool):
-            continue
-        if isinstance(entry, (int, float)):
-            fv = float(entry)
-            if math.isfinite(fv):
-                return fv
-            continue
-        if hasattr(entry, "model_dump"):
-            entry = entry.model_dump()
-        if isinstance(entry, Mapping):
-            op, val = entry.get("op"), entry.get("value")
-            if op == "rat" and isinstance(val, Mapping) and val.get("p") is not None and val.get("q"):
-                fv = float(val["p"]) / float(val["q"])
-                if math.isfinite(fv):
-                    return fv
-            elif op in {"int", "float"} and isinstance(val, (int, float)):
-                fv = float(val)
-                if math.isfinite(fv):
-                    return fv
-    return None
+def update_lam_gut_shooting(
+    cur_lam: float,
+    ir_lam: float,
+    target_lam_mz: float,
+    min_higgs_lambda_bound: float,
+    *,
+    step_gain: float = 0.7,
+    max_lam: float = 0.5,
+) -> float:
+    """Update GUT Higgs quartic lambda_GUT toward M_Z target while staying above stability floor."""
+    if not math.isfinite(ir_lam):
+        return cur_lam
+    lam_floor = min_higgs_lambda_bound + 0.005
+    return min(max_lam, max(lam_floor, cur_lam + step_gain * (target_lam_mz - ir_lam)))
 
 
 def format_shooting_telemetry(
@@ -415,9 +404,9 @@ def _polish_secondary_sector_fit(
             )
             final_obs = getattr(sec_rt.rg_result, "final_observables", None) or {}
             ir_lam = float(final_obs.get("lam", cur_lam))
-            if math.isfinite(ir_lam):
-                lam_floor = cfg_hp.min_higgs_lambda_bound + 0.005
-                cur_lam = min(0.5, max(lam_floor, cur_lam + 0.7 * (mz_tgt.lam_mz - ir_lam)))
+            cur_lam = update_lam_gut_shooting(
+                cur_lam, ir_lam, mz_tgt.lam_mz, cfg_hp.min_higgs_lambda_bound
+            )
 
     return best_cand
 

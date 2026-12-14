@@ -34,6 +34,7 @@ from .proposal_policy import evaluate_rg_and_lepto_step
 from .shooting_helpers import (
     YukawaAdaptiveHyperparams,
     extract_fit_sign_sector,
+    update_lam_gut_shooting,
 )
 
 logger = logging.getLogger(__name__)
@@ -286,11 +287,9 @@ def shoot_portfolio_siblings_parallel(
                 )
                 final_obs = getattr(rt.rg_result, "final_observables", None) or {}
                 ir_lam = float(final_obs.get("lam", st.cur_lam))
-                if math.isfinite(ir_lam):
-                    lam_floor = cfg_hp.min_higgs_lambda_bound + 0.005
-                    next_lam = min(0.5, max(lam_floor, st.cur_lam + 0.7 * (mz_tgt.lam_mz - ir_lam)))
-                else:
-                    next_lam = st.cur_lam
+                next_lam = update_lam_gut_shooting(
+                    st.cur_lam, ir_lam, mz_tgt.lam_mz, cfg_hp.min_higgs_lambda_bound
+                )
                 if is_new_best:
                     st.best_next_target = next_tgt
                     st.best_next_lam = next_lam

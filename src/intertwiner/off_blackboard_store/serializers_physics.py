@@ -71,7 +71,11 @@ class _PhysicsArtifactStoreMixin:
     # A. GUTYukawaBoundaryExport (NPZ, complex128)
     # -------------------------------------------------------------------------
     @staticmethod
-    def _hash_gut_boundary(b: GUTYukawaBoundaryExport) -> tuple[str, dict[str, Any]]:
+    def _hash_gut_boundary(
+        b: GUTYukawaBoundaryExport,
+        *,
+        sidecar_metadata: Mapping[str, Any] | None = None,
+    ) -> tuple[str, dict[str, Any]]:
         arrs = (
             b.Y_u,
             b.Y_d,
@@ -81,15 +85,20 @@ class _PhysicsArtifactStoreMixin:
             b.M_L_gev,
             b.M_nu_light_ev,
         )
-        meta = {
+        meta: dict[str, Any] = {
             "bridge_hash": b.bridge_hash,
             "config_label": b.config_label,
             "v_ew_gev": float(b.v_ew_gev),
             "boundary_content_hash": b.content_hash(),
             "shapes": [list(np.asarray(a).shape) for a in arrs],
         }
+        hash_meta = dict(meta)
+        if sidecar_metadata is not None:
+            for k, v in sidecar_metadata.items():
+                if k not in hash_meta:
+                    hash_meta[k] = v
         bufs = [_le_bytes(a, "<c16") for a in arrs]
-        return _hash_canonical_parts("GUT_YUKAWA_BOUNDARY", meta, bufs), meta
+        return _hash_canonical_parts("GUT_YUKAWA_BOUNDARY", hash_meta, bufs), hash_meta
 
     def put_gut_boundary(
         self,
@@ -97,15 +106,11 @@ class _PhysicsArtifactStoreMixin:
         *,
         extra_metadata: Mapping[str, Any] | None = None,
     ) -> BlobRecord:
-        blob_hash, meta = self._hash_gut_boundary(boundary)
+        blob_hash, sidecar_meta = self._hash_gut_boundary(
+            boundary, sidecar_metadata=extra_metadata
+        )
         if self.exists(blob_hash):
             return self.get_record(blob_hash)
-
-        sidecar_meta = dict(meta)
-        if extra_metadata:
-            for k, v in extra_metadata.items():
-                if k not in sidecar_meta:
-                    sidecar_meta[k] = v
 
         data_path = self._data_path(blob_hash, "npz")
         arrays = {
@@ -116,7 +121,7 @@ class _PhysicsArtifactStoreMixin:
             "M_R_gev": np.ascontiguousarray(boundary.M_R_gev, dtype="<c16"),
             "M_L_gev": np.ascontiguousarray(boundary.M_L_gev, dtype="<c16"),
             "M_nu_light_ev": np.ascontiguousarray(boundary.M_nu_light_ev, dtype="<c16"),
-            "meta_json": np.frombuffer(_canonical_json_bytes(meta), dtype=np.uint8),
+            "meta_json": np.frombuffer(_canonical_json_bytes(sidecar_meta), dtype=np.uint8),
         }
         _atomic_create_npz(data_path, arrays, compressed=self.compressed_npz)
         return self._write_sidecar(
@@ -152,7 +157,7 @@ class _PhysicsArtifactStoreMixin:
                 M_nu_light_ev=np.array(z["M_nu_light_ev"], dtype=np.complex128),
             )
         if verify_hash:
-            recomputed, _ = self._hash_gut_boundary(out)
+            recomputed, _ = self._hash_gut_boundary(out, sidecar_metadata=rec.metadata)
             if recomputed != blob_hash:
                 raise BlobIntegrityError(
                     f"GUT_YUKAWA_BOUNDARY hash mismatch: expected {blob_hash}, got {recomputed}"

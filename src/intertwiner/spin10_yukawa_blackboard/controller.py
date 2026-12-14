@@ -287,31 +287,38 @@ class YukawaOuterSearchController(OuterSearchController):
                     extra_meta["chi2_gut"] = float(fit.chi2_total)
                 if math.isfinite(rt_anc.chi2_mz_total):
                     extra_meta["chi2_mz"] = float(rt_anc.chi2_mz_total)
-                try:
+                def _pack_extra_meta(
+                    _fit: Any = fit, _boundary: Any = anchored_boundary
+                ) -> dict[str, Any]:
+                    packed: dict[str, Any] = {}
                     extractor = self.yukawa_addon._ensure_engine()
                     single_tex = BatchedSpin10YukawaTexture(
                         extractor,
                         batch_size=1,
-                        mode=fit.config.mode,
-                        include_type_ii=fit.config.include_type_ii,
-                        v_ew_gev=anchored_boundary.v_ew_gev,
+                        mode=_fit.config.mode,
+                        include_type_ii=_fit.config.include_type_ii,
+                        v_ew_gev=_boundary.v_ew_gev,
                     ).to(self.yukawa_addon.device)
-                    single_tex.load_state_dict(fit.state_dict, strict=True)
+                    single_tex.load_state_dict(_fit.state_dict, strict=True)
                     codec = TextureParameterCodec(
-                        extractor, mode=fit.config.mode, include_type_ii=fit.config.include_type_ii
+                        extractor, mode=_fit.config.mode, include_type_ii=_fit.config.include_type_ii
                     )
                     with torch.no_grad():
                         theta_np = codec.pack(single_tex)[0].detach().cpu().numpy()
                     if np.all(np.isfinite(theta_np)):
-                        extra_meta["theta"] = [float(x) for x in theta_np.tolist()]
-                    extra_meta["y126_diag_signs"] = [
+                        packed["theta"] = [float(x) for x in theta_np.tolist()]
+                    packed["y126_diag_signs"] = [
                         float(x) for x in single_tex.y126_diag_signs[0].detach().cpu().tolist()
                     ]
-                    extra_meta["vL_sign"] = (
+                    packed["vL_sign"] = (
                         float(single_tex.vL_sign[0].detach().cpu().item())
-                        if fit.config.include_type_ii
+                        if _fit.config.include_type_ii
                         else 1.0
                     )
+                    return packed
+
+                try:
+                    extra_meta.update(await asyncio.to_thread(_pack_extra_meta))
                 except (RuntimeError, KeyError, ValueError) as exc:
                     logger.warning("Skipping raw theta sidecar metadata on GUT boundary blob: %s", exc)
 
@@ -417,6 +424,9 @@ class YukawaOuterSearchController(OuterSearchController):
         # Match OuterSearchController duplicate pull accounting: increment pulls only on novel hashes
         if any_novel:
             self.memory.arms["yukawa_fit"].pulls += 1
+            self._dup_streak_by_arm["yukawa_fit"] = 0
+        elif submitted_pairs:
+            self._dup_streak_by_arm["yukawa_fit"] = self._dup_streak_by_arm.get("yukawa_fit", 0) + 1
 
         # Bound long-running daemon caches to 2048 entries (FIFO eviction)
         cache_maps: tuple[dict[str, Any], ...] = (

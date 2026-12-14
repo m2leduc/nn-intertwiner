@@ -235,8 +235,10 @@ def build_sindy_term_items(
     def _col_norm_ridge(A: np.ndarray, B: np.ndarray) -> np.ndarray:
         scales = np.maximum(np.linalg.norm(A, axis=0), 1e-12)
         A_n = A / scales[None, :]
-        reg = 1e-10 * np.eye(A.shape[1], dtype=np.float64)
-        Xi_n = np.linalg.solve(A_n.T @ A_n + reg, A_n.T @ B)
+        reg_diag = math.sqrt(1e-10) * np.eye(A.shape[1], dtype=np.float64)
+        A_aug = np.vstack([A_n, reg_diag])
+        B_aug = np.vstack([B, np.zeros((A.shape[1], B.shape[1]), dtype=np.float64)])
+        Xi_n, _, _, _ = np.linalg.lstsq(A_aug, B_aug, rcond=None)
         return np.asarray(Xi_n / scales[:, None], dtype=np.float64)
 
     # Column-normalized ridge-stabilized full & split-half least squares

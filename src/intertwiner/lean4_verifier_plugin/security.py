@@ -111,6 +111,7 @@ def render_lakefile_toml(
         "autoImplicit = false",
         "relaxedAutoImplicit = false",
         "linter.unusedVariables = true",
+        "warningAsError = true",
         "",
         "[[lean_lib]]",
         f'name = "{lib_name}"',
@@ -134,6 +135,7 @@ def render_lakefile_toml(
 _FORBIDDEN_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("sorry", re.compile(r"\bsorry\b"), "Unsound proof placeholder `sorry` is forbidden."),
     ("sorryAx", re.compile(r"\bsorryAx\b"), "Explicit reference to `sorryAx` is forbidden."),
+    ("admit", re.compile(r"\badmit\b"), "Unsound tactic `admit` is forbidden."),
     ("native_decide", re.compile(r"\bnative_decide\b"), "`native_decide` bypasses the Lean kernel."),
     ("unsafe", re.compile(r"\bunsafe\b"), "`unsafe` declarations are forbidden."),
     ("implemented_by", re.compile(r"\bimplemented_by\b"), "`implemented_by` overrides are forbidden."),
@@ -141,21 +143,24 @@ _FORBIDDEN_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("axiom", re.compile(r"\baxiom\b"), "Custom `axiom` declarations are forbidden."),
     ("Lean.trustCompiler", re.compile(r"\bLean\.trustCompiler\b"), "`Lean.trustCompiler` is forbidden."),
     ("Lean.ofReduceBool", re.compile(r"\bLean\.ofReduceBool\b"), "`Lean.ofReduceBool` is forbidden."),
+    ("Lean.ofReduceNat", re.compile(r"\bLean\.ofReduceNat\b"), "`Lean.ofReduceNat` is forbidden."),
     ("#eval", re.compile(r"#eval\b"), "`#eval` execution in proof modules is forbidden."),
 )
 
-_SET_LIMIT_RE = re.compile(r"\bset_option\s+(maxHeartbeats|maxRecDepth)\s+([^\s]+)")
+_SET_LIMIT_RE = re.compile(r"\bset_option\s+(maxHeartbeats|maxRecDepth)\s+([^\s]+)(?:\s+(in)\b)?")
 _WEAKEN_STRICT_RE = re.compile(
     r"\bset_option\s+(autoImplicit\s+true|relaxedAutoImplicit\s+true|"
-    r"linter\.unusedVariables\s+false|warningAsError\s+false)\b"
+    r"linter\.unusedVariables\s+false|linter\.all\s+false|warningAsError\s+false)\b"
 )
 _IMPORT_RE = re.compile(r"^\s*import\s+([A-Za-z0-9_.]+)\s*$")
 
 
 def strip_lean_comments_and_strings(source: str) -> str:
     """
-    Strip nested `/- ... -/` block comments, `-- ...` line comments, string literals,
-    and character literals from Lean 4 source while preserving exact line numbers.
+    Strip nested `/- ... -/` block comments, `-- ...` line comments, plain/raw
+    string literals (`"..."`, `r#"..."#`), and character literals from Lean 4 source
+    while preserving exact line numbers and keeping `{expr}` holes inside `s!"..."`
+    interpolated strings visible to the static scanner.
     """
     out: list[str] = []
     n = len(source)
@@ -163,6 +168,9 @@ def strip_lean_comments_and_strings(source: str) -> str:
     block_depth = 0
     in_line_comment = False
     in_string = False
+    in_interp_string = False
+    interp_brace_stack: list[int] = []
+    raw_hashes = 0
     in_char = False
 
     while i < n:
@@ -195,12 +203,31 @@ def strip_lean_comments_and_strings(source: str) -> str:
                 i += 1
             continue
 
+        if raw_hashes > 0:
+            if ch == '"' and source[i + 1 : i + 1 + raw_hashes] == "#" * raw_hashes:
+                out.append(" " * (1 + raw_hashes))
+                i += 1 + raw_hashes
+                raw_hashes = 0
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+            continue
+
         if in_string:
             if ch == "\\" and i + 1 < n:
                 out.append("  " if nxt != "\n" else " \n")
                 i += 2
+            elif in_interp_string and ch == "{":
+                in_string = False
+                interp_brace_stack.append(1)
+                out.append(" ")
+                i += 1
             elif ch == '"':
                 in_string = False
+                in_interp_string = False
                 out.append(" ")
                 i += 1
             elif ch == "\n":
@@ -238,8 +265,35 @@ def strip_lean_comments_and_strings(source: str) -> str:
             out.append("  ")
             i += 2
             continue
+        if interp_brace_stack:
+            if ch == "{":
+                interp_brace_stack[-1] += 1
+            elif ch == "}":
+                interp_brace_stack[-1] -= 1
+                if interp_brace_stack[-1] == 0:
+                    interp_brace_stack.pop()
+                    in_string = True
+                    out.append(" ")
+                    i += 1
+                    continue
+        if ch == "r" and nxt == "#":
+            j = i + 1
+            while j < n and source[j] == "#":
+                j += 1
+            if j < n and source[j] == '"':
+                raw_hashes = j - (i + 1)
+                out.append(" " * (j + 1 - i))
+                i = j + 1
+                continue
+        if ch == "s" and nxt == "!" and i + 2 < n and source[i + 2] == '"':
+            in_string = True
+            in_interp_string = True
+            out.append("   ")
+            i += 3
+            continue
         if ch == '"':
             in_string = True
+            in_interp_string = False
             out.append(" ")
             i += 1
             continue
@@ -287,17 +341,22 @@ def scan_lean_source_static(
                 })
 
     for m in _SET_LIMIT_RE.finditer(stripped):
-        opt_name, opt_val = m.group(1), m.group(2)
-        if not allow_approved_limits or approved_limits.get(opt_name) != opt_val:
+        opt_name, opt_val, scoped_in = m.group(1), m.group(2), m.group(3)
+        if not allow_approved_limits or approved_limits.get(opt_name) != opt_val or scoped_in != "in":
             lineno = stripped.count("\n", 0, m.start()) + 1
+            reason = (
+                f"Unscoped `set_option {opt_name} {opt_val}` without `in` is forbidden (D1)."
+                if scoped_in != "in" and approved_limits.get(opt_name) == opt_val
+                else (
+                    f"Unapproved `set_option {opt_name} {opt_val}`; "
+                    f"only approved value {approved_limits[opt_name]} with `in` is permitted (D1)."
+                )
+            )
             violations.append({
                 "file": file_label,
                 "line": lineno,
                 "token": f"set_option {opt_name} {opt_val}",
-                "reason": (
-                    f"Unapproved `set_option {opt_name} {opt_val}`; "
-                    f"only approved value {approved_limits[opt_name]} is permitted (D1)."
-                ),
+                "reason": reason,
             })
 
     for m in _WEAKEN_STRICT_RE.finditer(stripped):

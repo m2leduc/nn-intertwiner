@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 
 from intertwiner._contracts import GUTYukawaBoundaryExport
+from intertwiner._shared import parse_neutrino_ordering_tag as _infer_ordering_from_label
 from intertwiner.off_blackboard_store import BlobIntegrityError, LocalArtifactStore
 from intertwiner.rg_gauge_yukawa import CoupledRGState, extract_low_energy_observables
 from intertwiner.rg_gauge_yukawa_blackboard import (
@@ -42,10 +43,6 @@ from .models import (
 # =============================================================================
 # 3. Offline LocalArtifactStore Collector (Zero-Database Inspection Mode)
 # =============================================================================
-
-def _infer_ordering_from_label(label: str) -> NeutrinoOrdering:
-    tokens = {t.upper() for t in label.replace("|", "_").replace("-", "_").split("_")}
-    return "IO" if "IO" in tokens else "NO"
 
 def _infer_chain_from_label(
     label: str, default_chain: IntermediateChain = "PS_422"

@@ -7,14 +7,20 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
-from intertwiner._shared import open_async_pg_connection, sanitize_json
+from intertwiner._shared import (
+    ast_rat_float as _ast_rat_float,
+)
+from intertwiner._shared import (
+    open_async_pg_connection,
+    parse_neutrino_ordering_tag,
+    sanitize_json,
+)
 from intertwiner.blackboard_ast import ExprAST, ast_to_gap
 from intertwiner.spin10_yukawa_observables import NeutrinoOrdering
 
 from .models import (
     DashboardSnapshot,
     YukawaFitRow,
-    _ast_rat_float,
     _classify_desi_tag,
     _classify_mbb_tag,
     _classify_proton_tag,
@@ -155,8 +161,7 @@ async def _fetch_yukawa_fit_rows(
         if ord_val is not None:
             ordering: NeutrinoOrdering = "IO" if ord_val < 0 else "NO"
         else:
-            tag_u = f"{r['model_version']}_{r['ood_regime_tag']}".upper()
-            ordering = "IO" if ("_IO_" in tag_u or tag_u.endswith("_IO") or "|IO|" in tag_u) else "NO"
+            ordering = parse_neutrino_ordering_tag(f"{r['model_version']}_{r['ood_regime_tag']}")
 
         chi2_gut = _ast_rat_float(uv_dict, "Yukawa_Chi2_Total")
         if chi2_gut is None and r["uv_residual_l2"] is not None:
