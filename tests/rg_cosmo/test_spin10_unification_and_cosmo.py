@@ -59,10 +59,13 @@ def test_proton_decay_anomalous_dims_and_nonfinite_unification_checks() -> None:
     assert "Proton_Log10_Tau_e_pi0_Yr" not in syms_nan
     assert {"GUT_Log10_M_I_GeV", "GUT_Alpha_Inv", "Proton_A_SL", "Proton_A_SR"} <= set(syms_nan.keys())
 
-    # Unphysical/non-converged unification produces NaN proton lifetime and EXCLUDED status
+    # Unphysical/non-converged unification (incl. inverted or trans-Planckian hierarchy)
+    # must fail closed with NaN proton lifetime and EXCLUDED_BY_SUPER_K status.
     for bad_unif in (
         dataclasses.replace(unif, converged=False),
         dataclasses.replace(unif, alpha_gut_inv=-5.0, alpha_gut=-0.2),
+        dataclasses.replace(unif, is_hierarchy_physical=False, m_gut_gev=1e20, log10_m_gut_gev=20.0),
+        dataclasses.replace(unif, is_hierarchy_physical=False, m_i_gev=1e17, m_gut_gev=1e15),
     ):
         pd_bad = compute_proton_decay_e_pi0(bad_unif)
         assert math.isnan(pd_bad.tau_e_pi0_yr)

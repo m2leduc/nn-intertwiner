@@ -97,6 +97,8 @@ def compute_flavored_cp_asymmetries(
 
     eps_mat = np.zeros((3, 3), dtype=np.float64)
     for i in range(3):
+        if diag_HR[i] <= 1e-30:
+            continue
         pref = 1.0 / (8.0 * math.pi * diag_HR[i])
         for j in range(3):
             if j == i:
@@ -118,6 +120,8 @@ def compute_flavored_cp_asymmetries(
         M_L_mass = U_e.conj().T @ M_L_sym @ U_e.conj()
         M_L_mass_star = M_L_mass.conj()
         for i in range(3):
+            if diag_HR[i] <= 1e-30:
+                continue
             pref_t2 = 3.0 * m_R[i] / (16.0 * math.pi * (v_ew_gev ** 2) * diag_HR[i])
             for alpha in range(3):
                 contr_t2 = np.conj(h[alpha, i]) * np.dot(np.conj(h[:, i]), M_L_mass_star[alpha, :])

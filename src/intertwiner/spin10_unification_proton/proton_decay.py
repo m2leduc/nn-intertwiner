@@ -105,6 +105,7 @@ def compute_proton_decay_e_pi0(
 
     unif_valid = (
         unif.converged
+        and unif.is_hierarchy_physical
         and math.isfinite(unif.alpha_gut_inv)
         and unif.alpha_gut_inv > 0.0
         and math.isfinite(unif.alpha_gut)
