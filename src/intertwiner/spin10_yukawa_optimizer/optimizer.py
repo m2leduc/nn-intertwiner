@@ -196,6 +196,16 @@ def optimize_spin10_yukawa_texture(
         single_warm.load_state_dict(init_state_dict, strict=True)
         _seed_warm_slots(batched, single_warm, max(1, config.batch_size // 2), gen)
 
+    if config.mode == "M3_10_126_120_scpv" and config.locked_sign_sector is not None:
+        s0, s1, s2, svl = config.locked_sign_sector
+        y_vec = [1.0 if s >= 0 else -1.0 for s in (s0, s1, s2)]
+        vl_val = (1.0 if svl >= 0 else -1.0) if config.include_type_ii else 1.0
+        with torch.no_grad():
+            batched.y126_diag_signs.copy_(
+                torch.tensor([y_vec], dtype=torch.float64, device=stage1_dev).expand(config.batch_size, 3)
+            )
+            batched.vL_sign.fill_(vl_val)
+
     opt = _ScaledBatchAdam(batched)
     eta_min = config.adam_lr * 1e-3
     last_loss_vec = torch.full((config.batch_size,), float("inf"), dtype=torch.float64, device=stage1_dev)

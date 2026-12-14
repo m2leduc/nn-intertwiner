@@ -208,6 +208,7 @@ class YukawaProposalAddon:
             basin_hops=cfg_hp.basin_hops,
             reg_weight=cfg_hp.reg_weight,
             seed=self.seed + 53 * self._seed_step,
+            locked_sign_sector=cfg_hp.locked_sign_sector,
         )
         gates = YukawaAcceptanceGates(max_chi2_accept=cfg_hp.max_chi2_accept)
         return cfg, key, gates

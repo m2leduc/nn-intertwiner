@@ -37,6 +37,7 @@ class OptimizerConfig:
     hop_noise_scale: float = 0.08
     reg_weight: float = 10.0
     seed: int = 42
+    locked_sign_sector: tuple[int, int, int, int] | None = None
 
     @property
     def label(self) -> str:

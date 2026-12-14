@@ -293,6 +293,7 @@ class YukawaAdaptiveHyperparams:
     cold_start_interval: int = 4
     max_sector_streak_before_cold: int = 3
     max_secondary_sector_exports: int = 2
+    locked_sign_sector: tuple[int, int, int, int] | None = None
 
 
 def extract_fit_sign_sector(fit: YukawaFitResult) -> tuple[int, int, int, int]:
