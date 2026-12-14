@@ -694,3 +694,158 @@ def test_lean4_soundness_theorem_emission_and_sindy_guards() -> None:
         )
         is None
     )
+
+
+def test_part5_ps422_rg_and_iso_anharm_6d_offline_discovery_compilation_and_controller() -> None:
+    """
+    Verify Task #10 (offline):
+      1. Family #7 (PS_422 1-loop gauge RG): exact rational SINDy vector field, 2 independent
+         Laurent invariants, formal PS_422 linear gauge-unification BRIDGE_MORPHISM (Stage-1
+         symbolic PASS + tampered rejection), and Gate-1 clean Lean 4 bundle compilation.
+      2. Family #8 (iso_anharm_6d): exact degree-3 SINDy vector field, 4 functionally independent
+         invariants (L_x, L_y, L_z, 4*H), exact so(3) symmetries & structure constants, and Gate-1
+         clean Lean 4 bundle compilation.
+      3. ProposalEngine RG/SINDy controller mode_cycle exposes ps422_rg_1loop (cursor=6) and
+         iso_anharm_6d (cursor=7) without shifting existing indices 0..5.
+    """
+    import torch
+
+    from intertwiner.blackboard_ast import ast_to_sympy
+    from intertwiner.blackboard_controller import ProposalEngine, SearchMemory
+    from intertwiner.blackboard_worker import VerificationGateDispatcher
+    from intertwiner.jet_sindy_poincare import analyze_jet_trajectories
+    from intertwiner.lean4_sindy_conservation import (
+        Lean4ConservationPlugin,
+        attach_sindy_vector_field,
+    )
+    from intertwiner.lean4_verifier_plugin import scan_lean_source_static
+    from intertwiner.sindy_training_generator import SINDyTrajectoryGenerator
+    from intertwiner.spin10_unification_proton import build_ps422_1loop_unification_bridge
+
+    cpu = torch.device("cpu")
+    plugin = Lean4ConservationPlugin()
+    dispatcher = VerificationGateDispatcher()
+
+    # 1a. Family #7a: PS_422 1-loop gauge RG dynamical conservation bundle
+    gen_ps = SINDyTrajectoryGenerator(families=("ps422_rg_1loop_3d",), n_points=80, seed=42, device=cpu)
+    trajs_ps = [gen_ps.generate_family_sample("ps422_rg_1loop_3d", noise_level=0.0).to_jet_samples(noisy=False) for _ in range(3)]
+    art_ps = analyze_jet_trajectories(
+        trajs_ps,
+        symbol_order=["a_4c", "a_2l", "a_2r"],
+        manifold_traj_index=0,
+        sindy_poly_degree=2,
+        sindy_threshold=1e-3,
+        invariant_poly_degree=2,
+        include_inverse_invariants=True,
+        min_invariants=2,
+        sym_poly_degree=1,
+        ai_poincare_steps=160,
+        seed=42,
+        device=cpu,
+    )
+    a4c, a2l, a2r = sp.symbols("a_4c a_2l a_2r")
+    assert sp.simplify(ast_to_sympy(art_ps.sindy_field.vector_field_asts["a_4c"]) - sp.Rational(-46, 3) * a4c**2) == 0
+    assert sp.simplify(ast_to_sympy(art_ps.sindy_field.vector_field_asts["a_2l"]) - (-6 * a2l**2)) == 0
+    assert sp.simplify(ast_to_sympy(art_ps.sindy_field.vector_field_asts["a_2r"]) - sp.Rational(22, 3) * a2r**2) == 0
+    assert len(art_ps.spec.conserved_invariants) == 2
+
+    ps_dyn_payload = attach_sindy_vector_field(art_ps)
+    ps_sym_res = dispatcher.evaluate(
+        canonical_hash="1" * 64,
+        artifact_kind="DYNAMICAL_INVARIANT",
+        payload=ps_dyn_payload,
+    )
+    assert ps_sym_res.verdict == "PASS" and ps_sym_res.granted_state == "SYMBOLIC_PASS"
+
+    ps_dyn_bundle = plugin.compile_artifact_bundle("DYNAMICAL_INVARIANT", ps_dyn_payload)
+    assert "sindy_quot_conservation_inv_0" in ps_dyn_bundle.theorem_names
+    assert "sindy_quot_conservation_inv_1" in ps_dyn_bundle.theorem_names
+    assert "sindy_invariants_functionally_independent" in ps_dyn_bundle.theorem_names
+    assert scan_lean_source_static(ps_dyn_bundle.lean_source, allow_approved_limits=True) == []
+
+    # 1b. Family #7b: PS_422 1-loop linear gauge-unification BRIDGE_MORPHISM
+    ps_bridge = build_ps422_1loop_unification_bridge(source_hash="a" * 64, target_hash="b" * 64)
+    ps_br_payload = ps_bridge.model_dump(mode="json")
+    br_sym_res = dispatcher.evaluate(
+        canonical_hash="2" * 64,
+        artifact_kind="BRIDGE_MORPHISM",
+        payload=ps_br_payload,
+    )
+    assert br_sym_res.verdict == "PASS" and br_sym_res.granted_state == "SYMBOLIC_PASS"
+    ps_br_bundle = plugin.compile_artifact_bundle("BRIDGE_MORPHISM", ps_br_payload)
+    assert ps_br_bundle.theorem_names == (
+        "id_commuting_check_0",
+        "id_commuting_check_1",
+        "id_constraint_0",
+        "id_constraint_1",
+    )
+    assert scan_lean_source_static(ps_br_bundle.lean_source, allow_approved_limits=True) == []
+
+    # Tampered PS_422 beta slope fails Stage-1 symbolic bridge verification
+    bad_br_payload = {
+        **ps_br_payload,
+        "symbol_dictionary": {
+            **ps_br_payload["symbol_dictionary"],
+            "alpha_4c_inv": sympy_to_ast(sp.Symbol("alpha_gut_inv") - 7 * sp.Symbol("delta_t_2pi")).model_dump(mode="json"),
+        },
+    }
+    bad_br_res = dispatcher.evaluate(
+        canonical_hash="3" * 64,
+        artifact_kind="BRIDGE_MORPHISM",
+        payload=bad_br_payload,
+    )
+    assert bad_br_res.verdict == "FAIL"
+    assert bad_br_res.counterexample_witness is not None
+    assert bad_br_res.counterexample_witness["violation"] == "COMMUTING_FORMAL_EQUATION_CONTRADICTION"
+
+    # 2. Family #8: 6D SO(3) isotropic anharmonic oscillator (L_x, L_y, L_z, H + so(3) symmetries)
+    gen_iso = SINDyTrajectoryGenerator(families=("iso_anharm_6d",), n_points=80, seed=42, device=cpu)
+    trajs_iso = [gen_iso.generate_family_sample("iso_anharm_6d", noise_level=0.0).to_jet_samples(noisy=False) for _ in range(12)]
+    art_iso = analyze_jet_trajectories(
+        trajs_iso,
+        symbol_order=["q1", "q2", "q3", "p1", "p2", "p3"],
+        manifold_traj_index=0,
+        sindy_poly_degree=3,
+        sindy_threshold=1e-2,
+        invariant_poly_degree=4,
+        include_inverse_invariants=False,
+        min_invariants=4,
+        sym_poly_degree=1,
+        ai_poincare_steps=160,
+        seed=42,
+        device=cpu,
+    )
+    assert len(art_iso.spec.conserved_invariants) == 4
+    assert len(art_iso.spec.symmetry_generators) == 3
+    assert set(art_iso.spec.structure_constants.keys()) == {"L1,L2->L3", "L1,L3->L2", "L2,L3->L1"}
+
+    iso_payload = attach_sindy_vector_field(art_iso)
+    iso_sym_res = dispatcher.evaluate(
+        canonical_hash="4" * 64,
+        artifact_kind="DYNAMICAL_INVARIANT",
+        payload=iso_payload,
+    )
+    assert iso_sym_res.verdict == "PASS" and iso_sym_res.granted_state == "SYMBOLIC_PASS"
+
+    iso_bundle = plugin.compile_artifact_bundle("DYNAMICAL_INVARIANT", iso_payload)
+    for k in range(4):
+        assert f"sindy_conservation_inv_{k}" in iso_bundle.theorem_names
+    assert "sindy_invariants_functionally_independent" in iso_bundle.theorem_names
+    assert "lie_jacobi_identity" in iso_bundle.theorem_names
+    assert scan_lean_source_static(iso_bundle.lean_source, allow_approved_limits=True) == []
+
+    # 3. ProposalEngine exposes both new families at cursor 6 and cursor 7
+    prop = ProposalEngine(seed=17, device=cpu)
+    mem = SearchMemory(rg_lattice_L=4)
+    prop._rg_mode_cursor = 6
+    _c6, d6, _p6, tag6, _n6 = prop.build_rg_and_sindy_experiment(mem, [])
+    assert tag6.startswith("ps422_rg_1loop_L")
+    assert d6["ambient_dim"] == 3
+    assert len(d6["conserved_invariants"]) == 2
+
+    prop._rg_mode_cursor = 7
+    _c7, d7, _p7, tag7, _n7 = prop.build_rg_and_sindy_experiment(mem, [])
+    assert tag7.startswith("iso_anharm_6d_L")
+    assert d7["ambient_dim"] == 6
+    assert len(d7["conserved_invariants"]) == 4
+

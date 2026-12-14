@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 
-from intertwiner.blackboard_ast import ExprAST, Rat, rat_ast_bounded
-from intertwiner.clifford_bridge_proposer import CommutingCheck
+from intertwiner.blackboard_ast import ExprAST, Op, Rat, Sym, rat_ast_bounded
+from intertwiner.clifford_bridge_proposer import BridgeMorphism, CommutingCheck
 
+from .models import build_intermediate_beta_system
 from .proton_decay import ProtonDecayReport
 from .unification import TwoStageUnificationResult
 
@@ -82,3 +84,99 @@ def build_unification_proton_bridge_checks(
             all_finite = False
     sym_dict["Unification_Proton_All_Finite"] = Rat(1 if all_finite else 0)
     return checks, sym_dict
+
+
+def _frac_to_rat_ast(val: Fraction) -> ExprAST:
+    return Rat(val.numerator, val.denominator)
+
+
+def _linear_combination_ast(terms: list[tuple[Fraction, str]]) -> ExprAST:
+    prod_terms = [Op("mul", _frac_to_rat_ast(coeff), Sym(name)) for coeff, name in terms]
+    acc = prod_terms[0]
+    for nxt in prod_terms[1:]:
+        acc = Op("add", acc, nxt)
+    return acc
+
+
+def build_ps422_1loop_unification_bridge(
+    source_hash: str,
+    *,
+    target_hash: str | None = None,
+    complex_bidoublet: bool = True,
+    include_sigma_15_2_2: bool = False,
+) -> BridgeMorphism:
+    """
+    Construct a formal ``UV_TO_IR_SYMMETRY_BREAKING`` ``BridgeMorphism`` encoding the
+    exact rational 1-loop Pati-Salam ``PS_422`` (SU(4)_C x SU(2)_L x SU(2)_R) gauge RG
+    evolution between ``M_I`` and ``M_GUT``:
+      ``alpha_a^-1(M_I) = alpha_gut_inv + b_a * delta_t_2pi``
+    together with the exact Pati-Salam hypercharge matching relation at ``M_I``:
+      ``alpha_1y_inv = (3/5) * alpha_2r_inv + (2/5) * alpha_4c_inv``
+    and two non-trivial scale-free linear gauge-unification invariants certified by Lean 4:
+      1. ``(b_2L - b_2R)*alpha_4c_inv + (b_2R - b_4C)*alpha_2l_inv + (b_4C - b_2L)*alpha_2r_inv = 0``
+      2. ``(b_2L - b_1Y_eff)*alpha_4c_inv + (b_1Y_eff - b_4C)*alpha_2l_inv + (b_4C - b_2L)*alpha_1y_inv = 0``
+    """
+    ps_sys = build_intermediate_beta_system(
+        "PS_422",
+        complex_bidoublet=complex_bidoublet,
+        include_sigma_15_2_2=include_sigma_15_2_2,
+    )
+    b_4c, b_2l, b_2r = ps_sys.b_1loop
+    b_1y_eff = Fraction(3, 5) * b_2r + Fraction(2, 5) * b_4c
+
+    a_gut = Sym("alpha_gut_inv")
+    dt = Sym("delta_t_2pi")
+    sym_dict: dict[str, ExprAST] = {
+        "alpha_4c_inv": Op("add", a_gut, Op("mul", _frac_to_rat_ast(b_4c), dt)),
+        "alpha_2l_inv": Op("add", a_gut, Op("mul", _frac_to_rat_ast(b_2l), dt)),
+        "alpha_2r_inv": Op("add", a_gut, Op("mul", _frac_to_rat_ast(b_2r), dt)),
+        "alpha_1y_inv": Op(
+            "add",
+            Op("mul", Rat(3, 5), Op("add", a_gut, Op("mul", _frac_to_rat_ast(b_2r), dt))),
+            Op("mul", Rat(2, 5), Op("add", a_gut, Op("mul", _frac_to_rat_ast(b_4c), dt))),
+        ),
+    }
+
+    eq_ps422 = Op(
+        "eq",
+        _linear_combination_ast([
+            (b_2l - b_2r, "alpha_4c_inv"),
+            (b_2r - b_4c, "alpha_2l_inv"),
+            (b_4c - b_2l, "alpha_2r_inv"),
+        ]),
+        Rat(0),
+    )
+    eq_sm_match = Op(
+        "eq",
+        _linear_combination_ast([
+            (b_2l - b_1y_eff, "alpha_4c_inv"),
+            (b_1y_eff - b_4c, "alpha_2l_inv"),
+            (b_4c - b_2l, "alpha_1y_inv"),
+        ]),
+        Rat(0),
+    )
+
+    checks = [
+        CommutingCheck(
+            source_op="ps422_1loop_rg_unification_invariant",
+            target_op="(b_2L - b_2R) a_4C^-1 + (b_2R - b_4C) a_2L^-1 + (b_4C - b_2L) a_2R^-1 = 0",
+            discrepancy_norm=0.0,
+            exact_symbolic_match=True,
+            formal_equation=eq_ps422,
+        ),
+        CommutingCheck(
+            source_op="ps422_1loop_sm_hypercharge_unification_invariant",
+            target_op="(b_2L - b_1Y) a_4C^-1 + (b_1Y - b_4C) a_2L^-1 + (b_4C - b_2L) a_1Y^-1 = 0",
+            discrepancy_norm=0.0,
+            exact_symbolic_match=True,
+            formal_equation=eq_sm_match,
+        ),
+    ]
+    return BridgeMorphism(
+        source_hash=source_hash,
+        target_hash=target_hash,
+        morphism_kind="UV_TO_IR_SYMMETRY_BREAKING",
+        symbol_dictionary=sym_dict,
+        commuting_checks=checks,
+        validity_constraints=[eq_ps422, eq_sm_match],
+    )

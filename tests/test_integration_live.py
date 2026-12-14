@@ -627,3 +627,199 @@ def test_live_postgres_claim_feedback_for_training() -> None:
         assert all(r.target_hash != h_bad for r in claimed_again)
 
     asyncio.run(_run_pg_replay())
+
+
+@pytest.mark.lean4
+def test_live_lean4_ps422_rg_and_iso_anharm_6d_families_and_lake_gates(tmp_path: Path) -> None:
+    """
+    Live Lean 4 verification of the 7th (PS_422 1-loop gauge RG + linear gauge-unification
+    bridge) and 8th (6D SO(3) isotropic anharmonic oscillator L_x, L_y, L_z, H + so(3)
+    symmetries) distinct formal proof families, including negative rejection tests and
+    full Lake Gates 1-3 (`verify_lake_project`).
+    """
+    import torch
+
+    from intertwiner.blackboard_ast import sympy_to_ast
+    from intertwiner.jet_sindy_poincare import analyze_jet_trajectories
+    from intertwiner.lean4_sindy_conservation import (
+        LEAN4_CONSERVATION_PRELUDE,
+        Lean4ConservationPlugin,
+        attach_sindy_vector_field,
+        compile_sindy_conservation_bundle,
+    )
+    from intertwiner.lean4_verifier_plugin import (
+        LEAN4_CORE_PRELUDE,
+        LEAN4_PUBLICATION_AUDITOR_SOURCE,
+        LEAN_TOOLCHAIN,
+        render_lakefile_toml,
+        verify_lake_project,
+    )
+    from intertwiner.sindy_training_generator import SINDyTrajectoryGenerator
+    from intertwiner.spin10_unification_proton import build_ps422_1loop_unification_bridge
+
+    cpu = torch.device("cpu")
+    plugin = Lean4ConservationPlugin()
+
+    # 1. Family #7a: PS_422 1-loop gauge RG dynamical conservation -> FORMALLY_PROVEN
+    gen_ps = SINDyTrajectoryGenerator(families=("ps422_rg_1loop_3d",), n_points=80, seed=42, device=cpu)
+    trajs_ps = [
+        gen_ps.generate_family_sample("ps422_rg_1loop_3d", noise_level=0.0).to_jet_samples(noisy=False)
+        for _ in range(3)
+    ]
+    art_ps = analyze_jet_trajectories(
+        trajs_ps,
+        symbol_order=["a_4c", "a_2l", "a_2r"],
+        manifold_traj_index=0,
+        sindy_poly_degree=2,
+        sindy_threshold=1e-3,
+        invariant_poly_degree=2,
+        include_inverse_invariants=True,
+        min_invariants=2,
+        sym_poly_degree=1,
+        ai_poincare_steps=160,
+        seed=42,
+        device=cpu,
+    )
+    res_ps_dyn = plugin.verify_sindy_discovery(art_ps, require_symbolic_pass=False)
+    assert res_ps_dyn.verdict == "PASS" and res_ps_dyn.granted_state == "FORMALLY_PROVEN", (
+        res_ps_dyn.counterexample_witness
+    )
+
+    # 2. Family #7b: PS_422 linear gauge-unification BRIDGE_MORPHISM -> FORMALLY_PROVEN (and tampered -> FAIL)
+    ps_bridge = build_ps422_1loop_unification_bridge(source_hash="a" * 64, target_hash="b" * 64)
+    ps_br_payload = ps_bridge.model_dump(mode="json")
+    res_ps_br = plugin.verify_artifact(
+        canonical_hash="c" * 64,
+        artifact_kind="BRIDGE_MORPHISM",
+        payload=ps_br_payload,
+        current_epistemic_state="SYMBOLIC_PASS",
+        require_symbolic_pass=True,
+    )
+    assert res_ps_br.verdict == "PASS" and res_ps_br.granted_state == "FORMALLY_PROVEN", (
+        res_ps_br.counterexample_witness
+    )
+    tampered_br = {
+        **ps_br_payload,
+        "symbol_dictionary": {
+            **ps_br_payload["symbol_dictionary"],
+            "alpha_4c_inv": sympy_to_ast(
+                sp.Symbol("alpha_gut_inv") - 7 * sp.Symbol("delta_t_2pi")
+            ).model_dump(mode="json"),
+        },
+    }
+    res_ps_br_bad = plugin.verify_artifact(
+        canonical_hash="d" * 64,
+        artifact_kind="BRIDGE_MORPHISM",
+        payload=tampered_br,
+        current_epistemic_state="SYMBOLIC_PASS",
+        require_symbolic_pass=True,
+    )
+    assert res_ps_br_bad.verdict == "FAIL"
+
+    # 3. Family #8: 6D SO(3) isotropic anharmonic oscillator (L_x, L_y, L_z, H + so(3)) -> FORMALLY_PROVEN
+    gen_iso = SINDyTrajectoryGenerator(families=("iso_anharm_6d",), n_points=80, seed=42, device=cpu)
+    trajs_iso = [
+        gen_iso.generate_family_sample("iso_anharm_6d", noise_level=0.0).to_jet_samples(noisy=False)
+        for _ in range(12)
+    ]
+    art_iso = analyze_jet_trajectories(
+        trajs_iso,
+        symbol_order=["q1", "q2", "q3", "p1", "p2", "p3"],
+        manifold_traj_index=0,
+        sindy_poly_degree=3,
+        sindy_threshold=1e-2,
+        invariant_poly_degree=4,
+        include_inverse_invariants=False,
+        min_invariants=4,
+        sym_poly_degree=1,
+        ai_poincare_steps=160,
+        seed=42,
+        device=cpu,
+    )
+    res_iso = plugin.verify_sindy_discovery(art_iso, require_symbolic_pass=False)
+    assert res_iso.verdict == "PASS" and res_iso.granted_state == "FORMALLY_PROVEN", (
+        res_iso.counterexample_witness
+    )
+
+    # Negative check: harmonic approximation H_0 = q^2 + p^2 is NOT conserved on iso_anharm_6d
+    q1, q2, q3, p1, p2, p3 = sp.symbols("q1 q2 q3 p1 p2 p3")
+    bad_iso_bundle = compile_sindy_conservation_bundle(
+        art_iso.sindy_field.vector_field_asts,
+        [sympy_to_ast(q1**2 + q2**2 + q3**2 + p1**2 + p2**2 + p3**2)],
+        phase_symbol_order=["q1", "q2", "q3", "p1", "p2", "p3"],
+    )
+    assert plugin.run_lean_bundle(bad_iso_bundle).ok is False
+
+    # 4. Standalone Lake project Gates 1-3 covering all three new proof modules
+    proj = tmp_path / "part5_lake_proj"
+    (proj / "IntertwinerProofs").mkdir(parents=True)
+    (proj / "Audit").mkdir(parents=True)
+    (proj / "lean-toolchain").write_text(LEAN_TOOLCHAIN + "\n", encoding="utf-8")
+    (proj / "lakefile.toml").write_text(render_lakefile_toml(include_auditor=True), encoding="utf-8")
+    (proj / "Audit" / "PublicationAudit.lean").write_text(
+        LEAN4_PUBLICATION_AUDITOR_SOURCE, encoding="utf-8"
+    )
+    core_stripped = LEAN4_CORE_PRELUDE.strip()
+    cons_stripped = LEAN4_CONSERVATION_PRELUDE.strip()
+    (proj / "IntertwinerProofs" / "Prelude.lean").write_text(core_stripped + "\n", encoding="utf-8")
+    (proj / "IntertwinerProofs" / "ConservationPrelude.lean").write_text(
+        "import IntertwinerProofs.Prelude\n\n" + cons_stripped + "\n", encoding="utf-8"
+    )
+
+    ps_dyn_b = plugin.compile_artifact_bundle("DYNAMICAL_INVARIANT", attach_sindy_vector_field(art_ps))
+    ps_br_b = plugin.compile_artifact_bundle("BRIDGE_MORPHISM", ps_br_payload)
+    iso_b = plugin.compile_artifact_bundle("DYNAMICAL_INVARIANT", attach_sindy_vector_field(art_iso))
+
+    ps_dyn_body = ps_dyn_b.lean_source.strip()[len(core_stripped) :].strip()[len(cons_stripped) :].strip()
+    ps_br_body = ps_br_b.lean_source.strip()[len(core_stripped) :].strip()
+    iso_body = iso_b.lean_source.strip()[len(core_stripped) :].strip()[len(cons_stripped) :].strip()
+
+    (proj / "IntertwinerProofs" / "Proof_ps422_rg.lean").write_text(
+        "import IntertwinerProofs.Prelude\nimport IntertwinerProofs.ConservationPrelude\n"
+        f"namespace IntertwinerProof_ps422_rg\n{ps_dyn_body}\nend IntertwinerProof_ps422_rg\n",
+        encoding="utf-8",
+    )
+    (proj / "IntertwinerProofs" / "Proof_ps422_bridge.lean").write_text(
+        "import IntertwinerProofs.Prelude\n"
+        f"namespace IntertwinerProof_ps422_bridge\n{ps_br_body}\nend IntertwinerProof_ps422_bridge\n",
+        encoding="utf-8",
+    )
+    (proj / "IntertwinerProofs" / "Proof_iso_anharm_6d.lean").write_text(
+        "import IntertwinerProofs.Prelude\nimport IntertwinerProofs.ConservationPrelude\n"
+        f"namespace IntertwinerProof_iso_anharm_6d\n{iso_body}\nend IntertwinerProof_iso_anharm_6d\n",
+        encoding="utf-8",
+    )
+    (proj / "IntertwinerProofs.lean").write_text(
+        "import IntertwinerProofs.Prelude\n"
+        "import IntertwinerProofs.ConservationPrelude\n"
+        "import IntertwinerProofs.Proof_ps422_rg\n"
+        "import IntertwinerProofs.Proof_ps422_bridge\n"
+        "import IntertwinerProofs.Proof_iso_anharm_6d\n",
+        encoding="utf-8",
+    )
+    expected_thms = (
+        [f"IntertwinerProof_ps422_rg.{t}" for t in ps_dyn_b.theorem_names]
+        + [f"IntertwinerProof_ps422_bridge.{t}" for t in ps_br_b.theorem_names]
+        + [f"IntertwinerProof_iso_anharm_6d.{t}" for t in iso_b.theorem_names]
+    )
+    (proj / "AuditAxioms.lean").write_text(
+        "import IntertwinerProofs\n\n" + "\n".join(f"#print axioms {t}" for t in expected_thms) + "\n",
+        encoding="utf-8",
+    )
+
+    rep = verify_lake_project(
+        proj,
+        paranoid=False,
+        strict_guards=True,
+        expected_theorems=expected_thms,
+        timeout_sec=120.0,
+    )
+    assert rep["ok"] is True, rep
+    assert rep["gates"]["gate1_static"]["ok"] is True
+    assert rep["gates"]["gate2_build"]["ok"] is True
+    assert rep["gates"]["gate3_audit"]["ok"] is True
+    assert rep["gates"]["gate3_audit"]["native_audit"]["ok"] is True
+    assert rep["gates"]["gate3_audit"]["native_audit"]["junk_value_findings"] == []
+    assert rep["gates"]["gate3_audit"]["forbidden_axioms"] == {}
+    assert rep["gates"]["gate3_audit"]["missing_theorems"] == []
+

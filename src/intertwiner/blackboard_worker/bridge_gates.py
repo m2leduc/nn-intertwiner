@@ -207,6 +207,11 @@ class _BridgeAndComplexGateMixin:
                         else:
                             rational_vals[lbl] = f_val
                             sym_subs[sp.Symbol(lbl)] = sp.Rational(canon.value.p, q_val)
+                else:
+                    expr_s = ast_to_sympy(canon)
+                    lbl_sym = sp.Symbol(lbl)
+                    if lbl_sym not in expr_s.free_symbols:
+                        sym_subs[lbl_sym] = expr_s
             except (ValidationError, ValueError, TypeError, OverflowError, RecursionError) as exc:
                 failures.append({"violation": "INVALID_BRIDGE_SYMBOL_AST", "symbol": lbl, "error": str(exc)})
 

@@ -9,16 +9,51 @@ from __future__ import annotations
 LEAN4_CONSERVATION_PRELUDE = r"""
 namespace PhysicsBlackboard
 
+-- Zero/unit-pruning smart constructors for formal partial derivatives (exact in every CommRingLaw)
+def PExpr.simpAdd : PExpr → PExpr → PExpr
+  | .c 0, b => b
+  | a, .c 0 => a
+  | a, b => .add a b
+
+def PExpr.simpMul : PExpr → PExpr → PExpr
+  | .c 0, _ => .c 0
+  | _, .c 0 => .c 0
+  | .c 1, b => b
+  | a, .c 1 => a
+  | a, b => .mul a b
+
+def PExpr.simpPow (a : PExpr) : Nat → PExpr
+  | 0 => .c 1
+  | 1 => a
+  | n => .pow a n
+
+theorem PExpr.simpAdd_eval (env : Nat → Int) (a b : PExpr) :
+    (PExpr.simpAdd a b).eval env = a.eval env + b.eval env := by
+  unfold PExpr.simpAdd
+  split <;> simp [PExpr.eval]
+
+theorem PExpr.simpMul_eval (env : Nat → Int) (a b : PExpr) :
+    (PExpr.simpMul a b).eval env = a.eval env * b.eval env := by
+  unfold PExpr.simpMul
+  split <;> simp [PExpr.eval]
+
+theorem PExpr.simpPow_eval (env : Nat → Int) (a : PExpr) :
+    ∀ n, (PExpr.simpPow a n).eval env = (a.eval env) ^ n
+  | 0 => by simp [PExpr.simpPow, PExpr.eval]
+  | 1 => by simp [PExpr.simpPow, Int.pow_succ, Int.pow_zero]
+  | _ + 2 => rfl
+
 -- Formal algebraic partial derivative over Int inside the Lean 4 kernel
 -- (Scope: algebraic polynomial/Laurent Lie-derivative cancellation over Z,
 --  not analytic ODE conservation over R)
 def PExpr.deriv (k : Nat) : PExpr → PExpr
   | .c _ => .c 0
   | .v i => if i == k then .c 1 else .c 0
-  | .add a b => .add (a.deriv k) (b.deriv k)
-  | .mul a b => .add (.mul (a.deriv k) b) (.mul a (b.deriv k))
+  | .add a b => PExpr.simpAdd (a.deriv k) (b.deriv k)
+  | .mul a b => PExpr.simpAdd (PExpr.simpMul (a.deriv k) b) (PExpr.simpMul a (b.deriv k))
   | .pow _ 0 => .c 0
-  | .pow a (n + 1) => .mul (.c (Int.ofNat (n + 1))) (.mul (.pow a n) (a.deriv k))
+  | .pow a (n + 1) =>
+    PExpr.simpMul (.c (Int.ofNat (n + 1))) (PExpr.simpMul (PExpr.simpPow a n) (a.deriv k))
 
 -- Exact integer determinant & cleared Jacobian minor for functional independence proofs
 def removeAt {α : Type} : Nat → List α → List α
@@ -218,6 +253,8 @@ theorem lie_bracket_closure_of_norm_ring {α : Type} [CommRingLaw α]
 #guard PExpr.quotIsNonConstant 2 (.mul (.c 2) (.v 0)) (.v 0) == false
 #guard PExpr.vfIsNonZero [(0, .v 1), (1, .mul (.c (-1)) (.v 0))] == true
 #guard PExpr.vfIsNonZero [(0, .c 0), (1, .add (.v 0) (.mul (.c (-1)) (.v 0)))] == false
+#guard (PExpr.pow (.v 0) 4).deriv 1 == .c 0
+#guard ((PExpr.pow (.v 0) 4).deriv 0).norm == [(4, [0, 0, 0])]
 
 end PhysicsBlackboard
 """

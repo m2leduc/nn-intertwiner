@@ -255,6 +255,60 @@ class _FamilyGeneratorMixin(_HighDimFamilyMixin):
             invariant_items=tuple(inv_items), term_items=term_items,
         )
 
+    def _sample_ps422_rg_1loop_3d(self, nl: float) -> SINDyTrajectorySample:
+        """
+        Exact Pati-Salam PS_422 (SU(4)_C x SU(2)_L x SU(2)_R) 1-loop gauge RG
+        between M_I and M_GUT using exact Machacek-Vaughn rational betas
+        (b_4C, b_2L, b_2R) = (-23/3, -3, +11/3) from ``build_intermediate_beta_system``.
+        """
+        from intertwiner.spin10_unification_proton import build_intermediate_beta_system
+
+        rng = self.rng
+        ps_sys = build_intermediate_beta_system("PS_422")
+        b_ps = ps_sys.b_np  # (-23/3, -3, +11/3)
+        # Physical couplings at M_I ~ 10^11 GeV safely below the SU(2)_R Landau pole
+        x0 = np.array([
+            rng.uniform(0.0020, 0.0045),
+            rng.uniform(0.0020, 0.0040),
+            rng.uniform(0.0018, 0.0038),
+        ], dtype=np.float64)
+
+        def _rhs_ps422(x: np.ndarray) -> np.ndarray:
+            return np.asarray(2.0 * b_ps * (x * x), dtype=np.float64)
+
+        t, X, dX = _rk4_integrate(_rhs_ps422, x0, (math.log(1e11), math.log(1e16)), self.n_points)
+        X_n, dX_n = self._add_noise(t, X, dX, nl, relative=True)
+
+        r_4c_2l = float(ps_sys.b_1loop[0] / ps_sys.b_1loop[1])   # 23/9
+        r_4c_2r = float(ps_sys.b_1loop[0] / ps_sys.b_1loop[2])   # -23/11
+        inv_items: list[CandidateInvariantTrainingItem] = [
+            _eval_invariant_item(
+                "ps422_inv_4c_2l", True, "exact_laurent_ps422_1loop",
+                lambda A: (1.0 / A[:, 0]) - r_4c_2l * (1.0 / A[:, 1]),
+                lambda A: np.column_stack([-1.0 / (A[:, 0] ** 2), r_4c_2l / (A[:, 1] ** 2), np.zeros(len(A))]),
+                X_n, dX_n, t, complexity_nodes=7, is_laurent=True,
+            ),
+            _eval_invariant_item(
+                "ps422_inv_4c_2r", True, "exact_laurent_ps422_1loop",
+                lambda A: (1.0 / A[:, 0]) - r_4c_2r * (1.0 / A[:, 2]),
+                lambda A: np.column_stack([-1.0 / (A[:, 0] ** 2), np.zeros(len(A)), r_4c_2r / (A[:, 2] ** 2)]),
+                X_n, dX_n, t, complexity_nodes=7, is_laurent=True,
+            ),
+            _eval_invariant_item(
+                "ps422_spurious_sum", False, "cegar_spurious_ps422",
+                lambda A: (1.0 / A[:, 0]) + (1.0 / A[:, 1]),
+                lambda A: np.column_stack([-1.0 / (A[:, 0] ** 2), -1.0 / (A[:, 1] ** 2), np.zeros(len(A))]),
+                X_n, dX_n, t, complexity_nodes=7, is_laurent=True,
+            ),
+        ]
+        term_items = build_sindy_term_items(X_n, dX_n, [(0, 4), (1, 7), (2, 9)], rng=rng)
+        return SINDyTrajectorySample(
+            system_family="ps422_rg_1loop_3d", ambient_dim=3, true_intrinsic_dim=1,
+            symbol_names=("a_4c", "a_2l", "a_2r"), t_grid=t, X_clean=X, dX_clean=dX,
+            X_noisy=X_n, dX_noisy=dX_n, noise_level=nl,
+            invariant_items=tuple(inv_items), term_items=term_items,
+        )
+
     def _dispatch_family_sample(self, family: Any, nl: float) -> SINDyTrajectorySample:
         dispatch: dict[str, Callable[[], SINDyTrajectorySample]] = {
             "duffing_2d": lambda: self._sample_duffing_2d(nl),
@@ -264,6 +318,7 @@ class _FamilyGeneratorMixin(_HighDimFamilyMixin):
             "lorenz_3d": lambda: self._sample_lorenz_3d(nl),
             "sm_rg_1loop_3d": lambda: self._sample_sm_rg_3d(nl, is_2l=False),
             "sm_rg_2loop_3d": lambda: self._sample_sm_rg_3d(nl, is_2l=True),
+            "ps422_rg_1loop_3d": lambda: self._sample_ps422_rg_1loop_3d(nl),
             "osc_incomm_4d": lambda: self._sample_osc_incomm_4d(nl),
             "henon_heiles_4d": lambda: self._sample_henon_heiles_4d(nl),
             "rigid_osc_5d": lambda: self._sample_rigid_osc_5d(nl),

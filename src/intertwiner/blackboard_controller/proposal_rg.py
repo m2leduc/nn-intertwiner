@@ -106,6 +106,8 @@ class _RgAndSindyProposalMixin:
             "henon_heiles_4d",
             "su2",
             "exact_rg_1loop",
+            "ps422_rg_1loop",
+            "iso_anharm_6d",
         )
         mode = mode_cycle[self._rg_mode_cursor % len(mode_cycle)]
         self._rg_mode_cursor += 1
@@ -113,12 +115,21 @@ class _RgAndSindyProposalMixin:
 
         exact_family_map: dict[
             str,
-            Literal["sm_rg_1loop_3d", "sm_rg_2loop_3d", "coupled_sm_rg_1loop_7d", "henon_heiles_4d"],
+            Literal[
+                "sm_rg_1loop_3d",
+                "sm_rg_2loop_3d",
+                "ps422_rg_1loop_3d",
+                "coupled_sm_rg_1loop_7d",
+                "henon_heiles_4d",
+                "iso_anharm_6d",
+            ],
         ] = {
             "exact_rg_1loop": "sm_rg_1loop_3d",
             "exact_rg_2loop": "sm_rg_2loop_3d",
+            "ps422_rg_1loop": "ps422_rg_1loop_3d",
             "coupled_rg_1loop_7d": "coupled_sm_rg_1loop_7d",
             "henon_heiles_4d": "henon_heiles_4d",
+            "iso_anharm_6d": "iso_anharm_6d",
         }
         if mode in exact_family_map:
             from intertwiner.sindy_training_generator import SINDyTrajectoryGenerator
@@ -149,7 +160,7 @@ class _RgAndSindyProposalMixin:
                 seed=self.rng.randint(1, 50_000),
                 device=self.device,
             )
-            n_exact_trajs = 12 if mode == "coupled_rg_1loop_7d" else 3
+            n_exact_trajs = 12 if mode in ("coupled_rg_1loop_7d", "iso_anharm_6d") else 3
             jet_trajs = []
             sym_order: list[str] = []
             for _ in range(n_exact_trajs):
@@ -216,10 +227,14 @@ class _RgAndSindyProposalMixin:
             parent_hashes = []
 
         assert last_art is not None
-        if mode in ("coupled_rg_1loop_7d", "exact_rg_1loop", "henon_heiles_4d"):
+        if mode in ("coupled_rg_1loop_7d", "exact_rg_1loop", "ps422_rg_1loop", "henon_heiles_4d"):
             poly_deg = 2
             eff_thresh = max(1e-3, memory.sindy_threshold)
             min_invs = 1 if mode == "henon_heiles_4d" else 2
+        elif mode == "iso_anharm_6d":
+            poly_deg = 3
+            eff_thresh = max(1e-2, memory.sindy_threshold)
+            min_invs = 4
         elif mode == "exact_rg_2loop":
             poly_deg = max(3, memory.sindy_poly_degree)
             eff_thresh = max(1e-3, memory.sindy_threshold)
@@ -228,8 +243,13 @@ class _RgAndSindyProposalMixin:
             poly_deg = memory.sindy_poly_degree
             eff_thresh = memory.sindy_threshold
             min_invs = 0
-        inv_deg = 3 if mode == "henon_heiles_4d" else 2
-        use_inv = mode not in ("henon_heiles_4d", "qec_z2")
+        if mode == "iso_anharm_6d":
+            inv_deg = 4
+        elif mode == "henon_heiles_4d":
+            inv_deg = 3
+        else:
+            inv_deg = 2
+        use_inv = mode not in ("henon_heiles_4d", "iso_anharm_6d", "qec_z2")
 
         # Advisory neural hooks on noisy lattice/QEC trajectories only (never overriding
         # exact nullspace SVD, symbolic drift checks, or Lean 4 formal verification).

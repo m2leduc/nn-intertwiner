@@ -18,6 +18,7 @@ SystemFamily = Literal[
     "lorenz_3d",
     "sm_rg_1loop_3d",
     "sm_rg_2loop_3d",
+    "ps422_rg_1loop_3d",
     "osc_incomm_4d",
     "henon_heiles_4d",
     "rigid_osc_5d",
