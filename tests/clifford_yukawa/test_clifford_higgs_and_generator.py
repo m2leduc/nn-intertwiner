@@ -546,3 +546,37 @@ def test_sign_sector_condition_alignment_legacy_flow_and_balanced_blob_ingestion
         tuple(s.payload["sign_sector"]) for s in gen_ing.replay.sample_positives(2)
     }
     assert ingested_secs == {(1, 1, 1, 1), (-1, 1, -1, -1)}
+
+
+def test_opt5_texture_parameter_codec_caches_probe_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OPT-5a: TextureParameterCodec caches (param_specs, dim, param_names) per (mode, include_type_ii)."""
+    from intertwiner.clifford_yukawa_generator import codec as codec_mod
+
+    basis = Spin10YukawaBasis(device=torch.device("cpu"))
+    extractor = DifferentiableSpin10MassExtractor(basis)
+    TextureParameterCodec._SPEC_CACHE.clear()
+
+    probe_calls = 0
+    orig_cls = codec_mod.BatchedSpin10YukawaTexture
+
+    def _counting_probe(*args: object, **kwargs: object) -> BatchedSpin10YukawaTexture:
+        nonlocal probe_calls
+        probe_calls += 1
+        return orig_cls(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(codec_mod, "BatchedSpin10YukawaTexture", _counting_probe)
+    c1 = TextureParameterCodec(extractor, mode="M3_10_126_120_scpv", include_type_ii=True)
+    c2 = TextureParameterCodec(extractor, mode="M3_10_126_120_scpv", include_type_ii=True)
+    c3 = TextureParameterCodec(extractor, mode="M3_10_126_120_scpv", include_type_ii=False)
+    c4 = TextureParameterCodec(extractor, mode="M1_10_126", include_type_ii=False)
+    c5 = TextureParameterCodec(extractor, mode="M1_10_126", include_type_ii=False)
+
+    # Exactly 3 unique (mode, include_type_ii) keys => 3 probe constructions total
+    assert probe_calls == 3
+    assert c1.param_specs == c2.param_specs
+    assert c1.dim == c2.dim
+    assert c1.param_names == c2.param_names
+    assert c1.dim == c3.dim + 1
+    assert c4.param_specs == c5.param_specs and c4.dim == c5.dim

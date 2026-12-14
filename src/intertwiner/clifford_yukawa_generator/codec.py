@@ -75,6 +75,11 @@ class TextureParameterCodec:
     (requires_grad=True) and flat FP64 vectors theta in R^{D_theta}.
     """
 
+    _SPEC_CACHE: dict[
+        tuple[TextureMode, bool],
+        tuple[tuple[tuple[str, tuple[int, ...], int], ...], int, tuple[str, ...]],
+    ] = {}
+
     def __init__(
         self,
         extractor: DifferentiableSpin10MassExtractor,
@@ -84,16 +89,22 @@ class TextureParameterCodec:
     ) -> None:
         self.mode = mode
         self.include_type_ii = include_type_ii
-        probe = BatchedSpin10YukawaTexture(
-            extractor, batch_size=1, mode=mode, include_type_ii=include_type_ii
-        )
-        self.param_specs: tuple[tuple[str, tuple[int, ...], int], ...] = tuple(
-            (name, tuple(p.shape[1:]), int(p[0].numel()))
-            for name, p in probe.named_parameters()
-            if p.requires_grad
-        )
-        self.dim = sum(sz for _, _, sz in self.param_specs)
-        self.param_names = tuple(name for name, _, _ in self.param_specs)
+        cache_key = (mode, bool(include_type_ii))
+        cached = self._SPEC_CACHE.get(cache_key)
+        if cached is None:
+            probe = BatchedSpin10YukawaTexture(
+                extractor, batch_size=1, mode=mode, include_type_ii=include_type_ii
+            )
+            specs: tuple[tuple[str, tuple[int, ...], int], ...] = tuple(
+                (name, tuple(p.shape[1:]), int(p[0].numel()))
+                for name, p in probe.named_parameters()
+                if p.requires_grad
+            )
+            dim = sum(sz for _, _, sz in specs)
+            names = tuple(name for name, _, _ in specs)
+            cached = (specs, dim, names)
+            self._SPEC_CACHE[cache_key] = cached
+        self.param_specs, self.dim, self.param_names = cached
 
     def pack(self, model: BatchedSpin10YukawaTexture) -> torch.Tensor:
         """Pack active model parameters into shape (B, D_theta) float64."""
