@@ -75,13 +75,14 @@ LEGEND_200_HIGH_MEV = 200.0            # Combined Ge-76 T1/2 > 1.9e26 yr (conser
 LEGEND_1000_LOW_MEV = 10.0             # Projected T1/2 ~ 10^28 yr discovery reach (low NME)
 LEGEND_1000_HIGH_MEV = 20.0            # Projected T1/2 ~ 10^28 yr discovery reach (high NME)
 
-# Exact SM flavor-coupling matrices C_ell and C_phi (Nardi et al. 2006 / Antusch et al. 2010)
-# Basis order:
-#   - 1_flavor: ("all",)
-#   - 2_flavor: ("e_mu", "tau")
-#   - 3_flavor: ("e", "mu", "tau")
+# Exact SM flavor-coupling matrices C_ell and C_phi (Nardi et al. 2006 / Fong-Nardi-Riotto 2012)
+# In the Boltzmann washout rate, the total coupling matrix is C = C_ell + (1/2) * C_phi
+# (factor 1/2 from bosonic vs fermionic equilibrium density n_phi^eq = 2 n_ell^eq):
+#   - 1_flavor (10^12 < T < 10^15 GeV): C = [[4/3]]
+#   - 2_flavor (10^9 < T <= 10^12 GeV): diag(C) = (499/589, 502/589)
+#   - 3_flavor (T <= 10^9 GeV)        : diag(C) = (339/358, 422/537, 422/537)
 C_ELL_1FLAV = np.array([[1.0]], dtype=np.float64)
-C_PHI_1FLAV = np.array([[0.0]], dtype=np.float64)
+C_PHI_1FLAV = np.array([[2.0 / 3.0]], dtype=np.float64)
 
 C_ELL_2FLAV = np.array([
     [417.0 / 589.0, -120.0 / 589.0],

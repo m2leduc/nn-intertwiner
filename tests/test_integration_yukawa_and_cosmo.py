@@ -252,7 +252,8 @@ def test_two_stage_unification_proton_decay_and_coupled_flow() -> None:
         Y_d=V_ckm @ np.diag([1.0e-5, 2.0e-4, 9.6e-3]).astype(np.complex128),
         Y_e=np.diag([2.9e-6, 6.0e-4, 1.03e-2]).astype(np.complex128),
         Y_nu=np.array([[1e-4, 4e-3, 1.2e-2], [3e-3, 2.5e-2, 0.14], [8e-3, 6e-2, 0.40]], dtype=np.complex128),
-        M_R_gev=np.array([[3e10, 5e10, 1e11], [5e10, 2e11, 4e11], [1e11, 4e11, 2e12]], dtype=np.complex128),
+        # Perturbative sub-M_I RHN Majorana spectrum (M_I(PS_422) ~ 1.6e11 GeV => ||f_R||_2 < sqrt(4*pi))
+        M_R_gev=np.array([[3e9, 5e9, 1e10], [5e9, 2e10, 4e10], [1e10, 4e10, 1e11]], dtype=np.complex128),
         M_L_gev=np.zeros((3, 3), dtype=np.complex128),
         M_nu_light_ev=np.zeros((3, 3), dtype=np.complex128),
     )
@@ -261,7 +262,9 @@ def test_two_stage_unification_proton_decay_and_coupled_flow() -> None:
         boundary, chain="PS_422", loop_order=2, points_per_segment=20
     )
     assert not two_st.coupled_rg.hit_landau_pole
+    assert two_st.stage1_fR_perturbative
     assert len(two_st.coupled_rg.thresholds) == 3
+    assert all(ev.threshold_mu_gev <= two_st.unification.m_i_gev * (1.0 + 1e-9) for ev in two_st.coupled_rg.thresholds)
     assert all(ev.matching_continuity_err < 1e-12 for ev in two_st.coupled_rg.thresholds)
 
     checks_ok, sym_ok = build_unification_proton_bridge_checks(two_st.unification, two_st.proton_decay)

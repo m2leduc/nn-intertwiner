@@ -75,88 +75,154 @@ def test_proton_decay_anomalous_dims_and_nonfinite_unification_checks() -> None:
         assert pd_bad.hyper_k_status == "EXCLUDED_BY_SUPER_K"
 
 
-def test_two_stage_yukawa_unification_consistency_and_stage1_rhn_decoupling() -> None:
-    from intertwiner.rg_gauge_yukawa import CoupledRGState
+def test_two_stage_yukawa_unification_consistency_and_stage1_bidoublet_rge() -> None:
     from intertwiner.spin10_unification_proton import (
-        build_intermediate_beta_system,
+        compute_lr_stage1_betas,
+        compute_ps_stage1_betas,
         run_two_stage_coupled_gut_to_ir_rg,
     )
-    from intertwiner.spin10_unification_proton.coupled_rg import _intermediate_yukawa_step_rk4
 
     g_mz_target = (0.461425, 0.65184, 1.2143)
-    boundary = GUTYukawaBoundaryExport(
-        bridge_hash="two_stage_consistency",
+    # 1. Physical perturbative sub-M_I spectrum in PS_422 (M_I ~ 1.6e11 GeV):
+    #    no RHN decoupling above M_I; Stage-1 + Stage-2 2-loop Yukawa feedback matches g_mz.
+    boundary_ok = GUTYukawaBoundaryExport(
+        bridge_hash="two_stage_consistency_ok",
         config_label="M1|NO|TypeI|PS_422",
         v_ew_gev=174.104,
         Y_u=np.diag([4.5e-6, 2.2e-3, 0.45]).astype(np.complex128),
         Y_d=np.diag([1.0e-5, 2.0e-4, 9.6e-3]).astype(np.complex128),
         Y_e=np.diag([2.9e-6, 6.0e-4, 1.03e-2]).astype(np.complex128),
         Y_nu=np.diag([1e-3, 2e-2, 0.35]).astype(np.complex128),
-        # M_R3 = 5e14 GeV lies strictly between M_I (~1e11 GeV) and M_GUT (~1e16 GeV)
-        M_R_gev=np.diag([1e9, 2e10, 5e14]).astype(np.complex128),
+        M_R_gev=np.diag([1e9, 2e10, 1e11]).astype(np.complex128),
         M_L_gev=np.zeros((3, 3), dtype=np.complex128),
         M_nu_light_ev=np.zeros((3, 3), dtype=np.complex128),
     )
 
     res = run_two_stage_coupled_gut_to_ir_rg(
-        boundary,
+        boundary_ok,
         chain="PS_422",
+        include_sigma_15_2_2=False,
         g_mz=g_mz_target,
         loop_order=2,
         points_per_segment=24,
     )
     assert not res.coupled_rg.hit_landau_pole
+    assert res.stage1_fR_perturbative and res.stage1_violation is None
     final_st = res.coupled_rg.final_state
-    # Self-consistent 2-loop Yukawa feedback makes coupled IR gauge couplings match g_mz accurately
     assert final_st.g1 == pytest.approx(g_mz_target[0], rel=0.0, abs=1e-4)
     assert final_st.g2 == pytest.approx(g_mz_target[1], rel=0.0, abs=1e-4)
     assert final_st.g3 == pytest.approx(g_mz_target[2], rel=0.0, abs=1e-4)
 
-    # M_R3 (~5e14 GeV) decouples in Stage 1 strictly above M_I rather than delayed to M_I
+    # All 3 RHNs decouple strictly at or below M_I (never above M_I while SU(2)_R is unbroken)
     assert len(res.coupled_rg.thresholds) == 3
-    th_heavy = res.coupled_rg.thresholds[0]
-    assert res.unification.m_i_gev * 10.0 < th_heavy.threshold_mu_gev < res.unification.m_gut_gev
+    assert all(ev.threshold_mu_gev <= res.unification.m_i_gev * (1.0 + 1e-9) for ev in res.coupled_rg.thresholds)
     assert all(ev.matching_continuity_err < 1e-12 for ev in res.coupled_rg.thresholds)
 
-    # Verify Stage-1 W_nu 1-loop gauge anomalous dimension is exact -3 * g_{2L}^2 (no g4_2 / -4.5 bug)
-    for chain_name in ("PS_422", "LR_3221"):
-        int_sys = build_intermediate_beta_system(chain_name)
-        a_inv_0 = (
-            np.array([25.0, 40.0, 40.0], dtype=np.float64)
-            if chain_name == "PS_422"
-            else np.array([25.0, 40.0, 40.0, 35.0], dtype=np.float64)
+    # PS_422 without Sigma(15,2,2) strictly preserves SU(4)_C Yukawa unification (Y_u=Y_nu, Y_d=Y_e) above M_I
+    for st in res.coupled_rg.states:
+        if st.mu_gev >= res.unification.m_i_gev * (1.0 - 1e-9):
+            np.testing.assert_allclose(st.Y_u, st.Y_nu, rtol=1e-12, atol=1e-14)
+            np.testing.assert_allclose(st.Y_d, st.Y_e, rtol=1e-12, atol=1e-14)
+
+    # 2. Unphysical M_R3 = 5e14 GeV >> M_I (~1.6e11 GeV) violates ||f_R||_2 <= sqrt(4*pi)
+    boundary_nonpert = dataclasses.replace(
+        boundary_ok, M_R_gev=np.diag([1e9, 2e10, 5e14]).astype(np.complex128)
+    )
+    res_np = run_two_stage_coupled_gut_to_ir_rg(
+        boundary_nonpert, chain="PS_422", g_mz=g_mz_target, loop_order=2, points_per_segment=12
+    )
+    assert res_np.coupled_rg.hit_landau_pole is True
+    assert res_np.stage1_fR_perturbative is False
+    assert res_np.stage1_violation == "NON_PERTURBATIVE_FR_ABOVE_MI"
+    with pytest.raises(ValueError, match="Non-perturbative Majorana Yukawa"):
+        run_two_stage_coupled_gut_to_ir_rg(
+            boundary_nonpert,
+            chain="PS_422",
+            g_mz=g_mz_target,
+            loop_order=2,
+            points_per_segment=12,
+            strict_fR_perturbativity=True,
         )
-        g2L_sq = 4.0 * math.pi / 40.0
-        st0 = CoupledRGState(
-            scale_log_mu=30.0,
-            g1=0.5,
-            g2=math.sqrt(g2L_sq),
-            g3=0.5,
-            lam=0.04,
-            Y_u=np.zeros((3, 3), dtype=np.complex128),
-            Y_d=np.zeros((3, 3), dtype=np.complex128),
-            Y_e=np.zeros((3, 3), dtype=np.complex128),
-            Y_nu=np.zeros((3, 0), dtype=np.complex128),
-            M_R=np.zeros((0, 0), dtype=np.complex128),
-            W_nu=np.eye(3, dtype=np.complex128) * 1e-13,
-        )
-        dt = -1e-4
-        sts, _, hit_rhn, hit_lp = _intermediate_yukawa_step_rk4(
-            chain_name,
-            a_inv_0,
-            int_sys.b_np,
-            int_sys.B_np,
-            st0,
-            30.0 + dt,
-            loop_order=1,
-            n_points=2,
-            include_msbar_matching=True,
-            stop_at_heaviest_rhn=False,
-        )
-        assert not hit_rhn and not hit_lp
-        d_log_w = float(np.real((sts[-1].W_nu[0, 0] - st0.W_nu[0, 0]) / (st0.W_nu[0, 0] * dt)))
-        expected_slope = (-3.0 * g2L_sq) / (16.0 * math.pi**2)
-        assert d_log_w == pytest.approx(expected_slope, rel=1e-4, abs=0.0)
+
+    # 3. Exact U(3)_L x U(3)_R flavor covariance of Stage-1 LR and PS (with Sigma + Delta_L) RGEs
+    rng = np.random.default_rng(2026)
+
+    def _ru() -> np.ndarray:
+        q, _ = np.linalg.qr(rng.normal(size=(3, 3)) + 1j * rng.normal(size=(3, 3)))
+        return q.astype(np.complex128)
+
+    def _rc() -> np.ndarray:
+        return (0.2 * (rng.normal(size=(3, 3)) + 1j * rng.normal(size=(3, 3)))).astype(np.complex128)
+
+    def _rsym() -> np.ndarray:
+        a = _rc()
+        return 0.5 * (a + a.T)
+
+    UL, UR = _ru(), _ru()
+    y1, y2, y3, y4, fR, fL, wnu = _rc(), _rc(), _rc(), _rc(), _rsym(), _rsym(), _rsym()
+    g_lr = np.array([0.8, 0.4, 0.35, 0.3], dtype=np.float64)
+    b_lr = compute_lr_stage1_betas(g_lr, y1, y2, y3, y4, fR, fL, wnu, has_delta_l=True)
+    b_lr_rot = compute_lr_stage1_betas(
+        g_lr,
+        UL.T @ y1 @ UR, UL.T @ y2 @ UR, UL.T @ y3 @ UR, UL.T @ y4 @ UR,
+        UR.T @ fR @ UR, UL.T @ fL @ UL, UL.T @ wnu @ UL,
+        has_delta_l=True,
+    )
+    for k in range(4):
+        np.testing.assert_allclose(b_lr_rot[k], UL.T @ b_lr[k] @ UR, rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(b_lr_rot[4], UR.T @ b_lr[4] @ UR, rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(b_lr_rot[5], UL.T @ b_lr[5] @ UL, rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(b_lr_rot[6], UL.T @ b_lr[6] @ UL, rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(b_lr_rot[7], b_lr[7], rtol=1e-12, atol=1e-14)
+
+    g_ps = np.array([0.7, 0.4, 0.38], dtype=np.float64)
+    b_ps = compute_ps_stage1_betas(g_ps, y1, y2, y3, y4, fR, fL, wnu, has_sigma_15=True, has_delta_l=True)
+    b_ps_rot = compute_ps_stage1_betas(
+        g_ps,
+        UL.T @ y1 @ UR, UL.T @ y2 @ UR, UL.T @ y3 @ UR, UL.T @ y4 @ UR,
+        UR.T @ fR @ UR, UL.T @ fL @ UL, UL.T @ wnu @ UL,
+        has_sigma_15=True,
+        has_delta_l=True,
+    )
+    for k in range(4):
+        np.testing.assert_allclose(b_ps_rot[k], UL.T @ b_ps[k] @ UR, rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(b_ps_rot[4], UR.T @ b_ps[4] @ UR, rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(b_ps_rot[5], UL.T @ b_ps[5] @ UL, rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(b_ps_rot[6], UL.T @ b_ps[6] @ UL, rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(b_ps_rot[7], b_ps[7], rtol=1e-12, atol=1e-14)
+
+    # 4. Independent Machacek-Vaughn real-scalar contraction cross-check for LR complex bidoublet
+    s2 = np.array([[0.0, -1j], [1j, 0.0]], dtype=np.complex128)
+    P_basis = []
+    for r_i in range(2):
+        for c_i in range(2):
+            E = np.zeros((2, 2), dtype=np.complex128)
+            E[r_i, c_i] = 1.0 / math.sqrt(2.0)
+            P_basis.extend([E, 1j * E])
+    nf = 3
+    n_blk = 2 * nf
+    Ys_mv = []
+    for P in P_basis:
+        Pt = s2 @ P.conj() @ s2
+        B = np.kron(P, y1) + np.kron(Pt, y2)
+        M = np.zeros((2 * n_blk, 2 * n_blk), dtype=np.complex128)
+        M[:n_blk, n_blk:] = B
+        M[n_blk:, :n_blk] = B.T
+        Ys_mv.append(M)
+    Y2F = sum(Y.conj().T @ Y for Y in Ys_mv)
+    b0_mv = (
+        0.5 * (Y2F.T @ Ys_mv[0] + Ys_mv[0] @ Y2F)
+        + 2.0 * sum(Yb @ Ys_mv[0].conj().T @ Yb for Yb in Ys_mv)
+        + sum(float(np.real(np.trace(Ys_mv[0] @ Yb.conj().T))) * Yb for Yb in Ys_mv)
+    )
+    by1_mv = (b0_mv[:nf, n_blk : n_blk + nf] * math.sqrt(2.0)) / (16.0 * (math.pi ** 2))
+    # Compare with LR lepton-only zero-gauge zero-fR beta (Nc=1 color)
+    _, _, dYl1_lr, _, _, _, _, _ = compute_lr_stage1_betas(
+        np.zeros(4), np.zeros((3, 3), dtype=np.complex128), np.zeros((3, 3), dtype=np.complex128),
+        y1, y2, np.zeros((3, 3), dtype=np.complex128), np.zeros((3, 3), dtype=np.complex128),
+        np.zeros((3, 3), dtype=np.complex128), has_delta_l=False,
+    )
+    np.testing.assert_allclose(dYl1_lr, by1_mv, rtol=1e-13, atol=1e-15)
 
 
 def test_leptogenesis_weak_washout_large_k_and_cosmo_0nubb() -> None:
@@ -355,3 +421,122 @@ def test_opt6_unification_pure_gauge_cache_and_warm_start_parity() -> None:
         initial_guess=(float("nan"), 16.0, 40.0),
     )
     assert fallback.converged and fallback.residual_norm < 1e-11
+
+
+def test_n2_leptogenesis_m1_scale_bdp_dl2_nnrr_delta_loop_and_expm() -> None:
+    """N2.2: mu=M_1^+ evaluation, BDP Delta L=2 washout, exact NNRR C_mat, Hambye-Senjanovic loop, expm N_2."""
+    from scipy.linalg import expm
+
+    from intertwiner.rg_gauge_yukawa import run_coupled_gut_to_ir_rg
+    from intertwiner.spin10_leptogenesis_cosmo.cp_asymmetry import _hambye_senjanovic_delta_loop
+    from intertwiner.spin10_leptogenesis_cosmo.leptogenesis import _regime_projection
+
+    # 1. Exact NNRR / Fong-Nardi-Riotto spectator washout matrices C = C_ell + (1/2) C_phi
+    dummy_e = {"e": 1e-6, "mu": 1e-6, "tau": 1e-6}
+    dummy_k = {"e": 1.0, "mu": 1.0, "tau": 1.0}
+    _, _, _, c1 = _regime_projection("1_flavor", dummy_e, dummy_k, include_higgs_asymmetry=True)
+    _, _, _, c2 = _regime_projection("2_flavor", dummy_e, dummy_k, include_higgs_asymmetry=True)
+    _, _, _, c3 = _regime_projection("3_flavor", dummy_e, dummy_k, include_higgs_asymmetry=True)
+    assert float(c1[0, 0]) == pytest.approx(4.0 / 3.0, rel=1e-12, abs=0.0)
+    np.testing.assert_allclose(np.diag(c2), [499.0 / 589.0, 502.0 / 589.0], rtol=1e-12, atol=0.0)
+    np.testing.assert_allclose(
+        np.diag(c3), [339.0 / 358.0, 422.0 / 537.0, 422.0 / 537.0], rtol=1e-12, atol=0.0
+    )
+
+    # 2. BDP Delta L = 2 washout suppression at high M_1 = 3e14 GeV and quasi-degenerate m_1 = 0.2 eV
+    eps_1f = np.array([1e-6], dtype=np.float64)
+    K_1f = np.array([10.0], dtype=np.float64)
+    C_1f = np.array([[4.0 / 3.0]], dtype=np.float64)
+    n_lo, _ = _solve_flavored_boltzmann_ode(
+        eps_1f, K_1f, C_1f, M_1_gev=1e10, m_nu_light_ev=(0.001, 0.009, 0.050)
+    )
+    n_hi_m1, _ = _solve_flavored_boltzmann_ode(
+        eps_1f, K_1f, C_1f, M_1_gev=3e14, m_nu_light_ev=(0.001, 0.009, 0.050)
+    )
+    n_qd_nu, _ = _solve_flavored_boltzmann_ode(
+        eps_1f, K_1f, C_1f, M_1_gev=1e14, m_nu_light_ev=(0.20, 0.20, 0.21)
+    )
+    assert abs(float(n_hi_m1[0])) < 0.7 * abs(float(n_lo[0]))
+    assert abs(float(n_qd_nu[0])) < 0.1 * abs(float(n_lo[0]))
+
+    # Delta L = 1 scatterings (with CPT-unitary source eps*(D+S) + washout W_ID+W_S, NNRR 2007 / FNR 2012)
+    # strictly enhance initial_abundance="zero" efficiency at K = 1e-3 while preserving O(K^2) scaling
+    n_z0_no_s, _ = _solve_flavored_boltzmann_ode(
+        eps_1f, np.array([1e-3]), np.array([[1.0]]), initial_abundance="zero", include_scatterings=False
+    )
+    n_z0_with_s, _ = _solve_flavored_boltzmann_ode(
+        eps_1f, np.array([1e-3]), np.array([[1.0]]), initial_abundance="zero", include_scatterings=True
+    )
+    assert abs(float(n_z0_with_s[0])) > 1.15 * abs(float(n_z0_no_s[0]))
+
+    # 3. Exact Hambye-Senjanovic Type-II Delta_L loop function (EFT limit & heavy-N_1 decay)
+    assert _hambye_senjanovic_delta_loop(1e8) == pytest.approx(1.0, rel=1e-7, abs=0.0)
+    assert _hambye_senjanovic_delta_loop(1e-2) == pytest.approx(2e-2 * (1.0 - 1e-2 * math.log(101.0)), rel=1e-12)
+    Y_e = np.diag([2.9e-6, 6.0e-4, 1.03e-2]).astype(np.complex128)
+    Y_nu = np.array(
+        [
+            [0.003 * np.exp(0.7j), 0.01 * np.exp(-0.5j), 0.03],
+            [0.005 * np.exp(-1.1j), 0.02 * np.exp(0.9j), 0.09],
+            [0.008 * np.exp(0.4j), 0.03 * np.exp(-0.3j), 0.20],
+        ],
+        dtype=np.complex128,
+    )
+    M_R_hier = np.diag([1.0e10, 1.0e12, 5.0e16]).astype(np.complex128)
+    M_L_t2 = np.array([[1e-11, 2e-11j, 0.0], [2e-11j, 3e-11, 1e-11], [0.0, 1e-11, 4e-11]], dtype=np.complex128)
+    cp_eft = compute_flavored_cp_asymmetries(Y_e, Y_nu, M_R_hier, M_L_gev=M_L_t2, m_delta_l_gev=None)
+    cp_heavy_dl = compute_flavored_cp_asymmetries(Y_e, Y_nu, M_R_hier, M_L_gev=M_L_t2, m_delta_l_gev=1e14)
+    cp_light_dl = compute_flavored_cp_asymmetries(Y_e, Y_nu, M_R_hier, M_L_gev=M_L_t2, m_delta_l_gev=2e9)
+    assert cp_heavy_dl.type_ii_eft_valid is True
+    assert cp_light_dl.type_ii_eft_valid is False
+    assert cp_heavy_dl.eps_1_total == pytest.approx(cp_eft.eps_1_total, rel=1e-4, abs=0.0)
+    assert abs(cp_light_dl.eps_1_total - compute_flavored_cp_asymmetries(Y_e, Y_nu, M_R_hier).eps_1_total) < (
+        0.2 * abs(cp_eft.eps_1_total - compute_flavored_cp_asymmetries(Y_e, Y_nu, M_R_hier).eps_1_total)
+    )
+
+    # 4. mu = M_1^+ RG evaluation even when M_3 > M_GUT (zero 3-RHN states in rg_result)
+    b_m3_gt_gut = GUTYukawaBoundaryExport(
+        bridge_hash="n2_m1_scale",
+        config_label="M1|NO|TypeI",
+        v_ew_gev=174.104,
+        Y_u=np.diag([4.5e-6, 2.2e-3, 0.45]).astype(np.complex128),
+        Y_d=np.diag([1.0e-5, 2.0e-4, 9.6e-3]).astype(np.complex128),
+        Y_e=Y_e,
+        Y_nu=Y_nu,
+        M_R_gev=M_R_hier,  # M_3 = 5e16 > mu_gut = 2e16 => decoupled at M_GUT!
+        M_L_gev=np.zeros((3, 3), dtype=np.complex128),
+        M_nu_light_ev=np.diag([0.001, 0.009, 0.050]).astype(np.complex128),
+    )
+    rg = run_coupled_gut_to_ir_rg(b_m3_gt_gut, mu_gut_gev=2.0e16, loop_order=1, points_per_segment=15)
+    assert all(s.n_active_rhn < 3 for s in rg.states)
+    rep_rg = evaluate_flavored_leptogenesis(b_m3_gt_gut, rg_result=rg, solver_mode="analytic_bdp")
+    # Evaluation scale must track M_1^+ (~1e10 GeV), never falling back to 2e16 GeV
+    assert 0.5 * rep_rg.cp_report.m_R_gev[0] <= rep_rg.evaluation_scale_gev <= 5.0 * rep_rg.cp_report.m_R_gev[0]
+    assert rep_rg.evaluation_scale_gev < 1e12
+
+    # 5. N_2 matrix-exponential attenuation matches scipy.linalg.expm at moderate K_1 ~ O(1)
+    Y_nu_mod = np.array(
+        [
+            [2.0e-4 * np.exp(0.7j), 0.012 * np.exp(-0.5j), 0.04],
+            [3.0e-4 * np.exp(-1.1j), 0.025 * np.exp(0.9j), 0.12],
+            [4.0e-4 * np.exp(0.4j), 0.035 * np.exp(-0.3j), 0.25],
+        ],
+        dtype=np.complex128,
+    )
+    b_n2 = dataclasses.replace(
+        b_m3_gt_gut,
+        Y_nu=Y_nu_mod,
+        M_R_gev=np.diag([2.0e8, 5.0e8, 5.0e13]).astype(np.complex128),
+    )
+    rep_n2 = evaluate_flavored_leptogenesis(
+        b_n2, regime_override="3_flavor", solver_mode="analytic_bdp", include_higgs_asymmetry=True
+    )
+    cp_n2 = rep_n2.cp_report
+    # M_2 = 5e8 -> reg_2 == "3_flavor", sep_factor = (5e8 - 2e8)/(4e8) = 0.75
+    sep = (cp_n2.m_R_gev[1] - cp_n2.m_R_gev[0]) / (2.0 * cp_n2.m_R_gev[0])
+    k1_3 = np.array([cp_n2.K_1_by_flavor[f] for f in ("e", "mu", "tau")], dtype=np.float64)
+    k2_3 = np.array([cp_n2.K_2_by_flavor[f] for f in ("e", "mu", "tau")], dtype=np.float64)
+    eps2_3 = np.array([cp_n2.eps_2_by_flavor[f] for f in ("e", "mu", "tau")], dtype=np.float64)
+    k2_eff = k2_3 + (1.0 - sep) * k1_3
+    n2_raw = np.array([-eps2_3[a] * _bdp_efficiency_analytic(abs(c3[a, a]) * k2_eff[a]) for a in range(3)])
+    expected_expm_eta = ETA_B_CONVERSION * float(np.sum(expm(-sep * (3.0 * math.pi / 8.0) * np.diag(k1_3) @ c3) @ n2_raw))
+    assert rep_n2.eta_B_n2_est == pytest.approx(expected_expm_eta, rel=1e-11, abs=1e-30)

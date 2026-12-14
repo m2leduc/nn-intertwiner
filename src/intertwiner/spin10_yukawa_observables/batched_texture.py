@@ -301,7 +301,7 @@ class BatchedSpin10YukawaTexture(nn.Module):
         elif self.mode == "M3_10_126_120_scpv":
             n_redundant = 3   # 1 EW radial norm + 2 relative (10 vs 126 vs 120) rescalings
         else:
-            n_redundant = 12  # 9D U(3) flavor redundancy + 1 EW radial + 2 relative rescalings
+            n_redundant = 13  # 9D U(3) flavor + 1 EW radial + 2 relative rescalings + 1 Y120/v120 phase
         return n_raw, max(1, n_raw - n_redundant)
 
     def forward_with_yukawas(

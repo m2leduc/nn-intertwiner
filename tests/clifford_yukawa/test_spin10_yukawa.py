@@ -1387,3 +1387,136 @@ def test_ckm_4quadrant_delta_rejects_wrong_quadrant_and_gut_j_consistent() -> No
 
     cond = encode_gut_target_condition(tgt_uv)
     assert float(cond[12].item()) == pytest.approx(tgt_uv.ckm_delta_rad, abs=1e-12)
+
+
+def test_n2_jacobian_rank_matches_effective_param_count_and_m3_flow_warm_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N2.4: Exact Jacobian rank vs effective_physical_param_count() and M3 flow/warm zero-lockout."""
+    import intertwiner.spin10_yukawa_optimizer.optimizer as opt_mod
+    from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis
+    from intertwiner.spin10_yukawa_observables import TextureMode
+
+    basis = Spin10YukawaBasis()
+    extractor = DifferentiableSpin10MassExtractor(basis).to_cpu_clone()
+
+    # 1. Exact finite-difference Jacobian rank minus flavor-symmetry dim == effective_physical_param_count()[1]
+    modes: tuple[TextureMode, ...] = ("M1_10_126", "M3_10_126_120_scpv", "full_10_126_120")
+    for mode in modes:
+        for include_type_ii in (False, True):
+            model = BatchedSpin10YukawaTexture(
+                extractor, batch_size=1, mode=mode, include_type_ii=include_type_ii, seed=42
+            )
+            _n_raw, n_eff = model.effective_physical_param_count()
+            params = [p for p in model.parameters() if p.requires_grad]
+            flat0 = torch.cat([p.detach().reshape(-1) for p in params]).clone()
+
+            def _eval(
+                vec: torch.Tensor,
+                *,
+                _params: list[torch.nn.Parameter] = params,
+                _model: BatchedSpin10YukawaTexture = model,
+            ) -> np.ndarray:
+                pos = 0
+                with torch.no_grad():
+                    for p in _params:
+                        n = p.numel()
+                        p.copy_(vec[pos : pos + n].reshape_as(p))
+                        pos += n
+                    mm = _model()
+                    out = torch.cat([
+                        mm.M_u.reshape(-1).real, mm.M_u.reshape(-1).imag,
+                        mm.M_d.reshape(-1).real, mm.M_d.reshape(-1).imag,
+                        mm.M_e.reshape(-1).real, mm.M_e.reshape(-1).imag,
+                        mm.M_nu_D.reshape(-1).real, mm.M_nu_D.reshape(-1).imag,
+                        mm.M_R.reshape(-1).real / 1e12, mm.M_R.reshape(-1).imag / 1e12,
+                        mm.M_L.reshape(-1).real * 1e10, mm.M_L.reshape(-1).imag * 1e10,
+                    ])
+                return out.cpu().numpy()
+
+            y0 = _eval(flat0)
+            eps = 1e-6
+            J = np.zeros((len(y0), len(flat0)), dtype=np.float64)
+            for j in range(len(flat0)):
+                e = torch.zeros_like(flat0)
+                e[j] = eps
+                J[:, j] = (_eval(flat0 + e) - _eval(flat0 - e)) / (2.0 * eps)
+            s_row = np.linalg.norm(J, axis=1, keepdims=True)
+            J_n = np.where(s_row > 1e-12, J / np.where(s_row > 1e-12, s_row, 1.0), 0.0)
+            sv = np.linalg.svd(J_n, compute_uv=False)
+            jac_rank = int(np.sum(sv > 1e-6 * sv[0]))
+            flavor_sym_dim = 9 if mode == "full_10_126_120" else 0
+            assert jac_rank - flavor_sym_dim == n_eff
+
+    # 2. M3 with flow_prior + init_state_dict + priority_sign_sectors:
+    #    - conditioned flow_prior tail slots keep their exact sign buffers (never overwritten)
+    #    - all 8 Sylvester sign sectors remain represented in the batch (zero sector lockout)
+    target = GUTTargetBenchmarks.nufit60("NO")
+    captured_signs: list[torch.Tensor] = []
+
+    def _fake_warm_start(
+        _flow: object,
+        ext: DifferentiableSpin10MassExtractor,
+        tgt: GUTTargetBenchmarks,
+        *,
+        batch_size: int,
+        mode: TextureMode,
+        include_type_ii: bool,
+        flow_fraction: float,
+        seed: int,
+    ) -> BatchedSpin10YukawaTexture:
+        mf = BatchedSpin10YukawaTexture(
+            ext, batch_size=batch_size, mode=mode, ordering=tgt.ordering,
+            include_type_ii=include_type_ii, v_ew_gev=tgt.v_ew_gev, seed=seed + 77,
+        )
+        # Condition ALL flow candidates onto a distinctive non-priority sign sector (1, 1, 1)
+        with torch.no_grad():
+            mf.y126_diag_signs.fill_(1.0)
+        return mf
+
+    orig_adam = opt_mod._ScaledBatchAdam
+
+    class _SpyAdam(orig_adam):
+        def __init__(self, mdl: BatchedSpin10YukawaTexture) -> None:
+            captured_signs.append(mdl.y126_diag_signs.detach().cpu().clone())
+            super().__init__(mdl)
+
+    monkeypatch.setattr(opt_mod, "warm_start_batched_texture", _fake_warm_start)
+    monkeypatch.setattr(opt_mod, "_ScaledBatchAdam", _SpyAdam)
+
+    warm_single = BatchedSpin10YukawaTexture(
+        extractor, batch_size=1, mode="M3_10_126_120_scpv", ordering="NO", include_type_ii=False, seed=11
+    )
+    with torch.no_grad():
+        warm_single.y126_diag_signs.copy_(torch.tensor([[-1.0, 1.0, -1.0]], dtype=torch.float64))
+
+    cfg = OptimizerConfig(
+        mode="M3_10_126_120_scpv",
+        ordering="NO",
+        include_type_ii=False,
+        batch_size=24,
+        adam_steps=0,
+        top_k_polish=1,
+        lbfgs_steps=0,
+        basin_hops=0,
+        seed=19,
+        priority_sign_sectors=((-1, 1, -1), (1, -1, 1)),
+    )
+    optimize_spin10_yukawa_texture(
+        extractor,
+        cfg,
+        base_target=target,
+        flow_prior=object(),
+        init_state_dict=warm_single.state_dict(),
+    )
+    assert len(captured_signs) == 1
+    batch_signs = captured_signs[0]
+    assert batch_signs.shape == (24, 3)
+    # Tail 25% (6 slots) came from flow_prior conditioned on (1, 1, 1) and were NOT overwritten
+    torch.testing.assert_close(batch_signs[18:], torch.ones((6, 3), dtype=torch.float64))
+    # All 8 Sylvester sign sectors remain represented across the batch
+    distinct_sectors = {
+        (1 if r[0] >= 0 else -1, 1 if r[1] >= 0 else -1, 1 if r[2] >= 0 else -1)
+        for r in batch_signs.tolist()
+    }
+    assert len(distinct_sectors) == 8

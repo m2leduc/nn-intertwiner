@@ -20,6 +20,7 @@ from intertwiner.blackboard_worker import (
     GateEvaluationResult,
 )
 
+from .algebraic_compiler import has_dynkin_label_spectrum
 from .bridge_compiler import compile_bridge_morphism_bundle
 from .compilers import (
     LeanObligationBundle,
@@ -300,7 +301,7 @@ class Lean4VerifierPlugin:
                 elapsed_ms=int((time.perf_counter() - t0) * 1000),
             )
 
-        if artifact_kind == "ALGEBRAIC_SPEC" and require_gap_provenance:
+        if artifact_kind == "ALGEBRAIC_SPEC" and require_gap_provenance and not has_dynkin_label_spectrum(payload):
             has_gap_parent = any(
                 str(p.get("epistemic_state", "")) in ("SYMBOLIC_PASS", "FORMALLY_PROVEN")
                 and (

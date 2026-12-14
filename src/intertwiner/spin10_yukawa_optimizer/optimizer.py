@@ -128,6 +128,7 @@ def optimize_spin10_yukawa_texture(
     gen = torch.Generator(device=stage1_dev).manual_seed(config.seed + 1009)
 
     # --- Stage 1: Batched Multi-Start AdamW (Hybrid Top-B when flow_prior provided) ---
+    n_flow_keep = 0
     if flow_prior is not None:
         m_flow = warm_start_batched_texture(
             flow_prior,
@@ -148,6 +149,12 @@ def optimize_spin10_yukawa_texture(
             v_ew_gev=target.v_ew_gev,
             seed=config.seed + 313,
         ).to(dev)
+        # Apply M3 sign-sector policy to fresh random candidates BEFORE scoring;
+        # never overwrite conditioned sign buffers of flow_prior slots unless locked_sign_sector is set.
+        if config.mode == "M3_10_126_120_scpv":
+            _apply_m3_sign_sector_policy(m_rand, config, dev)
+            if config.locked_sign_sector is not None:
+                _apply_m3_sign_sector_policy(m_flow, config, dev)
         with torch.no_grad():
             masses_f, d_f = m_flow.forward_with_yukawas()
             c_f, _ = compute_gut_chi2_loss(
@@ -233,6 +240,8 @@ def optimize_spin10_yukawa_texture(
             v_ew_gev=target.v_ew_gev,
             seed=config.seed,
         ).to(stage1_dev)
+        if config.mode == "M3_10_126_120_scpv":
+            _apply_m3_sign_sector_policy(batched, config, stage1_dev)
 
     single_warm: BatchedSpin10YukawaTexture | None = None
     if init_state_dict is not None:
@@ -246,10 +255,24 @@ def optimize_spin10_yukawa_texture(
             seed=config.seed,
         ).to(stage1_dev)
         single_warm.load_state_dict(init_state_dict, strict=True)
-        _seed_warm_slots(batched, single_warm, max(1, config.batch_size // 2), gen)
-
-    if config.mode == "M3_10_126_120_scpv":
-        _apply_m3_sign_sector_policy(batched, config, stage1_dev)
+        if config.mode == "M3_10_126_120_scpv" and config.locked_sign_sector is not None:
+            _apply_m3_sign_sector_policy(single_warm, config, stage1_dev)
+        n_full = 16 if config.include_type_ii else 8
+        if (
+            config.mode == "M3_10_126_120_scpv"
+            and config.locked_sign_sector is None
+            and config.batch_size > n_full
+        ):
+            # Preserve the full all-8 (or all-16) Sylvester coverage floor in [0:n_full]
+            # and keep conditioned flow_prior slots in [B - n_flow_keep : B] untouched.
+            avail_warm = max(1, config.batch_size - n_full - n_flow_keep)
+            n_warm = min(max(1, config.batch_size // 2), avail_warm)
+            warm_start = min(n_full, max(0, config.batch_size - n_warm - n_flow_keep))
+            _seed_warm_slots(batched, single_warm, n_warm, gen, start_slot=warm_start)
+        else:
+            max_warm = max(1, config.batch_size - n_flow_keep) if config.batch_size > 1 else 1
+            n_warm = min(max(1, config.batch_size // 2), max_warm)
+            _seed_warm_slots(batched, single_warm, n_warm, gen, start_slot=0)
 
     opt = _ScaledBatchAdam(batched)
     eta_min = config.adam_lr * 1e-3

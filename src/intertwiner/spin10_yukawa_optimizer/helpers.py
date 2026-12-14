@@ -272,14 +272,17 @@ def _seed_warm_slots(
     n_warm: int,
     gen: torch.Generator,
     *,
+    start_slot: int = 0,
     noise_scale: float = 0.08,
 ) -> None:
-    """Inject `single_warm` into slot 0 and local perturbations into slots 1..n_warm-1."""
-    k = max(1, min(n_warm, batched.batch_size))
+    """Inject `single_warm` into `start_slot` and local perturbations into the next `n_warm - 1` slots."""
+    s0 = max(0, min(start_slot, batched.batch_size - 1))
+    k = max(1, min(n_warm, batched.batch_size - s0))
+    s1 = s0 + k
     dev = batched.extractor.device
     with torch.no_grad():
-        batched.y126_diag_signs[:k] = single_warm.y126_diag_signs[0:1].expand(k, -1)
-        batched.vL_sign[:k] = single_warm.vL_sign[0:1].expand(k)
+        batched.y126_diag_signs[s0:s1] = single_warm.y126_diag_signs[0:1].expand(k, -1)
+        batched.vL_sign[s0:s1] = single_warm.vL_sign[0:1].expand(k)
         for name, p_dst in batched.named_parameters():
             p_src = dict(single_warm.named_parameters())[name]
             base = p_src.data[0:1].expand((k,) + p_dst.shape[1:]).clone()
@@ -291,7 +294,7 @@ def _seed_warm_slots(
                 else:
                     sc = torch.clamp(torch.abs(base[1:]), min=1e-4)
                     base[1:].add_(noise_scale * sc * torch.randn(base[1:].shape, dtype=p_dst.dtype, device=dev, generator=gen))
-            p_dst.data[:k].copy_(base)
+            p_dst.data[s0:s1].copy_(base)
 
 # =============================================================================
 # 3. Single-Candidate L-BFGS Polish (With NaN-Safe Rollback)

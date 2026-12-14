@@ -162,6 +162,7 @@ def verify_gut_boundary_at_mz(
     max_mz_chi2_accept: float = 35.0,
     min_higgs_lambda_bound: float = -0.05,
     intermediate_chain: IntermediateChain | None = None,
+    include_sigma_15_2_2: bool = False,
     enforce_hyper_k_10yr: bool = False,
 ) -> UVToIRRoundTripReport:
     """
@@ -181,6 +182,7 @@ def verify_gut_boundary_at_mz(
         two_st = run_two_stage_coupled_gut_to_ir_rg(
             boundary,
             chain=intermediate_chain,
+            include_sigma_15_2_2=include_sigma_15_2_2,
             g_mz=(tgt.g1_mz, tgt.g2_mz, tgt.g3_mz),
             lam_mi=lam_gut,
             loop_order=loop_order,

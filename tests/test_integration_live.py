@@ -823,3 +823,68 @@ def test_live_lean4_ps422_rg_and_iso_anharm_6d_families_and_lake_gates(tmp_path:
     assert rep["gates"]["gate3_audit"]["forbidden_axioms"] == {}
     assert rep["gates"]["gate3_audit"]["missing_theorems"] == []
 
+
+@pytest.mark.lean4
+def test_live_lean4_dynkin_label_sm_ps_su5_anomalies_and_negative_controls() -> None:
+    """N2.3 live Lean 4.35.0 verification of SM, Pati-Salam, and SU(5)xU(1)_X directly from Dynkin labels."""
+    from intertwiner.lean4_verifier_plugin import Lean4VerifierPlugin
+
+    plugin = Lean4VerifierPlugin()
+
+    sm_payload = {
+        "cartan_type": "D5",
+        "subgroup_cartan": "A2 + A1 + U1",
+        "uv_dynkin_labels": [0, 0, 0, 0, 1],
+        "chiral_anomaly_terms": [
+            {"multiplicity": 1, "factor_weights": [[1, 0], [1]], "u1_charges": [{"p": 1, "q": 6}]},
+            {"multiplicity": 1, "factor_weights": [[0, 1], [0]], "u1_charges": [{"p": -2, "q": 3}]},
+            {"multiplicity": 1, "factor_weights": [[0, 1], [0]], "u1_charges": [{"p": 1, "q": 3}]},
+            {"multiplicity": 1, "factor_weights": [[0, 0], [1]], "u1_charges": [{"p": -1, "q": 2}]},
+            {"multiplicity": 1, "factor_weights": [[0, 0], [0]], "u1_charges": [{"p": 1, "q": 1}]},
+            {"multiplicity": 1, "factor_weights": [[0, 0], [0]], "u1_charges": [{"p": 0, "q": 1}]},
+        ],
+    }
+    ps_payload = {
+        "cartan_type": "D5",
+        "subgroup_cartan": "A3 + A1 + A1",
+        "uv_dynkin_labels": [0, 0, 0, 0, 1],
+        "chiral_anomaly_terms": [
+            {"multiplicity": 1, "factor_weights": [[1, 0, 0], [1], [0]], "u1_charges": []},
+            {"multiplicity": 1, "factor_weights": [[0, 0, 1], [0], [1]], "u1_charges": []},
+        ],
+    }
+    su5x_payload = {
+        "cartan_type": "D5",
+        "subgroup_cartan": "A4 + U1",
+        "uv_dynkin_labels": [0, 0, 0, 0, 1],
+        "chiral_anomaly_terms": [
+            {"multiplicity": 1, "factor_weights": [[0, 1, 0, 0]], "u1_charges": [{"p": -1, "q": 1}]},
+            {"multiplicity": 1, "factor_weights": [[0, 0, 0, 1]], "u1_charges": [{"p": 3, "q": 1}]},
+            {"multiplicity": 1, "factor_weights": [[0, 0, 0, 0]], "u1_charges": [{"p": -5, "q": 1}]},
+        ],
+    }
+    for idx, payload in enumerate((sm_payload, ps_payload, su5x_payload)):
+        res = plugin.verify_artifact(
+            canonical_hash=f"{idx}" * 64,
+            artifact_kind="ALGEBRAIC_SPEC",
+            payload=payload,
+            require_gap_provenance=True,
+        )
+        assert res.verdict == "PASS" and res.granted_state == "FORMALLY_PROVEN"
+
+    # Negative 1: fake A1 + SM payload rejected at compile time
+    fake_a1 = {**sm_payload, "cartan_type": "A1", "subgroup_cartan": None}
+    r_fake = plugin.verify_artifact(
+        canonical_hash="f" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=fake_a1
+    )
+    assert r_fake.verdict == "UNDECIDED"
+    assert r_fake.counterexample_witness is not None
+    assert r_fake.counterexample_witness["violation"] == "LEAN4_UNFORMALIZABLE"
+
+    # Negative 2: anomalous SM spectrum (dropping e_c) rejected by Lean 4 kernel
+    bad_sm = {**sm_payload, "chiral_anomaly_terms": sm_payload["chiral_anomaly_terms"][:-2]}
+    r_bad = plugin.verify_artifact(
+        canonical_hash="e" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=bad_sm
+    )
+    assert r_bad.verdict == "FAIL"
+

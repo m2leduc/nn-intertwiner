@@ -849,3 +849,52 @@ def test_part5_ps422_rg_and_iso_anharm_6d_offline_discovery_compilation_and_cont
     assert d7["ambient_dim"] == 6
     assert len(d7["conserved_invariants"]) == 4
 
+
+def test_dynkin_label_algebraic_spec_compiler_and_fake_a1_rejection() -> None:
+    """N2.3: Dynkin-label ALGEBRAIC_SPEC compiles all 5 anomaly channels & rejects fake A1 + SM."""
+    from intertwiner.lean4_verifier_plugin import (
+        compile_algebraic_spec_obligations,
+        scan_lean_source_static,
+    )
+
+    sm_dynkin_payload = {
+        "cartan_type": "D5",
+        "subgroup_cartan": "A2 + A1 + U1",
+        "uv_dynkin_labels": [0, 0, 0, 0, 1],
+        "chiral_anomaly_terms": [
+            {"multiplicity": 1, "factor_weights": [[1, 0], [1]], "u1_charges": [{"p": 1, "q": 6}]},
+            {"multiplicity": 1, "factor_weights": [[0, 1], [0]], "u1_charges": [{"p": -2, "q": 3}]},
+            {"multiplicity": 1, "factor_weights": [[0, 1], [0]], "u1_charges": [{"p": 1, "q": 3}]},
+            {"multiplicity": 1, "factor_weights": [[0, 0], [1]], "u1_charges": [{"p": -1, "q": 2}]},
+            {"multiplicity": 1, "factor_weights": [[0, 0], [0]], "u1_charges": [{"p": 1, "q": 1}]},
+            {"multiplicity": 1, "factor_weights": [[0, 0], [0]], "u1_charges": [{"p": 0, "q": 1}]},
+        ],
+    }
+    b_sm = compile_algebraic_spec_obligations(sm_dynkin_payload)
+    assert scan_lean_source_static(b_sm.lean_source, allow_approved_limits=False) == []
+    assert set(b_sm.theorem_names) == {
+        "algebraic_dynkin_spectrum_valid",
+        "algebraic_dynkin_cubic_nonabelian_zero",
+        "algebraic_dynkin_mixed_gauge_u1_zero",
+        "algebraic_dynkin_cubic_u1_zero",
+        "algebraic_dynkin_mixed_grav_u1_zero",
+        "algebraic_dynkin_witten_z2_zero",
+        "algebraic_dynkin_dim_conservation",
+    }
+
+    # Attaching SM Dynkin terms to A1 must be rejected at compile time
+    fake_a1 = {**sm_dynkin_payload, "cartan_type": "A1", "subgroup_cartan": None}
+    with pytest.raises(ValueError, match="expected 1 for gauge factors"):
+        compile_algebraic_spec_obligations(fake_a1)
+
+    # Attaching U(1) charges to a simple group with zero U(1) factors must be rejected
+    fake_u1_on_a1 = {
+        "cartan_type": "A1",
+        "subgroup_cartan": None,
+        "chiral_anomaly_terms": [
+            {"multiplicity": 2, "factor_weights": [[1]], "u1_charges": [{"p": 1, "q": 2}]},
+        ],
+    }
+    with pytest.raises(ValueError, match="expected 0 for gauge group"):
+        compile_algebraic_spec_obligations(fake_u1_on_a1)
+
