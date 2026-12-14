@@ -38,6 +38,10 @@ from intertwiner.training_generators_base import (
 
 from .models import BlackboardArtifactRow, RepairTicket, SearchMemory
 from .proposal_rg import _RgAndSindyProposalMixin
+from .proposal_sindy_advisory import (
+    load_trained_amortized_poincare,
+    load_trained_sindy_pruner,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +229,12 @@ class ProposalEngine(_RgAndSindyProposalMixin):
         except (OSError, json.JSONDecodeError, KeyError, ValueError, RuntimeError) as exc:
             logger.warning("Skipping optional qec_tanner_neural_bp checkpoint: %s", exc)
             return None, "tanner_bp_v1"
+
+    def _load_trained_sindy_pruner(self) -> tuple[Any | None, str]:
+        return load_trained_sindy_pruner(self.ckpt_root_dir, self.device)
+
+    def _load_trained_amortized_poincare(self) -> tuple[Any | None, str]:
+        return load_trained_amortized_poincare(self.ckpt_root_dir, self.device)
 
     # -------------------------------------------------------------------------
     # Proposal Track A: Coset Embeddings & Symmetry-Breaking Chains

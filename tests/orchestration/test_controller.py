@@ -750,3 +750,225 @@ def test_step9c_telemetry_decoding_and_secondary_polish(monkeypatch: pytest.Monk
     assert opt_calls[0].basin_hops == 0
     assert opt_calls[0].lbfgs_steps == 60
 
+
+def test_part4_sindy_pruner_and_amortized_poincare_live_advisory_wiring(tmp_path: Path) -> None:
+    """
+    Verify Task #7:
+      1. ProposalEngine loads verified sindy_cegar_pruner & amortized_ai_poincare in .eval() mode,
+         skips legacy pre-set_attention Poincare checkpoints, and fails closed on tampered weights.
+      2. discover_unnamed_invariants advisory scorer re-ranks/prunes noisy candidates while NEVER
+         pruning exact zero-drift algebraic invariants (even if scorer returns 0.0).
+      3. analyze_jet_trajectories uses amortized_dim_hint warm-start/cross-check while keeping
+         exact nullspace SVD authoritative.
+      4. ProposalEngine.build_rg_and_sindy_experiment runs su2 and qec_z2 with live checkpoints.
+    """
+    import math
+
+    import torch
+
+    from intertwiner.blackboard_controller import ProposalEngine, SearchMemory
+    from intertwiner.blackboard_controller.proposal_sindy_advisory import (
+        estimate_amortized_intrinsic_dim,
+        make_pruner_invariant_scorer,
+    )
+    from intertwiner.jet_sindy_poincare import (
+        CandidateInvariant,
+        analyze_jet_trajectories,
+        discover_unnamed_invariants,
+        pack_jet_trajectories,
+    )
+    from intertwiner.rg_beta_generator import JetSpaceSample
+    from intertwiner.sindy_training_generator import (
+        SINDyTrajectoryGenerator,
+        train_sindy_and_amortized_poincare,
+    )
+    from intertwiner.training_generators_base import (
+        CheckpointIntegrityError,
+        ContentAddressedCheckpointStore,
+    )
+
+    cpu = torch.device("cpu")
+    ckpt_dir = tmp_path / "sindy_live_ckpts"
+    cstore = ContentAddressedCheckpointStore(ckpt_dir)
+    gen = SINDyTrajectoryGenerator(n_points=48, seed=19, device=cpu)
+    p_net, s_net, stats = train_sindy_and_amortized_poincare(
+        gen,
+        steps=4,
+        batch_size=4,
+        checkpoint_store=cstore,
+    )
+    assert "amortized_poincare" in stats["manifests"]
+    assert "sindy_pruner" in stats["manifests"]
+
+    # 1. Verified loading in .eval() mode
+    prop = ProposalEngine(seed=11, device=cpu, ckpt_root_dir=ckpt_dir)
+    loaded_pruner, pruner_tag = prop._load_trained_sindy_pruner()
+    loaded_poincare, poincare_tag = prop._load_trained_amortized_poincare()
+    assert loaded_pruner is not None and not loaded_pruner.training
+    assert loaded_poincare is not None and not loaded_poincare.training
+    assert pruner_tag.startswith("sindy_cegar_pruner")
+    assert poincare_tag.startswith("amortized_ai_poincare")
+
+    # 2. Advisory scorer never prunes exact zero-drift invariants, but does filter noisy ones
+    t_grid = np.linspace(0.0, 6.0, 64)
+    exact_traj = [
+        JetSpaceSample(
+            scale_log_mu=float(ti),
+            jet_order=1,
+            jets={
+                "x": [float(math.cos(ti)), float(-math.sin(ti))],
+                "y": [float(math.sin(ti)), float(math.cos(ti))],
+            },
+        )
+        for ti in t_grid
+    ]
+    ds_exact = pack_jet_trajectories([exact_traj], symbol_order=["x", "y"])
+    inv_never_pruned = discover_unnamed_invariants(
+        ds_exact,
+        max_poly_degree=2,
+        include_inverse_couplings=False,
+        max_invariants=2,
+        invariant_scorer=lambda *_a: 0.0,
+        pruner_min_prob=0.99,
+    )
+    assert len(inv_never_pruned) == 1
+    assert inv_never_pruned[0].max_drift_dh_dt < 1e-12
+
+    # Slightly noisy trajectory (rel_drift > 1e-10, < 1e-2): pruner can filter or re-rank
+    rng = np.random.default_rng(7)
+    noisy_traj = [
+        JetSpaceSample(
+            scale_log_mu=float(ti),
+            jet_order=1,
+            jets={
+                "x": [float(math.cos(ti) + 1e-4 * rng.normal()), float(-math.sin(ti))],
+                "y": [float(math.sin(ti) + 1e-4 * rng.normal()), float(math.cos(ti))],
+            },
+        )
+        for ti in t_grid
+    ]
+    ds_noisy = pack_jet_trajectories([noisy_traj], symbol_order=["x", "y"])
+    inv_noisy_unfiltered = discover_unnamed_invariants(
+        ds_noisy,
+        max_poly_degree=2,
+        include_inverse_couplings=False,
+        null_sv_tol=1e-2,
+        max_invariants=2,
+    )
+    assert len(inv_noisy_unfiltered) >= 1
+    inv_noisy_filtered = discover_unnamed_invariants(
+        ds_noisy,
+        max_poly_degree=2,
+        include_inverse_couplings=False,
+        null_sv_tol=1e-2,
+        max_invariants=2,
+        invariant_scorer=lambda *_a: 0.05,
+        pruner_min_prob=0.50,
+    )
+    assert inv_noisy_filtered == []
+
+    # 3. Live advisory scorer + amortized warm-start/cross-check on analyze_jet_trajectories
+    scorer_fn = make_pruner_invariant_scorer(loaded_pruner, cpu)
+    d_hint = estimate_amortized_intrinsic_dim(loaded_poincare, ds_exact.x_list[0], cpu)
+    assert d_hint is not None and 0.0 <= d_hint <= 2.0
+    scored_val = scorer_fn(
+        CandidateInvariant(
+            expr=inv_never_pruned[0].expr,
+            complexity_nodes=inv_never_pruned[0].complexity_nodes,
+            max_drift_dh_dt=0.0,
+            is_hilbert_weyl_basis=True,
+        ),
+        np.ones_like(t_grid),
+        np.zeros_like(t_grid),
+        np.ones_like(t_grid),
+        np.ones_like(t_grid),
+        t_grid,
+    )
+    assert 0.0 <= scored_val <= 1.0
+    art_ws = analyze_jet_trajectories(
+        [exact_traj],
+        symbol_order=["x", "y"],
+        sindy_poly_degree=2,
+        invariant_poly_degree=2,
+        include_inverse_invariants=False,
+        ai_poincare_steps=180,
+        amortized_dim_hint=d_hint,
+        invariant_scorer=scorer_fn,
+        pruner_min_prob=0.25,
+        seed=5,
+        device=cpu,
+    )
+    assert art_ws.amortized_dim_est == pytest.approx(d_hint, rel=1e-12)
+
+    # Accurate amortized hint (d_int=1.0) rescues invariant budget even on short AI Poincare
+    # runs, and over-claiming gap=2 (hint=0.0) never fabricates a 2nd invariant (SVD authoritative)
+    art_rescue = analyze_jet_trajectories(
+        [exact_traj],
+        symbol_order=["x", "y"],
+        sindy_poly_degree=2,
+        invariant_poly_degree=2,
+        include_inverse_invariants=False,
+        ai_poincare_steps=180,
+        amortized_dim_hint=1.0,
+        invariant_scorer=scorer_fn,
+        pruner_min_prob=0.25,
+        seed=5,
+        device=cpu,
+    )
+    assert art_rescue.amortized_dim_est == pytest.approx(1.0, abs=1e-12)
+    assert len(art_rescue.spec.conserved_invariants) == 1
+    assert art_rescue.spec.conserved_invariants[0].max_drift_dh_dt < 1e-12
+
+    art_over = analyze_jet_trajectories(
+        [exact_traj],
+        symbol_order=["x", "y"],
+        sindy_poly_degree=2,
+        invariant_poly_degree=2,
+        include_inverse_invariants=False,
+        ai_poincare_steps=180,
+        amortized_dim_hint=0.0,
+        seed=5,
+        device=cpu,
+    )
+    assert len(art_over.spec.conserved_invariants) == 1
+
+    # 4. Live ProposalEngine RG/SINDy execution on qec_z2 (cursor=1) and su2 (cursor=4)
+    mem = SearchMemory(rg_lattice_L=4)
+    prop._rg_mode_cursor = 1  # qec_z2
+    _c_qec, d_qec, _p_qec, tag_qec, _n_qec = prop.build_rg_and_sindy_experiment(mem, [])
+    assert tag_qec.startswith("qec_d4")
+    assert "ambient_dim" in d_qec
+
+    prop._rg_mode_cursor = 4  # su2
+    _c_su2, d_su2, _p_su2, tag_su2, _n_su2 = prop.build_rg_and_sindy_experiment(mem, [])
+    assert tag_su2.startswith("su2_L")
+    assert d_su2["ambient_dim"] == 2
+
+    # 5. Legacy amortized_ai_poincare without encoder_type=="set_attention" is cleanly skipped
+    legacy_dir = tmp_path / "legacy_poincare_ckpts"
+    legacy_store = ContentAddressedCheckpointStore(legacy_dir)
+    legacy_store.save(
+        p_net,
+        model_family="amortized_ai_poincare",
+        producer_module="jet_sindy",
+        step=1,
+        metrics={"final_dim_mae": 0.5},
+        arch_config={"max_dim": 7},
+    )
+    prop_legacy = ProposalEngine(seed=1, device=cpu, ckpt_root_dir=legacy_dir)
+    net_leg, tag_leg = prop_legacy._load_trained_amortized_poincare()
+    assert net_leg is None
+    assert tag_leg == "amortized_poincare_untrained"
+
+    # 6. Tampered sindy_cegar_pruner checkpoint fails closed with CheckpointIntegrityError
+    pruner_h = cstore.get_latest_hash("sindy_cegar_pruner")
+    assert pruner_h is not None
+    pt_path = ckpt_dir / str(cstore.load_metadata(pruner_h)["rel_path"])
+    bundle = torch.load(pt_path, map_location="cpu", weights_only=True)
+    first_k = next(iter(bundle["state_dict"]))
+    bundle["state_dict"][first_k] = bundle["state_dict"][first_k] + 1.0
+    torch.save(bundle, pt_path)
+    with pytest.raises(CheckpointIntegrityError, match="hash mismatch|mismatch|integrity"):
+        prop._load_trained_sindy_pruner()
+
+

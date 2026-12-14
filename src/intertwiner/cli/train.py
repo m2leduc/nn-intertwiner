@@ -6,6 +6,7 @@ import json
 import logging
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -18,13 +19,13 @@ from intertwiner._shared import (
 )
 
 from .args import ALL_TRAIN_TARGETS, SingleTrainTarget, TrainTarget, _resolve_device
+from .train_clifford import _train_clifford_target
 from .train_helpers import (
     _ack_feedback_watermarks,
     _load_feedback_cursors,
     _save_feedback_cursors,
 )
 from .train_targets import (
-    _train_clifford_target,
     _train_qec_bp_target,
     _train_sindy_target,
     _train_su2_gnn_target,
@@ -48,6 +49,8 @@ async def run_training_targets(
     feedback_limit: int = 64,
     resume: bool = False,
     qec_iters: int | None = None,
+    clifford_sig: str | Sequence[str] | None = None,
+    clifford_subalgebra: str | None = None,
     feedback_cursors: dict[str, int] | None = None,
     stop_event: asyncio.Event | None = None,
 ) -> TrainReportDict:
@@ -92,6 +95,7 @@ async def run_training_targets(
                 ckpt_store=ckpt_store, blob_store=blob_store, dsn=dsn, steps=steps,
                 batch_size=batch_size, fam_seed=fam_seed, device=device,
                 feedback_limit=feedback_limit, resume=resume, fam_cursor=fam_cursor,
+                clifford_sig=clifford_sig, clifford_subalgebra=clifford_subalgebra,
             )
         elif fam == "yukawa":
             yk_after = cursors.get(yukawa_cursor_key, cursors.get("yukawa", 0))
@@ -191,6 +195,8 @@ async def _cmd_train_async(args: argparse.Namespace) -> None:
                     feedback_limit=args.feedback_limit,
                     resume=(args.resume or cycle > 1),
                     qec_iters=args.qec_iters,
+                    clifford_sig=args.clifford_sig,
+                    clifford_subalgebra=args.clifford_subalgebra,
                     feedback_cursors=feedback_cursors,
                     stop_event=stop_event,
                 )

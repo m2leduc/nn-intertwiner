@@ -647,3 +647,127 @@ def test_ack_watermarks_multifamily_yukawa_and_train_stop_event(
     )
     assert called_fams == ["clifford"]
     assert list(report["results"].keys()) == ["clifford"]
+
+
+def test_part4_clifford_cli_multi_signature_default_cycle_and_pairs(tmp_path: Path) -> None:
+    """
+    Verify Task #9:
+      1. CLI parser accepts default (omitted), --clifford-sig cycle, and explicit p,q pairs.
+      2. resolve_clifford_signature_specs fails closed on non-embedding / malformed inputs.
+      3. run_training_targets("clifford") trains & checkpoints default (2,1)/sl2r, explicit
+         multi-signature pairs (3,0)/su2, (3,1)/so31, (10,0)/so4, (10,0)/su2 (including 6-ch
+         resume), and persisted cycle mode with exact Spin(p,q) equivariance (<1e-12).
+    """
+    from intertwiner.cli.args import build_parser
+    from intertwiner.cli.train import run_training_targets
+    from intertwiner.cli.train_clifford import resolve_clifford_signature_specs
+    from intertwiner.training_generators_base import ContentAddressedCheckpointStore
+
+    parser = build_parser()
+    a_def = parser.parse_args(["train", "clifford"])
+    assert a_def.clifford_sig is None and a_def.clifford_subalgebra is None
+    a_cyc = parser.parse_args(["train", "clifford", "--clifford-sig", "cycle"])
+    assert a_cyc.clifford_sig == ["cycle"]
+    a_pairs = parser.parse_args(["train", "clifford", "--clifford-sig", "3,0", "3,1", "10,0:su2"])
+    assert a_pairs.clifford_sig == ["3,0", "3,1", "10,0:su2"]
+
+    # Rejection / fail-closed branches
+    with pytest.raises(ValueError, match="does not embed"):
+        resolve_clifford_signature_specs(["3,0:sl2r"])
+    with pytest.raises(ValueError, match="out of supported range"):
+        resolve_clifford_signature_specs(["2,0"])
+    with pytest.raises(ValueError, match="out of supported range"):
+        resolve_clifford_signature_specs(["17,0"])
+    with pytest.raises(ValueError, match="Cannot combine"):
+        resolve_clifford_signature_specs(["cycle", "3,0"])
+    with pytest.raises(ValueError, match="cannot be combined"):
+        resolve_clifford_signature_specs(["cycle"], clifford_subalgebra="su2")
+
+    # Mode 1: Default (no --clifford-sig) -> (2,1)/sl2r
+    ckpt_def = tmp_path / "ckpts_default"
+    rep_def = asyncio.run(
+        run_training_targets(
+            "clifford",
+            ckpt_dir=ckpt_def,
+            steps=4,
+            batch_size=8,
+            seed=7,
+            device_arg="cpu",
+        )
+    )
+    cl_def = rep_def["results"]["clifford"]
+    assert cl_def["metrics"]["denoiser_signature"] == "2,1"
+    assert cl_def["metrics"]["denoiser_subalgebra"] == "sl2r"
+    assert cl_def["metrics"]["rotor_equivariance_err"] < 1e-12
+    assert cl_def["manifests"]["bivector_denoiser"]["model_family"] == "clifford_biv_2_1_sl2r"
+
+    # Mode 2: Explicit multi-signature pairs (3,0), (3,1), (10,0) + explicit subalgebra (10,0:su2)
+    ckpt_pairs = tmp_path / "ckpts_pairs"
+    rep_pairs = asyncio.run(
+        run_training_targets(
+            "clifford",
+            ckpt_dir=ckpt_pairs,
+            steps=3,
+            batch_size=8,
+            seed=13,
+            device_arg="cpu",
+            clifford_sig=["3,0", "3,1", "10,0", "10,0:su2"],
+        )
+    )
+    cl_pairs = rep_pairs["results"]["clifford"]
+    assert cl_pairs["metrics"]["signatures_trained"] == [
+        "3,0:su2",
+        "3,1:so31",
+        "10,0:so4",
+        "10,0:su2",
+    ]
+    assert cl_pairs["metrics"]["max_rotor_equivariance_err"] < 1e-12
+    cstore_p = ContentAddressedCheckpointStore(ckpt_pairs)
+    for fam in (
+        "clifford_biv_3_0_su2",
+        "clifford_biv_3_1_so31",
+        "clifford_biv_10_0_so4",
+        "clifford_biv_10_0_su2",
+    ):
+        assert cstore_p.get_latest_hash(fam) is not None
+
+    # Resume a 6-channel (3,1)/so31 checkpoint cleanly
+    rep_resume = asyncio.run(
+        run_training_targets(
+            "clifford",
+            ckpt_dir=ckpt_pairs,
+            steps=2,
+            batch_size=8,
+            seed=17,
+            device_arg="cpu",
+            resume=True,
+            clifford_sig=["3,1"],
+        )
+    )
+    cl_res = rep_resume["results"]["clifford"]
+    assert cl_res["metrics"]["denoiser_signature"] == "3,1"
+    assert cl_res["metrics"]["denoiser_subalgebra"] == "so31"
+    assert cl_res["manifests"]["bivector_denoiser"]["model_family"] == "clifford_biv_3_1_so31"
+    assert cl_res["metrics"]["rotor_equivariance_err"] < 1e-12
+
+    # Mode 3: Cycle mode rotates across canonical signatures via persisted cursor
+    ckpt_cyc = tmp_path / "ckpts_cycle"
+    seen_cycle: list[tuple[str, str]] = []
+    for i in range(3):
+        rep_c = asyncio.run(
+            run_training_targets(
+                "clifford",
+                ckpt_dir=ckpt_cyc,
+                steps=2,
+                batch_size=8,
+                seed=21 + i,
+                device_arg="cpu",
+                resume=(i > 0),
+                clifford_sig="cycle",
+            )
+        )
+        m_c = rep_c["results"]["clifford"]["metrics"]
+        seen_cycle.append((str(m_c["denoiser_signature"]), str(m_c["denoiser_subalgebra"])))
+        assert m_c["rotor_equivariance_err"] < 1e-12
+    assert seen_cycle == [("2,1", "sl2r"), ("3,0", "su2"), ("3,1", "so31")]
+

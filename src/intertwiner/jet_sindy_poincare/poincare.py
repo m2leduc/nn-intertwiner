@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -201,3 +202,50 @@ def estimate_intrinsic_dimension_ai_poincare(
         sweep_dim_soft=sweep_soft,
         sweep_dim_hard=sweep_hard,
     )
+
+
+def estimate_intrinsic_dimension_with_warm_start(
+    X_manifold: np.ndarray,
+    *,
+    train_steps: int = 1500,
+    amortized_dim_hint: float | None = None,
+    cross_check_tol: float = 0.75,
+    seed: int = 42,
+    device: torch.device | None = None,
+    estimator_fn: Callable[..., AIPoincareResult] = estimate_intrinsic_dimension_ai_poincare,
+) -> tuple[AIPoincareResult, float | None]:
+    """
+    Run AI Poincare with an optional amortized intrinsic-dimension warm-start and
+    cross-check. When a finite ``amortized_dim_hint`` is provided, a faster
+    per-trajectory pass is run first; if it disagrees with the amortized hint by
+    more than ``cross_check_tol``, a full ``train_steps`` pass confirms the
+    dimension estimate. Returns ``(result, clamped_hint)``.
+    """
+    N = X_manifold.shape[1]
+    if amortized_dim_hint is None or not math.isfinite(float(amortized_dim_hint)):
+        res = estimator_fn(
+            X_manifold,
+            train_steps=train_steps,
+            seed=seed,
+            device=device,
+        )
+        return res, None
+
+    d_hint = float(np.clip(float(amortized_dim_hint), 0.0, float(N)))
+    fast_steps = min(train_steps, max(150, train_steps // 3)) if train_steps > 0 else 0
+    fast_res = estimator_fn(
+        X_manifold,
+        train_steps=fast_steps,
+        seed=seed,
+        device=device,
+    )
+    if fast_steps >= train_steps or abs(fast_res.intrinsic_dim_est - d_hint) <= cross_check_tol:
+        return fast_res, d_hint
+
+    full_res = estimator_fn(
+        X_manifold,
+        train_steps=train_steps,
+        seed=seed,
+        device=device,
+    )
+    return full_res, d_hint

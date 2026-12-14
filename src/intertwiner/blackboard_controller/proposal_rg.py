@@ -14,10 +14,18 @@ from intertwiner.equivariant_simplicial_gnn import (
     run_su2_simplicial_rg_experiment,
 )
 from intertwiner.gap_lie_verifier import AlgebraicSpecRef
-from intertwiner.jet_sindy_poincare import analyze_jet_trajectories
+from intertwiner.jet_sindy_poincare import (
+    InvariantScorerFn,
+    analyze_jet_trajectories,
+    pack_jet_trajectories,
+)
 from intertwiner.lean4_sindy_conservation.plugin import attach_sindy_vector_field
 
 from .models import BlackboardArtifactRow, RepairTicket, SearchMemory
+from .proposal_sindy_advisory import (
+    estimate_amortized_intrinsic_dim,
+    make_pruner_invariant_scorer,
+)
 
 
 class _RgAndSindyProposalMixin:
@@ -35,6 +43,12 @@ class _RgAndSindyProposalMixin:
         raise NotImplementedError
 
     def _load_trained_qec_decoder(self) -> tuple[Any | None, str]:
+        raise NotImplementedError
+
+    def _load_trained_sindy_pruner(self) -> tuple[Any | None, str]:
+        raise NotImplementedError
+
+    def _load_trained_amortized_poincare(self) -> tuple[Any | None, str]:
         raise NotImplementedError
 
     # -------------------------------------------------------------------------
@@ -216,6 +230,25 @@ class _RgAndSindyProposalMixin:
             min_invs = 0
         inv_deg = 3 if mode == "henon_heiles_4d" else 2
         use_inv = mode not in ("henon_heiles_4d", "qec_z2")
+
+        # Advisory neural hooks on noisy lattice/QEC trajectories only (never overriding
+        # exact nullspace SVD, symbolic drift checks, or Lean 4 formal verification).
+        invariant_scorer: InvariantScorerFn | None = None
+        pruner_min_prob: float | None = None
+        amortized_dim_hint: float | None = None
+        if mode in ("su2", "qec_z2"):
+            pruner_net, _ = self._load_trained_sindy_pruner()
+            if pruner_net is not None:
+                invariant_scorer = make_pruner_invariant_scorer(pruner_net, self.device)
+                pruner_min_prob = 0.25
+        if mode == "su2":
+            poincare_net, _ = self._load_trained_amortized_poincare()
+            if poincare_net is not None and jet_trajs:
+                x_su2 = pack_jet_trajectories([jet_trajs[0]], symbol_order=sym_order).x_list[0]
+                amortized_dim_hint = estimate_amortized_intrinsic_dim(
+                    poincare_net, x_su2, self.device
+                )
+
         dyn_art = analyze_jet_trajectories(
             jet_trajs,
             source_complex_hash=last_art.canonical_hash,
@@ -228,6 +261,9 @@ class _RgAndSindyProposalMixin:
             min_invariants=min_invs,
             sym_poly_degree=1,
             ai_poincare_steps=600,
+            amortized_dim_hint=amortized_dim_hint,
+            invariant_scorer=invariant_scorer,
+            pruner_min_prob=pruner_min_prob,
             seed=self.rng.randint(1, 50_000),
             device=self.device,
         )

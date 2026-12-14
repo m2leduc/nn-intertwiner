@@ -6,6 +6,7 @@ import time
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Literal
 
+from .train_clifford import _train_clifford_target
 from .train_helpers import (
     _ingest_replay_sources,
     _load_persisted_replay,
@@ -23,93 +24,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-
-async def _train_clifford_target(
-    *,
-    ckpt_store: ContentAddressedCheckpointStore,
-    blob_store: LocalArtifactStore | None,
-    dsn: str | None,
-    steps: int | None,
-    batch_size: int | None,
-    fam_seed: int,
-    device: torch.device | None,
-    feedback_limit: int,
-    resume: bool,
-    fam_cursor: int,
-) -> tuple[TrainTargetResultDict, int]:
-    from intertwiner.clifford_bridge_proposer import SpinEquivariantBivectorLayer
-    from intertwiner.clifford_yukawa_generator import (
-        CliffordRealFormGenerator,
-        RealFormFeasibilityNet,
-        train_clifford_bivector_and_feasibility,
-    )
-
-    t0 = time.perf_counter()
-    gen_cl = CliffordRealFormGenerator(seed=fam_seed, device=device)
-    if resume:
-        await asyncio.to_thread(_load_persisted_replay, gen_cl, ckpt_store.root, "clifford")
-    ing, new_cursor = await _ingest_replay_sources(
-        gen_cl, dsn=dsn, blob_store=blob_store, limit=feedback_limit, after_id=fam_cursor
-    )
-    feas_net = None
-    biv_layer = None
-    if resume:
-        restored_currs: list[dict[str, Any]] = []
-
-        def _build_feas(arch_f: dict[str, Any]) -> RealFormFeasibilityNet | None:
-            saved_in = int(arch_f.get("in_dim", 10))
-            saved_hid = int(arch_f.get("hidden_dim", 32))
-            if saved_in != 10 or not bool(arch_f.get("use_layernorm", False)):
-                logger.warning("Skipping legacy/incompatible clifford_feasibility: %s", arch_f)
-                return None
-            return RealFormFeasibilityNet(in_dim=saved_in, hidden_dim=saved_hid)
-
-        feas_net, man_f = _try_load_resume_checkpoint(
-            ckpt_store, "clifford_feasibility", _build_feas, device=device
-        )
-        if man_f is not None:
-            restored_currs.append(man_f.curriculum)
-
-        def _build_biv(
-            arch_b: dict[str, Any], gen_cl: CliffordRealFormGenerator = gen_cl
-        ) -> SpinEquivariantBivectorLayer | None:
-            if arch_b.get("signature", [2, 1]) != [2, 1] or arch_b.get("subalgebra", "sl2r") != "sl2r":
-                logger.warning("Skipping clifford_biv due to arch_config mismatch: %s", arch_b)
-                return None
-            alg21 = gen_cl.get_algebra((2, 1))
-            return SpinEquivariantBivectorLayer(alg21, c_in=3, c_out=3)
-
-        biv_layer, man_b = _try_load_resume_checkpoint(
-            ckpt_store, "clifford_biv_2_1_sl2r", _build_biv, device=device
-        )
-        if man_b is not None:
-            restored_currs.append(man_b.curriculum)
-
-        _restore_best_curriculum(gen_cl.curriculum, restored_currs)
-
-    out = await asyncio.to_thread(
-        train_clifford_bivector_and_feasibility,
-        gen_cl,
-        feas_net=feas_net,
-        biv_layer=biv_layer,
-        steps=steps if steps is not None else 120,
-        batch_size=batch_size if batch_size is not None else 32,
-        checkpoint_store=ckpt_store,
-    )
-    await asyncio.to_thread(_save_persisted_replay, gen_cl, ckpt_store.root, "clifford")
-    metrics: dict[str, Any] = {
-        "feasibility_acc": out["feasibility_acc"],
-        "bivector_loss": out["bivector_loss"],
-    }
-    for opt_k in ("ood_feasibility_acc", "rotor_equivariance_err", "spin21_rotor_equivariance_err"):
-        if opt_k in out:
-            metrics[opt_k] = out[opt_k]
-    return {
-        "ingested": ing,
-        "metrics": metrics,
-        "manifests": {k: asdict(v) for k, v in out["manifests"].items()},
-        "elapsed_sec": round(time.perf_counter() - t0, 3),
-    }, new_cursor
+__all__ = [
+    "_train_clifford_target",
+    "_train_qec_bp_target",
+    "_train_sindy_target",
+    "_train_su2_gnn_target",
+    "_train_yukawa_target",
+]
 
 
 async def _train_yukawa_target(

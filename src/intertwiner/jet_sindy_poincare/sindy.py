@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -26,6 +27,7 @@ from .models import CandidateInvariant, JetDataset
 from .symmetries import discover_symmetries_and_structure_constants
 
 __all__ = [
+    "InvariantScorerFn",
     "SINDyVectorField",
     "discover_symmetries_and_structure_constants",
     "discover_unnamed_invariants",
@@ -189,6 +191,47 @@ def fit_jet_sindy(
 # 5. Unnamed Conserved Invariant Discovery (dh/dt = 0 + Independence Filter)
 # =============================================================================
 
+InvariantScorerFn = Callable[
+    [CandidateInvariant, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    float,
+]
+
+
+def _score_and_rank_invariants(
+    verified_pool: list[tuple[CandidateInvariant, float]],
+    dataset: JetDataset,
+    invariant_scorer: InvariantScorerFn,
+    *,
+    pruner_min_prob: float | None,
+    max_invariants: int | None,
+    score_traj_idx: int,
+) -> list[CandidateInvariant]:
+    """Advisory neural pre-filter & priority ranking over SVD-verified candidates."""
+    t_idx = min(max(0, int(score_traj_idx)), len(dataset.x_list) - 1)
+    t_score = dataset.t_list[t_idx]
+    x_score = dataset.x_list[t_idx]
+    xdot_score = dataset.xdot_list[t_idx]
+    vf_norms = np.linalg.norm(xdot_score, axis=-1)
+
+    scored: list[tuple[float, CandidateInvariant]] = []
+    for cand, rel_drift in verified_pool:
+        h_traj, grad_traj = _eval_ast_and_grad(cand.expr, dataset.symbol_names, x_score)
+        dh_traj = np.sum(grad_traj * xdot_score, axis=-1)
+        g_norms = np.linalg.norm(grad_traj, axis=-1)
+        prob = float(invariant_scorer(cand, h_traj, dh_traj, g_norms, vf_norms, t_score))
+        prob_eff = prob if math.isfinite(prob) else 0.5
+        # Never prune exact algebraic invariants (rel_drift <= 1e-10)
+        if pruner_min_prob is not None and rel_drift > 1e-10 and prob_eff < pruner_min_prob:
+            continue
+        scored.append((prob_eff, cand))
+
+    scored.sort(key=lambda item: (-item[0], item[1].complexity_nodes, item[1].max_drift_dh_dt))
+    ranked = [cand for _, cand in scored]
+    if max_invariants is not None:
+        return ranked[:max_invariants]
+    return ranked
+
+
 def discover_unnamed_invariants(
     dataset: JetDataset,
     *,
@@ -197,6 +240,9 @@ def discover_unnamed_invariants(
     null_sv_tol: float = 1e-6,
     max_invariants: int | None = None,
     eval_trajectories_xdot: tuple[np.ndarray, np.ndarray] | None = None,
+    invariant_scorer: InvariantScorerFn | None = None,
+    pruner_min_prob: float | None = None,
+    score_traj_idx: int = 0,
 ) -> list[CandidateInvariant]:
     """
     Discover functionally independent conserved invariants h(x) with dh/dt = 0:
@@ -287,15 +333,21 @@ def discover_unnamed_invariants(
     probe_idx = np.linspace(0, X.shape[0] - 1, min(24, X.shape[0]), dtype=int)
     accepted_grads: list[np.ndarray] = []  # Each shape (n_probe, N)
     candidates: list[CandidateInvariant] = []
+    verified_pool: list[tuple[CandidateInvariant, float]] = []
     max_rel_drift_tol = max(1e-2, 100.0 * null_sv_tol)
+    pool_limit = (
+        max(max_invariants * 4, 16)
+        if (invariant_scorer is not None and max_invariants is not None)
+        else max_invariants
+    )
 
     X_eval, Xdot_eval = eval_trajectories_xdot if eval_trajectories_xdot is not None else (X, Xdot)
 
     for col_idx in tier_col_sets:
-        if max_invariants is not None and len(candidates) >= max_invariants:
+        if pool_limit is not None and len(candidates) >= pool_limit:
             break
         for sub_cols, norm_row in _tier_null_rows(col_idx):
-            if max_invariants is not None and len(candidates) >= max_invariants:
+            if pool_limit is not None and len(candidates) >= pool_limit:
                 break
 
             n_max = max(float(np.max(np.abs(norm_row))), 1e-15)
@@ -359,13 +411,22 @@ def discover_unnamed_invariants(
                     continue
 
             accepted_grads.append(grad_probe)
-            candidates.append(
-                CandidateInvariant(
-                    expr=expr_ast,
-                    complexity_nodes=n_nodes,
-                    max_drift_dh_dt=max_drift,
-                    is_hilbert_weyl_basis=all(e >= 0 for i in nz_idx for e in terms_eff[i].exponents),
-                )
+            cand = CandidateInvariant(
+                expr=expr_ast,
+                complexity_nodes=n_nodes,
+                max_drift_dh_dt=max_drift,
+                is_hilbert_weyl_basis=all(e >= 0 for i in nz_idx for e in terms_eff[i].exponents),
             )
+            candidates.append(cand)
+            verified_pool.append((cand, rel_drift))
 
+    if invariant_scorer is not None and verified_pool:
+        return _score_and_rank_invariants(
+            verified_pool,
+            dataset,
+            invariant_scorer,
+            pruner_min_prob=pruner_min_prob,
+            max_invariants=max_invariants,
+            score_traj_idx=score_traj_idx,
+        )
     return candidates

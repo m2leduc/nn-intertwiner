@@ -155,6 +155,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="BP iterations for QEC Tanner Neural BP (default: adopt checkpoint on --resume, else 8)",
     )
+    p_train.add_argument(
+        "--clifford-sig",
+        nargs="+",
+        default=None,
+        help=(
+            "Clifford signature(s) for SpinEquivariantBivectorLayer (target=clifford|all): "
+            "omit for default (2,1)/sl2r, 'cycle' to rotate canonical signatures, 'all' for full "
+            "catalog, or explicit p,q / p,q:subalgebra pairs (e.g. 3,0 3,1 10,0)."
+        ),
+    )
+    p_train.add_argument(
+        "--clifford-subalgebra",
+        default=None,
+        choices=["su2", "sl2r", "so4", "so31", "so22"],
+        help="Optional real subalgebra override for explicit --clifford-sig pairs",
+    )
     p_train.add_argument("--feedback-limit", type=_positive_int, default=64, help="Max counterexample rows per cycle")
     p_train.add_argument("--resume", action="store_true", help="Resume from latest checkpoint when available")
     p_train.add_argument(

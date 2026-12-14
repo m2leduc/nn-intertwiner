@@ -12,8 +12,13 @@ from intertwiner.rg_beta_generator import JetSpaceSample
 
 from .basis import build_basis_terms, eval_basis_and_jacobian
 from .models import DynamicalInvariantSpec, SymbolDecl, hash_dynamical_spec, pack_jet_trajectories
-from .poincare import AIPoincareResult, estimate_intrinsic_dimension_ai_poincare
+from .poincare import (
+    AIPoincareResult,
+    estimate_intrinsic_dimension_ai_poincare,
+    estimate_intrinsic_dimension_with_warm_start,
+)
 from .sindy import (
+    InvariantScorerFn,
     SINDyVectorField,
     discover_symmetries_and_structure_constants,
     discover_unnamed_invariants,
@@ -354,6 +359,7 @@ class JetDiscoveryArtifacts:
     canonical_hash: str
     ai_poincare: AIPoincareResult
     sindy_field: SINDyVectorField
+    amortized_dim_est: float | None = None
 
 def analyze_jet_trajectories(
     trajectories: Sequence[Sequence[JetSpaceSample]],
@@ -369,6 +375,9 @@ def analyze_jet_trajectories(
     min_invariants: int = 0,
     sym_poly_degree: int = 1,
     ai_poincare_steps: int = 1500,
+    amortized_dim_hint: float | None = None,
+    invariant_scorer: InvariantScorerFn | None = None,
+    pruner_min_prob: float | None = None,
     seed: int = 42,
     device: torch.device | None = None,
 ) -> JetDiscoveryArtifacts:
@@ -396,11 +405,13 @@ def analyze_jet_trajectories(
         else dataset.x_all
     )
 
-    poincare = estimate_intrinsic_dimension_ai_poincare(
+    poincare, clamped_hint = estimate_intrinsic_dimension_with_warm_start(
         X_manifold,
         train_steps=ai_poincare_steps,
+        amortized_dim_hint=amortized_dim_hint,
         seed=seed,
         device=device,
+        estimator_fn=estimate_intrinsic_dimension_ai_poincare,
     )
 
     sindy_field = fit_jet_sindy(
@@ -410,11 +421,19 @@ def analyze_jet_trajectories(
         backend=sindy_backend,
     )
 
+    traj_idx = manifold_traj_index if manifold_traj_index is not None else 0
+    amortized_gap = (
+        max(0, dataset.ambient_dim - int(round(clamped_hint))) if clamped_hint is not None else 0
+    )
+    inv_budget = max(min_invariants, poincare.invariant_count_gap, amortized_gap)
     invariants = discover_unnamed_invariants(
         dataset,
         max_poly_degree=invariant_poly_degree,
         include_inverse_couplings=include_inverse_invariants,
-        max_invariants=max(min_invariants, poincare.invariant_count_gap),
+        max_invariants=inv_budget,
+        invariant_scorer=invariant_scorer,
+        pruner_min_prob=pruner_min_prob,
+        score_traj_idx=traj_idx,
     )
 
     sym_gens, struct_consts = discover_symmetries_and_structure_constants(
@@ -423,7 +442,6 @@ def analyze_jet_trajectories(
         max_sym_degree=sym_poly_degree,
     )
 
-    traj_idx = manifold_traj_index if manifold_traj_index is not None else 0
     lyap = estimate_lyapunov_spectrum(dataset.t_list[traj_idx], dataset.x_list[traj_idx], sindy_field)
     koop = estimate_koopman_eigenvalues_edmd(dataset.t_list[traj_idx], dataset.x_list[traj_idx])
     betti = estimate_betti_numbers(X_manifold, backend="numpy")
@@ -449,4 +467,5 @@ def analyze_jet_trajectories(
         canonical_hash=hash_dynamical_spec(spec),
         ai_poincare=poincare,
         sindy_field=sindy_field,
+        amortized_dim_est=clamped_hint,
     )
