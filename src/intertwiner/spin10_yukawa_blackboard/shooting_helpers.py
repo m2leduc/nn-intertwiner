@@ -266,6 +266,7 @@ class YukawaAdaptiveHyperparams:
     rg_loop_order: Literal[1, 2] = 2
     rg_points_per_segment: int = 40
     intermediate_chain: Literal["PS_422", "PS_422D", "LR_3221", "LR_3221D"] | None = "PS_422"
+    include_sigma_15_2_2: bool | None = None
     enforce_hyper_k_10yr: bool = False
     g_gut: tuple[float, float, float] = (0.58071, 0.52302, 0.52400)
     lam_gut: float = 0.04
@@ -375,6 +376,11 @@ def _polish_secondary_sector_fit(
             max_mz_chi2_accept=cfg_hp.max_mz_chi2_accept,
             min_higgs_lambda_bound=cfg_hp.min_higgs_lambda_bound,
             intermediate_chain=cfg_hp.intermediate_chain,
+            include_sigma_15_2_2=(
+                cfg_hp.include_sigma_15_2_2
+                if cfg_hp.include_sigma_15_2_2 is not None
+                else (cfg_hp.intermediate_chain in ("PS_422", "PS_422D"))
+            ),
             enforce_hyper_k_10yr=cfg_hp.enforce_hyper_k_10yr,
         )
         if sec_rt.rg_result.hit_landau_pole:

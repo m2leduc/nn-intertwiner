@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     import torch
@@ -128,25 +128,24 @@ class GUTTargetBenchmarks:
         ordering: NeutrinoOrdering = "NO",
         *,
         weight_pmns_J: float = 0.0,
-        **overrides: float,
+        **overrides: Any,
     ) -> GUTTargetBenchmarks:
-        preset: dict[str, float] = dict(NUFIT60_PRESETS[ordering])
-        preset.update(overrides)
+        if ordering not in NUFIT60_PRESETS:
+            raise ValueError(
+                f"Unsupported neutrino ordering: {ordering!r} (expected 'NO' or 'IO')."
+            )
+        valid_fields = {f.name for f in dataclasses.fields(cls)} - {"ordering", "weight_pmns_J"}
+        unknown = sorted(set(overrides) - valid_fields)
+        if unknown:
+            raise TypeError(
+                f"{cls.__name__}.nufit60() got unexpected keyword argument(s): {', '.join(unknown)}"
+            )
+        kwargs: dict[str, Any] = dict(NUFIT60_PRESETS[ordering])
+        kwargs.update(overrides)
         return cls(
             ordering=ordering,
             weight_pmns_J=weight_pmns_J,
-            dm21_sq_ev2=preset["dm21_sq_ev2"],
-            dm3l_sq_ev2=preset["dm3l_sq_ev2"],
-            err_dm21_sq=preset["err_dm21_sq"],
-            err_dm3l_sq=preset["err_dm3l_sq"],
-            pmns_sin2_12=preset["pmns_sin2_12"],
-            pmns_sin2_23=preset["pmns_sin2_23"],
-            pmns_sin2_13=preset["pmns_sin2_13"],
-            err_pmns_sin2_12=preset["err_pmns_sin2_12"],
-            err_pmns_sin2_23=preset["err_pmns_sin2_23"],
-            err_pmns_sin2_13=preset["err_pmns_sin2_13"],
-            pmns_delta_cp_rad=preset["pmns_delta_cp_rad"],
-            err_pmns_delta_cp_rad=preset["err_pmns_delta_cp_rad"],
+            **kwargs,
         )
 
     def with_ordering(self, ordering: NeutrinoOrdering) -> GUTTargetBenchmarks:

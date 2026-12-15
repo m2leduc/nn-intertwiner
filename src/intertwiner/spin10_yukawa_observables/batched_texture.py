@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
+
 import torch
 import torch.nn as nn
 
@@ -49,6 +52,8 @@ class BatchedSpin10YukawaTexture(nn.Module):
         ordering: NeutrinoOrdering = "NO",
         include_type_ii: bool = False,
         v_ew_gev: float = 174.104,
+        min_mr1_gev: float = 1e9,
+        max_mr3_gev: float = 1e15,
         seed: int = 42,
     ) -> None:
         super().__init__()
@@ -60,6 +65,8 @@ class BatchedSpin10YukawaTexture(nn.Module):
         self.ordering: NeutrinoOrdering = ordering
         self.include_type_ii = include_type_ii
         self.v_ew_gev = v_ew_gev
+        self.min_mr1_gev = float(min_mr1_gev)
+        self.max_mr3_gev = float(max_mr3_gev)
         dev = extractor.device
 
         # Draw initial parameters on CPU first so identical seeds match across CPU & CUDA
@@ -165,6 +172,13 @@ class BatchedSpin10YukawaTexture(nn.Module):
         self.v120_re = nn.Parameter(0.05 * _randn(batch_size, 4))
         self.v120_im = nn.Parameter(0.05 * _randn(batch_size, 4))
 
+        # Tight intermediate-scale M_R3 cap (e.g. PS_422 / LR_3221 Stage-1 f_R perturbativity):
+        # seed log10_vR directly inside the perturbative [min_mr1_gev, max_mr3_gev] band and
+        # allocate half of batch slots near the H_u - 3 S_u ~ 0 Dirac-cancellation manifold
+        # (preserving all 8/16 M3 Sylvester sign sectors in both standard & cancellation halves).
+        if self.max_mr3_gev < 1e14:
+            self._init_tight_mr3_regime(_randn, dev)
+
         # Freeze inactive parameters cleanly per texture mode
         if mode == "M1_10_126":
             for p in (self.y126_off_re, self.y126_off_im, self.y120_re, self.y120_im, self.v120_re, self.v120_im):
@@ -175,6 +189,59 @@ class BatchedSpin10YukawaTexture(nn.Module):
         if not include_type_ii:
             self.log10_vL.requires_grad_(False)
             self.vL_phase.requires_grad_(False)
+
+    def _init_tight_mr3_regime(
+        self,
+        randn_fn: Callable[..., torch.Tensor],
+        dev: torch.device,
+    ) -> None:
+        """
+        Adapt initial parameters for tight intermediate-scale M_R3 caps (e.g. PS_422 / LR_3221):
+          1. Allocate half of batch slots near the H_u - 3 S_u ~ 0 Dirac-cancellation manifold
+             (Y10_33 ~ 1.07, |Y126_33| ~ 0.82, v10_u ~ 0.80, v126_u ~ +0.60 * s2) so m_t is
+             preserved while m_{nu_D,3} starts suppressed (required for both Type-I and Type-I+II
+             when M_R3 <= 10^{10-11} GeV).
+          2. Set log10_vR directly from each slot's max |Y126| so initial M_R3 lands strictly
+             inside [min_mr1_gev, 0.9 * max_mr3_gev] with ||f_R||_2 < sqrt(4*pi).
+        """
+        if (not math.isfinite(self.max_mr3_gev)) or self.max_mr3_gev <= 10.0:
+            return
+        B = self.batch_size
+        hi = math.log10(self.max_mr3_gev)
+        lo_raw = math.log10(max(self.min_mr1_gev, 10.0)) if math.isfinite(self.min_mr1_gev) else 9.0
+        lo = min(lo_raw, hi - 0.15)
+        upper_init = max(lo, hi - 0.05)
+
+        with torch.no_grad():
+            if B > 1:
+                if self.mode == "M3_10_126_120_scpv":
+                    n_full = 16 if self.include_type_ii else 8
+                    if B >= 2 * n_full:
+                        dirac_flags = [((b // n_full) % 2) == 1 for b in range(B)]
+                    else:
+                        dirac_flags = [b >= (B // 2) for b in range(B)]
+                else:
+                    dirac_flags = [b >= (B // 2) for b in range(B)]
+                dirac_mask = torch.tensor(dirac_flags, dtype=torch.bool, device=dev)
+                if bool(dirac_mask.any().item()):
+                    # Exact Cl(10,0) cancellation: (1/sqrt(8)) Y10_33 v10_u - (3/sqrt(24)) Y126_33 v126_u = 0
+                    # with Y10_33 > 0, v10_u > 0 requires sign(Y126_33 * v126_u) = +1.
+                    y126_3_dirac = -0.20 + 0.25 * randn_fn(B)
+                    y10_3_dirac = 1.07 * torch.exp(0.15 * randn_fn(B))
+                    v10_u_dirac = torch.clamp(0.80 + 0.08 * randn_fn(B), min=0.25)
+                    v126_u_dirac = (
+                        0.60 * self.y126_diag_signs[:, 2] * torch.exp(0.15 * randn_fn(B))
+                    )
+                    self.log_y126_diag[:, 2] = torch.where(dirac_mask, y126_3_dirac, self.log_y126_diag[:, 2])
+                    self.y10_re[:, 2] = torch.where(dirac_mask, y10_3_dirac, self.y10_re[:, 2])
+                    self.v10_u_scale.copy_(torch.where(dirac_mask, v10_u_dirac, self.v10_u_scale))
+                    self.v126_u_scale.copy_(torch.where(dirac_mask, v126_u_dirac, self.v126_u_scale))
+
+            y126_max = torch.exp(torch.clamp(self.log_y126_diag, -16.0, 2.0)).amax(dim=-1)
+            center = max(lo + 0.15, hi - 0.35) if (hi - lo) >= 0.40 else 0.5 * (lo + upper_init)
+            mr3_log_init = torch.clamp(center + 0.25 * randn_fn(B), min=lo, max=upper_init)
+            log10_vr_init = torch.clamp(mr3_log_init - torch.log10(y126_max), min=8.0, max=16.5)
+            self.log10_vR.copy_(log10_vr_init)
 
     @staticmethod
     def _pack_sym3(diag: torch.Tensor, off: torch.Tensor) -> torch.Tensor:
@@ -244,7 +311,7 @@ class BatchedSpin10YukawaTexture(nn.Module):
             if self.mode == "M3_10_126_120_scpv"
             else torch.exp(1j * self.v126_d_phase.to(torch.complex128))
         )
-        vR_gev = torch.pow(10.0, torch.clamp(self.log10_vR, 9.0, 16.5)).to(torch.complex128)
+        vR_gev = torch.pow(10.0, torch.clamp(self.log10_vR, 8.0, 16.5)).to(torch.complex128)
         v126_ew = (
             v_ew * v126_u.unsqueeze(-1) * ex.v126_Su.unsqueeze(0)
             + v_ew * (v126_d * phase_d).unsqueeze(-1) * ex.v126_Sd.unsqueeze(0)

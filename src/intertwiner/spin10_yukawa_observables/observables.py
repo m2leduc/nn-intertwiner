@@ -185,6 +185,7 @@ def compute_gut_chi2_loss(
     yukawas: dict[str, torch.Tensor | None] | None = None,
     masses: ExtractedMassMatrices | None = None,
     reg_weight: float = 10.0,
+    mr_reg_weight: float | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute per-candidate chi2 supporting both NO (dm31_sq > 0) and IO (dm32_sq < 0)."""
     if obs.ordering != target.ordering:
@@ -278,10 +279,20 @@ def compute_gut_chi2_loss(
             gram_sm = torch.matmul(y_sm, y_sm.conj().transpose(-1, -2))
             spec_sm = torch.sqrt(torch.clamp(torch.linalg.eigvalsh(gram_sm)[..., -1], min=0.0) + 1e-30)
             pen = pen + torch.relu(spec_sm - sm_bound) ** 2
-    pen = pen + torch.relu(math.log10(target.min_mr1_gev) - torch.log10(torch.clamp(obs.m_R_gev[..., 0], min=1.0))) ** 2
-    pen = pen + torch.relu(torch.log10(torch.clamp(obs.m_R_gev[..., 2], min=1.0)) - math.log10(target.max_mr3_gev)) ** 2
+    mr1_def = torch.relu(
+        math.log10(target.min_mr1_gev) - torch.log10(torch.clamp(obs.m_R_gev[..., 0], min=1.0))
+    )
+    mr3_exc = torch.relu(
+        torch.log10(torch.clamp(obs.m_R_gev[..., 2], min=1.0)) - math.log10(target.max_mr3_gev)
+    )
+    # Steep C^1-smooth barrier on M_R3 > max_mr3_gev: margin between 0.90*sqrt(4*pi)*v_R and
+    # the hard Stage-1 abort sqrt(4*pi)*v_R is only log10(1/0.90) = 0.0458 dex.
+    # Weight 2000 inside mr_pen (= 20,000 * exc^2 at reg_weight=10) gives ~42 at 0.046 dex and
+    # >45,000 at 1.5 dex, preventing Adam/L-BFGS from creeping past sqrt(4*pi)*v_R.
+    mr_pen = (mr1_def ** 2) + 2000.0 * (mr3_exc ** 2)
+    eff_mr_weight = reg_weight if mr_reg_weight is None else mr_reg_weight
 
-    total_loss = chi2_phys + reg_weight * pen
+    total_loss = chi2_phys + reg_weight * pen + eff_mr_weight * mr_pen
     return total_loss, {
         "chi2_total": chi2_phys,
         "chi2_u": chi2_u,
@@ -290,7 +301,7 @@ def compute_gut_chi2_loss(
         "chi2_ckm": chi2_ckm,
         "chi2_dm": chi2_dm,
         "chi2_pmns": chi2_pmns,
-        "penalty": pen,
+        "penalty": pen + mr_pen,
     }
 
 

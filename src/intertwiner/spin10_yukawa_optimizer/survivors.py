@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+import torch
 
 from intertwiner.spin10_yukawa_observables import (
     BatchedSpin10YukawaTexture,
@@ -132,4 +133,60 @@ def harvest_distinct_survivors(
     return tuple(_package_fit_result(mdl, config, target, 0.0) for mdl in picked_models)
 
 
-__all__ = ["harvest_distinct_survivors"]
+def _apply_m3_sign_sector_policy(
+    batched: BatchedSpin10YukawaTexture,
+    config: OptimizerConfig,
+    stage1_dev: torch.device,
+) -> None:
+    """Apply either diagnostic `locked_sign_sector` or soft `priority_sign_sectors` enrichment."""
+    if config.locked_sign_sector is not None:
+        s0, s1, s2, svl = config.locked_sign_sector
+        y_vec = [1.0 if s >= 0 else -1.0 for s in (s0, s1, s2)]
+        vl_val = (1.0 if svl >= 0 else -1.0) if config.include_type_ii else 1.0
+        with torch.no_grad():
+            old_s2 = batched.y126_diag_signs[:, 2].clone()
+            batched.y126_diag_signs.copy_(
+                torch.tensor([y_vec], dtype=torch.float64, device=stage1_dev).expand(config.batch_size, 3)
+            )
+            batched.v126_u_scale.mul_(old_s2 * batched.y126_diag_signs[:, 2])
+            batched.vL_sign.fill_(vl_val)
+        return
+
+    if not config.priority_sign_sectors:
+        return
+
+    # Preserve uniform coverage of all 8 y126 sectors (x both vL=+-1 for Type-I+II)
+    # in leading slots; enrich only the remaining tail slots evenly across priority sectors & vL=+-1.
+    n_full = 16 if config.include_type_ii else 8
+    n_uniform = min(
+        config.batch_size,
+        max(n_full, (config.batch_size // 2 // n_full) * n_full),
+    )
+    n_extra = config.batch_size - n_uniform
+    if n_extra <= 0:
+        return
+
+    prio = tuple(
+        (1.0 if s0 >= 0 else -1.0, 1.0 if s1 >= 0 else -1.0, 1.0 if s2 >= 0 else -1.0)
+        for s0, s1, s2 in config.priority_sign_sectors
+    )
+    n_prio = len(prio)
+    tail_y: list[list[float]] = []
+    tail_vl: list[float] = []
+    for i in range(n_extra):
+        s_vec = prio[i % n_prio]
+        vl_s = (1.0 if ((i // n_prio) % 2 == 0) else -1.0) if config.include_type_ii else 1.0
+        tail_y.append(list(s_vec))
+        tail_vl.append(vl_s)
+    with torch.no_grad():
+        old_s2 = batched.y126_diag_signs[n_uniform:, 2].clone()
+        batched.y126_diag_signs[n_uniform:].copy_(
+            torch.tensor(tail_y, dtype=torch.float64, device=stage1_dev)
+        )
+        batched.v126_u_scale[n_uniform:].mul_(old_s2 * batched.y126_diag_signs[n_uniform:, 2])
+        batched.vL_sign[n_uniform:].copy_(
+            torch.tensor(tail_vl, dtype=torch.float64, device=stage1_dev)
+        )
+
+
+__all__ = ["_apply_m3_sign_sector_policy", "harvest_distinct_survivors"]

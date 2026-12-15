@@ -344,6 +344,8 @@ def warm_start_batched_texture(
         ordering=target.ordering,
         include_type_ii=include_type_ii,
         v_ew_gev=target.v_ew_gev,
+        min_mr1_gev=target.min_mr1_gev,
+        max_mr3_gev=target.max_mr3_gev,
         seed=seed,
     ).to(dev)
 

@@ -90,7 +90,11 @@ def compute_invariant_features_from_vf(
                     ok = False
                     break
                 y = y + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
-                if (not np.all(np.isfinite(y))) or float(np.linalg.norm(y)) > 1e5:
+                if (
+                    (not np.all(np.isfinite(y)))
+                    or float(np.max(np.abs(y))) > 1e5
+                    or float(np.linalg.norm(y)) > 1e5
+                ):
                     ok = False
                     break
         if not ok:

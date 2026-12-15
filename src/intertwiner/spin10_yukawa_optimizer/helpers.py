@@ -152,6 +152,8 @@ def _reseed_stalled_candidates(
                 ordering=model.ordering,
                 include_type_ii=model.include_type_ii,
                 v_ew_gev=model.v_ew_gev,
+                min_mr1_gev=model.min_mr1_gev,
+                max_mr3_gev=model.max_mr3_gev,
                 seed=fresh_seed,
             ).to(model.extractor.device)
             if not nan_only_intrasector:
@@ -258,6 +260,8 @@ def _extract_single_candidate(
         ordering=batched.ordering,
         include_type_ii=batched.include_type_ii,
         v_ew_gev=batched.v_ew_gev,
+        min_mr1_gev=batched.min_mr1_gev,
+        max_mr3_gev=batched.max_mr3_gev,
     ).to(dev)
     with torch.no_grad():
         single.y126_diag_signs.copy_(batched.y126_diag_signs[idx : idx + 1].to(dev))

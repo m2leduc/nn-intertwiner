@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import math
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from intertwiner.clifford_bridge_proposer import hash_bridge_morphism
 from intertwiner.rg_gauge_yukawa_blackboard import verify_gut_boundary_at_mz
@@ -191,6 +192,45 @@ def merge_secondary_fits(
             pool[sec_k] = (s_idx, sec_fit, cur_target, cur_lam_gut)
 
 
+def resolve_sigma_15_flag(cfg_hp: YukawaAdaptiveHyperparams) -> bool:
+    """Enable Sigma(15,2,2) on PS_422/PS_422D by default to preserve 126bar Georgi-Jarlskog splitting."""
+    if cfg_hp.include_sigma_15_2_2 is not None:
+        return bool(cfg_hp.include_sigma_15_2_2)
+    return cfg_hp.intermediate_chain in ("PS_422", "PS_422D")
+
+
+@functools.lru_cache(maxsize=16)
+def _cached_stage1_mr3_cap(
+    chain: Any, include_sigma_15_2_2: bool, loop_order: int
+) -> float | None:
+    from intertwiner.spin10_unification_proton import solve_two_stage_unification
+
+    lo: Literal[1, 2] = 2 if loop_order == 2 else 1
+    unif = solve_two_stage_unification(
+        chain=chain,
+        include_sigma_15_2_2=include_sigma_15_2_2,
+        loop_order=lo,
+    )
+    if not unif.is_hierarchy_physical:
+        return None
+    a2r_inv = float(unif.alpha_inv_at_mi_above.get("SU2_R", 40.0))
+    g2r = math.sqrt((4.0 * math.pi) / max(a2r_inv, 1e-6))
+    v_r = float(unif.m_i_gev) / max(g2r, 1e-6)
+    return 0.90 * math.sqrt(4.0 * math.pi) * v_r
+
+
+def resolve_stage1_mr3_cap_gev(cfg_hp: YukawaAdaptiveHyperparams, default_cap: float = 1e15) -> float:
+    """Return UV M_R3 ceiling consistent with Stage-1 Majorana perturbativity ||f_R||_2 <= sqrt(4*pi)."""
+    if cfg_hp.intermediate_chain is None:
+        return default_cap
+    cap = _cached_stage1_mr3_cap(
+        cfg_hp.intermediate_chain, resolve_sigma_15_flag(cfg_hp), int(cfg_hp.rg_loop_order)
+    )
+    if cap is None or not math.isfinite(cap) or cap <= 0.0:
+        return default_cap
+    return min(default_cap, cap)
+
+
 def evaluate_rg_and_lepto_step(
     pkg: YukawaBridgePackage,
     *,
@@ -210,6 +250,7 @@ def evaluate_rg_and_lepto_step(
         max_mz_chi2_accept=cfg_hp.max_mz_chi2_accept,
         min_higgs_lambda_bound=cfg_hp.min_higgs_lambda_bound,
         intermediate_chain=cfg_hp.intermediate_chain,
+        include_sigma_15_2_2=resolve_sigma_15_flag(cfg_hp),
         enforce_hyper_k_10yr=cfg_hp.enforce_hyper_k_10yr,
     )
     if rt.rg_result.hit_landau_pole:
@@ -324,6 +365,8 @@ __all__ = [
     "evaluate_rg_and_lepto_step",
     "merge_secondary_fits",
     "resolve_repair_grid_key",
+    "resolve_sigma_15_flag",
+    "resolve_stage1_mr3_cap_gev",
     "select_repair_priority_sectors",
     "should_abort_stalled_shooting",
     "should_force_cold_start",

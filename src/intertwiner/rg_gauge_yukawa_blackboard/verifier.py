@@ -177,6 +177,7 @@ def verify_gut_boundary_at_mz(
     )
     unif_res: TwoStageUnificationResult | None = None
     pdecay_res: ProtonDecayReport | None = None
+    two_st_res: Any = None
 
     if intermediate_chain is not None:
         two_st = run_two_stage_coupled_gut_to_ir_rg(
@@ -190,6 +191,7 @@ def verify_gut_boundary_at_mz(
             decouple_rhns=True,
             ordering=ordering,
         )
+        two_st_res = two_st
         rg_res = two_st.coupled_rg
         unif_res = two_st.unification
         pdecay_res = two_st.proton_decay
@@ -325,6 +327,21 @@ def verify_gut_boundary_at_mz(
             rg_nonfinite += 1
     if rg_nonfinite > 0:
         sym_dict["RG_NonFinite_Observable_Count"] = Rat(rg_nonfinite)
+
+    if two_st_res is not None:
+        fr_n = float(getattr(two_st_res, "stage1_fR_norm_gut", 0.0))
+        if math.isfinite(fr_n) and fr_n > 0.0:
+            sym_dict["RG_Stage1_fR_Norm"] = rat_ast_bounded(fr_n, max_denom=1000, allow_nonfinite=False)
+        if not bool(getattr(two_st_res, "stage1_fR_perturbative", True)):
+            pert_cap = math.sqrt(4.0 * math.pi)
+            checks.append(
+                CommutingCheck(
+                    source_op="coupled_rg_stage1_fr_perturbativity",
+                    target_op=f"||f_R(M_GUT)||_2 <= {pert_cap:.3f}",
+                    discrepancy_norm=max(0.0, fr_n - pert_cap) if math.isfinite(fr_n) else 1e12,
+                    exact_symbolic_match=False,
+                )
+            )
 
     if unif_res is not None and pdecay_res is not None:
         u_checks, u_syms = build_unification_proton_bridge_checks(

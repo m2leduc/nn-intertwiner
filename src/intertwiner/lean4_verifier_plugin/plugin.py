@@ -60,6 +60,21 @@ class LeanRunReport:
     static_violations: tuple[dict[str, Any], ...] = ()
 
 
+_EXEC_ERR_TOKENS: tuple[str, ...] = (
+    "unknown package", "unknown module", "invalid .olean", "olean",
+    "elan:", "lake:", "toolchain", "no such file", "permission denied",
+    "unknown option", "failed to read", "cannot find",
+)
+
+
+def _is_lean_exec_env_error(report: LeanRunReport) -> bool:
+    """Detect non-proof CLI/loader/Lake environment errors before elaboration."""
+    if report.returncode == 0 or report.diagnostics or report.theorem_axioms or report.forbidden_axioms_found:
+        return False
+    blob = f"{report.stderr}\n{report.stdout}".lower()
+    return any(tok in blob for tok in _EXEC_ERR_TOKENS)
+
+
 def _is_warning_rejection(report: LeanRunReport) -> bool:
     """Return True when failure was caused by a compiler/linter warning (warnings-as-errors)."""
     if any(d.get("severity") == "warning" for d in report.diagnostics):
@@ -417,6 +432,22 @@ class Lean4VerifierPlugin:
                     },
                     elapsed_ms=elapsed,
                 )
+            if _is_lean_exec_env_error(report):
+                return GateEvaluationResult(
+                    target_hash=canonical_hash,
+                    verifier_engine="LEAN4",
+                    verdict="UNDECIDED",
+                    granted_state=None,
+                    checked_axioms=list(bundle.checked_axioms),
+                    proof_or_log_hash=report.proof_log_hash,
+                    counterexample_witness={
+                        "violation": "LEAN4_EXECUTION_ERROR",
+                        "returncode": report.returncode,
+                        "stderr_tail": report.stderr.strip()[-400:],
+                        "stdout_tail": report.stdout.strip()[-400:],
+                    },
+                    elapsed_ms=elapsed,
+                )
             if report.forbidden_axioms_found:
                 violation = "UNTRUSTED_AXIOM_DETECTED"
             elif _is_warning_rejection(report):
@@ -425,6 +456,18 @@ class Lean4VerifierPlugin:
                 violation = "MISSING_PROOF_OBLIGATION"
             else:
                 violation = "LEAN4_PROOF_REJECTED"
+            witness_out: dict[str, Any] = {
+                "violation": violation,
+                "returncode": report.returncode,
+                "forbidden_axioms": report.forbidden_axioms_found,
+                "missing_theorems": list(report.missing_theorems),
+                "diagnostics": report.diagnostics[:10],
+            }
+            if not report.diagnostics:
+                if report.stderr.strip():
+                    witness_out["stderr_tail"] = report.stderr.strip()[-400:]
+                if report.stdout.strip():
+                    witness_out["stdout_tail"] = report.stdout.strip()[-400:]
             return GateEvaluationResult(
                 target_hash=canonical_hash,
                 verifier_engine="LEAN4",
@@ -432,13 +475,7 @@ class Lean4VerifierPlugin:
                 granted_state=None,
                 checked_axioms=list(bundle.checked_axioms),
                 proof_or_log_hash=report.proof_log_hash,
-                counterexample_witness={
-                    "violation": violation,
-                    "returncode": report.returncode,
-                    "forbidden_axioms": report.forbidden_axioms_found,
-                    "missing_theorems": list(report.missing_theorems),
-                    "diagnostics": report.diagnostics[:10],
-                },
+                counterexample_witness=witness_out,
                 elapsed_ms=elapsed,
             )
 

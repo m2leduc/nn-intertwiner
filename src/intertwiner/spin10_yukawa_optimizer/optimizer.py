@@ -34,7 +34,7 @@ from .helpers import (
 )
 from .models import OptimizerConfig, YukawaFitResult
 from .packaging import _package_fit_result
-from .survivors import harvest_distinct_survivors
+from .survivors import _apply_m3_sign_sector_policy, harvest_distinct_survivors
 
 # =============================================================================
 # 5. Main 3-Stage Single-GPU Optimizer & Multi-Config Sweep Driver
@@ -44,58 +44,6 @@ from .survivors import harvest_distinct_survivors
 # outperforms cuSOLVER batched SVD on consumer GPUs; larger batches stay on CUDA
 # so datacenter FP64 GPUs (A100/H100) scale naturally.
 STAGE1_CPU_MAX_BATCH_SIZE: int = 256
-
-
-def _apply_m3_sign_sector_policy(
-    batched: BatchedSpin10YukawaTexture,
-    config: OptimizerConfig,
-    stage1_dev: torch.device,
-) -> None:
-    """Apply either diagnostic `locked_sign_sector` or soft `priority_sign_sectors` enrichment."""
-    if config.locked_sign_sector is not None:
-        s0, s1, s2, svl = config.locked_sign_sector
-        y_vec = [1.0 if s >= 0 else -1.0 for s in (s0, s1, s2)]
-        vl_val = (1.0 if svl >= 0 else -1.0) if config.include_type_ii else 1.0
-        with torch.no_grad():
-            batched.y126_diag_signs.copy_(
-                torch.tensor([y_vec], dtype=torch.float64, device=stage1_dev).expand(config.batch_size, 3)
-            )
-            batched.vL_sign.fill_(vl_val)
-        return
-
-    if not config.priority_sign_sectors:
-        return
-
-    # Preserve uniform coverage of all 8 y126 sectors (x both vL=+-1 for Type-I+II)
-    # in leading slots; enrich only the remaining tail slots evenly across priority sectors & vL=+-1.
-    n_full = 16 if config.include_type_ii else 8
-    n_uniform = min(
-        config.batch_size,
-        max(n_full, (config.batch_size // 2 // n_full) * n_full),
-    )
-    n_extra = config.batch_size - n_uniform
-    if n_extra <= 0:
-        return
-
-    prio = tuple(
-        (1.0 if s0 >= 0 else -1.0, 1.0 if s1 >= 0 else -1.0, 1.0 if s2 >= 0 else -1.0)
-        for s0, s1, s2 in config.priority_sign_sectors
-    )
-    n_prio = len(prio)
-    tail_y: list[list[float]] = []
-    tail_vl: list[float] = []
-    for i in range(n_extra):
-        s_vec = prio[i % n_prio]
-        vl_s = (1.0 if ((i // n_prio) % 2 == 0) else -1.0) if config.include_type_ii else 1.0
-        tail_y.append(list(s_vec))
-        tail_vl.append(vl_s)
-    with torch.no_grad():
-        batched.y126_diag_signs[n_uniform:].copy_(
-            torch.tensor(tail_y, dtype=torch.float64, device=stage1_dev)
-        )
-        batched.vL_sign[n_uniform:].copy_(
-            torch.tensor(tail_vl, dtype=torch.float64, device=stage1_dev)
-        )
 
 
 def optimize_spin10_yukawa_texture(
@@ -147,6 +95,8 @@ def optimize_spin10_yukawa_texture(
             ordering=config.ordering,
             include_type_ii=config.include_type_ii,
             v_ew_gev=target.v_ew_gev,
+            min_mr1_gev=target.min_mr1_gev,
+            max_mr3_gev=target.max_mr3_gev,
             seed=config.seed + 313,
         ).to(dev)
         # Apply M3 sign-sector policy to fresh random candidates BEFORE scoring;
@@ -238,6 +188,8 @@ def optimize_spin10_yukawa_texture(
             ordering=config.ordering,
             include_type_ii=config.include_type_ii,
             v_ew_gev=target.v_ew_gev,
+            min_mr1_gev=target.min_mr1_gev,
+            max_mr3_gev=target.max_mr3_gev,
             seed=config.seed,
         ).to(stage1_dev)
         if config.mode == "M3_10_126_120_scpv":
@@ -252,6 +204,8 @@ def optimize_spin10_yukawa_texture(
             ordering=config.ordering,
             include_type_ii=config.include_type_ii,
             v_ew_gev=target.v_ew_gev,
+            min_mr1_gev=target.min_mr1_gev,
+            max_mr3_gev=target.max_mr3_gev,
             seed=config.seed,
         ).to(stage1_dev)
         single_warm.load_state_dict(init_state_dict, strict=True)
@@ -290,10 +244,16 @@ def optimize_spin10_yukawa_texture(
             opt.zero_grad()
             masses, d = batched.forward_with_yukawas()
             obs = compute_flavor_observables(masses, ordering=target.ordering)
-            # Mild regularizer ramp during first 20% of Adam lets hierarchy align first
+            # Mild regularizer ramp during first 20% of Adam lets hierarchy align first,
+            # while keeping the M_R1/M_R3 feasibility barrier active at full weight from step 1
+            # so early neutrino gradients cannot push candidates into non-perturbative M_R3 basins.
             ramp = min(1.0, step / max(1.0, 0.2 * config.adam_steps))
             loss_vec, _ = compute_gut_chi2_loss(
-                obs, target, yukawas=d, reg_weight=config.reg_weight * ramp
+                obs,
+                target,
+                yukawas=d,
+                reg_weight=config.reg_weight * ramp,
+                mr_reg_weight=config.reg_weight,
             )
             last_loss_vec = loss_vec.detach()
 

@@ -1683,3 +1683,156 @@ def test_pdg_m_betabeta_and_four_quadrant_delta_cp_reconstruction() -> None:
             + (s13**2) * m_vals[2] * complex(math.cos(a31 - 2.0 * delta_true), math.sin(a31 - 2.0 * delta_true))
         )
         assert float(obs.m_betabeta_ev[0].item()) == pytest.approx(m_bb_analytic, rel=1e-10, abs=1e-12)
+
+
+def test_tight_mr3_cap_initialization_and_state_dict_invariance() -> None:
+    dev = torch.device("cpu")
+    ex = DifferentiableSpin10MassExtractor(Spin10YukawaBasis(device=dev))
+
+    # 1. Default max_mr3_gev=1e15 preserves bit-for-bit parameter initialization & state_dict keys.
+    m_def_a = BatchedSpin10YukawaTexture(ex, batch_size=4, mode="M3_10_126_120_scpv", seed=19)
+    m_def_b = BatchedSpin10YukawaTexture(
+        ex, batch_size=4, mode="M3_10_126_120_scpv", min_mr1_gev=1e9, max_mr3_gev=1e15, seed=19
+    )
+    assert list(m_def_a.state_dict().keys()) == list(m_def_b.state_dict().keys())
+    for k in m_def_a.state_dict():
+        torch.testing.assert_close(m_def_a.state_dict()[k], m_def_b.state_dict()[k], rtol=0.0, atol=0.0)
+
+    # 2. Tight Stage-1 caps (PS_422 & LR_3221) initialize all slots strictly below max_mr3_gev,
+    #    populate the H_u - 3 S_u ~ 0 Dirac-cancellation half, and preserve stateless state_dict round-trip.
+    for cap_gev in (1.54e11, 1.92e10):
+        mdl = BatchedSpin10YukawaTexture(
+            ex,
+            batch_size=32,
+            mode="M3_10_126_120_scpv",
+            ordering="NO",
+            include_type_ii=True,
+            min_mr1_gev=1e9,
+            max_mr3_gev=cap_gev,
+            seed=23,
+        )
+        assert list(mdl.state_dict().keys()) == list(m_def_a.state_dict().keys())
+        with torch.no_grad():
+            masses = mdl()
+            obs = compute_flavor_observables(masses, ordering="NO")
+            assert bool((obs.m_R_gev[:, 2] <= cap_gev).all().item())
+            assert bool((obs.m_R_gev[:, 2] >= 0.99e9).all().item())
+
+            # Slots [16:32] are seeded on the H_u - 3 S_u ~ 0 Dirac-cancellation manifold
+            ratio_std = (torch.abs(masses.M_nu_D[:16, 2, 2]) / torch.clamp(torch.abs(masses.M_u[:16, 2, 2]), min=1e-12))
+            ratio_dirac = (torch.abs(masses.M_nu_D[16:, 2, 2]) / torch.clamp(torch.abs(masses.M_u[16:, 2, 2]), min=1e-12))
+            assert float(ratio_dirac.median().item()) < 0.6
+            assert float(ratio_dirac.median().item()) < float(ratio_std.median().item())
+
+            # Round-trip slot 17 into a default-constructed batch_size=1 texture (as in cpu_pool / codec)
+            single = BatchedSpin10YukawaTexture(
+                ex, batch_size=1, mode="M3_10_126_120_scpv", ordering="NO", include_type_ii=True
+            )
+            slot_sd = {k: v[17:18].clone() for k, v in mdl.state_dict().items()}
+            single.load_state_dict(slot_sd, strict=True)
+            m_rec = single()
+            torch.testing.assert_close(m_rec.M_u[0], masses.M_u[17], rtol=0.0, atol=1e-13)
+            torch.testing.assert_close(m_rec.M_nu_D[0], masses.M_nu_D[17], rtol=0.0, atol=1e-13)
+            torch.testing.assert_close(m_rec.M_R[0], masses.M_R[17], rtol=0.0, atol=1e-13)
+
+
+def test_mr3_barrier_scaling_and_unramped_mr_reg_weight() -> None:
+    dev = torch.device("cpu")
+    ex = DifferentiableSpin10MassExtractor(Spin10YukawaBasis(device=dev))
+    cap_gev = 1.54e11
+    tgt = dataclasses.replace(GUTTargetBenchmarks.nufit60("NO"), max_mr3_gev=cap_gev)
+
+    mdl = BatchedSpin10YukawaTexture(
+        ex, batch_size=1, mode="M1_10_126", ordering="NO", min_mr1_gev=1e9, max_mr3_gev=cap_gev, seed=7
+    )
+    with torch.no_grad():
+        masses_base, d_base = mdl.forward_with_yukawas()
+        obs_base = compute_flavor_observables(masses_base, ordering="NO")
+        # Construct exact M_R singular values at the cap (0 overshoot) and +0.05 dex above cap
+        m_r_in = torch.tensor([[2e9, 2e10, cap_gev]], dtype=torch.float64)
+        m_r_over = torch.tensor([[2e9, 2e10, cap_gev * (10.0 ** 0.05)]], dtype=torch.float64)
+        obs_in = dataclasses.replace(obs_base, m_R_gev=m_r_in)
+        obs_over = dataclasses.replace(obs_base, m_R_gev=m_r_over)
+
+        loss_in, brk_in = compute_gut_chi2_loss(obs_in, tgt, yukawas=None, reg_weight=10.0)
+        loss_over, brk_over = compute_gut_chi2_loss(obs_over, tgt, yukawas=None, reg_weight=10.0)
+        assert float(brk_in["penalty"][0].item()) == pytest.approx(0.0, rel=0.0, abs=1e-15)
+        assert float(loss_in[0].item()) == pytest.approx(float(brk_in["chi2_total"][0].item()), rel=1e-12)
+        expected_mr_pen = 2000.0 * (0.05 ** 2)
+        assert float(brk_over["penalty"][0].item()) == pytest.approx(expected_mr_pen, rel=1e-6)
+        assert float((loss_over - brk_over["chi2_total"])[0].item()) == pytest.approx(
+            10.0 * expected_mr_pen, rel=1e-6
+        )
+
+        # Un-ramped mr_reg_weight stays active even when reg_weight=0.0 (early Adam step)
+        loss_unramped, brk_unramped = compute_gut_chi2_loss(
+            obs_over, tgt, yukawas=d_base, reg_weight=0.0, mr_reg_weight=10.0
+        )
+        assert float((loss_unramped - brk_unramped["chi2_total"])[0].item()) == pytest.approx(
+            10.0 * expected_mr_pen, rel=1e-6
+        )
+
+
+def test_optimizer_respects_stage1_ps422_mr3_perturbativity_cap() -> None:
+    from intertwiner.spin10_unification_proton import run_two_stage_coupled_gut_to_ir_rg
+    from intertwiner.spin10_yukawa_blackboard.models import (
+        YukawaAcceptanceGates,
+        package_yukawa_fit_as_bridge,
+    )
+    from intertwiner.spin10_yukawa_blackboard.proposal_policy import resolve_stage1_mr3_cap_gev
+    from intertwiner.spin10_yukawa_blackboard.shooting_helpers import YukawaAdaptiveHyperparams
+
+    dev = torch.device("cpu")
+    ex = DifferentiableSpin10MassExtractor(Spin10YukawaBasis(device=dev))
+    hp = YukawaAdaptiveHyperparams(intermediate_chain="PS_422", include_sigma_15_2_2=True)
+    cap_gev = resolve_stage1_mr3_cap_gev(hp)
+    tgt = dataclasses.replace(GUTTargetBenchmarks.nufit60("NO"), max_mr3_gev=cap_gev)
+
+    cfg = OptimizerConfig(
+        mode="M3_10_126_120_scpv",
+        ordering="NO",
+        include_type_ii=False,
+        batch_size=16,
+        adam_steps=120,
+        top_k_polish=2,
+        lbfgs_steps=30,
+        basin_hops=0,
+        seed=1001,
+    )
+    fit = optimize_spin10_yukawa_texture(ex, cfg, base_target=tgt)
+    pkg = package_yukawa_fit_as_bridge(ex, fit, target=tgt, gates=YukawaAcceptanceGates())
+    res = run_two_stage_coupled_gut_to_ir_rg(
+        pkg.boundary_export,
+        chain="PS_422",
+        include_sigma_15_2_2=True,
+        loop_order=2,
+        points_per_segment=12,
+        ordering="NO",
+    )
+    assert res.stage1_fR_perturbative is True
+    assert res.stage1_fR_norm_gut <= math.sqrt(4.0 * math.pi)
+    assert res.coupled_rg.hit_landau_pole is False
+    assert res.stage1_violation is None
+
+
+def test_nufit60_forwards_all_field_overrides_and_rejects_unknown_keys() -> None:
+    tgt = GUTTargetBenchmarks.nufit60(
+        "IO",
+        weight_pmns_J=1.0,
+        max_mr3_gev=1.54e11,
+        min_mr1_gev=2.5e9,
+        max_yukawa_entry=2.5,
+        dm21_sq_ev2=7.40e-5,
+    )
+    assert tgt.ordering == "IO"
+    assert tgt.weight_pmns_J == pytest.approx(1.0)
+    assert tgt.max_mr3_gev == pytest.approx(1.54e11)
+    assert tgt.min_mr1_gev == pytest.approx(2.5e9)
+    assert tgt.max_yukawa_entry == pytest.approx(2.5)
+    assert tgt.dm21_sq_ev2 == pytest.approx(7.40e-5)
+
+    with pytest.raises(TypeError, match="unexpected keyword argument.*not_a_real_field"):
+        GUTTargetBenchmarks.nufit60("NO", not_a_real_field=1.0)
+
+    with pytest.raises(ValueError, match="Unsupported neutrino ordering"):
+        GUTTargetBenchmarks.nufit60("BAD")  # type: ignore[arg-type]

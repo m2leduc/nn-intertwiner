@@ -61,6 +61,7 @@ from .proposal_policy import (
     evaluate_rg_and_lepto_step,
     merge_secondary_fits,
     resolve_repair_grid_key,
+    resolve_stage1_mr3_cap_gev,
     select_repair_priority_sectors,
     should_abort_stalled_shooting,
     should_force_cold_start,
@@ -151,12 +152,13 @@ class YukawaProposalAddon:
                 weight_pmns_J=w_cp,
                 max_yukawa_entry=max(1.5, math.sqrt(4.0 * math.pi) - cfg_hp.yukawa_safety_margin),
             )
-        # Always sync current per-config perturbativity safety margin
+        # Always sync current per-config perturbativity safety margin & Stage-1 M_R3 ceiling
         cur = self.targets_by_config[key]
         return dataclasses.replace(
             cur,
             weight_pmns_J=w_cp,
             max_yukawa_entry=max(1.5, math.sqrt(4.0 * math.pi) - cfg_hp.yukawa_safety_margin),
+            max_mr3_gev=resolve_stage1_mr3_cap_gev(cfg_hp, default_cap=cur.max_mr3_gev),
         )
 
     def build_config_for_round(
@@ -289,7 +291,7 @@ class YukawaProposalAddon:
 
         escape_basin_codes = {
             "LEPTOGENESIS_WRONG_BARYON_SIGN", "LEPTOGENESIS_INSUFFICIENT_ETA_B",
-            "LEPTOGENESIS_SCALE_TOO_LOW", "SUB_GUT_MR_EXCEEDED",
+            "LEPTOGENESIS_SCALE_TOO_LOW", "SUB_GUT_MR_EXCEEDED", "RG_LANDAU_POLE_HIT",
             "COSMO_DESI_SUM_MNU_EXCEEDED", "COSMO_PLANCK_SUM_MNU_EXCEEDED",
             "COSMO_KAMLAND_ZEN_MBB_EXCLUDED", "COSMO_LEGEND_200_MBB_EXCLUDED",
         }
