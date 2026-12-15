@@ -177,6 +177,7 @@ def _cmd_search(args: argparse.Namespace) -> None:
         max_chi2_accept=args.max_chi2,
         max_mz_chi2_accept=args.max_mz_chi2,
         intermediate_chain=None if args.chain == "none" else args.chain,
+        threshold_eta_budget=float(getattr(args, "threshold_eta", 0.0)),
         sum_mnu_policy=args.sum_mnu_policy,
         sum_mnu_policy_io=args.sum_mnu_policy_io,
     )

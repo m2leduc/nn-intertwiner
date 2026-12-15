@@ -100,6 +100,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Two-stage intermediate breaking chain (or 'none' for 1-stage SM)",
     )
     p_search.add_argument(
+        "--threshold-eta",
+        type=_non_negative_float,
+        default=0.0,
+        help="Weinberg-Hall heavy-scalar log-mass splitting budget max_S |ln(M_S/M_scale)| (0.0 = strict zero-threshold)",
+    )
+    p_search.add_argument(
         "--sum-mnu-policy",
         default="desi_dr2_lcdm",
         choices=["desi_dr2_lcdm", "desi_dr2_lensing", "planck_2018", "desi_dr2_w0wa"],

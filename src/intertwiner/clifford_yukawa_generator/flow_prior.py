@@ -91,6 +91,12 @@ def _validate_yukawa_flow_warm_starts(
             hybrid_chi2 = torch.cat([chi2_f[:n_half], chi2_r[: n_val_samples - n_half]], dim=0)
             finite_h = hybrid_chi2[torch.isfinite(hybrid_chi2)]
 
+            finite_mr3 = obs_f.m_R_gev[:, 2][torch.isfinite(obs_f.m_R_gev[:, 2]) & (obs_f.m_R_gev[:, 2] > 0.0)]
+            med_log10_mr3 = (
+                float(torch.median(torch.log10(finite_mr3)).item())
+                if finite_mr3.numel()
+                else float("inf")
+            )
             warm_val[ord_name] = {
                 "median_chi2_gut": float(torch.median(finite_f).item()) if finite_f.numel() else float("inf"),
                 "best_chi2_gut": float(torch.min(finite_f).item()) if finite_f.numel() else float("inf"),
@@ -108,6 +114,7 @@ def _validate_yukawa_flow_warm_starts(
                 ),
                 "perturbative_frac": float((max_y_f < pert_limit).to(torch.float64).mean().item()),
                 "sample_pairwise_l2_std": float(pdist.std().item()) if pdist.numel() > 1 else 0.0,
+                "median_log10_mr3": med_log10_mr3,
             }
     return warm_val
 
@@ -282,6 +289,7 @@ def train_yukawa_flow_prior(
                 ("hybrid_median_chi2", "hybrid_median_chi2_gut"),
                 ("pert_frac", "perturbative_frac"),
                 ("l2_std", "sample_pairwise_l2_std"),
+                ("median_log10_mr3", "median_log10_mr3"),
             ):
                 val_f = vm[key]
                 if math.isfinite(val_f):

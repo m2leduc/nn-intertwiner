@@ -199,13 +199,29 @@ def resolve_sigma_15_flag(cfg_hp: YukawaAdaptiveHyperparams) -> bool:
     return cfg_hp.intermediate_chain in ("PS_422", "PS_422D")
 
 
-@functools.lru_cache(maxsize=16)
+@functools.lru_cache(maxsize=32)
 def _cached_stage1_mr3_cap(
-    chain: Any, include_sigma_15_2_2: bool, loop_order: int
+    chain: Any,
+    include_sigma_15_2_2: bool,
+    loop_order: int,
+    threshold_eta_budget: float = 0.0,
+    enforce_hyper_k_10yr: bool = False,
 ) -> float | None:
-    from intertwiner.spin10_unification_proton import solve_two_stage_unification
+    from intertwiner.spin10_unification_proton import (
+        solve_optimal_threshold_envelope,
+        solve_two_stage_unification,
+    )
 
     lo: Literal[1, 2] = 2 if loop_order == 2 else 1
+    if threshold_eta_budget > 0.0:
+        env = solve_optimal_threshold_envelope(
+            chain=chain,
+            eta_budget=threshold_eta_budget,
+            include_sigma_15_2_2=include_sigma_15_2_2,
+            loop_order=lo,
+            enforce_hyper_k_10yr=enforce_hyper_k_10yr,
+        )
+        return env.stage1_mr3_cap_gev if env.unification.is_hierarchy_physical else None
     unif = solve_two_stage_unification(
         chain=chain,
         include_sigma_15_2_2=include_sigma_15_2_2,
@@ -224,7 +240,11 @@ def resolve_stage1_mr3_cap_gev(cfg_hp: YukawaAdaptiveHyperparams, default_cap: f
     if cfg_hp.intermediate_chain is None:
         return default_cap
     cap = _cached_stage1_mr3_cap(
-        cfg_hp.intermediate_chain, resolve_sigma_15_flag(cfg_hp), int(cfg_hp.rg_loop_order)
+        cfg_hp.intermediate_chain,
+        resolve_sigma_15_flag(cfg_hp),
+        int(cfg_hp.rg_loop_order),
+        float(cfg_hp.threshold_eta_budget),
+        bool(cfg_hp.enforce_hyper_k_10yr),
     )
     if cap is None or not math.isfinite(cap) or cap <= 0.0:
         return default_cap
@@ -252,6 +272,7 @@ def evaluate_rg_and_lepto_step(
         intermediate_chain=cfg_hp.intermediate_chain,
         include_sigma_15_2_2=resolve_sigma_15_flag(cfg_hp),
         enforce_hyper_k_10yr=cfg_hp.enforce_hyper_k_10yr,
+        threshold_eta_budget=cfg_hp.threshold_eta_budget,
     )
     if rt.rg_result.hit_landau_pole:
         return rt

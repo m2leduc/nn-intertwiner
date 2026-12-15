@@ -42,6 +42,15 @@ from .stage1_rge import (
     match_gut_boundary_to_stage1,
     match_stage1_to_sm_state,
 )
+from .thresholds import (
+    HeavyThresholdSpec,
+    HiggsThresholdSector,
+    ThresholdEnvelopeSolution,
+    compute_weinberg_hall_shifts,
+    list_heavy_gut_scalars,
+    list_heavy_mi_scalars,
+    solve_optimal_threshold_envelope,
+)
 from .unification import TwoStageUnificationResult, solve_two_stage_unification
 
 __all__ = [
@@ -51,6 +60,8 @@ __all__ = [
     'HBAR_GEV_YR',
     'HYPER_K_10YR_TAU_E_PI0_YR',
     'HYPER_K_20YR_TAU_E_PI0_YR',
+    'HeavyThresholdSpec',
+    'HiggsThresholdSector',
     'HyperKStatus',
     'IntermediateChain',
     'M_PI0_GEV',
@@ -65,6 +76,7 @@ __all__ = [
     'SUPER_K_TAU_MU_PI0_YR',
     'SUPER_K_TAU_NU_PIPLUS_YR',
     'Stage1IntermediateState',
+    'ThresholdEnvelopeSolution',
     'TwoStageCoupledRGResult',
     'TwoStageUnificationResult',
     '_short_distance_rg_factor',
@@ -76,10 +88,14 @@ __all__ = [
     'compute_lr_stage1_betas',
     'compute_proton_decay_e_pi0',
     'compute_ps_stage1_betas',
+    'compute_weinberg_hall_shifts',
     'integrate_stage1_rg',
+    'list_heavy_gut_scalars',
+    'list_heavy_mi_scalars',
     'match_gut_boundary_to_stage1',
     'match_stage1_to_sm_state',
     'run_two_stage_coupled_gut_to_ir_rg',
+    'solve_optimal_threshold_envelope',
     'solve_two_stage_unification',
     'su_irrep',
     'u1_irrep',

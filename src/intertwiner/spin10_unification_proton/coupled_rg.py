@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -26,6 +27,7 @@ from .stage1_rge import (
     match_gut_boundary_to_stage1,
     match_stage1_to_sm_state,
 )
+from .thresholds import solve_optimal_threshold_envelope
 from .unification import (
     TwoStageUnificationResult,
     _match_gut_to_intermediate,
@@ -47,6 +49,8 @@ class TwoStageCoupledRGResult:
     stage1_fR_perturbative: bool = True
     stage1_violation: str | None = None
     stage1_final_state: Stage1IntermediateState | None = None
+    threshold_eta_budget: float = 0.0
+    threshold_eta_max_used: float = 0.0
 
 
 def _decouple_rhns_above_scale(
@@ -95,6 +99,8 @@ def _evolve_two_stage_once(
     include_msbar_matching: bool,
     points_per_segment: int,
     decouple_rhns: bool,
+    threshold_shifts_gut: Sequence[float] | None = None,
+    threshold_shifts_mi: Sequence[float] | None = None,
 ) -> tuple[
     list[CoupledRGState],
     list[ThresholdDecouplingEvent],
@@ -110,7 +116,10 @@ def _evolve_two_stage_once(
     t_mz = math.log(M_Z_GEV)
     int_sys = unif.intermediate_beta_system
     a_int_gut = _match_gut_to_intermediate(
-        chain, unif.alpha_gut_inv, include_msbar_matching=include_msbar_matching
+        chain,
+        unif.alpha_gut_inv,
+        include_msbar_matching=include_msbar_matching,
+        threshold_shifts_gut=threshold_shifts_gut,
     )
 
     st1_gut, fR_norm_gut, is_fR_pert = match_gut_boundary_to_stage1(
@@ -165,7 +174,10 @@ def _evolve_two_stage_once(
     # M_R(M_I) = f_R(M_I) * v_R is formed here; any RHN with M_Rk(M_I) >= M_I decouples AT M_I.
     thresholds: list[ThresholdDecouplingEvent] = []
     cur_state = match_stage1_to_sm_state(
-        st1_mi, include_msbar_matching=include_msbar_matching, lam_sm=lam_mi
+        st1_mi,
+        include_msbar_matching=include_msbar_matching,
+        lam_sm=lam_mi,
+        threshold_shifts_mi=threshold_shifts_mi,
     )
     all_states: list[CoupledRGState] = list(upper_states[:-1]) + [cur_state]
     cur_state = _decouple_rhns_above_scale(
@@ -220,8 +232,12 @@ def run_two_stage_coupled_gut_to_ir_rg(
     points_per_segment: int = 40,
     decouple_rhns: bool = True,
     super_k_bound_yr: float = SUPER_K_TAU_E_PI0_YR,
+    enforce_hyper_k_10yr: bool = False,
     ordering: Literal["NO", "IO"] = "NO",
     yukawa_unification_iters: int = 4,
+    threshold_eta_budget: float = 0.0,
+    threshold_shifts_gut: Sequence[float] | None = None,
+    threshold_shifts_mi: Sequence[float] | None = None,
 ) -> TwoStageCoupledRGResult:
     """
     Full two-stage Spin(10) unification + coupled bidoublet/Majorana/seesaw evolution:
@@ -244,6 +260,23 @@ def run_two_stage_coupled_gut_to_ir_rg(
 
     max_outer = max(1, yukawa_unification_iters) if loop_order == 2 else 1
     yuk_shift = np.zeros(3, dtype=np.float64)
+    ts_gut = tuple(float(v) for v in threshold_shifts_gut) if threshold_shifts_gut is not None else None
+    ts_mi = tuple(float(v) for v in threshold_shifts_mi) if threshold_shifts_mi is not None else None
+    eta_max_used = 0.0
+    if ts_gut is None and ts_mi is None and threshold_eta_budget > 0.0:
+        env = solve_optimal_threshold_envelope(
+            chain=chain,
+            eta_budget=threshold_eta_budget,
+            include_sigma_15_2_2=include_sigma_15_2_2,
+            complex_bidoublet=complex_bidoublet,
+            loop_order=loop_order,
+            g_mz=g_mz,
+            min_tau_p_yr=super_k_bound_yr,
+            enforce_hyper_k_10yr=enforce_hyper_k_10yr,
+        )
+        ts_gut = env.threshold_shifts_gut
+        ts_mi = env.threshold_shifts_mi
+        eta_max_used = env.spec.max_abs_eta_used()
     unif = solve_two_stage_unification(
         chain=chain,
         complex_bidoublet=complex_bidoublet,
@@ -251,6 +284,8 @@ def run_two_stage_coupled_gut_to_ir_rg(
         g_mz=g_mz,
         loop_order=loop_order,
         include_msbar_matching=include_msbar_matching,
+        threshold_shifts_gut=ts_gut,
+        threshold_shifts_mi=ts_mi,
     )
 
     all_states: list[CoupledRGState] = []
@@ -272,6 +307,8 @@ def run_two_stage_coupled_gut_to_ir_rg(
                 g_mz=g_mz,
                 loop_order=loop_order,
                 include_msbar_matching=include_msbar_matching,
+                threshold_shifts_gut=ts_gut,
+                threshold_shifts_mi=ts_mi,
                 sm_yukawa_alpha_inv_shift=yuk_shift.tolist(),
                 initial_guess=(unif.log10_m_i_gev, unif.log10_m_gut_gev, unif.alpha_gut_inv),
             )
@@ -326,6 +363,8 @@ def run_two_stage_coupled_gut_to_ir_rg(
             include_msbar_matching=include_msbar_matching,
             points_per_segment=points_per_segment,
             decouple_rhns=decouple_rhns,
+            threshold_shifts_gut=ts_gut,
+            threshold_shifts_mi=ts_mi,
         )
         if not is_fR_pert and strict_fR_perturbativity:
             raise ValueError(
@@ -370,4 +409,6 @@ def run_two_stage_coupled_gut_to_ir_rg(
         stage1_fR_perturbative=is_fR_pert,
         stage1_violation=stage1_violation,
         stage1_final_state=st1_final,
+        threshold_eta_budget=float(threshold_eta_budget),
+        threshold_eta_max_used=float(eta_max_used),
     )

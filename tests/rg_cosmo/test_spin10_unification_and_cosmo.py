@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -572,3 +573,210 @@ def test_leptogenesis_report_arithmetic_and_nonfinite_sanitize() -> None:
     sanitized = sanitize_json({"chi2_gut": float("nan"), "chi2_mz": float("inf"), "step": 5})
     dumped = json.dumps(sanitized, allow_nan=False)
     assert json.loads(dumped) == {"chi2_gut": None, "chi2_mz": None, "step": 5}
+
+
+def test_weinberg_hall_threshold_dynkin_completeness_and_fail_closed_validation() -> None:
+    from fractions import Fraction
+
+    from intertwiner.spin10_unification_proton import (
+        HeavyThresholdSpec,
+        ProductMultiplet,
+        compute_weinberg_hall_shifts,
+        list_heavy_gut_scalars,
+        list_heavy_mi_scalars,
+        su_irrep,
+    )
+    from intertwiner.spin10_unification_proton.thresholds import _multiplet_db1
+
+    # Exact SO(10) -> PS_422 Dynkin-index completeness check for 10_C + 126_C + 120_C + 210_R:
+    #   Delta b(complete SO(10) rep R) = kappa_R * T_SO10(R) is identical across (SU4_C, SU2_L, SU2_R):
+    #     (1/3)*(1 + 35 + 28) + (1/6)*56 = 64/3 + 28/3 = 92/3
+    heavy_ps = list_heavy_gut_scalars("PS_422", include_sigma_15_2_2=True, higgs_sector="minimal_210_126_10_120")
+    light_and_goldstone_ps = (
+        ProductMultiplet("Phi_122", "complex_scalar", (su_irrep(4, "singlet"), su_irrep(2, "fund"), su_irrep(2, "fund")), 1),
+        ProductMultiplet("Delta_R", "complex_scalar", (su_irrep(4, "sym2"), su_irrep(2, "singlet"), su_irrep(2, "sym2")), 1),
+        ProductMultiplet("Sigma_1522", "complex_scalar", (su_irrep(4, "adj"), su_irrep(2, "fund"), su_irrep(2, "fund")), 1),
+        ProductMultiplet("Gold_622", "real_scalar", (su_irrep(4, "asym2"), su_irrep(2, "fund"), su_irrep(2, "fund")), 1),
+    )
+    tot_db_ps = [Fraction(0, 1)] * 3
+    for m in heavy_ps + light_and_goldstone_ps:
+        db = _multiplet_db1(m)
+        for i in range(3):
+            tot_db_ps[i] += db[i]
+    assert tot_db_ps == [Fraction(92, 3), Fraction(92, 3), Fraction(92, 3)]
+
+    # Same completeness check for 54_R sector: (1/3)*(1 + 35 + 28) + (1/6)*12 = 64/3 + 6/3 = 70/3
+    heavy_ps54 = list_heavy_gut_scalars("PS_422", include_sigma_15_2_2=True, higgs_sector="minimal_54_126_10_120")
+    tot_db_54 = [Fraction(0, 1)] * 3
+    for m in heavy_ps54 + light_and_goldstone_ps:
+        db = _multiplet_db1(m)
+        for i in range(3):
+            tot_db_54[i] += db[i]
+    assert tot_db_54 == [Fraction(70, 3), Fraction(70, 3), Fraction(70, 3)]
+
+    # Zero-threshold default returns exact zeros
+    ts_g, ts_i = compute_weinberg_hall_shifts("PS_422", HeavyThresholdSpec(eta_budget=0.0), include_sigma_15_2_2=True)
+    assert ts_g == (0.0, 0.0, 0.0)
+    assert ts_i == (0.0, 0.0, 0.0)
+    assert len(list_heavy_mi_scalars("PS_422", include_sigma_15_2_2=True)) >= 10
+    assert len(list_heavy_mi_scalars("LR_3221", include_sigma_15_2_2=False)) == 2
+
+    # Fail-closed validation: budget overshoot, NaN, negative budget, unknown multiplet
+    with pytest.raises(ValueError, match="violates budget"):
+        compute_weinberg_hall_shifts(
+            "PS_422",
+            HeavyThresholdSpec(eta_budget=0.5, eta_gut_by_multiplet=(("H210_1531", 0.6),)),
+        )
+    with pytest.raises(ValueError, match="violates budget"):
+        compute_weinberg_hall_shifts(
+            "PS_422",
+            HeavyThresholdSpec(eta_budget=1.0, eta_gut_by_multiplet=(("H210_1531", float("nan")),)),
+        )
+    with pytest.raises(ValueError, match="Unknown M_GUT heavy scalar multiplet"):
+        compute_weinberg_hall_shifts(
+            "PS_422",
+            HeavyThresholdSpec(eta_budget=1.0, eta_gut_by_multiplet=(("FAKE_SCALAR", 0.2),)),
+        )
+
+
+def test_weinberg_hall_envelope_lifts_mi_and_preserves_coupled_mz_gauge_matching() -> None:
+    from intertwiner.spin10_unification_proton import (
+        HYPER_K_10YR_TAU_E_PI0_YR,
+        SUPER_K_TAU_E_PI0_YR,
+        build_unification_proton_bridge_checks,
+        run_two_stage_coupled_gut_to_ir_rg,
+        solve_optimal_threshold_envelope,
+    )
+
+    for chain, sig15 in (("PS_422", True), ("LR_3221", False)):
+        env0 = solve_optimal_threshold_envelope(chain, eta_budget=0.0, include_sigma_15_2_2=sig15)
+        env05 = solve_optimal_threshold_envelope(
+            chain, eta_budget=0.5, include_sigma_15_2_2=sig15, enforce_hyper_k_10yr=True
+        )
+        env16 = solve_optimal_threshold_envelope(chain, eta_budget=1.6, include_sigma_15_2_2=sig15)
+        assert env0.spec.max_abs_eta_used() == pytest.approx(0.0)
+        assert env05.spec.is_within_budget()
+        assert env16.spec.is_within_budget()
+        assert env05.unification.is_hierarchy_physical
+        assert env16.unification.is_hierarchy_physical
+        assert env05.stage1_mr3_cap_gev > 2.0e12
+        assert env16.unification.log10_m_i_gev >= env05.unification.log10_m_i_gev
+        assert env05.log10_tau_p_yr >= math.log10(HYPER_K_10YR_TAU_E_PI0_YR)
+        assert env16.log10_tau_p_yr >= math.log10(SUPER_K_TAU_E_PI0_YR)
+
+    # Coupled 2-loop RG with M_R3 = 3e12 GeV: fails at eta=0.0 on PS_422, passes at eta=0.5 with exact g_mz match
+    eye3 = np.eye(3, dtype=np.complex128)
+    boundary = GUTYukawaBoundaryExport(
+        bridge_hash="a" * 64,
+        config_label="threshold_test",
+        v_ew_gev=174.104,
+        Y_u=np.diag([2.8e-6, 1.4e-3, 0.405]).astype(np.complex128),
+        Y_d=np.diag([6.5e-6, 1.3e-4, 5.7e-3]).astype(np.complex128),
+        Y_e=np.diag([2.8e-6, 6.0e-4, 1.0e-2]).astype(np.complex128),
+        Y_nu=np.diag([1e-4, 1e-3, 0.05]).astype(np.complex128),
+        M_R_gev=np.diag([3e9, 3e10, 3e12]).astype(np.complex128),
+        M_L_gev=np.zeros((3, 3), dtype=np.complex128),
+        M_nu_light_ev=0.01 * eye3,
+    )
+    g_mz_tgt = (0.461425, 0.65184, 1.2143)
+    res_zero = run_two_stage_coupled_gut_to_ir_rg(
+        boundary, chain="PS_422", include_sigma_15_2_2=True, g_mz=g_mz_tgt,
+        loop_order=2, points_per_segment=12, threshold_eta_budget=0.0,
+    )
+    assert res_zero.stage1_fR_perturbative is False
+    assert res_zero.stage1_violation == "NON_PERTURBATIVE_FR_ABOVE_MI"
+
+    res_thr = run_two_stage_coupled_gut_to_ir_rg(
+        boundary, chain="PS_422", include_sigma_15_2_2=True, g_mz=g_mz_tgt,
+        loop_order=2, points_per_segment=12, threshold_eta_budget=0.5,
+    )
+    assert res_thr.stage1_fR_perturbative is True
+    assert res_thr.coupled_rg.hit_landau_pole is False
+    assert res_thr.stage1_violation is None
+    assert res_thr.threshold_eta_budget == pytest.approx(0.5)
+    assert 0.0 < res_thr.threshold_eta_max_used <= 0.5 + 1e-9
+    st_ir = res_thr.coupled_rg.final_state
+    np.testing.assert_allclose((st_ir.g1, st_ir.g2, st_ir.g3), g_mz_tgt, rtol=2e-4, atol=1e-4)
+
+    # Bridge check fails closed when threshold_eta_max_used exceeds budget
+    chks_ok, syms_ok = build_unification_proton_bridge_checks(
+        res_thr.unification, res_thr.proton_decay,
+        threshold_eta_budget=0.5, threshold_eta_max_used=res_thr.threshold_eta_max_used,
+    )
+    assert any(c.source_op == "unification_threshold_eta_budget_gate" and c.exact_symbolic_match for c in chks_ok)
+    assert "Unification_Threshold_Eta_Budget" in syms_ok
+    chks_bad, _ = build_unification_proton_bridge_checks(
+        res_thr.unification, res_thr.proton_decay,
+        threshold_eta_budget=0.5, threshold_eta_max_used=0.8,
+    )
+    assert any(
+        c.source_op == "unification_threshold_eta_budget_gate" and not c.exact_symbolic_match
+        for c in chks_bad
+    )
+
+
+def test_cli_threshold_eta_and_stale_flow_prior_mr3_gating(tmp_path: Path) -> None:
+    import torch
+
+    from intertwiner.cli.args import build_parser
+    from intertwiner.clifford_yukawa_generator import (
+        CONDITION_DIM,
+        ConditionalYukawaFlowPrior,
+        TextureParameterCodec,
+    )
+    from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis
+    from intertwiner.spin10_yukawa_blackboard.shooting_helpers import load_gated_flow_prior
+    from intertwiner.spin10_yukawa_observables import DifferentiableSpin10MassExtractor
+    from intertwiner.spin10_yukawa_optimizer import OptimizerConfig
+    from intertwiner.training_generators_base import (
+        ContentAddressedCheckpointStore,
+        CurriculumState,
+    )
+
+    parser = build_parser()
+    assert parser.parse_args(["search"]).threshold_eta == pytest.approx(0.0)
+    assert parser.parse_args(["search", "--threshold-eta", "0.8"]).threshold_eta == pytest.approx(0.8)
+
+    dev = torch.device("cpu")
+    ex = DifferentiableSpin10MassExtractor(Spin10YukawaBasis(device=dev))
+    cfg = OptimizerConfig(mode="M3_10_126_120_scpv", ordering="NO", include_type_ii=False)
+    codec = TextureParameterCodec(ex, mode=cfg.mode, include_type_ii=cfg.include_type_ii)
+    flow = ConditionalYukawaFlowPrior(theta_dim=codec.dim, cond_dim=CONDITION_DIM, hidden_dim=32, n_layers=2)
+    store = ContentAddressedCheckpointStore(tmp_path)
+    arch = {"theta_dim": codec.dim, "cond_dim": CONDITION_DIM, "hidden_dim": 32, "n_layers": 2}
+
+    # 1. Legacy checkpoint without val_NO_median_log10_mr3 is skipped under tight cap (1.54e11)
+    #    but still allowed when target_max_mr3_gev >= 1e14.
+    store.save(
+        flow,
+        model_family="yukawa_flow_M3_10_126_120_scpv_t1",
+        producer_module="bridge_opt",
+        step=10,
+        metrics={"num_positive_replays_NO": 20.0, "val_NO_best_chi2": 10.0, "val_NO_random_best_chi2": 100.0},
+        curriculum=CurriculumState(stage=1, steps_completed=10),
+        arch_config=arch,
+    )
+    loaded_tight, _ = load_gated_flow_prior(tmp_path, ex, cfg, dev, target_max_mr3_gev=1.54e11)
+    loaded_wide, _ = load_gated_flow_prior(tmp_path, ex, cfg, dev, target_max_mr3_gev=1e15)
+    assert loaded_tight is None
+    assert loaded_wide is not None
+
+    # 2. Fresh checkpoint trained inside the tight cap (median_log10_mr3 = 11.0 <= 11.19 + 0.15) loads cleanly
+    store.save(
+        flow,
+        model_family="yukawa_flow_M3_10_126_120_scpv_t1",
+        producer_module="bridge_opt",
+        step=20,
+        metrics={
+            "num_positive_replays_NO": 20.0,
+            "val_NO_best_chi2": 10.0,
+            "val_NO_random_best_chi2": 100.0,
+            "val_NO_median_log10_mr3": 11.0,
+        },
+        curriculum=CurriculumState(stage=1, steps_completed=20),
+        arch_config=arch,
+    )
+    loaded_fresh, _ = load_gated_flow_prior(tmp_path, ex, cfg, dev, target_max_mr3_gev=1.54e11)
+    assert loaded_fresh is not None
+    loaded_lr_too_tight, _ = load_gated_flow_prior(tmp_path, ex, cfg, dev, target_max_mr3_gev=1.92e10)
+    assert loaded_lr_too_tight is None

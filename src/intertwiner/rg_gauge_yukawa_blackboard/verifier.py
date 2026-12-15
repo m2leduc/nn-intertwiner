@@ -164,6 +164,7 @@ def verify_gut_boundary_at_mz(
     intermediate_chain: IntermediateChain | None = None,
     include_sigma_15_2_2: bool = False,
     enforce_hyper_k_10yr: bool = False,
+    threshold_eta_budget: float = 0.0,
 ) -> UVToIRRoundTripReport:
     """
     Ordering-aware UV->M_Z round-trip verifier emitting RG_FLOW_LIFT BridgeMorphism.
@@ -189,7 +190,9 @@ def verify_gut_boundary_at_mz(
             loop_order=loop_order,
             points_per_segment=points_per_segment,
             decouple_rhns=True,
+            enforce_hyper_k_10yr=enforce_hyper_k_10yr,
             ordering=ordering,
+            threshold_eta_budget=threshold_eta_budget,
         )
         two_st_res = two_st
         rg_res = two_st.coupled_rg
@@ -345,7 +348,11 @@ def verify_gut_boundary_at_mz(
 
     if unif_res is not None and pdecay_res is not None:
         u_checks, u_syms = build_unification_proton_bridge_checks(
-            unif_res, pdecay_res, enforce_hyper_k_10yr=enforce_hyper_k_10yr
+            unif_res,
+            pdecay_res,
+            enforce_hyper_k_10yr=enforce_hyper_k_10yr,
+            threshold_eta_budget=float(getattr(two_st_res, "threshold_eta_budget", threshold_eta_budget)),
+            threshold_eta_max_used=float(getattr(two_st_res, "threshold_eta_max_used", 0.0)),
         )
         checks.extend(u_checks)
         sym_dict.update(u_syms)

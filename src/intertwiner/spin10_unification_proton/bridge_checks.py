@@ -16,6 +16,8 @@ def build_unification_proton_bridge_checks(
     pdecay: ProtonDecayReport,
     *,
     enforce_hyper_k_10yr: bool = False,
+    threshold_eta_budget: float = 0.0,
+    threshold_eta_max_used: float = 0.0,
 ) -> tuple[list[CommutingCheck], dict[str, ExprAST]]:
     """
     Emit canonical CommutingChecks & ExactRational ExprASTs to attach onto any
@@ -67,6 +69,25 @@ def build_unification_proton_bridge_checks(
             )
         )
 
+    if threshold_eta_budget > 0.0 or threshold_eta_max_used > 0.0:
+        eta_fin = math.isfinite(threshold_eta_budget) and math.isfinite(threshold_eta_max_used)
+        eta_ok = (
+            eta_fin
+            and threshold_eta_budget >= 0.0
+            and threshold_eta_max_used >= 0.0
+            and threshold_eta_max_used <= threshold_eta_budget + 1e-9
+        )
+        checks.append(
+            CommutingCheck(
+                source_op="unification_threshold_eta_budget_gate",
+                target_op=f"max_S |ln(M_S/M_scale)| <= {threshold_eta_budget:.3f}",
+                discrepancy_norm=0.0
+                if eta_ok
+                else (max(0.0, threshold_eta_max_used - threshold_eta_budget) if eta_fin else 1e12),
+                exact_symbolic_match=eta_ok,
+            )
+        )
+
     raw_symbols: dict[str, float] = {
         "GUT_Log10_M_I_GeV": unif.log10_m_i_gev,
         "GUT_Log10_M_GUT_GeV": unif.log10_m_gut_gev,
@@ -74,6 +95,8 @@ def build_unification_proton_bridge_checks(
         "Proton_Log10_Tau_e_pi0_Yr": log10_tau,
         "Proton_A_SL": pdecay.A_SL,
         "Proton_A_SR": pdecay.A_SR,
+        "Unification_Threshold_Eta_Budget": threshold_eta_budget,
+        "Unification_Threshold_Eta_Max_Used": threshold_eta_max_used,
     }
     sym_dict: dict[str, ExprAST] = {}
     all_finite = True

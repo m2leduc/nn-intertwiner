@@ -49,6 +49,8 @@ def load_gated_flow_prior(
     extractor: Any,
     cfg: YukawaFitConfig,
     device: torch.device | None,
+    *,
+    target_max_mr3_gev: float | None = None,
 ) -> tuple[ConditionalYukawaFlowPrior | None, str | None]:
     """Load the latest ConditionalYukawaFlowPrior if validation gates pass."""
     if ckpt_root_dir is None or not ckpt_root_dir.exists():
@@ -105,6 +107,15 @@ def load_gated_flow_prior(
                 latest_h[:12], cfg.mode, cfg.ordering, pos_replays, vf_b, vr_b, vf_m, vr_m,
             )
             return None, None
+        if target_max_mr3_gev is not None and math.isfinite(target_max_mr3_gev) and target_max_mr3_gev < 1e14:
+            med_mr3 = cm.get(f"{op}_median_log10_mr3")
+            cap_log10 = math.log10(max(target_max_mr3_gev, 10.0))
+            if (not isinstance(med_mr3, (int, float))) or float(med_mr3) > cap_log10 + 0.15:
+                logger.info(
+                    "Skip stale flow %s (%s|%s): median_log10_mr3=%s > cap %.2f.",
+                    latest_h[:12], cfg.mode, cfg.ordering, med_mr3, cap_log10,
+                )
+                return None, None
         flow_prior = ConditionalYukawaFlowPrior(
             theta_dim=ckpt_theta_dim,
             cond_dim=int(arch.get("cond_dim", CONDITION_DIM)),
@@ -268,6 +279,7 @@ class YukawaAdaptiveHyperparams:
     intermediate_chain: Literal["PS_422", "PS_422D", "LR_3221", "LR_3221D"] | None = "PS_422"
     include_sigma_15_2_2: bool | None = None
     enforce_hyper_k_10yr: bool = False
+    threshold_eta_budget: float = 0.0
     g_gut: tuple[float, float, float] = (0.58071, 0.52302, 0.52400)
     lam_gut: float = 0.04
     max_mz_chi2_accept: float = 35.0
@@ -382,6 +394,7 @@ def _polish_secondary_sector_fit(
                 else (cfg_hp.intermediate_chain in ("PS_422", "PS_422D"))
             ),
             enforce_hyper_k_10yr=cfg_hp.enforce_hyper_k_10yr,
+            threshold_eta_budget=cfg_hp.threshold_eta_budget,
         )
         if sec_rt.rg_result.hit_landau_pole:
             break

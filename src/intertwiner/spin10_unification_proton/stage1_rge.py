@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -285,9 +286,15 @@ def match_stage1_to_sm_state(
     *,
     include_msbar_matching: bool,
     lam_sm: float,
+    threshold_shifts_mi: Sequence[float] | None = None,
 ) -> CoupledRGState:
     """Project an intermediate G_int state onto SM + nuSM couplings (exact at mu = M_I)."""
-    a_sm = _match_intermediate_to_sm(st1.chain, st1.alpha_inv_int, include_msbar_matching=include_msbar_matching)
+    a_sm = _match_intermediate_to_sm(
+        st1.chain,
+        st1.alpha_inv_int,
+        include_msbar_matching=include_msbar_matching,
+        threshold_shifts_mi=threshold_shifts_mi,
+    )
     g1, g2, g3 = (math.sqrt(4.0 * math.pi / max(float(a), 1e-6)) for a in a_sm)
     scale_bi = 1.0 if st1.complex_bidoublet else SQRT2
 

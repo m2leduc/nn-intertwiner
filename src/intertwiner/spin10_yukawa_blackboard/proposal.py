@@ -286,7 +286,7 @@ class YukawaProposalAddon:
             )
         else:
             flow_prior, self._last_flow_version_tag = load_gated_flow_prior(
-                self.ckpt_root_dir, extractor, cfg, self.device
+                self.ckpt_root_dir, extractor, cfg, self.device, target_max_mr3_gev=cur_target.max_mr3_gev
             )
 
         escape_basin_codes = {

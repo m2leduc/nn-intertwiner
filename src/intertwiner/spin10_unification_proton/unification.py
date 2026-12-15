@@ -45,6 +45,7 @@ class TwoStageUnificationResult:
     intermediate_beta_system: GaugeGroupBetaSystem
     is_hierarchy_physical: bool  # M_Z < M_I < M_GUT < M_Pl_red and alpha_GUT_inv > 1
     threshold_shifts_gut: tuple[float, ...] | None = None
+    threshold_shifts_mi: tuple[float, ...] | None = None
 
 def _integrate_alpha_inv_2loop(
     alpha_inv_0: np.ndarray,
@@ -347,6 +348,7 @@ def _solve_two_stage_unification_impl(
         intermediate_beta_system=int_sys,
         is_hierarchy_physical=is_phys,
         threshold_shifts_gut=threshold_shifts_gut,
+        threshold_shifts_mi=threshold_shifts_mi,
     )
 
 
