@@ -797,3 +797,46 @@ def test_resdmd_stiff_schur_qr_dissipative_codim_equivariant_denoiser_and_id_bas
     assert 0.7 <= estimate_id_twonn(X_1d) <= 1.35
     assert 1.6 <= estimate_id_levina_bickel(X_2d) <= 2.4
     assert 1.6 <= estimate_id_twonn(X_2d) <= 2.4
+
+
+def test_poincare_geometric_batch_decouples_2loop_rg_and_unlabeled_replay() -> None:
+    from intertwiner.sindy_training_generator.spectral_tokens import pack_poincare_step_batch
+
+    sgen = SINDyTrajectoryGenerator(n_points=48, seed=19, device=torch.device("cpu"))
+    geom_fams = tuple(f for f in sgen.families if "2loop" not in f)
+    p_gen = SINDyTrajectoryGenerator(families=geom_fams, n_points=48, seed=36, device=torch.device("cpu"))
+
+    # 1. Full non-2loop geometric batch excludes 2-loop RG duplicates and packs cleanly
+    p_batch = p_gen.sample_synthetic(10)
+    assert len(p_batch) == 10
+    assert all(tr.true_intrinsic_dim > 0 for tr in p_batch)
+    assert all("2loop" not in tr.system_family for tr in p_batch)
+    tok, msk, sm, amb, d_t, xw, cm = pack_poincare_step_batch(
+        p_batch, max_dim=8, rng=np.random.default_rng(19)
+    )
+    assert tok.shape == (10, 4, 8, 6) and msk.shape == (10, 4, 8) and sm.shape == (10, 4, 4)
+    assert amb.shape == (10,) and d_t.shape == (10,) and len(xw) == 10 and len(cm) == 10
+    assert bool(np.all(d_t > 0.0))
+
+    # 2. Full training loop with unlabeled positive replay blobs keeps s_net at full synthetic
+    #    batch_size (positive_replay_ratio=0.0) and trains both p_net and s_net cleanly.
+    t_grid = np.linspace(0.0, 2.0, 24)
+    x_blob = np.column_stack([t_grid, t_grid**2, np.sin(t_grid)])
+    for idx in range(6):
+        sgen.replay.add_positive(
+            sample_id=f"unlabeled_rg_{idx}",
+            payload={
+                "system_family": "blob_rg_replay",
+                "symbol_names": ["a_1", "a_2", "a_3"],
+                "true_intrinsic_dim": 0,
+                "t_grid": t_grid.tolist(),
+                "X": x_blob.tolist(),
+                "dX": np.ones_like(x_blob).tolist(),
+            },
+            priority=2.0,
+        )
+    p_net, s_net, stats = train_sindy_and_amortized_poincare(
+        sgen, steps=4, batch_size=6, val_draws=2
+    )
+    assert math.isfinite(stats["final_dim_mae"]) and math.isfinite(stats["unseen_dim_mae"])
+    assert p_net.max_dim == 8 and s_net.inv_in_dim == 16

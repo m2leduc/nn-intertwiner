@@ -22,6 +22,7 @@ from .models_nn import (
     compute_multiscale_pca_spectrum,
     standardize_and_pad_trajectory,
 )
+from .spectral_tokens import pack_poincare_step_batch
 
 # =============================================================================
 # 6. Joint Training Loop (Amortized AI Poincare + CEGAR SINDy Pruner)
@@ -51,39 +52,35 @@ def _run_sindy_training_loop(
     term_rec_hist: list[float],
     cegar_2l_fp_hist: list[float],
 ) -> None:
+    # Decouple p_net from 2-loop CEGAR duplicate RG curves & unlabeled 1-D RG replay blobs.
+    geom_fams = tuple(f for f in generator.families if "2loop" not in f)
+    p_gen = (
+        SINDyTrajectoryGenerator(
+            families=geom_fams, n_points=generator.n_points,
+            noise_log_range=generator.noise_log_range, seed=generator.seed + 17, device=dev,
+        )
+        if geom_fams and len(geom_fams) < len(generator.families)
+        else generator
+    )
     for _step in range(1, steps + 1):
-        mb = generator.mix_batch(batch_size, negative_replay_ratio=0.30, positive_replay_ratio=0.15)
-        trajs = list(mb.synthetic) + list(mb.verified_positives)
+        mb = generator.mix_batch(batch_size, negative_replay_ratio=0.30, positive_replay_ratio=0.0)
+        trajs = list(mb.synthetic)
 
-        # --- Step A: Amortized AI Poincare (Denoising Score on X_clean + Intrinsic Dim) ---
-        tok_list = []
-        tok_mask_list = []
-        sum_list = []
-        amb_list = []
-        d_true_list = []
-        x_clean_list = []
-        mask_list = []
-
-        for tr in trajs:
-            # Supervise denoiser strictly on clean manifold coordinates X_clean
-            X_clean_pad, mask_np, _, _ = standardize_and_pad_trajectory(tr.X_clean, max_dim=p_net.max_dim)
-            spec = compute_multiscale_pca_spectrum(tr.X_noisy, pad_to=p_net.max_dim)
-            tok_list.append(spec.tokens)
-            tok_mask_list.append(spec.token_mask)
-            sum_list.append(spec.summaries)
-            amb_list.append(float(tr.ambient_dim))
-            d_true_list.append(float(tr.true_intrinsic_dim))
-            # Sample a random contiguous window across long trajectories (full phase coverage)
-            win_len = min(48, len(X_clean_pad))
-            start_w = int(generator.rng.integers(0, len(X_clean_pad) - win_len + 1)) if len(X_clean_pad) > win_len else 0
-            x_clean_list.append(X_clean_pad[start_w : start_w + win_len])
-            mask_list.append(mask_np)
-
-        tok_t = torch.tensor(np.stack(tok_list, axis=0), dtype=torch.float64, device=dev)
-        tok_m_t = torch.tensor(np.stack(tok_mask_list, axis=0), dtype=torch.float64, device=dev)
-        sum_t = torch.tensor(np.stack(sum_list, axis=0), dtype=torch.float64, device=dev)
-        amb_t = torch.tensor(amb_list, dtype=torch.float64, device=dev)
-        d_true_t = torch.tensor(d_true_list, dtype=torch.float64, device=dev)
+        # --- Step A: Amortized AI Poincare (Balanced Non-2-Loop Geometric Batch) ---
+        diff_cur = generator.curriculum.difficulty
+        p_trajs = (
+            p_gen.sample_synthetic(batch_size, difficulty=diff_cur)
+            if p_gen is not generator
+            else [tr for tr in trajs if tr.true_intrinsic_dim > 0]
+        )
+        tok_np, tok_m_np, sum_np, amb_np, d_true_np, x_clean_list, mask_list = pack_poincare_step_batch(
+            p_trajs, max_dim=p_net.max_dim, rng=generator.rng
+        )
+        tok_t = torch.tensor(tok_np, dtype=torch.float64, device=dev)
+        tok_m_t = torch.tensor(tok_m_np, dtype=torch.float64, device=dev)
+        sum_t = torch.tensor(sum_np, dtype=torch.float64, device=dev)
+        amb_t = torch.tensor(amb_np, dtype=torch.float64, device=dev)
+        d_true_t = torch.tensor(d_true_np, dtype=torch.float64, device=dev)
 
         opt_p.zero_grad(set_to_none=True)
         ctx = p_net.encode_context(tok_t, tok_m_t, sum_t)
@@ -96,13 +93,11 @@ def _run_sindy_training_loop(
             loss_dim = torch.tensor(0.0, dtype=torch.float64, device=dev)
             dim_mae = 0.0
 
-        # Multi-scale denoising loss across log-uniform sigma in [0.005, 0.30]
         loss_denoise = torch.tensor(0.0, dtype=torch.float64, device=dev)
-        for b_idx in range(len(trajs)):
-            x_c = torch.tensor(x_clean_list[b_idx], dtype=torch.float64, device=dev)             # (P, max_dim)
+        for b_idx in range(len(p_trajs)):
+            x_c = torch.tensor(x_clean_list[b_idx], dtype=torch.float64, device=dev)
             m_b = torch.tensor(mask_list[b_idx], dtype=torch.float64, device=dev).unsqueeze(0).expand_as(x_c)
             P = x_c.shape[0]
-            # Shared noise scale per trajectory (matching inference on noisy trajectories)
             log_sig_scalar = (
                 math.log(0.01)
                 + (math.log(0.25) - math.log(0.01))
@@ -113,11 +108,10 @@ def _run_sindy_training_loop(
             eps_n = torch.randn(x_c.shape, dtype=torch.float64, device=dev, generator=t_gen) * m_b
             x_tilde = x_c + sig * eps_n
             x_hat = p_net.denoise(x_tilde, m_b, log_sig, ctx[b_idx : b_idx + 1].expand(P, -1))
-            # Scale-normalized denoising score objective: E[ ||(x_hat - x_c)/sigma||^2 ]
             denom = torch.clamp(m_b.sum(dim=-1), min=1.0)
             per_pt = torch.sum(((x_hat - x_c) / sig) ** 2, dim=-1) / denom
             loss_denoise = loss_denoise + torch.mean(per_pt)
-        loss_denoise = loss_denoise / max(1, len(trajs))
+        loss_denoise = loss_denoise / max(1, len(p_trajs))
 
         loss_p = 3.5 * loss_dim + 1.0 * loss_denoise
         loss_p.backward()
@@ -396,7 +390,7 @@ def train_sindy_and_amortized_poincare(
     s_net.train()
 
     lr_scale = 0.25 if resumed else 1.0
-    opt_p = torch.optim.AdamW(p_net.parameters(), lr=lr_poincare * 1.6 * lr_scale, weight_decay=1e-5)
+    opt_p = torch.optim.AdamW(p_net.parameters(), lr=lr_poincare * 1.6 * lr_scale, weight_decay=1e-4)
     opt_s = torch.optim.AdamW(s_net.parameters(), lr=lr_pruner * 1.5 * lr_scale, weight_decay=1e-5)
     sched_p = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt_p, T_max=max(1, steps), eta_min=lr_poincare * 0.05 * lr_scale

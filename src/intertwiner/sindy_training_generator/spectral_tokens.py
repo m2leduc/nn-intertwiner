@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .models import MAX_AMBIENT_DIM
+
+if TYPE_CHECKING:
+    from .models import SINDyTrajectorySample
 
 LOCAL_PCA_SCALES: tuple[int, ...] = (6, 12, 24)
 NUM_PCA_SCALES: int = 1 + len(LOCAL_PCA_SCALES)
@@ -154,6 +158,52 @@ def compute_multiscale_pca_spectrum(
     return MultiscalePCASpectrum(tokens=tok_pad, token_mask=mask_pad, summaries=sum_arr)
 
 
+def pack_poincare_step_batch(
+    p_trajs: list[SINDyTrajectorySample],
+    *,
+    max_dim: int,
+    rng: np.random.Generator,
+    window_len: int = 48,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    list[np.ndarray],
+    list[np.ndarray],
+]:
+    """Pack balanced Step-A trajectories into padded spectral token & clean window arrays."""
+    tok_list: list[np.ndarray] = []
+    tok_mask_list: list[np.ndarray] = []
+    sum_list: list[np.ndarray] = []
+    amb_list: list[float] = []
+    d_true_list: list[float] = []
+    x_clean_list: list[np.ndarray] = []
+    mask_list: list[np.ndarray] = []
+    for tr in p_trajs:
+        x_clean_pad, mask_np, _, _ = standardize_and_pad_trajectory(tr.X_clean, max_dim=max_dim)
+        spec = compute_multiscale_pca_spectrum(tr.X_noisy, pad_to=max_dim)
+        tok_list.append(spec.tokens)
+        tok_mask_list.append(spec.token_mask)
+        sum_list.append(spec.summaries)
+        amb_list.append(float(tr.ambient_dim))
+        d_true_list.append(float(tr.true_intrinsic_dim))
+        wl = min(window_len, len(x_clean_pad))
+        sw = int(rng.integers(0, len(x_clean_pad) - wl + 1)) if len(x_clean_pad) > wl else 0
+        x_clean_list.append(x_clean_pad[sw : sw + wl])
+        mask_list.append(mask_np)
+    return (
+        np.stack(tok_list, axis=0),
+        np.stack(tok_mask_list, axis=0),
+        np.stack(sum_list, axis=0),
+        np.asarray(amb_list, dtype=np.float64),
+        np.asarray(d_true_list, dtype=np.float64),
+        x_clean_list,
+        mask_list,
+    )
+
+
 __all__ = [
     "LOCAL_PCA_SCALES",
     "NUM_PCA_SCALES",
@@ -163,5 +213,6 @@ __all__ = [
     "TRAJ_GEOM_FEATURE_DIM",
     "MultiscalePCASpectrum",
     "compute_multiscale_pca_spectrum",
+    "pack_poincare_step_batch",
     "standardize_and_pad_trajectory",
 ]
