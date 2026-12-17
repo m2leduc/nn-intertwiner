@@ -228,7 +228,11 @@ class _BridgeAndComplexGateMixin:
                     "error": "Cyclic symbol_dictionary definitions detected.",
                 })
 
-        # 4. Validate every commuting_check (guard NaN/Inf, negative norms, and formal_equation)
+        # 4. Validate every commuting_check (guard NaN/Inf, negative norms, and formal_equation).
+        #    Track per-check whether the GATE itself proved the formal_equation identically
+        #    zero: SYMBOLIC_PASS must never rest on the self-declared exact_symbolic_match /
+        #    discrepancy_norm fields alone.
+        checks_formally_proven: list[bool] = []
         for chk_idx, chk in enumerate(bridge.commuting_checks):
             norm_ok = math.isfinite(chk.discrepancy_norm) and 0.0 <= chk.discrepancy_norm <= 1e-7
             if (not chk.exact_symbolic_match) or (not norm_ok):
@@ -240,6 +244,7 @@ class _BridgeAndComplexGateMixin:
                     if math.isfinite(chk.discrepancy_norm)
                     else str(chk.discrepancy_norm),
                 })
+            proven = False
             if chk.formal_equation is not None:
                 try:
                     canon_fe = canonicalize_ast(chk.formal_equation, make_monic=False)
@@ -254,7 +259,9 @@ class _BridgeAndComplexGateMixin:
                         fe_lhs = ast_to_sympy(canon_fe.args[0]).subs(sym_subs)
                         fe_rhs = ast_to_sympy(canon_fe.args[1]).subs(sym_subs)
                         fe_diff = sp.expand(fe_lhs - fe_rhs)
-                        if not _is_sympy_zero(fe_diff) and chk.exact_symbolic_match:
+                        if _is_sympy_zero(fe_diff):
+                            proven = True
+                        elif chk.exact_symbolic_match:
                             failures.append({
                                 "violation": "COMMUTING_FORMAL_EQUATION_CONTRADICTION",
                                 "index": chk_idx,
@@ -269,6 +276,7 @@ class _BridgeAndComplexGateMixin:
                             "index": chk_idx,
                             "error": str(exc),
                         })
+            checks_formally_proven.append(proven)
 
         all_vc_eq_proven = bool(bridge.validity_constraints)
         for c_idx, c_ast in enumerate(bridge.validity_constraints):
@@ -393,17 +401,16 @@ class _BridgeAndComplexGateMixin:
                 elapsed_ms=0,
             )
 
-        # Pure algebraic identity bridges whose eq(...) validity_constraints were
-        # independently proven identically zero by SymPy (with zero-discrepancy checks
-        # and no numerical Spin(10)/RG fit markers) earn SYMBOLIC_PASS and unlock Stage-2 Lean 4.
-        all_checks_zero_disc = all(
-            chk.exact_symbolic_match and chk.discrepancy_norm == 0.0 for chk in bridge.commuting_checks
-        )
+        # Pure algebraic identity bridges earn SYMBOLIC_PASS (unlocking Stage-2 Lean 4)
+        # only when the gate itself proved every eq(...) validity_constraint and every
+        # commuting check's formal_equation identically zero via SymPy — never from the
+        # self-declared exact_symbolic_match / discrepancy_norm fields alone.
+        all_checks_formally_proven = bool(checks_formally_proven) and all(checks_formally_proven)
         is_pure_algebraic_bridge = (
             engine == "SYMPY"
             and bridge.morphism_kind != "RG_FLOW_LIFT"
             and all_vc_eq_proven
-            and all_checks_zero_disc
+            and all_checks_formally_proven
         )
         granted: EpistemicState = "SYMBOLIC_PASS" if is_pure_algebraic_bridge else "NUMERICAL_PASS"
         if is_pure_algebraic_bridge:

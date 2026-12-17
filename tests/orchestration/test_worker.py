@@ -594,8 +594,30 @@ def test_bridge_validity_dynamical_closure_and_coset_invariants() -> None:
     assert r_bad_le.verdict == "FAIL" and r_bad_le.counterexample_witness is not None
     assert r_bad_le.counterexample_witness["violation"] == "VALIDITY_CONSTRAINT_VIOLATED"
 
-    # 2. Pure algebraic identity bridge with proven eq(...) earns SYMBOLIC_PASS (unblocking Stage-2 Lean 4)
+    # 2. Pure algebraic identity bridge with gate-proven eq(...) formal_equation earns SYMBOLIC_PASS
+    #    (unblocking Stage-2 Lean 4)
     good_alg_bridge = BridgeMorphism(
+        source_hash="a" * 64,
+        target_hash="b" * 64,
+        morphism_kind="DUALITY_INTERTWINER",
+        symbol_dictionary={"x": Sym("x"), "y": Sym("y")},
+        commuting_checks=[
+            CommutingCheck(
+                source_op="comm",
+                target_op="comm",
+                discrepancy_norm=0.0,
+                exact_symbolic_match=True,
+                formal_equation=Op("eq", Op("add", Sym("x"), Sym("y")), Op("add", Sym("y"), Sym("x"))),
+            )
+        ],
+        validity_constraints=[Op("eq", Op("add", Sym("x"), Sym("y")), Op("add", Sym("y"), Sym("x")))],
+    ).model_dump(mode="json")
+    r_good_alg = disp.evaluate(canonical_hash="7" * 64, artifact_kind="BRIDGE_MORPHISM", payload=good_alg_bridge)
+    assert r_good_alg.verdict == "PASS" and r_good_alg.granted_state == "SYMBOLIC_PASS"
+
+    # 2b. Same bridge but the exact check carries NO formal_equation: the self-declared
+    #     exact_symbolic_match must NOT earn SYMBOLIC_PASS — degrade to NUMERICAL_PASS only.
+    declared_only_bridge = BridgeMorphism(
         source_hash="a" * 64,
         target_hash="b" * 64,
         morphism_kind="DUALITY_INTERTWINER",
@@ -605,8 +627,11 @@ def test_bridge_validity_dynamical_closure_and_coset_invariants() -> None:
         ],
         validity_constraints=[Op("eq", Op("add", Sym("x"), Sym("y")), Op("add", Sym("y"), Sym("x")))],
     ).model_dump(mode="json")
-    r_good_alg = disp.evaluate(canonical_hash="7" * 64, artifact_kind="BRIDGE_MORPHISM", payload=good_alg_bridge)
-    assert r_good_alg.verdict == "PASS" and r_good_alg.granted_state == "SYMBOLIC_PASS"
+    r_declared = disp.evaluate(
+        canonical_hash="8" * 64, artifact_kind="BRIDGE_MORPHISM", payload=declared_only_bridge
+    )
+    assert r_declared.verdict == "PASS" and r_declared.granted_state == "NUMERICAL_PASS"
+    assert r_declared.granted_state != "SYMBOLIC_PASS"
 
     # 3. DYNAMICAL_INVARIANT rejects functionally redundant conserved_invariants [H, 2*H, H^2]
     q, p = sp.symbols("q p")
