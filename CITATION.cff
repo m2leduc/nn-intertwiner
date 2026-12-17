@@ -9,21 +9,33 @@ authors:
 repository-code: "https://github.com/m2leduc/nn-intertwiner"
 url: "https://github.com/m2leduc/nn-intertwiner"
 abstract: >-
-  A compact, single-GPU neuro-symbolic system pairing an AST transformer with
-  three neuro-symbolic engines for out-of-distribution mathematical bridge
-  discovery across quantum error correction, Standard Model gauge structures,
-  and coset geometry toward Grand Unified Theories.
+  A single-GPU, certificate-gated neuro-symbolic physics research system
+  combining a content-addressed PostgreSQL symbolic blackboard, closed-loop
+  counterexample-guided abstraction refinement (CEGAR), and zero-Mathlib Lean 4
+  formal proof verification with non-LLM equivariant neural specialists
+  (Clifford real-form and 24-D sign-sector-conditioned Spin(10) Yukawa
+  normalizing flows, SU(2) gauge-equivariant simplicial RG and QEC Tanner
+  Neural BP GNNs, and Jet-Space SINDy with Amortized AI Poincare intrinsic
+  dimension estimation) for Grand Unified Theory phenomenology and dynamical
+  invariant discovery.
 keywords:
   - "neuro-symbolic AI"
-  - "AST transformer"
+  - "formal verification"
+  - "Lean 4"
+  - "CEGAR"
   - "Grand Unified Theory"
+  - "SO(10)"
+  - "Spin(10)"
+  - "renormalization group"
+  - "SINDy"
+  - "normalizing flows"
+  - "Clifford algebra"
   - "quantum error correction"
-  - "representation theory"
   - "mathematical physics"
   - "out-of-distribution generalization"
 license: "Apache-2.0"
 version: "0.1.0"
-date-released: "2026-12-05"
+date-released: "2026-12-15"
 
 # Uncomment after your first Zenodo-archived GitHub Release using the
 # Concept DOI ("Cite all versions") so future releases stay accurate.
@@ -45,3 +57,592 @@ date-released: "2026-12-05"
 #     - type: other
 #       value: "arXiv:26XX.XXXXX"
 
+references:
+  # ---------------------------------------------------------------------------
+  # 1. Formal Verification, CEGAR & Symbolic / ML Engines
+  # ---------------------------------------------------------------------------
+  - type: conference-paper
+    title: "The Lean 4 Theorem Prover and Programming Language"
+    authors:
+      - family-names: "de Moura"
+        given-names: "Leonardo"
+      - family-names: "Ullrich"
+        given-names: "Sebastian"
+    collection-title: "Automated Deduction – CADE 28"
+    year: 2021
+    start: 625
+    end: 635
+    doi: "10.1007/978-3-030-79876-5_37"
+    scope: "Formal kernel verification of conservation laws, Lie closure, chiral anomalies, and chain-complex exactness (lean4_verifier_plugin, lean4_sindy_conservation)."
+
+  - type: article
+    title: "Counterexample-guided abstraction refinement for symbolic model checking"
+    authors:
+      - family-names: "Clarke"
+        given-names: "Edmund"
+      - family-names: "Grumberg"
+        given-names: "Orna"
+      - family-names: "Jha"
+        given-names: "Somesh"
+      - family-names: "Lu"
+        given-names: "Yuan"
+      - family-names: "Veith"
+        given-names: "Helmut"
+    journal: "Journal of the ACM"
+    volume: 50
+    issue: 5
+    start: 752
+    end: 794
+    year: 2003
+    doi: "10.1145/876638.876643"
+    scope: "Closed-loop counterexample-guided refinement and hard-negative replay across blackboard verifiers and neural priors."
+
+  - type: article
+    title: "SymPy: symbolic computing in Python"
+    authors:
+      - family-names: "Meurer"
+        given-names: "Aaron"
+      - family-names: "Smith"
+        given-names: "Christopher P."
+      - family-names: "Paprocki"
+        given-names: "Mateusz"
+      - family-names: "Čertík"
+        given-names: "Ondřej"
+      - family-names: "Kirpichev"
+        given-names: "Sergey B."
+      - family-names: "Rocklin"
+        given-names: "Matthew"
+      - family-names: "Kumar"
+        given-names: "AMiT"
+      - family-names: "Ivanov"
+        given-names: "Sergiu"
+      - family-names: "Moore"
+        given-names: "Jason K."
+      - family-names: "Singh"
+        given-names: "Sartaj"
+      - family-names: "Rathnayake"
+        given-names: "Thilina"
+      - family-names: "Vig"
+        given-names: "Sean"
+      - family-names: "Granger"
+        given-names: "Brian E."
+      - family-names: "Muller"
+        given-names: "Richard P."
+      - family-names: "Bonazzi"
+        given-names: "Francesco"
+      - family-names: "Gupta"
+        given-names: "Harsh"
+      - family-names: "Vats"
+        given-names: "Shivam"
+      - family-names: "Johansson"
+        given-names: "Fredrik"
+      - family-names: "Pedregosa"
+        given-names: "Fabian"
+      - family-names: "Curry"
+        given-names: "Matthew J."
+      - family-names: "Terrel"
+        given-names: "Andy R."
+      - family-names: "Roučka"
+        given-names: "Štěpán"
+      - family-names: "Saboo"
+        given-names: "Ashutosh"
+      - family-names: "Fernando"
+        given-names: "Isuru"
+      - family-names: "Kulal"
+        given-names: "Sumith"
+      - family-names: "Cimrman"
+        given-names: "Robert"
+      - family-names: "Scopatz"
+        given-names: "Anthony"
+    journal: "PeerJ Computer Science"
+    volume: 3
+    year: 2017
+    doi: "10.7717/peerj-cs.103"
+    scope: "Exact rational AST canonicalization and symbolic verification gates (blackboard_ast, blackboard_worker)."
+
+  - type: software
+    title: "GAP – Groups, Algorithms, and Programming"
+    authors:
+      - name: "The GAP Group"
+    url: "https://www.gap-system.org"
+    scope: "Exact Lie algebra structure identification, Killing signatures, and subalgebra verification (gap_lie_verifier)."
+
+  - type: software
+    title: "SLA – Computing with Simple Lie Algebras"
+    authors:
+      - family-names: "de Graaf"
+        given-names: "Willem A."
+      - name: "The GAP Team"
+    url: "https://gap-packages.github.io/sla/"
+    scope: "Maximal subalgebra chains and irreducible representation branching rules (gap_sla_branching)."
+
+  - type: conference-paper
+    title: "PyTorch: An Imperative Style, High-Performance Deep Learning Library"
+    authors:
+      - family-names: "Paszke"
+        given-names: "Adam"
+      - family-names: "Gross"
+        given-names: "Sam"
+      - family-names: "Massa"
+        given-names: "Francisco"
+      - family-names: "Lerer"
+        given-names: "Adam"
+      - family-names: "Bradbury"
+        given-names: "James"
+      - family-names: "Chanan"
+        given-names: "Gregory"
+      - family-names: "Killeen"
+        given-names: "Trevor"
+      - family-names: "Lin"
+        given-names: "Zeming"
+      - family-names: "Gimelshein"
+        given-names: "Natalia"
+      - family-names: "Antiga"
+        given-names: "Luca"
+      - family-names: "Desmaison"
+        given-names: "Alban"
+      - family-names: "Köpf"
+        given-names: "Andreas"
+      - family-names: "Yang"
+        given-names: "Edward"
+      - family-names: "DeVito"
+        given-names: "Zach"
+      - family-names: "Raison"
+        given-names: "Martin"
+      - family-names: "Tejani"
+        given-names: "Alykhan"
+      - family-names: "Chilamkurthy"
+        given-names: "Sasank"
+      - family-names: "Steiner"
+        given-names: "Benoit"
+      - family-names: "Fang"
+        given-names: "Lu"
+      - family-names: "Bai"
+        given-names: "Junjie"
+      - family-names: "Chintala"
+        given-names: "Soumith"
+    collection-title: "Advances in Neural Information Processing Systems 32 (NeurIPS 2019)"
+    year: 2019
+    doi: "10.48550/arXiv.1912.01703"
+    identifiers:
+      - type: other
+        value: "arXiv:1912.01703"
+    scope: "GPU-differentiable complex128 Spin(10) Yukawa optimization and neural specialist training."
+
+  # ---------------------------------------------------------------------------
+  # 2. Dynamical Invariant Discovery, Intrinsic Dimension & Equivariant ML
+  # ---------------------------------------------------------------------------
+  - type: article
+    title: "Discovering governing equations from data by sparse identification of nonlinear dynamical systems"
+    authors:
+      - family-names: "Brunton"
+        given-names: "Steven L."
+      - family-names: "Proctor"
+        given-names: "Joshua L."
+      - family-names: "Kutz"
+        given-names: "J. Nathan"
+    journal: "Proceedings of the National Academy of Sciences"
+    volume: 113
+    issue: 15
+    start: 3932
+    end: 3937
+    year: 2016
+    doi: "10.1073/pnas.1517384113"
+    scope: "Sparse identification of nonlinear dynamics in jet space (jet_sindy_poincare, sindy_training_generator)."
+
+  - type: article
+    title: "Machine Learning Conservation Laws from Trajectories"
+    authors:
+      - family-names: "Liu"
+        given-names: "Ziming"
+      - family-names: "Tegmark"
+        given-names: "Max"
+    journal: "Physical Review Letters"
+    volume: 126
+    issue: 18
+    year: 2021
+    doi: "10.1103/PhysRevLett.126.180604"
+    identifiers:
+      - type: other
+        value: "arXiv:2011.04698"
+    scope: "AI Poincare manifold-dimension gap paradigm extended to amortized set-attention estimation (AmortizedAIPoincareEstimator)."
+
+  - type: conference-paper
+    title: "Maximum Likelihood Estimation of Intrinsic Dimension"
+    authors:
+      - family-names: "Levina"
+        given-names: "Elizaveta"
+      - family-names: "Bickel"
+        given-names: "Peter J."
+    collection-title: "Advances in Neural Information Processing Systems 17 (NIPS 2004)"
+    year: 2004
+    url: "https://papers.nips.cc/paper/2577-maximum-likelihood-estimation-of-intrinsic-dimension"
+    scope: "Classical non-parametric MLE intrinsic-dimension baseline (id_baselines.py)."
+
+  - type: report
+    title: "Comments on 'Maximum Likelihood Estimation of Intrinsic Dimension' by E. Levina and P. Bickel (2004)"
+    authors:
+      - family-names: "MacKay"
+        given-names: "David J. C."
+      - family-names: "Ghahramani"
+        given-names: "Zoubin"
+    year: 2005
+    url: "http://www.inference.org.uk/mackay/dimension/"
+    scope: "Harmonic-mean debiasing of the Levina-Bickel MLE intrinsic-dimension estimator (id_baselines.py)."
+
+  - type: article
+    title: "Estimating the intrinsic dimension of datasets by a minimal neighborhood information"
+    authors:
+      - family-names: "Facco"
+        given-names: "Elena"
+      - family-names: "d'Errico"
+        given-names: "Maria"
+      - family-names: "Rodriguez"
+        given-names: "Alex"
+      - family-names: "Laio"
+        given-names: "Alessandro"
+    journal: "Scientific Reports"
+    volume: 7
+    issue: 1
+    year: 2017
+    doi: "10.1038/s41598-017-11873-y"
+    scope: "TwoNN nearest-neighbor ratio intrinsic-dimension baseline (id_baselines.py)."
+
+  - type: conference-paper
+    title: "Density estimation using Real NVP"
+    authors:
+      - family-names: "Dinh"
+        given-names: "Laurent"
+      - family-names: "Sohl-Dickstein"
+        given-names: "Jascha"
+      - family-names: "Bengio"
+        given-names: "Samy"
+    collection-title: "International Conference on Learning Representations (ICLR 2017)"
+    year: 2017
+    doi: "10.48550/arXiv.1605.08803"
+    identifiers:
+      - type: other
+        value: "arXiv:1605.08803"
+    scope: "Conditional RealNVP coupling architecture for amortized Spin(10) Yukawa warm-starting (ConditionalYukawaFlowPrior)."
+
+  - type: conference-paper
+    title: "Clifford Group Equivariant Neural Networks"
+    authors:
+      - family-names: "Ruhe"
+        given-names: "David"
+      - family-names: "Brandstetter"
+        given-names: "Johannes"
+      - family-names: "Forré"
+        given-names: "Patrick"
+    collection-title: "Advances in Neural Information Processing Systems 36 (NeurIPS 2023)"
+    year: 2023
+    doi: "10.48550/arXiv.2305.11141"
+    identifiers:
+      - type: other
+        value: "arXiv:2305.11141"
+    scope: "Clifford-algebra equivariant layers across canonical Cl(p, q) signatures (clifford_yukawa_generator)."
+
+  - type: article
+    title: "Lattice Gauge Equivariant Convolutional Neural Networks"
+    authors:
+      - family-names: "Favoni"
+        given-names: "Matteo"
+      - family-names: "Ipp"
+        given-names: "Andreas"
+      - family-names: "Müller"
+        given-names: "David I."
+      - family-names: "Schuh"
+        given-names: "Daniel"
+    journal: "Physical Review Letters"
+    volume: 128
+    issue: 3
+    year: 2022
+    doi: "10.1103/PhysRevLett.128.032003"
+    identifiers:
+      - type: other
+        value: "arXiv:2012.12901"
+    scope: "Gauge-equivariant parallel-transport and exponential-map layers on simplicial lattices (equivariant_simplicial_gnn)."
+
+  - type: article
+    title: "Properties and uses of the Wilson flow in lattice QCD"
+    authors:
+      - family-names: "Lüscher"
+        given-names: "Martin"
+    journal: "Journal of High Energy Physics"
+    volume: 2010
+    issue: 8
+    year: 2010
+    doi: "10.1007/JHEP08(2010)071"
+    identifiers:
+      - type: other
+        value: "arXiv:1006.4518"
+    scope: "RK3 Wilson gradient-flow targets for SU(2) lattice renormalization group training (gnn_training_generator)."
+
+  # ---------------------------------------------------------------------------
+  # 3. SO(10) GUT Physics, Two-Loop RGEs, Thresholds & Experimental Bounds
+  # ---------------------------------------------------------------------------
+  - type: article
+    title: "A new lepton-quark mass relation in a unified theory"
+    authors:
+      - family-names: "Georgi"
+        given-names: "Howard"
+      - family-names: "Jarlskog"
+        given-names: "Cecilia"
+    journal: "Physics Letters B"
+    volume: 86
+    start: 297
+    end: 300
+    year: 1979
+    doi: "10.1016/0370-2693(79)90842-6"
+    scope: "Quark-lepton mass splitting from the 126-bar (15,2,2) Higgs submultiplet in Spin(10) textures."
+
+  - type: article
+    title: "Effective gauge theories"
+    authors:
+      - family-names: "Weinberg"
+        given-names: "Steven"
+    journal: "Physics Letters B"
+    volume: 91
+    start: 51
+    end: 55
+    year: 1980
+    doi: "10.1016/0370-2693(80)90660-7"
+    scope: "One-loop heavy-particle threshold matching across symmetry-breaking scales (spin10_unification_proton/thresholds.py)."
+
+  - type: article
+    title: "Grand unification of effective gauge theories"
+    authors:
+      - family-names: "Hall"
+        given-names: "Lawrence J."
+    journal: "Nuclear Physics B"
+    volume: 178
+    start: 75
+    end: 124
+    year: 1981
+    doi: "10.1016/0550-3213(81)90498-3"
+    scope: "Weinberg-Hall multiplet-exact threshold matching conditions at M_I and M_GUT (thresholds.py, unification.py)."
+
+  - type: article
+    title: "Two-loop renormalization group equations in a general quantum field theory (I). Wave function renormalization"
+    authors:
+      - family-names: "Machacek"
+        given-names: "Marie E."
+      - family-names: "Vaughn"
+        given-names: "Michael T."
+    journal: "Nuclear Physics B"
+    volume: 222
+    issue: 1
+    start: 83
+    end: 103
+    year: 1983
+    doi: "10.1016/0550-3213(83)90610-7"
+    scope: "Two-loop gauge beta functions for SM and intermediate Pati-Salam / Left-Right gauge groups (rg_gauge_yukawa, stage1_rge)."
+
+  - type: article
+    title: "Two-loop renormalization group equations in a general quantum field theory (II). Yukawa couplings"
+    authors:
+      - family-names: "Machacek"
+        given-names: "Marie E."
+      - family-names: "Vaughn"
+        given-names: "Michael T."
+    journal: "Nuclear Physics B"
+    volume: 236
+    issue: 1
+    start: 221
+    year: 1984
+    doi: "10.1016/0550-3213(84)90533-9"
+    scope: "Two-loop Yukawa beta functions and Stage-1 bidoublet/Majorana RG running (rg_gauge_yukawa, stage1_rge)."
+
+  - type: article
+    title: "Two-loop renormalization group equations in a general quantum field theory (III). Scalar quartic couplings"
+    authors:
+      - family-names: "Machacek"
+        given-names: "Marie E."
+      - family-names: "Vaughn"
+        given-names: "Michael T."
+    journal: "Nuclear Physics B"
+    volume: 249
+    issue: 1
+    start: 70
+    year: 1985
+    doi: "10.1016/0550-3213(85)90040-9"
+    scope: "Two-loop Higgs quartic beta function and vacuum-stability gating (rg_gauge_yukawa)."
+
+  - type: article
+    title: "Predictive neutrino spectrum in minimal SO(10) grand unification"
+    authors:
+      - family-names: "Babu"
+        given-names: "K. S."
+      - family-names: "Mohapatra"
+        given-names: "R. N."
+    journal: "Physical Review Letters"
+    volume: 70
+    issue: 19
+    start: 2845
+    end: 2848
+    year: 1993
+    doi: "10.1103/PhysRevLett.70.2845"
+    identifiers:
+      - type: other
+        value: "arXiv:hep-ph/9209215"
+    scope: "Minimal renormalizable 10 + 126-bar SO(10) Yukawa texture formulation (M1_10_126)."
+
+  - type: article
+    title: "Minimal nonsupersymmetric SO(10) model: Gauge coupling unification, proton decay, and fermion masses"
+    authors:
+      - family-names: "Babu"
+        given-names: "K. S."
+      - family-names: "Khan"
+        given-names: "S."
+    journal: "Physical Review D"
+    volume: 92
+    issue: 7
+    year: 2015
+    doi: "10.1103/PhysRevD.92.075018"
+    identifiers:
+      - type: other
+        value: "arXiv:1507.06712"
+    scope: "Non-SUSY SO(10) two-stage breaking chains, Sigma(15,2,2) spectrum, and intermediate-scale gauge unification."
+
+  - type: article
+    title: "Fits to non-supersymmetric SO(10) models with type I and II seesaw mechanisms using renormalization group evolution"
+    authors:
+      - family-names: "Ohlsson"
+        given-names: "Tommy"
+      - family-names: "Pernow"
+        given-names: "Marcus"
+    journal: "Journal of High Energy Physics"
+    volume: 2019
+    issue: 6
+    year: 2019
+    doi: "10.1007/JHEP06(2019)085"
+    identifiers:
+      - type: other
+        value: "arXiv:1903.08241"
+    scope: "Renormalization-group-evolved Type-I/Type-II fits in non-SUSY 10 + 126-bar + 120 SO(10) models."
+
+  - type: article
+    title: "A lower bound on the right-handed neutrino mass from leptogenesis"
+    authors:
+      - family-names: "Davidson"
+        given-names: "Sacha"
+      - family-names: "Ibarra"
+        given-names: "Alejandro"
+    journal: "Physics Letters B"
+    volume: 535
+    start: 25
+    end: 32
+    year: 2002
+    doi: "10.1016/S0370-2693(02)01735-5"
+    identifiers:
+      - type: other
+        value: "arXiv:hep-ph/0202239"
+    scope: "Thermal leptogenesis right-handed neutrino mass scale bound (LEPTOGENESIS_SCALE_TOO_LOW gate)."
+
+  - type: article
+    title: "Leptogenesis for pedestrians"
+    authors:
+      - family-names: "Buchmüller"
+        given-names: "W."
+      - family-names: "Di Bari"
+        given-names: "P."
+      - family-names: "Plümacher"
+        given-names: "M."
+    journal: "Annals of Physics"
+    volume: 315
+    start: 305
+    end: 351
+    year: 2005
+    doi: "10.1016/j.aop.2004.02.003"
+    identifiers:
+      - type: other
+        value: "arXiv:hep-ph/0401240"
+    scope: "Thermal leptogenesis washout and baryon-asymmetry evaluation (eta_B gates)."
+
+  - type: article
+    title: "Search for proton decay via p -> e+ pi0 and p -> mu+ pi0 with an enlarged fiducial volume in Super-Kamiokande I-IV"
+    authors:
+      - family-names: "Takenaka"
+        given-names: "A."
+      - name: "Super-Kamiokande Collaboration"
+    journal: "Physical Review D"
+    volume: 102
+    issue: 11
+    year: 2020
+    doi: "10.1103/PhysRevD.102.112011"
+    identifiers:
+      - type: other
+        value: "arXiv:2010.16098"
+    scope: "Experimental Super-Kamiokande 90% CL bound tau(p -> e+ pi0) > 2.4e34 yr (proton_decay.py)."
+
+  - type: article
+    title: "NuFit-6.0: updated global analysis of three-flavor neutrino oscillations"
+    authors:
+      - family-names: "Esteban"
+        given-names: "Ivan"
+      - family-names: "Gonzalez-Garcia"
+        given-names: "M. C."
+      - family-names: "Maltoni"
+        given-names: "Michele"
+      - family-names: "Martinez-Soler"
+        given-names: "Ivan"
+      - family-names: "Pinheiro"
+        given-names: "João Paulo"
+      - family-names: "Schwetz"
+        given-names: "Thomas"
+    journal: "Journal of High Energy Physics"
+    volume: 2024
+    issue: 12
+    year: 2024
+    doi: "10.1007/JHEP12(2024)216"
+    identifiers:
+      - type: other
+        value: "arXiv:2410.05380"
+    scope: "Three-flavor NO/IO neutrino oscillation benchmarks (GUTTargetBenchmarks.nufit60, LowEnergyMZBenchmarks.nufit60)."
+
+  - type: article
+    title: "Planck 2018 results. VI. Cosmological parameters"
+    authors:
+      - family-names: "Aghanim"
+        given-names: "N."
+      - name: "Planck Collaboration"
+    journal: "Astronomy & Astrophysics"
+    volume: 641
+    year: 2020
+    doi: "10.1051/0004-6361/201833910"
+    identifiers:
+      - type: other
+        value: "arXiv:1807.06209"
+    scope: "Baseline cosmological neutrino mass sum bound (planck_2018 gate)."
+
+  - type: article
+    title: "DESI DR2 results. II. Measurements of baryon acoustic oscillations and cosmological constraints"
+    authors:
+      - family-names: "Abdul-Karim"
+        given-names: "M."
+      - name: "DESI Collaboration"
+    journal: "Physical Review D"
+    volume: 112
+    issue: 8
+    year: 2025
+    doi: "10.1103/tr6y-kpc6"
+    identifiers:
+      - type: other
+        value: "arXiv:2503.14738"
+    scope: "Cosmological neutrino mass sum bounds (desi_dr2_lcdm and desi_dr2_lensing gates)."
+
+  - type: article
+    title: "Search for the Majorana Nature of Neutrinos in the Inverted Mass Ordering Region with KamLAND-Zen"
+    authors:
+      - family-names: "Abe"
+        given-names: "S."
+      - name: "KamLAND-Zen Collaboration"
+    journal: "Physical Review Letters"
+    volume: 130
+    issue: 5
+    year: 2023
+    doi: "10.1103/PhysRevLett.130.051801"
+    identifiers:
+      - type: other
+        value: "arXiv:2203.02139"
+    scope: "Neutrinoless double-beta decay effective Majorana mass bound (KamLAND-Zen m_bb gate)."
