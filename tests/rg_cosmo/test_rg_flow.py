@@ -272,7 +272,7 @@ def test_type_ii_seesaw_ml_evolution_rhn_decoupling_and_target_refinement() -> N
 def test_rg_blowup_initial_guard_scale_validation_and_fixed_point_perturbativity() -> None:
     from intertwiner.rg_gauge_yukawa import _integrate_segment_fp64
 
-    # 1. Already-blown-up and non-finite initial states immediately report hit_landau=True
+    # 1. An already-blown-up initial state immediately reports hit_landau=True
     blown_state = CoupledRGState(
         scale_log_mu=math.log(1e10),
         g1=0.5,
@@ -304,10 +304,10 @@ def test_rg_blowup_initial_guard_scale_validation_and_fixed_point_perturbativity
         M_R=np.zeros((0, 0), dtype=np.complex128),
         W_nu=np.zeros((3, 3), dtype=np.complex128),
     )
-    _, _, hit_landau_nan = _integrate_segment_fp64(
-        nan_state, math.log(91.1876), n_points=10, loop_order=2
-    )
-    assert hit_landau_nan is True
+    # A non-finite initial state is a distinct failure mode from a Landau pole: it must
+    # raise instead of being misreported as hit_landau_pole=True.
+    with pytest.raises(ValueError, match="Non-finite initial RG state"):
+        _integrate_segment_fp64(nan_state, math.log(91.1876), n_points=10, loop_order=2)
 
     # 2. run_coupled_gut_to_ir_rg validates 0 < mu_ir_gev < mu_gut_gev
     boundary = GUTYukawaBoundaryExport(

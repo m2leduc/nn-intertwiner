@@ -16,12 +16,16 @@ CosmoSumMnuStatus = Literal[
     "PASSES_PLANCK_2018_ONLY",
     "PASSES_W0WA_CDM_ONLY",
     "EXCLUDED_BY_COSMOLOGY",
+    # Non-finite sum(m_nu): a numerical failure, NOT a physics exclusion/floor result.
+    "NON_FINITE_SUM_MNU",
 ]
 ZeroNuBBStatus = Literal[
     "EXCLUDED_BY_KAMLAND_ZEN_CONSERVATIVE",
     "IN_KAMLAND_ZEN_NME_BAND",
     "TESTABLE_BY_LEGEND_1000",
     "BELOW_LEGEND_1000_REACH",
+    # Non-finite m_bb: a numerical failure, NOT a KamLAND-Zen/LEGEND exclusion.
+    "NON_FINITE_M_BB",
 ]
 
 # =============================================================================

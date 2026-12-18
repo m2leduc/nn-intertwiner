@@ -15,6 +15,11 @@ HyperKStatus = Literal[
     "TESTABLE_BY_HYPER_K_10YR",
     "TESTABLE_BY_HYPER_K_20YR",
     "BEYOND_HYPER_K_20YR",
+    # Non-finite tau(p -> e+ pi0): a numerical failure, NOT a Super-K exclusion.
+    "NON_FINITE_TAU",
+    # Unification did not converge / hierarchy unphysical: inputs to proton decay
+    # were invalid, NOT a Super-K exclusion.
+    "UNIFICATION_NOT_PHYSICAL",
 ]
 
 # Physical constants & experimental proton decay bounds

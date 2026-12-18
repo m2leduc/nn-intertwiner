@@ -66,6 +66,48 @@ def canonical_payload_hash(artifact_kind: ArtifactKind, payload: dict[str, Any])
 def _safe_json_sha256(obj: Any) -> str:
     return canonical_sha256(obj)
 
+
+def _exception_cause_chain(exc: BaseException) -> list[str]:
+    """
+    Flatten the `__cause__`/`__context__` chain of `exc` into ``"Type: message"``
+    strings (cycle-safe), so collapsed causes are preserved for diagnostics.
+    """
+    chain: list[str] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(f"{type(cur).__name__}: {cur}")
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return chain
+
+
+def _lie_derivative_error_result(
+    target_hash: str, base_axioms: list[str], exc: BaseException
+) -> GateEvaluationResult:
+    """
+    UNDECIDED result for an internal Lie-derivative verifier crash (e.g. SymPy raising on
+    a pathological AST). This must NOT be a FAIL: a FAIL verdict would drive the artifact
+    to the terminal REFUTED state via the certificate trigger. The full cause chain is
+    preserved in the witness for diagnostics.
+    """
+    witness = {
+        "violation": "LIE_DERIVATIVE_VERIFICATION_ERROR",
+        "error_type": type(exc).__name__,
+        "error": str(exc),
+        "cause_chain": _exception_cause_chain(exc),
+    }
+    return GateEvaluationResult(
+        target_hash=target_hash,
+        verifier_engine="SYMPY",
+        verdict="UNDECIDED",
+        granted_state=None,
+        checked_axioms=base_axioms + ["SYMBOLIC_LIE_DERIVATIVE"],
+        proof_or_log_hash=_safe_json_sha256(witness),
+        counterexample_witness=witness,
+        elapsed_ms=0,
+    )
+
 _MAX_STAGE1_AST_NODES = 4096
 
 def _ast_node_count(node: ExprAST) -> int:

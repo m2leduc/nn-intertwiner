@@ -22,6 +22,7 @@ from .models import (
     VerifierEngine,
     _ast_node_count,
     _is_sympy_zero,
+    _lie_derivative_error_result,
     _safe_json_sha256,
     resolve_drift_limit,
 )
@@ -386,17 +387,9 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                 elapsed_ms=0,
             )
         except (ValueError, TypeError, KeyError, ArithmeticError, RuntimeError) as exc:
-            witness = {"violation": "LIE_DERIVATIVE_VERIFICATION_ERROR", "error": str(exc)}
-            return GateEvaluationResult(
-                target_hash=target_hash,
-                verifier_engine="SYMPY",
-                verdict="FAIL",
-                granted_state=None,
-                checked_axioms=base_axioms + ["SYMBOLIC_LIE_DERIVATIVE"],
-                proof_or_log_hash=_safe_json_sha256(witness),
-                counterexample_witness=witness,
-                elapsed_ms=0,
-            )
+            # Internal verifier error (e.g. SymPy crash): NOT a refutation — UNDECIDED keeps
+            # the artifact's epistemic state untouched (FAIL would drive it to REFUTED).
+            return _lie_derivative_error_result(target_hash, base_axioms, exc)
         return None
 
     def _verify_dynamical_invariant(

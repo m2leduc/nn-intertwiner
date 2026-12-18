@@ -43,6 +43,18 @@ def test_sanitize_json_and_hash_helpers() -> None:
     assert for_hash["inf"] == "nonfinite:inf"
     assert for_hash["nested"][1][0] == "nonfinite:-inf"
 
+    # stringify_nonfinite keeps the sign/finiteness class as a tagged string (never null)
+    # and stays serializable under strict allow_nan=False.
+    snf = _shared.stringify_nonfinite(payload)
+    assert snf == {
+        "ok": 1.5,
+        "nan": "nonfinite:nan",
+        "inf": "nonfinite:inf",
+        "nested": [1, ["nonfinite:-inf", 2.0]],
+    }
+    assert _shared.sanitize_for_hash(payload) == snf
+    _shared.canonical_json_bytes(snf)  # must not raise under allow_nan=False
+
     with pytest.raises(ValueError, match="Out of range float values"):
         _shared.canonical_json_bytes({"bad": math.nan})
 

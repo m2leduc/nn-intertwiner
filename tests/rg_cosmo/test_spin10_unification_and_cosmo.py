@@ -84,7 +84,8 @@ def test_proton_decay_anomalous_dims_and_nonfinite_unification_checks() -> None:
     assert {"GUT_Log10_M_I_GeV", "GUT_Alpha_Inv", "Proton_A_SL", "Proton_A_SR"} <= set(syms_nan.keys())
 
     # Unphysical/non-converged unification (incl. inverted or trans-Planckian hierarchy)
-    # must fail closed with NaN proton lifetime and EXCLUDED_BY_SUPER_K status.
+    # must fail closed with NaN proton lifetime and a UNIFICATION_NOT_PHYSICAL status —
+    # a distinct failure mode from a genuine Super-K exclusion on a finite lifetime.
     for bad_unif in (
         dataclasses.replace(unif, converged=False),
         dataclasses.replace(unif, alpha_gut_inv=-5.0, alpha_gut=-0.2),
@@ -96,7 +97,14 @@ def test_proton_decay_anomalous_dims_and_nonfinite_unification_checks() -> None:
         assert math.isnan(pd_bad.gamma_e_pi0_gev)
         assert pd_bad.passes_super_k is False
         assert pd_bad.passes_super_k_conservative is False
-        assert pd_bad.hyper_k_status == "EXCLUDED_BY_SUPER_K"
+        assert pd_bad.hyper_k_status == "UNIFICATION_NOT_PHYSICAL"
+
+    # A NaN numerical input reaching the main path (NaN lattice w0) must surface as
+    # NON_FINITE_TAU, not as EXCLUDED_BY_SUPER_K.
+    pd_nan = compute_proton_decay_e_pi0(unif, w0_lattice_gev2=float("nan"))
+    assert math.isnan(pd_nan.tau_e_pi0_yr)
+    assert pd_nan.passes_super_k is False
+    assert pd_nan.hyper_k_status == "NON_FINITE_TAU"
 
 
 def test_two_stage_yukawa_unification_consistency_and_stage1_bidoublet_rge() -> None:
@@ -284,6 +292,36 @@ def test_leptogenesis_weak_washout_large_k_and_cosmo_0nubb() -> None:
     )
     cosmo_sub = evaluate_cosmology_and_0nubb(b_sub, ordering="NO")
     assert cosmo_sub.sum_mnu_status == "BELOW_OSCILLATION_FLOOR" and not cosmo_sub.passes_desi_dr2_lcdm
+
+    # Non-finite sum(m_nu)/m_bb from the RG observables path must be reported as
+    # NON_FINITE_* statuses — distinct from BELOW_OSCILLATION_FLOOR / KLZ exclusion.
+    from intertwiner.rg_gauge_yukawa.models import CoupledRGResult, CoupledRGState
+
+    st = CoupledRGState(
+        scale_log_mu=math.log(91.1876), g1=0.5, g2=0.5, g3=0.5, lam=0.1,
+        Y_u=np.zeros((3, 3), dtype=np.complex128), Y_d=np.zeros((3, 3), dtype=np.complex128),
+        Y_e=np.zeros((3, 3), dtype=np.complex128), Y_nu=np.zeros((3, 0), dtype=np.complex128),
+        M_R=np.zeros((0, 0), dtype=np.complex128), W_nu=np.zeros((3, 3), dtype=np.complex128),
+    )
+    rg_nan = CoupledRGResult(
+        loop_order=2,
+        t_grid=np.array([math.log(91.1876)]),
+        states=(st,),
+        thresholds=(),
+        final_state=st,
+        final_observables={
+            "m_nu_ev": [float("nan"), float("nan"), float("nan")],
+            "m_betabeta_ev": float("nan"),
+            "ordering": "NO",
+        },
+        hit_landau_pole=False,
+    )
+    cosmo_nan = evaluate_cosmology_and_0nubb(b_sub, rg_result=rg_nan, ordering="NO")
+    assert math.isnan(cosmo_nan.sum_m_nu_ev)
+    assert cosmo_nan.sum_mnu_status == "NON_FINITE_SUM_MNU"
+    assert cosmo_nan.zero_nubb_status == "NON_FINITE_M_BB"
+    assert not cosmo_nan.passes_desi_dr2_lcdm
+    assert not cosmo_nan.passes_kamland_zen_conservative
 
 
 def test_leptogenesis_shape_validation_nonfinite_symbols_and_n2_washout_coupling() -> None:

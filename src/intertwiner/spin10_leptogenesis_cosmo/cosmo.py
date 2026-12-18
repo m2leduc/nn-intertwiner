@@ -97,15 +97,19 @@ def evaluate_cosmology_and_0nubb(
     m_lightest = float(min(m_nu))
 
     phys_floor_ev = MIN_PHYSICAL_SUM_MNU_IO_EV if ordering == "IO" else MIN_PHYSICAL_SUM_MNU_NO_EV
-    meets_floor = math.isfinite(sum_mnu) and (sum_mnu >= phys_floor_ev)
+    sum_mnu_finite = math.isfinite(sum_mnu)
+    meets_floor = sum_mnu_finite and (sum_mnu >= phys_floor_ev)
 
     p_desi = meets_floor and (sum_mnu <= DESI_DR2_LCDM_SUM_MNU_EV)
     p_lens = meets_floor and (sum_mnu <= DESI_DR2_LENSING_SUM_MNU_EV)
     p_planck = meets_floor and (sum_mnu <= PLANCK_2018_LCDM_SUM_MNU_EV)
     p_w0wa = meets_floor and (sum_mnu <= DESI_DR2_W0WA_SUM_MNU_EV)
 
-    if not meets_floor:
-        c_status: CosmoSumMnuStatus = "BELOW_OSCILLATION_FLOOR"
+    if not sum_mnu_finite:
+        # NaN/Inf sum(m_nu) is a numerical failure, not a below-floor physics result.
+        c_status: CosmoSumMnuStatus = "NON_FINITE_SUM_MNU"
+    elif not meets_floor:
+        c_status = "BELOW_OSCILLATION_FLOOR"
     elif p_desi:
         c_status = "PASSES_DESI_DR2_LCDM"
     elif p_lens:
@@ -122,8 +126,11 @@ def evaluate_cosmology_and_0nubb(
     p_l200_cons = m_bb_mev <= LEGEND_200_HIGH_MEV
     l1000_test = LEGEND_1000_LOW_MEV <= m_bb_mev <= KAMLAND_ZEN_800_HIGH_MEV
 
-    if not p_klz_cons:
-        bb_status: ZeroNuBBStatus = "EXCLUDED_BY_KAMLAND_ZEN_CONSERVATIVE"
+    if not math.isfinite(m_bb_mev):
+        # NaN/Inf m_bb is a numerical failure, not a KamLAND-Zen exclusion.
+        bb_status: ZeroNuBBStatus = "NON_FINITE_M_BB"
+    elif not p_klz_cons:
+        bb_status = "EXCLUDED_BY_KAMLAND_ZEN_CONSERVATIVE"
     elif not p_klz_agg:
         bb_status = "IN_KAMLAND_ZEN_NME_BAND"
     elif m_bb_mev >= LEGEND_1000_LOW_MEV:

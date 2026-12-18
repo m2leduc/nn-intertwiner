@@ -14,12 +14,14 @@ from intertwiner._shared import (
     install_shutdown_signal_handlers,
     open_async_pg_connection,
     strict_jsonb,
+    stringify_nonfinite,
     validate_sha256_hex,
 )
 
 # --- Local 9-module mathematical-physics stack ---
 from .dispatcher import VerificationGateDispatcher
 from .models import GateEvaluationResult
+from .worker_errors import persist_exception_certificate_tx
 from .worker_sql import (
     SQL_CLAIM_NEXT_JOB,
     SQL_CLOSE_JOB_BEFORE_CERT,
@@ -245,8 +247,11 @@ class AsyncBlackboardWorker:
                             gate_res.granted_state,
                             gate_res.checked_axioms,
                             gate_res.proof_or_log_hash,
+                            # Non-finite witness values are stringified (tagged, sign-preserving)
+                            # rather than collapsed to JSON null, so the diagnostic magnitude
+                            # survives while strict allow_nan=False serialization still holds.
                             strict_jsonb(
-                                gate_res.counterexample_witness, sanitize=True, jsonb_cls=Jsonb
+                                stringify_nonfinite(gate_res.counterexample_witness), jsonb_cls=Jsonb
                             )
                             if gate_res.counterexample_witness is not None
                             else None,
@@ -332,7 +337,12 @@ class AsyncBlackboardWorker:
             PGError,
         ) as exc:
             logger.exception("[%s] Verification failed for job %s: %s", self.worker_id, job["job_id"], exc)
-            await self._mark_job_failed_or_retry(conn, job, str(exc))
+            # A dispatcher crash is an internal verifier failure, not a refutation: persist an
+            # UNDECIDED certificate (leaving the artifact's epistemic_state untouched) and keep
+            # the full cause chain in error_text instead of a bare str(exc).
+            await persist_exception_certificate_tx(
+                conn, worker_id=self.worker_id, job=job, artifact=artifact, exc=exc, jsonb_cls=Jsonb
+            )
             return True
 
         # Retry TIMEOUT and transient UNDECIDED verdicts with backoff before exhausting attempts

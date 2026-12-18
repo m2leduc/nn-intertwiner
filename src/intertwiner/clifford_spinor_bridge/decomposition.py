@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -16,6 +17,8 @@ from intertwiner.clifford_bridge_proposer import (
 
 from .spinor_rep import IrrepReality, SpinorSector
 from .witten import _compute_witten_su2_parity
+
+logger = logging.getLogger(__name__)
 
 # =============================================================================
 # 3. Schur Commutant Irrep Decomposition, Chirality & All-Channel Anomaly Engine
@@ -63,6 +66,9 @@ class SpinorDecompositionResult:
     cubic_tol: float
     schur_completeness_ok: bool
     schur_invariance_err: float
+    # Set when the Witten Z_2 computation itself raised (parity sentinel -1), so an
+    # internal computation error stays distinguishable from a genuine odd parity.
+    witten_parity_error: str | None = None
 
 def _snap_rational_clean(val: float, tol: float = 1e-5, max_den: int = 120) -> ExactRational:
     if abs(val) < 1e-9:
@@ -238,10 +244,15 @@ def decompose_and_analyze_spinor_rep(
     D_sym = D_raw + D_raw.transpose(1, 2)
     anom_cubic_max = float(torch.max(torch.abs(D_sym)).item())
 
+    witten_parity_error: str | None = None
     try:
         witten_parity = _compute_witten_su2_parity(rho_np, f_np, is_unitary)
-    except ValueError:
+    except ValueError as exc:
+        # Fail closed with the -1 sentinel (counts as anomaly), but keep the cause so an
+        # internal Witten computation error is distinguishable from a genuine Z_2 anomaly.
         witten_parity = -1
+        witten_parity_error = f"{type(exc).__name__}: {exc}"
+        logger.warning("Witten SU(2) parity computation failed: %s", witten_parity_error)
     is_anom_free = (anom_grav_max < grav_tol) and (anom_cubic_max < cubic_tol) and (witten_parity == 0)
 
     # 2. Basis-independent center detection: solve sum_b f^c_{a b} c_b = 0 for all a, c
@@ -430,5 +441,6 @@ def decompose_and_analyze_spinor_rep(
         cubic_tol=cubic_tol,
         schur_completeness_ok=schur_complete,
         schur_invariance_err=max_inv_err,
+        witten_parity_error=witten_parity_error,
     )
 

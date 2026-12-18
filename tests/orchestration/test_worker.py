@@ -254,10 +254,15 @@ def test_async_worker_process_one_job_pass_and_retry_on_error(monkeypatch: pytes
     script.extend([{"job_id": 10, "target_hash": "a" * 64, "requested_gate": "AUTO", "attempts": 1, "max_attempts": 3}, art_row, []])
     monkeypatch.setattr(dispatcher, "evaluate", lambda **_kw: (_ for _ in ()).throw(RuntimeError("gate boom")))
     assert asyncio.run(worker.process_one_job(conn)) is True
+    # A dispatcher crash now persists an UNDECIDED VERIFIER_EXCEPTION certificate before
+    # the job failure/retry mark (see the dedicated test below for witness contents).
     assert [(sql.split()[0], sql.split()[1]) for sql, _ in executed] == [
         ("WITH", "next_job"), ("SELECT", "canonical_hash,"), ("SELECT", "a.canonical_hash,"),
+        ("INSERT", "INTO"),
         ("UPDATE", "verification_jobs"),
     ]
+    cert_rows = [p for sql, p in executed if "INSERT INTO verification_certificates" in sql]
+    assert len(cert_rows) == 1 and cert_rows[0][2] == "UNDECIDED"
 
 
 @pytest.mark.parametrize(
@@ -471,6 +476,91 @@ def test_dynamical_gate_caps_producer_precision_floor() -> None:
     assert r_none.counterexample_witness["violation"] == "INVARIANT_DRIFT_EXCEEDED"
 
 
+def test_dynamical_gate_internal_verifier_error_is_undecided_not_refuted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sympy as sp
+
+    from intertwiner.blackboard_ast import Op, Rat, Sym, sympy_to_ast
+    from intertwiner.blackboard_worker import VerificationGateDispatcher
+    from intertwiner.blackboard_worker import dynamical_gates as dg_mod
+    from intertwiner.jet_sindy_poincare import CandidateInvariant, DynamicalInvariantSpec, SymbolDecl
+
+    def _boom(_node: Any) -> Any:
+        try:
+            raise KeyError("inner")
+        except KeyError as ke:
+            raise RuntimeError("sympy conversion exploded") from ke
+
+    monkeypatch.setattr(dg_mod, "ast_to_sympy", _boom)
+
+    disp = VerificationGateDispatcher(gap_binary="nonexistent_gap_bin_xyz")
+    x, y = sp.symbols("x y")
+    payload = DynamicalInvariantSpec(
+        phase_symbols=[SymbolDecl(name="x"), SymbolDecl(name="y")],
+        jet_order=1, ambient_dim=2, intrinsic_dim_est=1.0, invariant_count_gap=1,
+        noise_scale_plateau=(0.01, 0.1),
+        vector_field_ast={"x": Sym("y"), "y": Op("mul", Rat(-1), Sym("x"))},
+        conserved_invariants=[
+            CandidateInvariant(expr=sympy_to_ast(x**2 + y**2), complexity_nodes=5, max_drift_dh_dt=0.0)
+        ],
+    ).model_dump(mode="json")
+    r = disp.evaluate(canonical_hash="5" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=payload)
+    # An internal verifier crash must NOT refute the artifact: UNDECIDED, never FAIL.
+    assert r.verdict == "UNDECIDED" and r.granted_state is None
+    assert r.counterexample_witness is not None
+    assert r.counterexample_witness["violation"] == "LIE_DERIVATIVE_VERIFICATION_ERROR"
+    assert r.counterexample_witness["error_type"] == "RuntimeError"
+    assert r.counterexample_witness["cause_chain"] == [
+        "RuntimeError: sympy conversion exploded",
+        "KeyError: 'inner'",
+    ]
+
+
+def test_worker_dispatcher_exception_writes_undecided_certificate_with_cause_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executed, script, dispatcher, worker, conn = _install_fake_worker_psycopg(monkeypatch)
+
+    def _boom(*_a: Any, **_kw: Any) -> Any:
+        try:
+            raise ValueError("root cause")
+        except ValueError as ve:
+            raise RuntimeError("dispatcher exploded") from ve
+
+    monkeypatch.setattr(dispatcher, "evaluate", _boom)
+
+    job = {"job_id": 5, "target_hash": "a" * 64, "requested_gate": "AUTO", "attempts": 1, "max_attempts": 3}
+    artifact = {
+        "canonical_hash": "a" * 64,
+        "artifact_kind": "DYNAMICAL_INVARIANT",
+        "payload": {},
+        "precision_floor": None,
+        "epistemic_state": "CONJECTURED",
+        "invariance_class": "STRICT_INVARIANT",
+    }
+    script.extend([job, artifact, []])
+    assert asyncio.run(worker.process_one_job(conn)) is True
+
+    # A dispatcher crash must leave an UNDECIDED VERIFIER_EXCEPTION certificate row
+    # (artifact epistemic_state untouched), with the full cause chain in the witness.
+    cert_inserts = [p for sql, p in executed if "INSERT INTO verification_certificates" in sql]
+    assert len(cert_inserts) == 1
+    cert = cert_inserts[0]
+    assert cert[1] == "SYMPY" and cert[2] == "UNDECIDED" and cert[3] is None
+    witness = cert[6]["jsonb"]
+    assert witness["violation"] == "VERIFIER_EXCEPTION"
+    assert witness["error_type"] == "RuntimeError"
+    assert witness["error"] == "dispatcher exploded"
+    assert witness["cause_chain"] == ["RuntimeError: dispatcher exploded", "ValueError: root cause"]
+
+    # The job failure mark keeps the cause chain in error_text (not a bare str(exc)).
+    job_updates = [p for sql, p in executed if sql.startswith("UPDATE verification_jobs")]
+    assert len(job_updates) == 1
+    assert job_updates[0][0] == "PENDING"  # retryable: attempts < max_attempts
+    assert job_updates[0][3] == "RuntimeError: dispatcher exploded <- ValueError: root cause"
+
+
 def test_dispatcher_undecided_without_gap_and_fails_missing_anomaly_fields() -> None:
     from intertwiner.blackboard_ast import ExactRational
     from intertwiner.blackboard_worker import VerificationGateDispatcher
@@ -601,7 +691,8 @@ def test_worker_id_strict_jsonb_and_p0002_terminal_handling(monkeypatch: pytest.
     )
     cert_inserts = [p for sql, p in executed if "INSERT INTO verification_certificates" in sql]
     assert len(cert_inserts) == 1
-    assert cert_inserts[0][6] == {"jsonb": {"violation": "ERR", "val": None}}
+    # Non-finite witness values are stringified (sign-preserving tag), not collapsed to null.
+    assert cert_inserts[0][6] == {"jsonb": {"violation": "ERR", "val": "nonfinite:inf"}}
 
 
 def test_bridge_validity_dynamical_closure_and_coset_invariants() -> None:

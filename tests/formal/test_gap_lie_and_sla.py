@@ -311,6 +311,55 @@ def test_gap_sla_verifier_mocked_verdicts(monkeypatch: pytest.MonkeyPatch) -> No
     assert not anom_rep.all_local_vanish
 
 
+def test_gap_sla_chiral_spectrum_missing_parent_irrep_is_guarded() -> None:
+    # A chiral_spectrum entry whose parent highest weight has NO computed branching must
+    # produce a MISSING_PARENT_IRREP_BRANCHING failure (same code as the branching-rule
+    # path), not a bare KeyError — and anomaly evaluation is skipped on the incomplete
+    # spectrum so no spurious anomaly witnesses are emitted.
+    spec = CosetAlgebraicSpec(
+        canonical_hash="d" * 64,
+        cartan_type="A2",
+        subgroup_cartan="A1 + U1",
+        embedding=CosetEmbeddingSpec(mode="regular_levi", omit_bourbaki_roots=[2]),
+        branching_rules=[],
+        chiral_spectrum=[ChiralMultiplet(parent_irrep=[0, 1], multiplicity=1)],
+    )
+    analysis = SlaBranchingAnalysis(
+        parent_type="A2",
+        subgroup_semisimple_type_raw="A1",
+        simple_factors=(("A", 1),),
+        u1_dim=1,
+        dynkin_embedding_indices=(Fraction(1),),
+        projection_matrix_bourbaki=[[Fraction(1), Fraction(0)], [Fraction(1), Fraction(2)]],
+        factor_bilinear_mats=([[Fraction(1, 2)]],),
+        branching_by_parent_hw={
+            (1, 0): [
+                BranchingTerm(
+                    factor_weights=((1,),), factor_dims=(2,),
+                    u1_charges=(Fraction(1, 6),), multiplicity=1,
+                )
+            ]
+        },
+        raw_json="{}",
+        gap_script="s",
+    )
+    cert, _an, anom = gap_sla_verifier._evaluate_coset_cartan_branching_and_anomalies(
+        spec,
+        analysis,
+        u1_matching="up_to_nonzero_scale",
+        require_anomaly_free=True,
+        checked_axioms=["X"],
+        log_hash="e" * 64,
+    )
+    assert cert.verdict == "FAIL"
+    assert anom is None
+    assert cert.counterexample_witness is not None
+    failures = cert.counterexample_witness["failures"]
+    assert failures[0]["violation"] == "MISSING_PARENT_IRREP_BRANCHING"
+    assert failures[0]["parent_irrep"] == [[0, 1]]
+    assert failures[0]["context"] == "chiral_spectrum"
+
+
 def test_gap_lie_anomalies_witten_and_cubic() -> None:
     from intertwiner.gap_sla_branching import compute_reductive_anomalies, fundamental_weight_gram_matrix
 

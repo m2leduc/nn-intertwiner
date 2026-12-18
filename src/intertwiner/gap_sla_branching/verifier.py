@@ -102,8 +102,17 @@ def _evaluate_coset_cartan_branching_and_anomalies(
             fundamental_weight_gram_matrix(b_mat) for b_mat in analysis.factor_bilinear_mats
         ]
         branched_spectrum: list[BranchingTerm] = []
+        # A chiral-spectrum parent irrep with no computed branching is the same failure
+        # mode as the branching-rule path (MISSING_PARENT_IRREP_BRANCHING); guard the lookup
+        # instead of crashing with a bare KeyError, and skip anomaly evaluation on the
+        # incomplete spectrum so no spurious anomaly witnesses are emitted.
+        missing_hw = [
+            tuple(m.parent_irrep)
+            for m in spec.chiral_spectrum
+            if tuple(m.parent_irrep) not in analysis.branching_by_parent_hw
+        ]
         for mult_spec in spec.chiral_spectrum:
-            for term in analysis.branching_by_parent_hw[tuple(mult_spec.parent_irrep)]:
+            for term in analysis.branching_by_parent_hw.get(tuple(mult_spec.parent_irrep), ()):
                 branched_spectrum.append(
                     BranchingTerm(
                         factor_weights=term.factor_weights,
@@ -113,67 +122,74 @@ def _evaluate_coset_cartan_branching_and_anomalies(
                     )
                 )
 
-        anomaly_report = compute_reductive_anomalies(
-            analysis.simple_factors, grams, analysis.u1_dim, branched_spectrum
-        )
-        if require_anomaly_free and not (
-            anomaly_report.all_local_vanish and anomaly_report.all_global_vanish
-        ):
-            failures.append({
-                "violation": "ANOMALY_CANCELLATION_FAILED",
-                "nonzero_anomalies": anomaly_report.to_witness_dict(),
-            })
-
-        # Cross-check declared scalar anomaly fields on CosetAlgebraicSpec.
-        # For a pure non-abelian spectrum (u1_dim == 0) with a single cubic-anomalous
-        # simple factor, the Okubo cubic anomaly is scale-invariant so we check exact
-        # rational equality. For multi-channel or U(1)-dependent spectra (where raw
-        # GAP U(1) basis scale is arbitrary), only zero-vs-nonzero consistency is checked.
-        declared_cubic = spec.anomaly_cubic_gauge.to_fraction()
-        if analysis.u1_dim == 0 and len(anomaly_report.cubic_nonabelian) == 1:
-            exact_cubic = next(iter(anomaly_report.cubic_nonabelian.values()))
-            if declared_cubic != exact_cubic:
-                failures.append({
-                    "violation": "DECLARED_CUBIC_ANOMALY_MISMATCH",
-                    "declared_anomaly_cubic_gauge": str(declared_cubic),
-                    "discovered_anomaly_cubic_gauge": str(exact_cubic),
-                    "nonzero_anomalies": anomaly_report.to_witness_dict(),
-                })
-        else:
-            local_gauge_nonzero = (
-                any(v != 0 for v in anomaly_report.cubic_nonabelian.values())
-                or any(v != 0 for v in anomaly_report.mixed_gauge_u1.values())
-                or any(v != 0 for v in anomaly_report.cubic_u1.values())
+        if not missing_hw:
+            anomaly_report = compute_reductive_anomalies(
+                analysis.simple_factors, grams, analysis.u1_dim, branched_spectrum
             )
-            if (declared_cubic == 0 and local_gauge_nonzero) or (
-                declared_cubic != 0 and not local_gauge_nonzero
+            if require_anomaly_free and not (
+                anomaly_report.all_local_vanish and anomaly_report.all_global_vanish
             ):
                 failures.append({
-                    "violation": "DECLARED_CUBIC_ANOMALY_MISMATCH",
-                    "declared_anomaly_cubic_gauge": str(declared_cubic),
+                    "violation": "ANOMALY_CANCELLATION_FAILED",
                     "nonzero_anomalies": anomaly_report.to_witness_dict(),
                 })
 
-        declared_grav = spec.anomaly_mixed_grav.to_fraction()
-        grav_nonzero = any(v != 0 for v in anomaly_report.mixed_grav_u1.values())
-        if (declared_grav == 0 and grav_nonzero) or (
-            declared_grav != 0 and not grav_nonzero
-        ):
-            failures.append({
-                "violation": "DECLARED_GRAV_ANOMALY_MISMATCH",
-                "declared_anomaly_mixed_grav": str(declared_grav),
-                "nonzero_anomalies": anomaly_report.to_witness_dict(),
-            })
+            # Cross-check declared scalar anomaly fields on CosetAlgebraicSpec.
+            # For a pure non-abelian spectrum (u1_dim == 0) with a single cubic-anomalous
+            # simple factor, the Okubo cubic anomaly is scale-invariant so we check exact
+            # rational equality. For multi-channel or U(1)-dependent spectra (where raw
+            # GAP U(1) basis scale is arbitrary), only zero-vs-nonzero consistency is checked.
+            declared_cubic = spec.anomaly_cubic_gauge.to_fraction()
+            if analysis.u1_dim == 0 and len(anomaly_report.cubic_nonabelian) == 1:
+                exact_cubic = next(iter(anomaly_report.cubic_nonabelian.values()))
+                if declared_cubic != exact_cubic:
+                    failures.append({
+                        "violation": "DECLARED_CUBIC_ANOMALY_MISMATCH",
+                        "declared_anomaly_cubic_gauge": str(declared_cubic),
+                        "discovered_anomaly_cubic_gauge": str(exact_cubic),
+                        "nonzero_anomalies": anomaly_report.to_witness_dict(),
+                    })
+            else:
+                local_gauge_nonzero = (
+                    any(v != 0 for v in anomaly_report.cubic_nonabelian.values())
+                    or any(v != 0 for v in anomaly_report.mixed_gauge_u1.values())
+                    or any(v != 0 for v in anomaly_report.cubic_u1.values())
+                )
+                if (declared_cubic == 0 and local_gauge_nonzero) or (
+                    declared_cubic != 0 and not local_gauge_nonzero
+                ):
+                    failures.append({
+                        "violation": "DECLARED_CUBIC_ANOMALY_MISMATCH",
+                        "declared_anomaly_cubic_gauge": str(declared_cubic),
+                        "nonzero_anomalies": anomaly_report.to_witness_dict(),
+                    })
 
-        discovered_witten = (
-            1 if any(v != 0 for v in anomaly_report.witten_z2_by_factor.values()) else 0
-        )
-        if discovered_witten != spec.witten_su2_parity:
+            declared_grav = spec.anomaly_mixed_grav.to_fraction()
+            grav_nonzero = any(v != 0 for v in anomaly_report.mixed_grav_u1.values())
+            if (declared_grav == 0 and grav_nonzero) or (
+                declared_grav != 0 and not grav_nonzero
+            ):
+                failures.append({
+                    "violation": "DECLARED_GRAV_ANOMALY_MISMATCH",
+                    "declared_anomaly_mixed_grav": str(declared_grav),
+                    "nonzero_anomalies": anomaly_report.to_witness_dict(),
+                })
+
+            discovered_witten = (
+                1 if any(v != 0 for v in anomaly_report.witten_z2_by_factor.values()) else 0
+            )
+            if discovered_witten != spec.witten_su2_parity:
+                failures.append({
+                    "violation": "DECLARED_WITTEN_PARITY_MISMATCH",
+                    "declared_witten_su2_parity": spec.witten_su2_parity,
+                    "discovered_witten_su2_parity": discovered_witten,
+                    "witten_z2_by_factor": dict(anomaly_report.witten_z2_by_factor),
+                })
+        else:
             failures.append({
-                "violation": "DECLARED_WITTEN_PARITY_MISMATCH",
-                "declared_witten_su2_parity": spec.witten_su2_parity,
-                "discovered_witten_su2_parity": discovered_witten,
-                "witten_z2_by_factor": dict(anomaly_report.witten_z2_by_factor),
+                "violation": "MISSING_PARENT_IRREP_BRANCHING",
+                "parent_irrep": [list(h) for h in missing_hw],
+                "context": "chiral_spectrum",
             })
     elif require_anomaly_free:
         if (

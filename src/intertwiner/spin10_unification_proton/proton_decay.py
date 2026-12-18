@@ -185,7 +185,9 @@ def compute_proton_decay_e_pi0(
             hyper_k_20yr_yr=HYPER_K_20YR_TAU_E_PI0_YR,
             passes_super_k=False,
             passes_super_k_conservative=False,
-            hyper_k_status="EXCLUDED_BY_SUPER_K",
+            # Non-converged/unphysical unification is a distinct failure mode from a
+            # genuine Super-K exclusion on a finite lifetime.
+            hyper_k_status="UNIFICATION_NOT_PHYSICAL",
         )
 
     sm_sys = build_sm_gauge_beta_system()
@@ -329,8 +331,11 @@ def compute_proton_decay_e_pi0(
         and (tau_nu_piplus >= SUPER_K_TAU_NU_PIPLUS_YR)
     )
 
-    if (not math.isfinite(tau_central)) or tau_central < super_k_bound_yr:
-        hk_status: HyperKStatus = "EXCLUDED_BY_SUPER_K"
+    if not math.isfinite(tau_central):
+        # NaN/Inf lifetime is a numerical failure, not a Super-K exclusion.
+        hk_status: HyperKStatus = "NON_FINITE_TAU"
+    elif tau_central < super_k_bound_yr:
+        hk_status = "EXCLUDED_BY_SUPER_K"
     elif tau_central <= HYPER_K_10YR_TAU_E_PI0_YR:
         hk_status = "TESTABLE_BY_HYPER_K_10YR"
     elif tau_central <= HYPER_K_20YR_TAU_E_PI0_YR:

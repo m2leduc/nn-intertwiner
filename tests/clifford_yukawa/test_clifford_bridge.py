@@ -252,6 +252,10 @@ def test_witten_fail_closed_on_cartan_failure_and_non_integer_dynkin() -> None:
     )
     assert decomp_bad.witten_su2_parity == -1
     assert not decomp_bad.is_anomaly_free
+    # The internal Witten computation error is recorded, not silently dropped, so it
+    # stays distinguishable from a genuine odd-parity (== 1) anomaly.
+    assert decomp_bad.witten_parity_error is not None
+    assert "Non-integer Dynkin index" in decomp_bad.witten_parity_error
 
 
 def test_schur_reducible_reality_and_defective_non_unitary_span() -> None:

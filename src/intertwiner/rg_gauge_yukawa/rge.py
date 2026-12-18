@@ -367,6 +367,9 @@ def _integrate_segment_fp64(
     Returns (states_list, triggered_rhn_threshold, hit_landau_pole).
     Uses SciPy DOP853 with exact event root-finding if available, else fixed-step
     FP64 RK4 with linear threshold interpolation.
+
+    Raises ValueError on a non-finite initial state: NaN/Inf input is a producer bug,
+    a distinct failure mode from a genuine Landau pole (which returns hit_landau_pole=True).
     """
     n_R = start_state.n_active_rhn
     t0 = start_state.scale_log_mu
@@ -404,7 +407,12 @@ def _integrate_segment_fp64(
         svals = np.linalg.svd(st.M_R, compute_uv=False)
         return t - math.log(max(float(svals[0]), 1e-30))
 
-    if (not np.all(np.isfinite(y0))) or _max_coupling(start_state) >= blowup_cap:
+    if not np.all(np.isfinite(y0)):
+        raise ValueError(
+            f"Non-finite initial RG state at mu = {math.exp(t0):.6e} GeV "
+            "(NaN/Inf coupling input); refusing to integrate."
+        )
+    if _max_coupling(start_state) >= blowup_cap:
         return [start_state], False, True
 
     try:

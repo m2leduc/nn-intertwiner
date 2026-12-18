@@ -60,6 +60,7 @@ __all__ = [
     "sanitize_for_hash",
     "sanitize_json",
     "strict_jsonb",
+    "stringify_nonfinite",
     "validate_sha256_hex",
 ]
 
@@ -112,15 +113,25 @@ def sanitize_json(obj: Any) -> Any:
     return obj
 
 
-def sanitize_for_hash(obj: Any) -> Any:
-    """Recursively replace non-finite floats with tagged strings for collision-free hashing."""
+def stringify_nonfinite(obj: Any) -> Any:
+    """
+    Recursively replace non-finite floats (NaN/Inf) with tagged strings
+    (``"nonfinite:nan"`` / ``"nonfinite:inf"`` / ``"nonfinite:-inf"``) so that strict
+    RFC 8259 JSON keeps the sign and finiteness class of a diagnostic value instead
+    of collapsing it to ``null`` (which destroys the diagnostic magnitude).
+    """
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else f"nonfinite:{obj}"
     if isinstance(obj, dict):
-        return {k: sanitize_for_hash(v) for k, v in obj.items()}
+        return {k: stringify_nonfinite(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
-        return [sanitize_for_hash(v) for v in obj]
+        return [stringify_nonfinite(v) for v in obj]
     return obj
+
+
+def sanitize_for_hash(obj: Any) -> Any:
+    """Recursively replace non-finite floats with tagged strings for collision-free hashing."""
+    return stringify_nonfinite(obj)
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
