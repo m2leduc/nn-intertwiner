@@ -266,6 +266,11 @@ class Spin10YukawaForwardGenerator(
                 theta_t, b = self._recover_theta_from_record(blob_store, matched_hash)
                 if theta_t is not None and b is not None:
                     ordering = _parse_ordering_from_label(b.config_label)
+                    if ordering is None:
+                        raise ValueError(
+                            f"GUT boundary blob {matched_hash} config_label {b.config_label!r} "
+                            "carries no explicit NO/IO ordering token; refusing to guess."
+                        )
                     rec_m = blob_store.get_record(matched_hash).metadata
                     ce_signs, ce_vl_opt = _parse_meta_sign_sector(
                         rec_m, include_type_ii=self.include_type_ii

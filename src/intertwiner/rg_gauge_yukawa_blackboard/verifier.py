@@ -325,7 +325,7 @@ def verify_gut_boundary_at_mz(
     ):
         fv = float(v_rg)
         if math.isfinite(fv):
-            sym_dict[k_rg] = rat_ast_bounded(fv, max_denom=den, allow_nonfinite=False)
+            sym_dict[k_rg] = rat_ast_bounded(fv, max_denom=den)
         else:
             rg_nonfinite += 1
     if rg_nonfinite > 0:
@@ -334,7 +334,7 @@ def verify_gut_boundary_at_mz(
     if two_st_res is not None:
         fr_n = float(getattr(two_st_res, "stage1_fR_norm_gut", 0.0))
         if math.isfinite(fr_n) and fr_n > 0.0:
-            sym_dict["RG_Stage1_fR_Norm"] = rat_ast_bounded(fr_n, max_denom=1000, allow_nonfinite=False)
+            sym_dict["RG_Stage1_fR_Norm"] = rat_ast_bounded(fr_n, max_denom=1000)
         if not bool(getattr(two_st_res, "stage1_fR_perturbative", True)):
             pert_cap = math.sqrt(4.0 * math.pi)
             checks.append(

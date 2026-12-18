@@ -83,6 +83,16 @@ def _is_sympy_zero(expr: sp.Basic) -> bool:
         return bool(sp.simplify(expanded) == 0)
     return False
 
+def resolve_drift_limit(drift_tol: float, precision_floor: float | None) -> float:
+    """
+    Resolve the invariant-drift gate limit. Fail closed: the producer-declared
+    `precision_floor` may only tighten the worker's own `drift_tol`, never loosen it
+    (a producer must not pass the gate by declaring an arbitrarily large floor).
+    """
+    if precision_floor is None:
+        return drift_tol
+    return min(float(precision_floor), drift_tol)
+
 def extract_indexed_exprs(
     artifact_kind: ArtifactKind, payload: dict[str, Any]
 ) -> list[IndexedExpr]:

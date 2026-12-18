@@ -79,11 +79,9 @@ class ShotYukawaRoundResult:
     ood_regime_tag: str
     secondary_candidates: tuple[SecondaryYukawaCandidate, ...] = ()
 
-def _rat_ast(
-    val: float, *, max_den: int = 10_000, allow_nonfinite: bool = False
-) -> ExprAST:
+def _rat_ast(val: float, *, max_den: int = 10_000) -> ExprAST:
     """Canonical bounded rational AST helper delegating to blackboard_ast.rat_ast_bounded."""
-    return rat_ast_bounded(val, max_denom=max_den, allow_nonfinite=allow_nonfinite)
+    return rat_ast_bounded(val, max_denom=max_den)
 
 def _normalize_vev_matrix(M: torch.Tensor, min_norm: float = 1e-15) -> torch.Tensor | None:
     norm = float(torch.linalg.norm(M).item())
@@ -264,7 +262,7 @@ def package_yukawa_fit_as_bridge(
     ):
         fv = float(v_obs)
         if math.isfinite(fv):
-            sym_dict[k_obs] = _rat_ast(fv, max_den=den, allow_nonfinite=False)
+            sym_dict[k_obs] = _rat_ast(fv, max_den=den)
         else:
             nonfinite_obs += 1
     if nonfinite_obs > 0:

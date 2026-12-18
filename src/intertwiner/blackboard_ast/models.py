@@ -133,18 +133,16 @@ def rat_ast_bounded(
     val: float,
     max_denom: int = 10**6,
     bound: float = 1e12,
-    allow_nonfinite: bool = False,
     zero_tol: float = 1e-15,
 ) -> ExprAST:
     """
-    Convert a float to a bounded ExactRational ExprAST with explicit non-finite policy.
+    Convert a float to a bounded ExactRational ExprAST. Non-finite inputs always raise
+    (fail closed: NaN/Inf must never be silently quantized, e.g. to Rat(0)).
     Automatically scales denominator precision for small nonzero floats (< 1/max_denom)
     so physical scales like eta_B ~ 6e-10 are not silently snapped to 0.
     """
     fval = float(val)
     if not math.isfinite(fval):
-        if allow_nonfinite:
-            return Rat(0)
         raise ValueError(f"Non-finite float cannot be quantized to ExprAST: {val!r}")
     if bound > 0.0:
         fval = max(-bound, min(bound, fval))

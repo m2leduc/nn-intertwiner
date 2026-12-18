@@ -62,12 +62,19 @@ def align_condition_array(
         return arr[:LEGACY_CONDITION_DIM].copy()
     raise ValueError(f"Cannot align condition vector of length {arr.shape[0]} to {target_dim}.")
 
-def _parse_ordering_from_label(label: str) -> NeutrinoOrdering:
-    """Parse neutrino mass ordering ('NO' or 'IO') from arbitrary delimited config labels."""
+def _parse_ordering_from_label(label: str) -> NeutrinoOrdering | None:
+    """
+    Parse neutrino mass ordering ('NO' or 'IO') from delimited config labels.
+
+    Returns None when the label carries no explicit ordering token: NO/IO must be
+    explicit, so callers must never silently default to 'NO'.
+    """
     tokens = re.split(r"[^A-Z0-9]+", label.upper())
     if "IO" in tokens or "INVERTED" in tokens:
         return "IO"
-    return "NO"
+    if "NO" in tokens:
+        return "NO"
+    return None
 
 class TextureParameterCodec:
     """

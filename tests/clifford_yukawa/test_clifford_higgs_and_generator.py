@@ -605,3 +605,16 @@ def test_120a_clebsch_gordan_ratios_and_so6_casimirs() -> None:
     assert complex(m_d15.M_d[0, 0]) != 0.0
     assert complex(m_d15.M_e[0, 0]) / complex(m_d15.M_d[0, 0]) == pytest.approx(-3.0, rel=0.0, abs=1e-12)
     assert abs(complex(m_d15.M_u[0, 0])) < 1e-12 and abs(complex(m_d15.M_nu_D[0, 0])) < 1e-12
+
+
+def test_ordering_label_parse_requires_explicit_token() -> None:
+    from intertwiner.clifford_yukawa_generator.codec import _parse_ordering_from_label
+
+    # OptimizerConfig.label embeds the ordering explicitly: "{mode}|{ordering}|..."
+    assert _parse_ordering_from_label("M1_10_126|IO|TypeI|delta_pred") == "IO"
+    assert _parse_ordering_from_label("M1_10_126|NO|TypeI|delta_pred") == "NO"
+    assert _parse_ordering_from_label("m1_10_126|inverted|TypeII|Jcp=0.1") == "IO"
+    # Labels without an explicit ordering token must return None, never silently "NO".
+    assert _parse_ordering_from_label("rank_lepto") is None
+    assert _parse_ordering_from_label("portfolio_screen") is None
+    assert _parse_ordering_from_label("") is None

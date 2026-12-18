@@ -433,6 +433,44 @@ def test_dispatcher_rejects_trivial_zero_vf_and_fake_symmetry() -> None:
     assert r_sym.counterexample_witness["violation"] == "SYMMETRY_COMMUTATOR_EXCEEDED"
 
 
+def test_dynamical_gate_caps_producer_precision_floor() -> None:
+    import sympy as sp
+
+    from intertwiner.blackboard_ast import Op, Rat, Sym, sympy_to_ast
+    from intertwiner.blackboard_worker import VerificationGateDispatcher
+    from intertwiner.jet_sindy_poincare import CandidateInvariant, DynamicalInvariantSpec, SymbolDecl
+
+    disp = VerificationGateDispatcher()  # default drift_tol = 1e-6
+    x, y = sp.symbols("x y")
+    drift_spec = DynamicalInvariantSpec(
+        phase_symbols=[SymbolDecl(name="x"), SymbolDecl(name="y")],
+        jet_order=1, ambient_dim=2, intrinsic_dim_est=1.0, invariant_count_gap=1,
+        noise_scale_plateau=(0.01, 0.1),
+        vector_field_ast={"x": Sym("y"), "y": Op("mul", Rat(-1), Sym("x"))},
+        conserved_invariants=[
+            CandidateInvariant(expr=sympy_to_ast(x**2 + y**2), complexity_nodes=5, max_drift_dh_dt=1e-4)
+        ],
+    ).model_dump(mode="json")
+
+    # A producer-declared precision_floor of 1e300 must NOT loosen the worker's 1e-6 gate:
+    # the declared drift 1e-4 exceeds drift_tol and must still fail (INVARIANT_DRIFT_EXCEEDED).
+    r_capped = disp.evaluate(
+        canonical_hash="c" * 64,
+        artifact_kind="DYNAMICAL_INVARIANT",
+        payload=drift_spec,
+        precision_floor=1e300,
+    )
+    assert r_capped.verdict == "FAIL" and r_capped.counterexample_witness is not None
+    assert r_capped.counterexample_witness["violation"] == "INVARIANT_DRIFT_EXCEEDED"
+
+    # No declared floor behaves identically (fail closed at the worker tolerance).
+    r_none = disp.evaluate(
+        canonical_hash="d" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=drift_spec
+    )
+    assert r_none.verdict == "FAIL" and r_none.counterexample_witness is not None
+    assert r_none.counterexample_witness["violation"] == "INVARIANT_DRIFT_EXCEEDED"
+
+
 def test_dispatcher_undecided_without_gap_and_fails_missing_anomaly_fields() -> None:
     from intertwiner.blackboard_ast import ExactRational
     from intertwiner.blackboard_worker import VerificationGateDispatcher

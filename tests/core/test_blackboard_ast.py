@@ -174,6 +174,11 @@ def test_ast_canonicalization_idempotence_and_bounded_rationals() -> None:
         approx = node.value.p / node.value.q
         assert approx == pytest.approx(val, rel=1e-3), (val, approx)
 
+    # Non-finite floats must always raise (fail closed): never silently quantized to Rat(0).
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="Non-finite"):
+            rat_ast_bounded(bad)
+
     with pytest.raises(ValidationError, match="value"):
         ExprAST(op="add", value="bogus", args=[Sym("x")])
 

@@ -81,8 +81,15 @@ def _resolve_stage1_v_R_gev(
         if (not math.isfinite(v_R_gev)) or v_R_gev <= 0.0:
             raise ValueError(f"v_R_gev must be finite and positive, got {v_R_gev!r}.")
         return float(v_R_gev)
-    a2r_inv = unif.alpha_inv_at_mi_above.get("SU2_R", 40.0)
-    g2r = math.sqrt((4.0 * math.pi) / max(float(a2r_inv), 1e-6))
+    if "SU2_R" not in unif.alpha_inv_at_mi_above:
+        raise ValueError(
+            f"alpha_inv_at_mi_above lacks SU2_R for chain {unif.chain!r}; "
+            "refusing to fabricate a default coupling."
+        )
+    a2r_inv = float(unif.alpha_inv_at_mi_above["SU2_R"])
+    if not (math.isfinite(a2r_inv) and a2r_inv > 0.0):
+        raise ValueError(f"alpha_inv_at_mi_above['SU2_R'] must be finite and > 0, got {a2r_inv!r}.")
+    g2r = math.sqrt((4.0 * math.pi) / max(a2r_inv, 1e-6))
     return float(unif.m_i_gev) / max(g2r, 1e-6)
 
 

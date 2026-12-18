@@ -62,7 +62,8 @@ def _order_candidates_sector_balanced(
         _, _, rec = item
         meta = rec.metadata
         label = meta.get("config_label")
-        ord_hint = _parse_ordering_from_label(label) if isinstance(label, str) else "UNK"
+        parsed_ord = _parse_ordering_from_label(label) if isinstance(label, str) else None
+        ord_hint = parsed_ord if parsed_ord is not None else "UNK"
         s3, vl = _parse_meta_sign_sector(meta, include_type_ii=include_type_ii)
         sec_hint: tuple[int, ...] | None = (
             (int(s3[0]), int(s3[1]), int(s3[2]), int(vl if vl is not None else 1.0))
@@ -220,6 +221,11 @@ class _YukawaBlobIngestionMixin:
                 continue
 
             ordering = _parse_ordering_from_label(b.config_label)
+            if ordering is None:
+                # Fail closed: a boundary blob without an explicit NO/IO token is skipped,
+                # never silently ingested as NO.
+                skipped_mode += 1
+                continue
             single = BatchedSpin10YukawaTexture(
                 self.extractor,
                 batch_size=1,

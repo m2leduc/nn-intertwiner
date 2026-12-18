@@ -359,7 +359,14 @@ def solve_optimal_threshold_envelope(
             threshold_shifts_mi=ts_i if spec_cur.eta_budget > 0.0 else None,
         )
         pd = compute_proton_decay_e_pi0(unif, super_k_bound_yr=min_tau_p_yr)
-        a2r_inv = float(unif.alpha_inv_at_mi_above.get("SU2_R", 40.0))
+        if "SU2_R" not in unif.alpha_inv_at_mi_above:
+            raise ValueError(
+                f"alpha_inv_at_mi_above lacks SU2_R for chain {chain!r}; "
+                "refusing to fabricate a default coupling."
+            )
+        a2r_inv = float(unif.alpha_inv_at_mi_above["SU2_R"])
+        if not (math.isfinite(a2r_inv) and a2r_inv > 0.0):
+            raise ValueError(f"alpha_inv_at_mi_above['SU2_R'] must be finite and > 0, got {a2r_inv!r}.")
         vr = float(unif.m_i_gev) / max(math.sqrt((4.0 * math.pi) / max(a2r_inv, 1e-6)), 1e-6)
         mr3_cap = 0.90 * math.sqrt(4.0 * math.pi) * vr
         ltau = math.log10(max(pd.tau_e_pi0_yr, 1.0)) if (math.isfinite(pd.tau_e_pi0_yr) and pd.tau_e_pi0_yr > 0.0) else float("nan")

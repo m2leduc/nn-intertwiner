@@ -140,7 +140,11 @@ def compute_proton_decay_e_pi0(
     if (not math.isfinite(m_xprime_ratio)) or m_xprime_ratio <= 0.0:
         raise ValueError(f"m_xprime_ratio must be finite and > 0, got {m_xprime_ratio!r}.")
 
-    a_inv_mz_3 = float(unif.alpha_inv_at_mz_pred[2]) if len(unif.alpha_inv_at_mz_pred) == 3 else 8.5
+    if len(unif.alpha_inv_at_mz_pred) != 3:
+        raise ValueError(
+            f"alpha_inv_at_mz_pred must have exactly 3 SM entries, got {len(unif.alpha_inv_at_mz_pred)}."
+        )
+    a_inv_mz_3 = float(unif.alpha_inv_at_mz_pred[2])
     resolved_A_L = (
         float(A_L)
         if A_L is not None

@@ -23,6 +23,7 @@ from .models import (
     _ast_node_count,
     _is_sympy_zero,
     _safe_json_sha256,
+    resolve_drift_limit,
 )
 from .structure_gate import _StructureConstantGateMixin
 
@@ -35,7 +36,6 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
     gap_binary: str
     gap_timeout_sec: float
     _has_gap: bool
-
 
     # -------------------------------------------------------------------------
     # Gate 4: DYNAMICAL_INVARIANT -> jet_sindy_poincare.py + gap_lie_verifier.py
@@ -422,7 +422,7 @@ class _DynamicalInvariantMixin(_StructureConstantGateMixin):
                 elapsed_ms=0,
             )
 
-        drift_limit = precision_floor if precision_floor is not None else self.drift_tol
+        drift_limit = resolve_drift_limit(self.drift_tol, precision_floor)
         axioms = ["INVARIANT_AST_CANONICAL"]
 
         has_sc = spec.structure_constants is not None and (

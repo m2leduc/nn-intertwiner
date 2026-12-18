@@ -32,6 +32,26 @@ from intertwiner.spin10_unification_proton import (
 from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
 
 
+def test_unification_fail_closed_on_missing_su2r_and_bad_sm_vector() -> None:
+    from intertwiner.spin10_unification_proton.coupled_rg import _resolve_stage1_v_R_gev
+
+    unif = solve_two_stage_unification("PS_422")
+    assert "SU2_R" in unif.alpha_inv_at_mi_above
+
+    # Missing SU2_R must raise instead of silently fabricating alpha_2R^-1 = 40.0.
+    no_su2r = dataclasses.replace(
+        unif,
+        alpha_inv_at_mi_above={k: v for k, v in unif.alpha_inv_at_mi_above.items() if k != "SU2_R"},
+    )
+    with pytest.raises(ValueError, match="SU2_R"):
+        _resolve_stage1_v_R_gev(no_su2r, None)
+
+    # A malformed SM alpha vector must raise instead of silently defaulting to 8.5.
+    bad_sm = dataclasses.replace(unif, alpha_inv_at_mz_pred=(40.0, 40.0))
+    with pytest.raises(ValueError, match="alpha_inv_at_mz_pred"):
+        compute_proton_decay_e_pi0(bad_sm)
+
+
 def test_proton_decay_anomalous_dims_and_nonfinite_unification_checks() -> None:
     unif = solve_two_stage_unification("PS_422")
     pd_rep = compute_proton_decay_e_pi0(unif)
