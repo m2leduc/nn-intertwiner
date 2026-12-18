@@ -18,7 +18,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        # Single supported version for now (requires-python >= 3.12); expand the
+        # matrix here if/when additional minor versions are supported again.
+        python-version: ["3.12"]
 
     steps:
       - uses: actions/checkout@v6

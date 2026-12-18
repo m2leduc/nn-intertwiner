@@ -9,7 +9,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Generic
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -283,7 +283,7 @@ class ContentAddressedCheckpointStore:
 # 4. Shared BaseTrainingGenerator ABC
 # =============================================================================
 
-class BaseTrainingGenerator(ABC, Generic[SampleT]):
+class BaseTrainingGenerator[SampleT](ABC):
     """
     Unified contract shared by all three model-family training generators:
       1. Clifford / Spin(10) Yukawa (`clifford_gatr`, `bridge_opt`)

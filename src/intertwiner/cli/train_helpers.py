@@ -8,7 +8,7 @@ import re
 import time
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any
 
 from intertwiner._contracts import ProducerName
 from intertwiner._shared import atomic_write_text, get_pg_error_cls, load_json_file
@@ -25,7 +25,6 @@ if TYPE_CHECKING:
         CurriculumState,
     )
 
-ModuleT = TypeVar("ModuleT", bound="nn.Module")
 
 _fcntl: Any = None
 try:
@@ -203,7 +202,7 @@ def _restore_best_curriculum(curriculum: CurriculumState, dicts: Sequence[dict[s
     )
     curriculum.restore_from_dict(best)
 
-def _try_load_resume_checkpoint(
+def _try_load_resume_checkpoint[ModuleT: "nn.Module"](
     ckpt_store: ContentAddressedCheckpointStore,
     model_family: str,
     build_model: Callable[[dict[str, Any]], ModuleT | None],

@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Generic, Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 from intertwiner._contracts import ProducerName
 from intertwiner._shared import validate_sha256_hex
@@ -100,7 +100,7 @@ class CurriculumState:
         self.last_feedback_id = int(data.get("last_feedback_id", self.last_feedback_id))
 
 @dataclass(frozen=True)
-class MixedBatch(Generic[SampleT]):
+class MixedBatch[SampleT]:
     synthetic: list[SampleT]
     verified_positives: list[SampleT]
     counterexamples: list[ReplaySample]

@@ -71,7 +71,7 @@ Use these conventions for all generated or modified Python code (matches `pyproj
   - **Clean dependency layering:** Maintain an acyclic dependency graph (`core` → `domain/physics/ml/formal` → `blackboard/orchestration` → `cli`). Place imports at module top level; use in-function deferred imports only to guard optional dependencies (`torch`, `psycopg`, `pyarrow`).
   - **DRY shared infrastructure:** Centralize cross-cutting helpers (strict JSON serialization, subprocess runners, DSN/SQL utilities, identifier validation) rather than duplicating them per module.
   - **No ad-hoc `__main__` runners:** Keep `if __name__ == "__main__":` blocks only in true CLI entrypoints (`cli`), never in library modules; put verification in `tests/`.
-- **Target & Typing (`Python >= 3.11`):**
+- **Target & Typing (`Python >= 3.12`):**
   - Start modules with `from __future__ import annotations` when using forward references; never reference unimported types (`Any`, `Literal`, etc.).
   - Use PEP 604 unions (`X | None`, `int | float`) instead of `Optional[X]` / `Union[X, Y]`, and builtin generics (`list[T]`, `dict[K, V]`, `tuple[...]`) instead of `typing.List`/`Dict`/`Tuple`.
   - Import abstract containers from `collections.abc` (`Sequence`, `Mapping`, `Callable`, `Iterable`), not `typing`.
@@ -123,6 +123,24 @@ When modifying Lean 4, GAP/SLA, or PostgreSQL code (and the corresponding tools 
 ```bash
 # 4. Live verification gates (when lean / gap / BLACKBOARD_TEST_DSN are available)
 .venv/bin/pytest -v --run-live
+
+# 4a. Live PostgreSQL inside agent-sandbox (no external forward needed; AF_UNIX is EPERM,
+#     so always use TCP on 127.0.0.1). The packaged 16/main cluster is uninitialized — instead
+#     run a scratch RAM-backed cluster in /tmp on port 5433:
+#       export PATH=/usr/lib/postgresql/16/bin:$PATH
+#       initdb -D /tmp/pgdata -U "$USER" -A trust --locale=C -E UTF8 -N
+#       pg_ctl -D /tmp/pgdata -o "-c listen_addresses=127.0.0.1 -p 5433 -c unix_socket_directories=" -l /tmp/pg.log start
+#       psql "host=127.0.0.1 port=5433 dbname=postgres user=$USER" -c "CREATE DATABASE intertwiner_test"
+#     Initialize the schema BEFORE running the postgres-marked tests (test order runs the
+#     worker test before the init-db idempotence test), then run the live suites:
+#       export BLACKBOARD_TEST_DSN="host=127.0.0.1 port=5433 dbname=intertwiner_test user=$USER"
+#       .venv/bin/intertwiner init-db --dsn "$BLACKBOARD_TEST_DSN"
+#       .venv/bin/pytest -v --run-live                      # all 11 live tests
+#       .venv/bin/pytest -v --run-live -m postgres           # just the 4 PostgreSQL tests
+#     Notes: /tmp/pgdata is RAM-backed and discarded on sandbox exit (re-init each session).
+#     CI equivalent: .github/workflows/ci.yml `live-verification-gates` job (postgres:16
+#     service on 127.0.0.1:5432, GAP+SLA, Lean v4.35.0); the offline lint/type/test job
+#     (`Lint & Offline Integration`) runs on the single supported Python 3.12.
 
 # 4b. When touching Lean 4 emitters/preludes and an exported Lake project exists:
 .venv/bin/intertwiner verify-lean <lake_dir>
