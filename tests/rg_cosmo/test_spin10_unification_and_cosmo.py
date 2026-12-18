@@ -800,3 +800,14 @@ def test_cli_threshold_eta_and_stale_flow_prior_mr3_gating(tmp_path: Path) -> No
     assert loaded_fresh is not None
     loaded_lr_too_tight, _ = load_gated_flow_prior(tmp_path, ex, cfg, dev, target_max_mr3_gev=1.92e10)
     assert loaded_lr_too_tight is None
+
+
+def test_safe_alpha_inv_preserves_sign_across_landau_pole() -> None:
+    from intertwiner.spin10_unification_proton.models import _safe_alpha_inv
+
+    out = _safe_alpha_inv(np.array([-1e-13, 1e-13, 40.0, -0.0]))
+    # A negative alpha_inv (coupling past a Landau pole) must stay negative, never flip to +1e-6.
+    assert out[0] == -1e-6
+    assert out[1] == 1e-6
+    assert out[2] == 40.0
+    assert out[3] == -1e-6

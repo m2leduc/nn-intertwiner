@@ -11,7 +11,7 @@ import numpy as np
 from intertwiner._contracts import GUTYukawaBoundaryExport
 from intertwiner.rg_gauge_yukawa import INV_16PI2, CoupledRGState
 
-from .models import IntermediateChain
+from .models import IntermediateChain, _safe_alpha_inv
 from .unification import _match_intermediate_to_sm
 
 PERTURBATIVE_FR_MAX: float = math.sqrt(4.0 * math.pi)
@@ -341,7 +341,7 @@ def integrate_stage1_rg(
 
     def _rhs(*vals: np.ndarray) -> Stage1BetaTuple:
         a_inv, y1, y2, y3, y4, fR, fL, wnu = vals
-        safe = np.where(np.abs(a_inv) < 1e-6, 1e-6, a_inv)
+        safe = _safe_alpha_inv(a_inv)  # sign-preserving: no flip across a Landau pole
         g_sq = (4.0 * math.pi) / safe
         if is_ps:
             dy1, dy2, dy3, dy4, dfR, dfL, dwnu, Y4 = compute_ps_stage1_betas(

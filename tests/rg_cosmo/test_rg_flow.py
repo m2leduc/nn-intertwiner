@@ -595,3 +595,40 @@ def test_so6_d3_exact_quadratic_casimirs() -> None:
     assert exact_quadratic_casimir((1, 0, 1), gram_a3) == exact_quadratic_casimir((0, 1, 1), gram_d3)
     assert exact_quadratic_casimir((2, 0, 0), gram_a3) == exact_quadratic_casimir((0, 2, 0), gram_d3)
     assert exact_quadratic_casimir((0, 2, 0), gram_a3) == exact_quadratic_casimir((2, 0, 0), gram_d3)
+
+
+def test_simulate_rg_trajectories_fails_closed_on_landau_by_default() -> None:
+    from intertwiner.gap_sla_branching import BranchingTerm, ChiralMultiplet
+    from intertwiner.gap_sla_chain import ChainStageReport
+    from intertwiner.rg_beta_generator import build_rg_system_from_stage, simulate_rg_trajectories
+
+    stage = ChainStageReport(
+        step_index=1, step_name="A2_landau", active_simple_factors=(("A", 2),), u1_labels=(),
+        step_lifted_matrix=[], composed_projection_matrix=[], u1_killing_gram=[],
+        u1_gut_normalizations={}, u1_semisimple_cross_gram=[],
+        is_u1_orthogonal=True, is_u1_centralizing=True,
+        branching_by_uv_hw={
+            (1, 0): [
+                BranchingTerm(((1, 0),), (3,), (), 1),
+                BranchingTerm(((0, 1),), (3,), (), 1),
+            ]
+        },
+        anomaly_report=None,
+        active_dynkin_embedding_indices=(Fraction(1),),
+    )
+    rg = build_rg_system_from_stage(
+        stage, uv_fermion_spectrum=[ChiralMultiplet(parent_irrep=[1, 0], multiplicity=3)]
+    )
+    init = {"a_A2_0": 150.0}  # |a| >= blowup_cap (1e2) => immediate Landau pole
+
+    # Default is fail-closed: a Landau pole raises instead of returning a silently
+    # truncated trajectory.
+    with pytest.raises(RuntimeError, match="Landau"):
+        simulate_rg_trajectories(rg, init, (math.log(1e16), math.log(1e3)), num_points=10)
+
+    # Explicit opt-out retains the warn + truncated-trajectory behavior.
+    with pytest.warns(RuntimeWarning, match="Landau"):
+        rg_s, _ = simulate_rg_trajectories(
+            rg, init, (math.log(1e16), math.log(1e3)), num_points=10, raise_on_landau_pole=False
+        )
+    assert len(rg_s) == 1

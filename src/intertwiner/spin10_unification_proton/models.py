@@ -212,3 +212,12 @@ def build_intermediate_beta_system(
         )
     mults.extend(extra_scalars)
     return build_gauge_beta_system(chain, factors, mults)
+
+
+def _safe_alpha_inv(vec: np.ndarray, *, floor: float = 1e-6) -> np.ndarray:
+    """
+    Clamp |alpha_inv| entries to `floor` to avoid 1/0 in 2-loop terms while PRESERVING
+    the sign: a negative alpha_inv (coupling past a Landau pole) must stay negative and
+    never be silently flipped to +floor.
+    """
+    return np.where(np.abs(vec) < floor, np.copysign(floor, vec), vec)

@@ -179,6 +179,13 @@ def test_ast_canonicalization_idempotence_and_bounded_rationals() -> None:
         with pytest.raises(ValueError, match="Non-finite"):
             rat_ast_bounded(bad)
 
+    # Out-of-bound magnitudes must raise too: no silent clamping to +/-1e12.
+    with pytest.raises(ValueError, match="exceeds bound"):
+        rat_ast_bounded(1e15)
+    with pytest.raises(ValueError, match="exceeds bound"):
+        rat_ast_bounded(-2e12)
+    assert rat_ast_bounded(1e12).value.p == 10**12  # exactly at the bound is fine
+
     with pytest.raises(ValidationError, match="value"):
         ExprAST(op="add", value="bogus", args=[Sym("x")])
 

@@ -191,6 +191,9 @@ class Spin10SMMassAnalyzer:
         H_joint = 100.0 * Y4 + C4
         H_joint = 0.5 * (H_joint + H_joint.conj().T)
         _, U = np.linalg.eigh(H_joint)
+        # H_joint[j, k] = <V4_j, Op V4_k> (vdot inner product), so eigenvectors in V4
+        # coefficient space are the COLUMNS of U and the eigenbasis rows are U.T @ V4.
+        # (The .conj() SVD-nullspace convention applies at Vh[rank:].conj() above, not here.)
         V4_canon = (U.T @ V4).astype(np.complex128)
 
         # Deterministic phase locking: make leading quark matrix element positive real

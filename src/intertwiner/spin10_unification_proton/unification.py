@@ -14,6 +14,7 @@ from .models import (
     GaugeGroupBetaSystem,
     IntermediateChain,
     ProductMultiplet,
+    _safe_alpha_inv,
     build_intermediate_beta_system,
     build_sm_gauge_beta_system,
 )
@@ -70,7 +71,8 @@ def _integrate_alpha_inv_2loop(
     y = alpha_inv_0.astype(np.float64).copy()
 
     def _rhs(vec: np.ndarray) -> np.ndarray:
-        safe = np.where(np.abs(vec) < 1e-6, np.sign(vec + 1e-12) * 1e-6, vec)
+        # Sign-preserving floor: a Landau-pole crossing (alpha_inv < 0) must not flip sign.
+        safe = _safe_alpha_inv(vec)
         return c1 + c2 @ (1.0 / safe)
 
     for _ in range(max(1, n_steps)):

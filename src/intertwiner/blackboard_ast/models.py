@@ -144,8 +144,10 @@ def rat_ast_bounded(
     fval = float(val)
     if not math.isfinite(fval):
         raise ValueError(f"Non-finite float cannot be quantized to ExprAST: {val!r}")
-    if bound > 0.0:
-        fval = max(-bound, min(bound, fval))
+    if bound > 0.0 and abs(fval) > bound:
+        raise ValueError(
+            f"Float magnitude {abs(fval)!r} exceeds bound {bound!r}; refusing to silently clamp."
+        )
     if abs(fval) <= zero_tol:
         return Rat(0)
     frac = Fraction(fval).limit_denominator(max_denom)

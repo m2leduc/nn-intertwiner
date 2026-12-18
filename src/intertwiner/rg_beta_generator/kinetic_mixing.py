@@ -213,7 +213,7 @@ def simulate_rg_trajectories_kinetic_mixing(
     jet_order: int = 1,
     substeps_per_interval: int = 16,
     blowup_cap: float = 1e2,
-    raise_on_landau_pole: bool = False,
+    raise_on_landau_pole: bool = True,  # fail closed by default: never silently truncate at a pole
 ) -> tuple[list[RGFlowSample], list[JetSpaceSample], list[KineticMixingSample]]:
     """
     Integrate 1-loop or pure-gauge 2-loop RG equations for a gauge group with two

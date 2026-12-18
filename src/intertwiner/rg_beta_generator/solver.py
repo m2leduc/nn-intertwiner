@@ -300,7 +300,7 @@ def simulate_rg_trajectories(
     substeps_per_interval: int = 16,
     blowup_cap: float = 1e2,
     allow_diagonal_approximation: bool = False,
-    raise_on_landau_pole: bool = False,
+    raise_on_landau_pole: bool = True,  # fail closed by default: never silently truncate at a pole
 ) -> tuple[list[RGFlowSample], list[JetSpaceSample]]:
     """
     Integrate the 1-loop or pure-gauge 2-loop gauge RG system in FP64 (supports both
