@@ -652,8 +652,10 @@ def test_n1_multiscale_underdetermined_offmanifold_symmetry_poincare_betti_and_c
     dX_e = np.array([_f_euler(0.0, row) for row in X_e])
     ds_e = JetDataset(("x0", "x1", "x2"), 1, (t_e,), (X_e,), (dX_e,), X_e, dX_e)
     sf_e = fit_jet_sindy(ds_e, poly_degree=2, threshold=1e-3)
-    gens_e, _ = discover_symmetries_and_structure_constants(ds_e, sf_e, max_sym_degree=2)
+    gens_e, sc_e = discover_symmetries_and_structure_constants(ds_e, sf_e, max_sym_degree=2)
     assert gens_e == []
+    # Zero generators = trivially closed EMPTY algebra ({}), not a closure failure (None).
+    assert sc_e == {}
 
     # 4. Small-coupling ODE dx0/dt = 1e-14 * x0 fits without being zeroed
     ts = np.linspace(0.0, 1.0, 50)
@@ -840,3 +842,24 @@ def test_poincare_geometric_batch_decouples_2loop_rg_and_unlabeled_replay() -> N
     )
     assert math.isfinite(stats["final_dim_mae"]) and math.isfinite(stats["unseen_dim_mae"])
     assert p_net.max_dim == 8 and s_net.inv_in_dim == 16
+
+
+def test_betti_empty_point_cloud_and_monic_pure_constant_preserved() -> None:
+    from intertwiner.blackboard_ast import ExactRational
+    from intertwiner.jet_sindy_poincare.basis import BasisTerm, linear_combo_to_ast
+
+    # Empty point cloud has NO connected components: beta_0 = 0 (not 1); single point: 1.
+    assert estimate_betti_numbers(np.zeros((0, 3)), backend="numpy") == [0, 0]
+    assert estimate_betti_numbers(np.zeros((0, 3)), max_dim=2, backend="numpy") == [0, 0, 0]
+    assert estimate_betti_numbers(np.zeros((1, 3)), backend="numpy") == [1, 0]
+
+    terms = [BasisTerm((0,)), BasisTerm((1,))]
+    # A pure-constant combination under make_monic=True must keep its exact magnitude
+    # (5/2), never snap to Rat(1).
+    ast_c, _ = linear_combo_to_ast([2.5, 0.0], terms, ["x"], make_monic=True)
+    assert ast_c.op == "rat"
+    assert ast_c.value == ExactRational(p=5, q=2)
+    assert not ast_c.value.is_one()
+    # A genuinely symbolic combination is still monic-normalized (2 + 4x -> x + 1/2).
+    ast_p, _ = linear_combo_to_ast([2.0, 4.0], terms, ["x"], make_monic=True)
+    assert ast_p.op == "add"

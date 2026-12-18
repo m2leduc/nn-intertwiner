@@ -210,25 +210,25 @@ def analyze_higgs_breaking_pattern(
         CommutingCheck(
             source_op=f"higgs_stabilizer({stage_name})",
             target_op="rho_+(X)^T M + M rho_+(X) = 0",
-            discrepancy_norm=0.0 if stab_res < tol else stab_res,
+            discrepancy_norm=stab_res,
             exact_symbolic_match=(stab_res < tol),
         ),
         CommutingCheck(
             source_op=f"unbroken_lie_closure({stage_name})",
             target_op="[h, h] <= h",
-            discrepancy_norm=0.0 if closure_res < tol else closure_res,
+            discrepancy_norm=closure_res,
             exact_symbolic_match=(closure_res < tol),
         ),
         CommutingCheck(
             source_op=f"unbroken_grav_anomaly({stage_name})",
             target_op="Tr_16(T_a) = 0",
-            discrepancy_norm=0.0 if anom_grav_max < decomp.grav_tol else anom_grav_max,
+            discrepancy_norm=anom_grav_max,
             exact_symbolic_match=(anom_grav_max < decomp.grav_tol),
         ),
         CommutingCheck(
             source_op=f"unbroken_cubic_anomaly({stage_name})",
             target_op="Tr_16(T_a {T_b, T_c}) = 0",
-            discrepancy_norm=0.0 if anom_cubic_max < decomp.cubic_tol else anom_cubic_max,
+            discrepancy_norm=anom_cubic_max,
             exact_symbolic_match=(anom_cubic_max < decomp.cubic_tol),
         ),
         CommutingCheck(

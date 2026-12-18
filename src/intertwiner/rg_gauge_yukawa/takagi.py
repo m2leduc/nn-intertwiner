@@ -137,7 +137,10 @@ def takagi_factorization(M: np.ndarray, *, deg_tol: float = 1e-10) -> tuple[np.n
                         best_O = O_cand
                     if off < 1e-12:
                         break
-                assert best_O is not None
+                if best_O is None:
+                    # Not reachable with a non-empty probe set, but never rely on a bare
+                    # assert (stripped under `python -O`): fail closed explicitly.
+                    raise RuntimeError("Takagi Jacobi sweep produced no rotation candidate.")
                 diag_W = np.diag(best_O.T @ W @ best_O)
                 phases = np.angle(diag_W)
                 U_tak[:, i:j] = U_blk @ best_O @ np.diag(np.exp(0.5j * phases))

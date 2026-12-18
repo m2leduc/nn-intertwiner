@@ -220,7 +220,7 @@ def _cmd_export_lean(args: argparse.Namespace) -> None:
             paranoid=not getattr(args, "no_paranoid", False),
             allow_no_sandbox=getattr(args, "allow_no_sandbox", False),
             strict_guards=not getattr(args, "no_strict_guards", False),
-            strict_toolchain=getattr(args, "strict_toolchain", False),
+            strict_toolchain=not getattr(args, "no_strict_toolchain", False),
             timeout_sec=getattr(args, "timeout", 180.0),
             plugin=Lean4ConservationPlugin(lean_binary=args.lean_bin),
             conservation_prelude=LEAN4_CONSERVATION_PRELUDE,
@@ -252,7 +252,7 @@ def _cmd_verify_lean(args: argparse.Namespace) -> None:
         paranoid=not args.no_paranoid,
         allow_no_sandbox=args.allow_no_sandbox,
         strict_guards=not args.no_strict_guards,
-        strict_toolchain=args.strict_toolchain,
+        strict_toolchain=not getattr(args, "no_strict_toolchain", False),
         lean_binary=args.lean_bin,
         timeout_sec=args.timeout,
     )

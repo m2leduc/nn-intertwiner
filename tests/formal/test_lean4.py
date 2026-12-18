@@ -272,6 +272,7 @@ def test_lean4_rejects_malformed_or_false_algebraic_patches(
 ) -> None:
     plugin = Lean4VerifierPlugin()
     res = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="a" * 64,
         artifact_kind="ALGEBRAIC_SPEC",
         payload={**_base_algebraic_payload(), **patch},
@@ -289,6 +290,7 @@ def test_lean4_false_witten_parity_offline_handling(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(plugin, "is_available", lambda: False)
     res_missing = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=false_payload
     )
     assert res_missing.verdict == "UNDECIDED"
@@ -310,6 +312,7 @@ def test_lean4_false_witten_parity_offline_handling(monkeypatch: pytest.MonkeyPa
     )
     monkeypatch.setattr(plugin, "run_lean_bundle", lambda _b: fake_fail)
     res_fail = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=false_payload
     )
     assert res_fail.verdict == "FAIL"
@@ -337,7 +340,7 @@ def test_lean4_rejects_bad_jacobi_and_nested_pow_dos() -> None:
             CandidateInvariant(expr=sympy_to_ast(x**2), complexity_nodes=3, max_drift_dh_dt=0.0)
         ],
     ).model_dump(mode="json")
-    assert plugin.verify_artifact(canonical_hash="b" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=bad_dyn).verdict == "UNDECIDED"
+    assert plugin.verify_artifact(current_epistemic_state="SYMBOLIC_PASS", canonical_hash="b" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=bad_dyn).verdict == "UNDECIDED"
 
     nested = Op("add", Sym("x"), Rat(1))
     for _ in range(3):
@@ -346,7 +349,7 @@ def test_lean4_rejects_bad_jacobi_and_nested_pow_dos() -> None:
         **_base_algebraic_payload(),
         "invariant_basis": [{"label": "dos", "grade": 0, "degree": 1, "expr": Op("eq", nested, Rat(0)).model_dump(mode="json")}],
     }
-    assert plugin.verify_artifact(canonical_hash="c" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=dos_alg).verdict == "UNDECIDED"
+    assert plugin.verify_artifact(current_epistemic_state="SYMBOLIC_PASS", canonical_hash="c" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=dos_alg).verdict == "UNDECIDED"
 
 
 def test_lean4_sindy_conservation_guards_and_bridge_promotion_gate() -> None:
@@ -433,6 +436,7 @@ def test_lean4_resource_exhaustion_never_refutes(monkeypatch: pytest.MonkeyPatch
         )
         monkeypatch.setattr(plugin, "run_lean_bundle", lambda _b, r=fake_rep: r)
         res = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
             canonical_hash="a" * 64,
             artifact_kind="ALGEBRAIC_SPEC",
             payload=payload,
@@ -457,6 +461,7 @@ def test_lean4_resource_exhaustion_never_refutes(monkeypatch: pytest.MonkeyPatch
     )
     monkeypatch.setattr(plugin, "run_lean_bundle", lambda _b: bad_ax_rep)
     res_ax = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="a" * 64,
         artifact_kind="ALGEBRAIC_SPEC",
         payload=payload,
@@ -473,6 +478,7 @@ def test_lean4_epistemic_scope_and_trivial_identity_guards(tmp_path: Path) -> No
     # 1. ALGEBRAIC_SPEC without chiral_anomaly_terms cannot earn FORMALLY_PROVEN
     no_terms = {k: v for k, v in _base_algebraic_payload().items() if k != "chiral_anomaly_terms"}
     res_no_terms = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=no_terms
     )
     assert res_no_terms.verdict == "UNDECIDED"
@@ -483,6 +489,7 @@ def test_lean4_epistemic_scope_and_trivial_identity_guards(tmp_path: Path) -> No
     # 2. ALGEBRAIC_SPEC with subgroup_cartan requires uv_dim
     sub_no_dim = {**_base_algebraic_payload(), "subgroup_cartan": "A2 + A1 + U1"}
     res_sub = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=sub_no_dim
     )
     assert res_sub.verdict == "UNDECIDED"
@@ -502,6 +509,7 @@ def test_lean4_epistemic_scope_and_trivial_identity_guards(tmp_path: Path) -> No
             ],
         }
         res_triv = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
             canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=triv_payload
         )
         assert res_triv.verdict == "UNDECIDED"
@@ -520,6 +528,7 @@ def test_lean4_epistemic_scope_and_trivial_identity_guards(tmp_path: Path) -> No
         validity_constraints=[Op("eq", sympy_to_ast((x + y) ** 2), sympy_to_ast(x**2 + 2 * x * y + y**2))],
     ).model_dump(mode="json")
     res_bne = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="b" * 64, artifact_kind="BRIDGE_MORPHISM", payload=bridge_no_eq
     )
     assert res_bne.verdict == "UNDECIDED"
@@ -542,6 +551,7 @@ def test_lean4_epistemic_scope_and_trivial_identity_guards(tmp_path: Path) -> No
         ],
     ).model_dump(mode="json")
     res_unc = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="c" * 64, artifact_kind="BRIDGE_MORPHISM", payload=bridge_uncovered
     )
     assert res_unc.verdict == "UNDECIDED"
@@ -668,6 +678,7 @@ def test_lean4_soundness_theorem_emission_and_sindy_guards() -> None:
         conserved_invariants=[CandidateInvariant(expr=sympy_to_ast(x), complexity_nodes=1, max_drift_dh_dt=0.0)],
     ).model_dump(mode="json")
     res_zero = Lean4ConservationPlugin().verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="d" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=zero_vf_payload
     )
     assert res_zero.verdict == "UNDECIDED"
@@ -898,3 +909,58 @@ def test_dynkin_label_algebraic_spec_compiler_and_fake_a1_rejection() -> None:
     with pytest.raises(ValueError, match="expected 0 for gauge group"):
         compile_algebraic_spec_obligations(fake_u1_on_a1)
 
+
+
+def test_lean4_plugin_default_epistemic_state_is_fail_closed() -> None:
+    # verify_artifact must NOT default to pretending the artifact is already at
+    # SYMBOLIC_PASS: without an explicit state the precondition fails closed.
+    plugin = Lean4VerifierPlugin()
+    res = plugin.verify_artifact(
+        canonical_hash="e" * 64,
+        artifact_kind="DYNAMICAL_INVARIANT",
+        payload={"phase_symbols": []},
+    )
+    assert res.verdict == "UNDECIDED"
+    assert res.counterexample_witness is not None
+    assert res.counterexample_witness["violation"] == "NOT_AT_SYMBOLIC_PASS"
+    assert res.counterexample_witness["current_epistemic_state"] == "CONJECTURED"
+
+
+def test_lean_toolchain_pin_enforced_by_default(tmp_path: Path) -> None:
+    import inspect
+
+    from intertwiner.lean4_verifier_plugin.dispatcher import export_formally_proven_to_lake
+    from intertwiner.lean4_verifier_plugin.lake_verify import verify_lake_project
+    from intertwiner.lean4_verifier_plugin.security import LEAN_TOOLCHAIN
+
+    # The pin is enforced by default in both entry points (opt-out must be explicit).
+    assert inspect.signature(verify_lake_project).parameters["strict_toolchain"].default is True
+    assert inspect.signature(export_formally_proven_to_lake).parameters["strict_toolchain"].default is True
+
+    pin_version = LEAN_TOOLCHAIN.rsplit("v", 1)[-1]
+
+    def _fake_lean(name: str, version: str) -> Path:
+        exe = tmp_path / name
+        exe.write_text(
+            f'#!/bin/sh\necho "Lean (version {version}, x86_64-unknown-linux-gnu, commit deadbeef, Release)"\n',
+            encoding="utf-8",
+        )
+        exe.chmod(0o755)
+        return exe
+
+    # 1. Local binary at the pinned version + project lean-toolchain diverging -> raise.
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "lean-toolchain").write_text("leanprover/lean4:v0.0.0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="does not match pinned"):
+        verify_lake_project(proj, lean_binary=str(_fake_lean("lean_ok", pin_version)))
+
+    # 2. Local binary at a WRONG version -> raise even with a matching project file.
+    (proj / "lean-toolchain").write_text(LEAN_TOOLCHAIN + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="does not match pinned"):
+        verify_lake_project(proj, lean_binary=str(_fake_lean("lean_bad", "9.9.9")))
+
+    # 3. Matching binary passes strict detection (returns the pin, no raise).
+    from intertwiner.lean4_verifier_plugin.lake_verify import _detect_lean_toolchain
+
+    assert _detect_lean_toolchain(str(_fake_lean("lean_ok2", pin_version)), strict=True) == LEAN_TOOLCHAIN

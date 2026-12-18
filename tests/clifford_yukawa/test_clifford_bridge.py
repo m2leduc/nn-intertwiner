@@ -487,3 +487,118 @@ def test_witten_basis_independent_sheared_noncompact_radical_and_c3_vs_b3() -> N
     assert len(sp6_mats) == 21
     rho_c3, f_c3 = _algebra_from_skew_mats(sp6_mats)
     assert _compute_witten_su2_parity(rho_c3, f_c3, True) == 1
+
+
+def test_chiral_bridge_structural_ok_is_not_vacuous(monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+
+    import intertwiner.clifford_spinor_bridge.bridge as bridge_mod
+    from intertwiner.blackboard_ast import ExactRational, Rat
+    from intertwiner.clifford_bridge_proposer import (
+        BridgeMorphism,
+        BridgeProposalReport,
+        CliffordEmbeddingResult,
+        InvariantBridgeSynthesis,
+    )
+    from intertwiner.clifford_spinor_bridge.decomposition import SpinorEmbeddingReport
+    from intertwiner.jet_sindy_poincare import DynamicalInvariantSpec, SymbolDecl
+
+    spec = DynamicalInvariantSpec(
+        phase_symbols=[SymbolDecl(name="x")],
+        jet_order=1,
+        ambient_dim=1,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=0,
+        noise_scale_plateau=(0.01, 0.1),
+        structure_constants={
+            "A1,A2->A3": ExactRational(p=1),
+            "A2,A3->A1": ExactRational(p=1),
+            "A3,A1->A2": ExactRational(p=1),
+        },
+    )
+    fake_emb = CliffordEmbeddingResult(
+        signature=(3, 0, 0),
+        generator_names=("A1", "A2", "A3"),
+        W_float=np.ones((3, 1), dtype=np.float64),
+        W_rational=None,
+        homomorphism_loss_float=0.0,
+        exact_symbolic_verified=True,
+        bracket_checks=[],
+        centralizer_dim=0,
+        coset_complement_dim=0,
+    )
+    fake_bridge = BridgeMorphism(
+        morphism_kind="RG_FLOW_LIFT",
+        symbol_dictionary={"x": Rat(0)},
+        commuting_checks=[],
+    )
+    fake_biv = BridgeProposalReport(
+        bridge=fake_bridge,
+        bridge_hash="b" * 64,
+        embedding=fake_emb,
+        invariants=InvariantBridgeSynthesis(
+            strict_scalar_indices=(),
+            has_adjoint_multiplet=False,
+            casimir_2_ast=None,
+            casimir_2_hash=None,
+            matched_scalar_invariant_index=None,
+            pfaffian_4_asts={},
+            invariant_checks=[],
+        ),
+        accepted=True,
+    )
+    monkeypatch.setattr(bridge_mod, "propose_clifford_bridge_morphism", lambda *a, **k: fake_biv)
+    # Spinor report with NO checks at all: the structural all() over an empty filtered
+    # list would be vacuously True — the proposal must still be rejected.
+    clean_report = SpinorEmbeddingReport(
+        signature=(3, 0, 0),
+        sector="Dirac",
+        sector_dim=8,
+        homomorphism_err=0.0,
+        weyl_commutator_err=0.0,
+        is_unitary_compact=True,
+        irrep_components=(),
+        irrep_dims_sorted=(),
+        is_net_chiral=True,
+        anomaly_grav_max=0.0,
+        anomaly_cubic_max=0.0,
+        is_anomaly_free=True,
+        checks=(),
+        witten_su2_parity=0,
+        schur_completeness_ok=True,
+    )
+    monkeypatch.setattr(bridge_mod, "analyze_spinor_embedding", lambda *a, **k: clean_report)
+    rep = bridge_mod.propose_chiral_clifford_bridge(spec, (3, 0, 0), sector="Dirac")
+    assert rep.spinor_report.checks == ()
+    assert not rep.accepted
+
+
+def test_spinor_checks_keep_true_residual_not_masked_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    import intertwiner.clifford_spinor_bridge.embedding_analysis as ea_mod
+    from intertwiner.clifford_spinor_bridge.decomposition import SpinorDecompositionResult
+
+    rep4 = CliffordSpinorRepresentation(CliffordBivectorAlgebra(4, 0))
+
+    fake_decomp = SpinorDecompositionResult(
+        is_unitary_compact=True,
+        irrep_components=(),
+        irrep_dims_sorted=(),
+        is_net_chiral=False,
+        anomaly_grav_max=5e-8,
+        anomaly_cubic_max=3e-8,
+        witten_su2_parity=0,
+        is_anomaly_free=True,
+        grav_tol=1e-6,
+        cubic_tol=1e-6,
+        schur_completeness_ok=True,
+        schur_invariance_err=0.0,
+    )
+    monkeypatch.setattr(ea_mod, "decompose_and_analyze_spinor_rep", lambda *a, **k: fake_decomp)
+    rep = ea_mod.analyze_spinor_embedding(rep4, [], [], {}, sector="S+")
+    by_op = {c.source_op: c for c in rep.checks}
+    grav_chk = by_op["spinor_S+_grav_anomaly"]
+    cubic_chk = by_op["spinor_S+_cubic_anomaly"]
+    # Passing checks must still report the TRUE measured residual (diagnostics), not a
+    # masked 0.0 — while the boolean exact_symbolic_match still reflects the pass.
+    assert grav_chk.discrepancy_norm == 5e-8 and grav_chk.exact_symbolic_match is True
+    assert cubic_chk.discrepancy_norm == 3e-8 and cubic_chk.exact_symbolic_match is True

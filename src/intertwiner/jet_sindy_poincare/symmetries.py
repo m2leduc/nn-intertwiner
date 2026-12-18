@@ -208,7 +208,10 @@ def discover_symmetries_and_structure_constants(
     # Note: returns {} (empty dict, not None) for a closed abelian Lie algebra,
     # and None only when the generators fail to close under the Lie bracket.
     if n_gens == 0:
-        return generators, None
+        # Zero generators is a trivially closed (empty) algebra: {} — NOT a closure
+        # failure. None is reserved for genuine failures (rank-deficient basis, open
+        # brackets, Jacobi violation) so the two failure modes stay distinguishable.
+        return generators, {}
 
     # Row-normalize basis_flat by x_scales so multi-scale generator components are balanced
     basis_flat = np.column_stack([(V / x_scales[None, :]).reshape(M * N) for V in gen_V])

@@ -369,7 +369,7 @@ def verify_lake_project(
     paranoid: bool = True,
     allow_no_sandbox: bool = False,
     strict_guards: bool = True,
-    strict_toolchain: bool = False,
+    strict_toolchain: bool = True,
     lean_binary: str = "lean",
     timeout_sec: float = 180.0,
     expected_theorems: Sequence[str] | None = None,

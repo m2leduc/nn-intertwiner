@@ -1225,3 +1225,68 @@ def test_postgres_blackboard_store_mocked(monkeypatch: pytest.MonkeyPatch) -> No
     asyncio.run(_exercise())
 
 
+
+
+def test_inmemory_store_mirrors_pg_rank_monotonicity_and_terminal_guards() -> None:
+    import dataclasses
+
+    from intertwiner.blackboard_controller.models import apply_gate_result
+    from intertwiner.blackboard_worker import GateEvaluationResult
+
+    store = InMemoryBlackboardStore()
+    c_hash = "f" * 64
+    store.artifacts[c_hash] = BlackboardArtifactRow(
+        canonical_hash=c_hash,
+        artifact_kind="DYNAMICAL_INVARIANT",
+        producer_module="jet_sindy",
+        epistemic_state="CONJECTURED",
+        ood_regime_tag="test",
+        payload={},
+    )
+
+    def _res(verdict: str, granted: str | None, witness: dict[str, Any] | None = None) -> GateEvaluationResult:
+        return GateEvaluationResult(
+            target_hash=c_hash,
+            verifier_engine="SYMPY",
+            verdict=verdict,  # type: ignore[arg-type]
+            granted_state=granted,  # type: ignore[arg-type]
+            checked_axioms=[],
+            proof_or_log_hash="0" * 64,
+            counterexample_witness=witness,
+            elapsed_ms=0,
+        )
+
+    def _apply(gate_res: GateEvaluationResult) -> None:
+        apply_gate_result(
+            store,
+            c_hash,
+            artifact_kind="DYNAMICAL_INVARIANT",
+            producer_module="jet_sindy",
+            ood_regime_tag="test",
+            payload={},
+            invariance_class="STRICT_INVARIANT",
+            gate_res=gate_res,
+        )
+
+    # PASS with a higher rank upgrades (CONJECTURED -> SYMBOLIC_PASS).
+    _apply(_res("PASS", "SYMBOLIC_PASS"))
+    assert store.artifacts[c_hash].epistemic_state == "SYMBOLIC_PASS"
+    # A lower-rank PASS must NOT downgrade (PG monotonic-rank guard).
+    _apply(_res("PASS", "NUMERICAL_PASS"))
+    assert store.artifacts[c_hash].epistemic_state == "SYMBOLIC_PASS"
+    # FAIL on a non-terminal state -> REFUTED + exactly one feedback row.
+    _apply(_res("FAIL", None, {"violation": "X"}))
+    assert store.artifacts[c_hash].epistemic_state == "REFUTED"
+    assert len(store.feedback_rows) == 1
+    # FAIL again on REFUTED -> no state change, no duplicate feedback (PG parity).
+    _apply(_res("FAIL", None, {"violation": "Y"}))
+    assert store.artifacts[c_hash].epistemic_state == "REFUTED"
+    assert len(store.feedback_rows) == 1
+    # FORMALLY_PROVEN is terminal: a contradictory FAIL must not refute it (PG P0002 parity).
+    store.artifacts[c_hash] = dataclasses.replace(store.artifacts[c_hash], epistemic_state="FORMALLY_PROVEN")
+    _apply(_res("FAIL", None, {"violation": "Z"}))
+    assert store.artifacts[c_hash].epistemic_state == "FORMALLY_PROVEN"
+    assert len(store.feedback_rows) == 1
+    # PASS on a terminal state -> no change either.
+    _apply(_res("PASS", "SYMBOLIC_PASS"))
+    assert store.artifacts[c_hash].epistemic_state == "FORMALLY_PROVEN"

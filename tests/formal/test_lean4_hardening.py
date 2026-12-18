@@ -227,6 +227,7 @@ def test_plugin_rejects_static_violation_and_warning_without_granting_proof(
 
     monkeypatch.setattr(plugin, "compile_artifact_bundle", lambda *_a: bad_bundle)
     res_static = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload={}
     )
     assert res_static.verdict == "FAIL"
@@ -251,6 +252,7 @@ def test_plugin_rejects_static_violation_and_warning_without_granting_proof(
     )
     monkeypatch.setattr(plugin, "run_lean_bundle", lambda _b: warn_report)
     res_warn = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="a" * 64, artifact_kind="ALGEBRAIC_SPEC", payload={}
     )
     assert res_warn.verdict == "FAIL"

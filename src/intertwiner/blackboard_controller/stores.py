@@ -18,7 +18,7 @@ from intertwiner.blackboard_worker import (
     extract_indexed_exprs,
 )
 
-from .models import BlackboardArtifactRow, CrossModelMatchRow
+from .models import BlackboardArtifactRow, CrossModelMatchRow, apply_gate_result
 
 psycopg: Any = None
 dict_row: Any = None
@@ -458,43 +458,15 @@ class InMemoryBlackboardStore:
             precision_floor=precision_floor,
         )
 
-        # Mirror PostgreSQL verification_certificates trigger semantics
-        if gate_res.verdict == "PASS" and gate_res.granted_state is not None:
-            self.artifacts[c_hash] = BlackboardArtifactRow(
-                canonical_hash=c_hash,
-                artifact_kind=artifact_kind,
-                producer_module=producer_module,
-                epistemic_state=gate_res.granted_state,
-                ood_regime_tag=ood_regime_tag,
-                payload=payload,
-            )
-            # Attribute derived_exprs to the artifact's actual producer_module (matching Postgres view)
-            if invariance_class != "GAUGE_FIXED_REP":
-                for expr in gate_res.derived_exprs:
-                    self.expr_index.setdefault(expr.expr_hash, []).append((c_hash, producer_module))
-        elif gate_res.verdict == "FAIL" and gate_res.counterexample_witness is not None:
-            self.artifacts[c_hash] = BlackboardArtifactRow(
-                canonical_hash=c_hash,
-                artifact_kind=artifact_kind,
-                producer_module=producer_module,
-                epistemic_state="REFUTED",
-                ood_regime_tag=ood_regime_tag,
-                payload=payload,
-            )
-            raw_viol = gate_res.counterexample_witness.get("violation")
-            if not raw_viol:
-                fails_list = gate_res.counterexample_witness.get("failures")
-                if isinstance(fails_list, list) and fails_list and isinstance(fails_list[0], dict):
-                    raw_viol = fails_list[0].get("violation")
-            viol = str(raw_viol) if raw_viol else "VERIFICATION_FAILED"
-            fb = CounterexampleRow(
-                feedback_id=self._next_fb_id,
-                target_hash=c_hash,
-                target_producer=producer_module,
-                violation_code=viol,
-                witness=gate_res.counterexample_witness,
-            )
-            self._next_fb_id += 1
-            self.feedback_rows.append((fb, False))
-
+        # Mirror PostgreSQL verification_certificates trigger semantics (see models.apply_gate_result)
+        apply_gate_result(
+            self,
+            c_hash,
+            artifact_kind=artifact_kind,
+            producer_module=producer_module,
+            ood_regime_tag=ood_regime_tag,
+            payload=payload,
+            invariance_class=invariance_class,
+            gate_res=gate_res,
+        )
         return c_hash

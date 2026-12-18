@@ -6,10 +6,11 @@ from collections.abc import Iterable, Iterator, MutableSet
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeVar
 
-from intertwiner._contracts import ProducerName
+from intertwiner._contracts import CounterexampleRow, ProducerName
 from intertwiner.blackboard_worker import (
     ArtifactKind,
     EpistemicState,
+    GateEvaluationResult,
 )
 
 ArmName = Literal["coset_chain", "higgs_vev", "rg_sindy", "yukawa_fit"]
@@ -221,3 +222,86 @@ _PASS_STATES: frozenset[EpistemicState] = frozenset({
     "SYMBOLIC_PASS",
     "FORMALLY_PROVEN",
 })
+
+
+# Mirror of PostgreSQL epistemic_state_rank() in sql/01_blackboard_schema.sql, so the
+# in-memory store enforces the same monotonic-rank / terminal-state guards as the
+# verification_certificates trigger instead of diverging from it.
+EPISTEMIC_STATE_RANK: dict[str, int] = {
+    "REFUTED": -1,
+    "CONJECTURED": 0,
+    "NUMERICAL_PASS": 1,
+    "SYMBOLIC_PASS": 2,
+    "FORMALLY_PROVEN": 3,
+}
+
+
+def extract_violation_code(witness: Any) -> str:
+    """Primary violation code of a counterexample witness (PG trigger parity)."""
+    if not isinstance(witness, dict):
+        return "VERIFICATION_FAILED"
+    raw = witness.get("violation")
+    if not raw:
+        fails = witness.get("failures")
+        if isinstance(fails, list) and fails and isinstance(fails[0], dict):
+            raw = fails[0].get("violation")
+    return str(raw) if raw else "VERIFICATION_FAILED"
+
+
+def apply_gate_result(
+    store: Any,
+    c_hash: str,
+    *,
+    artifact_kind: ArtifactKind,
+    producer_module: ProducerName,
+    ood_regime_tag: str,
+    payload: dict[str, Any],
+    invariance_class: Literal["STRICT_INVARIANT", "EQUIVARIANT_TENSOR", "GAUGE_FIXED_REP"],
+    gate_res: GateEvaluationResult,
+) -> None:
+    """
+    Apply a gate result to the in-memory store, mirroring the PostgreSQL
+    verification_certificates trigger (trg_apply_verification_certificate):
+    monotonic rank-only upgrades on PASS, REFUTED transition on FAIL, and
+    contradictory certificates rejected on terminal states (P0002 parity).
+    """
+    cur_state = store.artifacts[c_hash].epistemic_state
+    if gate_res.verdict == "PASS" and gate_res.granted_state is not None:
+        if cur_state not in ("FORMALLY_PROVEN", "REFUTED") and (
+            EPISTEMIC_STATE_RANK.get(gate_res.granted_state, -99)
+            > EPISTEMIC_STATE_RANK.get(cur_state, -99)
+        ):
+            store.artifacts[c_hash] = BlackboardArtifactRow(
+                canonical_hash=c_hash,
+                artifact_kind=artifact_kind,
+                producer_module=producer_module,
+                epistemic_state=gate_res.granted_state,
+                ood_regime_tag=ood_regime_tag,
+                payload=payload,
+            )
+        # Attribute derived_exprs to the artifact's actual producer_module (matching Postgres view)
+        if invariance_class != "GAUGE_FIXED_REP":
+            for expr in gate_res.derived_exprs:
+                store.expr_index.setdefault(expr.expr_hash, []).append((c_hash, producer_module))
+    elif gate_res.verdict == "FAIL" and gate_res.counterexample_witness is not None:
+        # PG rejects a FAIL certificate on FORMALLY_PROVEN (P0002) and skips the REFUTED
+        # transition + feedback insert when already REFUTED.
+        if cur_state == "FORMALLY_PROVEN" or cur_state == "REFUTED":
+            return
+        store.artifacts[c_hash] = BlackboardArtifactRow(
+            canonical_hash=c_hash,
+            artifact_kind=artifact_kind,
+            producer_module=producer_module,
+            epistemic_state="REFUTED",
+            ood_regime_tag=ood_regime_tag,
+            payload=payload,
+        )
+        fb = CounterexampleRow(
+            feedback_id=store._next_fb_id,
+            target_hash=c_hash,
+            target_producer=producer_module,
+            violation_code=extract_violation_code(gate_res.counterexample_witness),
+            witness=gate_res.counterexample_witness,
+        )
+        store._next_fb_id += 1
+        store.feedback_rows.append((fb, False))

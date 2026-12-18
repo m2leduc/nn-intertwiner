@@ -234,6 +234,13 @@ class _StructureConstantGateMixin:
                 sc_passed = True
                 sc_engine = "SYMPY"
                 sc_axioms = ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"]
-                sc_log_hash = hashlib.sha256(f"sympy_lie:{target_hash}".encode("ascii")).hexdigest()
+                # Bind the log hash to the actually-verified structure-constant tensor,
+                # not just the target hash, so the certificate attests computed content.
+                tensor_fingerprint = _safe_json_sha256(
+                    [[list(k), str(v)] for k, v in sorted(sc_tensor.items())]
+                )
+                sc_log_hash = hashlib.sha256(
+                    f"sympy_lie:{target_hash}:{tensor_fingerprint}".encode("ascii")
+                ).hexdigest()
         return None, sc_passed, sc_engine, sc_axioms, sc_log_hash, sc_names, sc_tensor
 

@@ -320,7 +320,9 @@ def extract_rg_cp_report(
             )
         )
         st_eval = st_3 if use_st3 else (st_2 if st_2 is not None else st_3)
-        assert st_eval is not None
+        if st_eval is None:
+            # Never rely on a bare assert (stripped under `python -O`): fail closed.
+            raise ValueError("No valid RG state available for CP-asymmetry evaluation (all candidates None).")
         if st_eval.n_active_rhn == 3:
             cp3 = compute_flavored_cp_asymmetries(
                 st_eval.Y_e,

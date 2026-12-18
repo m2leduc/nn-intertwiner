@@ -221,9 +221,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not fail Gate 3 on junk-value guard warnings",
     )
     p_export.add_argument(
-        "--strict-toolchain",
+        "--no-strict-toolchain",
         action="store_true",
-        help="Fail if local Lean binary version differs from pinned LEAN_TOOLCHAIN",
+        help="Do NOT fail if local/project Lean toolchain differs from pinned LEAN_TOOLCHAIN "
+        "(enforced by default; opt out explicitly)",
     )
     p_export.add_argument("--timeout", type=_positive_float, default=180.0, help="Per-gate timeout seconds")
     p_export.add_argument("--json", action="store_true", help="Emit JSON export report")
@@ -251,9 +252,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not fail Gate 3 on junk-value guard warnings",
     )
     p_verify.add_argument(
-        "--strict-toolchain",
+        "--no-strict-toolchain",
         action="store_true",
-        help="Fail if local/project Lean toolchain differs from pinned LEAN_TOOLCHAIN",
+        help="Do NOT fail if local/project Lean toolchain differs from pinned LEAN_TOOLCHAIN "
+        "(enforced by default; opt out explicitly)",
     )
     p_verify.add_argument("--timeout", type=_positive_float, default=180.0, help="Per-gate timeout seconds")
     p_verify.add_argument("--json", action="store_true", help="Emit JSON verification report")

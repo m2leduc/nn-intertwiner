@@ -244,7 +244,10 @@ def estimate_betti_numbers(
         raise ValueError(f"max_dim must be >= 0, got {max_dim}.")
     out_len = max_dim + 1
     M = X_manifold.shape[0]
-    if M <= 1:
+    if M == 0:
+        # Empty point cloud has NO connected components: beta_0 = 0, not 1.
+        return [0] * out_len
+    if M == 1:
         return [1] + [0] * max_dim
     idx = np.linspace(0, M - 1, min(max_points, M), dtype=int)
     pts = X_manifold[idx]

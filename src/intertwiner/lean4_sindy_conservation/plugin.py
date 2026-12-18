@@ -85,7 +85,7 @@ class Lean4ConservationPlugin(Lean4VerifierPlugin):
         self,
         discovery: JetDiscoveryArtifacts,
         *,
-        current_epistemic_state: str = "SYMBOLIC_PASS",
+        current_epistemic_state: str = "CONJECTURED",
         require_symbolic_pass: bool = True,
     ) -> GateEvaluationResult:
         """Direct convenience hook for verifying JetDiscoveryArtifacts from jet_sindy_poincare.py."""

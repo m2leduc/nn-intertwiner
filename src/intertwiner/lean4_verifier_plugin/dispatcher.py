@@ -214,7 +214,7 @@ async def export_formally_proven_to_lake(
     paranoid: bool = True,
     allow_no_sandbox: bool = False,
     strict_guards: bool = True,
-    strict_toolchain: bool = False,
+    strict_toolchain: bool = True,
     timeout_sec: float = 180.0,
     plugin: Lean4VerifierPlugin | None = None,
     conservation_prelude: str | None = None,

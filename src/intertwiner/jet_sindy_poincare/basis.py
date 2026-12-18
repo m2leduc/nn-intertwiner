@@ -217,9 +217,20 @@ def linear_combo_to_ast(
     active_mask: Sequence[bool] | None = None,
 ) -> tuple[ExprAST, int]:
     """Convert a sparse linear combination of BasisTerms into a canonical ExprAST."""
+    # A pure-constant combination must keep its exact scalar value: monic scaling would
+    # divide by that constant and snap it to Rat(1), destroying the magnitude.
+    nz_idx = [
+        i
+        for i, c in enumerate(coeffs)
+        if (active_mask is None or bool(active_mask[i])) and abs(c) > coeff_tol
+    ]
+    is_pure_constant = bool(nz_idx) and all(
+        all(e == 0 for e in terms[i].exponents) for i in nz_idx
+    )
+    eff_make_monic = make_monic and not is_pure_constant
     rats, _ = _snap_coeffs_to_rationals(
         coeffs,
-        make_monic=make_monic,
+        make_monic=eff_make_monic,
         coeff_tol=coeff_tol,
         rat_tol=rat_tol,
         max_denom=max_denom,
@@ -239,7 +250,7 @@ def linear_combo_to_ast(
             ast_terms.append(Op("mul", ExprAST(op="rat", value=rat), term_ast))
 
     raw = Rat(0) if not ast_terms else (ast_terms[0] if len(ast_terms) == 1 else ExprAST(op="add", args=ast_terms))
-    canon = canonicalize_ast(raw, make_monic=make_monic)
+    canon = canonicalize_ast(raw, make_monic=eff_make_monic)
     return canon, _count_ast_nodes(canon)
 
 def _count_ast_nodes(node: ExprAST) -> int:

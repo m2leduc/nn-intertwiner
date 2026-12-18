@@ -194,6 +194,7 @@ def test_live_lean4_formal_proof_upgrades_and_rejection() -> None:
         "invariant_basis": [{"label": "id", "grade": 0, "degree": 2, "expr": eq_ok}],
     }
     r_false_alg = dispatcher.lean_plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="d" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=false_alg
     )
     assert r_false_alg.verdict == "FAIL"
@@ -327,6 +328,7 @@ def test_live_lean4_soundness_theorems_independence_and_scoped_specs(tmp_path: P
         },
     ).model_dump(mode="json")
     lie_res = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="b" * 64, artifact_kind="DYNAMICAL_INVARIANT", payload=su2_payload
     )
     assert lie_res.verdict == "PASS" and lie_res.granted_state == "FORMALLY_PROVEN"
@@ -370,6 +372,7 @@ def test_live_lean4_soundness_theorems_independence_and_scoped_specs(tmp_path: P
         "chiral_anomaly_terms": sm_terms,
     }
     res_alg = Lean4VerifierPlugin().verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="c" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=alg_ok
     )
     assert res_alg.verdict == "PASS" and res_alg.granted_state == "FORMALLY_PROVEN"
@@ -377,6 +380,7 @@ def test_live_lean4_soundness_theorems_independence_and_scoped_specs(tmp_path: P
     # Tampered spectrum (sum != 0) rejected by Lean 4
     alg_bad = {**alg_ok, "chiral_anomaly_terms": sm_terms[:-2]}
     res_alg_bad = Lean4VerifierPlugin().verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="d" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=alg_bad
     )
     assert res_alg_bad.verdict == "FAIL"
@@ -400,12 +404,14 @@ def test_live_lean4_soundness_theorems_independence_and_scoped_specs(tmp_path: P
         ],
     ).model_dump(mode="json")
     res_br = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="e" * 64, artifact_kind="BRIDGE_MORPHISM", payload=ok_bridge
     )
     assert res_br.verdict == "PASS" and res_br.granted_state == "FORMALLY_PROVEN"
 
     bad_bridge = {**ok_bridge, "symbol_dictionary": {"a": Op("add", Sym("t"), Rat(2)), "b": Op("add", Sym("t"), Rat(-1))}}
     res_br_bad = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="f" * 64, artifact_kind="BRIDGE_MORPHISM", payload=bad_bridge
     )
     assert res_br_bad.verdict == "FAIL"
@@ -869,6 +875,7 @@ def test_live_lean4_dynkin_label_sm_ps_su5_anomalies_and_negative_controls() -> 
     }
     for idx, payload in enumerate((sm_payload, ps_payload, su5x_payload)):
         res = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
             canonical_hash=f"{idx}" * 64,
             artifact_kind="ALGEBRAIC_SPEC",
             payload=payload,
@@ -879,6 +886,7 @@ def test_live_lean4_dynkin_label_sm_ps_su5_anomalies_and_negative_controls() -> 
     # Negative 1: fake A1 + SM payload rejected at compile time
     fake_a1 = {**sm_payload, "cartan_type": "A1", "subgroup_cartan": None}
     r_fake = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="f" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=fake_a1
     )
     assert r_fake.verdict == "UNDECIDED"
@@ -888,6 +896,7 @@ def test_live_lean4_dynkin_label_sm_ps_su5_anomalies_and_negative_controls() -> 
     # Negative 2: anomalous SM spectrum (dropping e_c) rejected by Lean 4 kernel
     bad_sm = {**sm_payload, "chiral_anomaly_terms": sm_payload["chiral_anomaly_terms"][:-2]}
     r_bad = plugin.verify_artifact(
+        current_epistemic_state="SYMBOLIC_PASS",
         canonical_hash="e" * 64, artifact_kind="ALGEBRAIC_SPEC", payload=bad_sm
     )
     assert r_bad.verdict == "FAIL"

@@ -71,25 +71,25 @@ def analyze_spinor_embedding(
         CommutingCheck(
             source_op=f"spinor_{sector}_homomorphism",
             target_op="[rho(La), rho(Lb)] = f^c_ab rho(Lc)",
-            discrepancy_norm=0.0 if hom_err < tol else hom_err,
+            discrepancy_norm=hom_err,
             exact_symbolic_match=(hom_err < tol),
         ),
         CommutingCheck(
             source_op=f"weyl_chirality_commutator_{sector}",
             target_op="[Gamma_chi, rho(La)] = 0",
-            discrepancy_norm=0.0 if weyl_err < tol else weyl_err,
+            discrepancy_norm=weyl_err,
             exact_symbolic_match=(weyl_err < tol),
         ),
         CommutingCheck(
             source_op=f"spinor_{sector}_grav_anomaly",
             target_op="Tr(T_a) = 0",
-            discrepancy_norm=0.0 if decomp.anomaly_grav_max < decomp.grav_tol else decomp.anomaly_grav_max,
+            discrepancy_norm=decomp.anomaly_grav_max,
             exact_symbolic_match=(decomp.anomaly_grav_max < decomp.grav_tol),
         ),
         CommutingCheck(
             source_op=f"spinor_{sector}_cubic_anomaly",
             target_op="Tr(T_a {T_b, T_c}) = 0",
-            discrepancy_norm=0.0 if decomp.anomaly_cubic_max < decomp.cubic_tol else decomp.anomaly_cubic_max,
+            discrepancy_norm=decomp.anomaly_cubic_max,
             exact_symbolic_match=(decomp.anomaly_cubic_max < decomp.cubic_tol),
         ),
         CommutingCheck(

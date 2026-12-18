@@ -288,7 +288,7 @@ class Lean4VerifierPlugin:
         canonical_hash: str,
         artifact_kind: ArtifactKind,
         payload: dict[str, Any],
-        current_epistemic_state: str = "SYMBOLIC_PASS",
+        current_epistemic_state: str = "CONJECTURED",
         require_symbolic_pass: bool = True,
         parents: Sequence[dict[str, Any]] | None = None,
         require_gap_provenance: bool = False,

@@ -133,9 +133,10 @@ def propose_chiral_clifford_bridge(
     )
 
     structural_ops = {f"spinor_{sector}_homomorphism", f"weyl_chirality_commutator_{sector}"}
-    structural_ok = all(
-        c.exact_symbolic_match for c in spinor_report.checks if c.source_op in structural_ops
-    )
+    structural_checks = [c for c in spinor_report.checks if c.source_op in structural_ops]
+    # Guard against vacuous truth: with no structural checks emitted, all() would be
+    # True and a missing homomorphism/chirality check would silently pass.
+    structural_ok = bool(structural_checks) and all(c.exact_symbolic_match for c in structural_checks)
     accepted = (
         biv_rep.accepted
         and structural_ok

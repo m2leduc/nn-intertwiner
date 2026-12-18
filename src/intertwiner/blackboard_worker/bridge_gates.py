@@ -90,6 +90,7 @@ class _BridgeAndComplexGateMixin:
             })
 
         # 2. Verify permutation-invariant WL graph hash matches boundary operators (require d1, d2)
+        recomputed_wl: str | None = None
         if 1 in spec.boundary_ops and 2 in spec.boundary_ops:
             try:
                 recomputed_wl = compute_wl_complex_hash(spec.boundary_ops[1], spec.boundary_ops[2])
@@ -122,8 +123,13 @@ class _BridgeAndComplexGateMixin:
                     failures.append({"violation": "RG_NONFINITE_COUPLING", "sample_index": idx})
                     break
 
+        # Bind the log hash to the verifier's own recomputed outputs (WL hash, checked
+        # boundary pairs), not just the target/declared hashes, so the certificate
+        # attests the computed verification content.
         log_hash = hashlib.sha256(
-            f"complex:{target_hash}:{spec.canonical_graph_hash}".encode("ascii")
+            f"complex:{target_hash}:{spec.canonical_graph_hash}:{recomputed_wl}:{checked_pairs}".encode(
+                "ascii"
+            )
         ).hexdigest()
 
         if failures:
