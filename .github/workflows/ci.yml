@@ -36,10 +36,18 @@ jobs:
           pip install --extra-index-url https://download.pytorch.org/whl/cpu -e ".[parquet,dev]"
 
       - name: Ruff lint check
-        run: ruff check src tests scripts
+        run: ruff check src tests scripts tools
 
       - name: Mypy type check
-        run: mypy src/intertwiner
+        run: mypy src/intertwiner tools
+
+      - name: Physics lint (authoritative rules, reviewed allow-list)
+        run: python -m tools.physics_lint
+
+      - name: ast-grep advisory rules (fixture tests must pass; scan findings are informational)
+        run: |
+          ast-grep test --skip-snapshot-tests
+          ast-grep scan src scripts
 
       - name: Run full offline pytest suite with branch coverage
         run: pytest -v --cov=src/intertwiner --cov-branch --cov-report=term-missing:skip-covered --cov-report=xml --cov-fail-under=75

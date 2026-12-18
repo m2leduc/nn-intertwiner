@@ -1,0 +1,11 @@
+id: unguarded-norm-division
+language: python
+severity: hint
+message: "Division by a norm without an epsilon floor yields NaN/Inf at zero vectors; guard with max(norm, eps) or an explicit zero check."
+rule:
+  any:
+    - pattern: $NUM / $MOD.norm($$$ARGS)
+    - pattern: $NUM /= $MOD.norm($$$ARGS)
+constraints:
+  MOD:
+    regex: "^(np|numpy|torch|scipy|jnp)\\.linalg$|^torch$"

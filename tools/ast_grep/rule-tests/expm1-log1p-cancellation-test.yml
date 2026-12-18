@@ -1,0 +1,9 @@
+id: expm1-log1p-cancellation
+valid:
+  - "n = 1.0 / np.expm1(beta * w)"
+  - "y = math.log1p(x)"
+  - "y = np.exp(x) - 2"
+invalid:
+  - "n = 1.0 / (np.exp(beta * w) - 1)"
+  - "y = math.log(1 + x)"
+  - "y = torch.log(1.0 + x)"

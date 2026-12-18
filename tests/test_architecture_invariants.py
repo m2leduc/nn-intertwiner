@@ -8,6 +8,8 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+from tools.physics_lint import scan_repository
+
 
 def _package_name(src_root: Path, path: Path) -> str:
     rel = path.relative_to(src_root)
@@ -391,3 +393,12 @@ def test_no_raw_subprocess_outside_shared() -> None:
             ):
                 hits.append(f"{rel}:{node.lineno} (subprocess.{node.func.attr})")
     assert hits == [], f"Found raw subprocess calls outside _shared.py: {hits}"
+
+
+def test_physics_lint_rules_clean() -> None:
+    """Enforce repo-specific physics/numerics lint rules (tools/physics_lint, reviewed allow-list)."""
+    report = scan_repository(Path(__file__).resolve().parents[1])
+    assert (report.violations, report.stale_entries, report.invalid_entries) == ((), (), ()), (
+        "physics-lint failures (run `python -m tools.physics_lint` for details): "
+        f"violations={report.violations}, stale={report.stale_entries}, invalid={report.invalid_entries}"
+    )

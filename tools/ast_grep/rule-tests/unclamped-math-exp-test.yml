@@ -1,0 +1,7 @@
+id: unclamped-math-exp
+valid:
+  - "y = math.exp(-min(arg, 700.0))"
+  - "y = np.exp(x)"
+invalid:
+  - "z = math.exp(ua)"
+  - "p *= math.exp(g * dt / (2.0 * math.pi * a))"

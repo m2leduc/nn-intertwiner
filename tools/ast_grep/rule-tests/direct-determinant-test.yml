@@ -1,0 +1,7 @@
+id: direct-determinant
+valid:
+  - "sign, logabs = np.linalg.slogdet(M)"
+  - "d = sympy_matrix.det()"
+invalid:
+  - "d = np.linalg.det(M)"
+  - "d = torch.linalg.det(M)"

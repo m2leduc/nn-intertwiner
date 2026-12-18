@@ -1,0 +1,9 @@
+id: direct-determinant
+language: python
+severity: hint
+message: "Direct determinant $MOD.det($A) over/underflows for large matrices; prefer slogdet unless $A is small and well-scaled (e.g. det O = +1 checks)."
+rule:
+  pattern: $MOD.det($A)
+constraints:
+  MOD:
+    regex: "^(np|numpy|torch|scipy|jnp)\\.linalg$"

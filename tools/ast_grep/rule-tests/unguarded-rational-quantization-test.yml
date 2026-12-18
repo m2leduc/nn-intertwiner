@@ -1,0 +1,6 @@
+id: unguarded-rational-quantization
+valid:
+  - "q = Fraction(3, 4)"
+  - "q = Fraction(s).limit_denominator"
+invalid:
+  - "q = Fraction(val).limit_denominator(10**4)"

@@ -1,0 +1,9 @@
+id: general-eig-on-possibly-hermitian
+language: python
+severity: hint
+message: "General eig($A): if $A is Hermitian / real-symmetric, use eigh (orthonormal eigenvectors, real eigenvalues)."
+rule:
+  pattern: $MOD.eig($A)
+constraints:
+  MOD:
+    regex: "^(np|numpy|torch|scipy)\\.linalg$|^(la|sla)$"

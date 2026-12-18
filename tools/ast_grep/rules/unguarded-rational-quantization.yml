@@ -1,0 +1,7 @@
+id: unguarded-rational-quantization
+language: python
+severity: hint
+message: "Fraction(...).limit_denominator on a float: confirm a math.isfinite guard precedes rational quantization."
+note: "AGENTS.md: guard non-finite floats before rational quantization (Fraction(nan) raises, inf overflows)."
+rule:
+  pattern: Fraction($X).limit_denominator($$$ARGS)

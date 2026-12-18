@@ -63,12 +63,13 @@ def _integrate_alpha_inv_2loop(
     from t0 = ln(mu0) to t1 = ln(mu1) in FP64 via classic RK4.
     """
     if loop_order == 1:
-        return alpha_inv_0 - (b / (2.0 * math.pi)) * (t1 - t0)
+        one_loop: np.ndarray = alpha_inv_0 - (b / (2.0 * math.pi)) * (t1 - t0)
+        return one_loop
 
     c1 = -b / (2.0 * math.pi)
     c2 = -B / (8.0 * (math.pi ** 2))
     h = (t1 - t0) / max(1, n_steps)
-    y = alpha_inv_0.astype(np.float64).copy()
+    y: np.ndarray = alpha_inv_0.astype(np.float64).copy()
 
     def _rhs(vec: np.ndarray) -> np.ndarray:
         # Sign-preserving floor: a Landau-pole crossing (alpha_inv < 0) must not flip sign.

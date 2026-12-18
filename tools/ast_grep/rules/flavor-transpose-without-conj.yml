@@ -1,0 +1,21 @@
+id: flavor-transpose-without-conj
+language: python
+severity: hint
+message: "Plain transpose in flavor/Yukawa matrix algebra: confirm Y^T (not Y^dagger) is intended."
+note: |
+  The documented 2-component Weyl L-R convention uses both Y^T and Y^dagger; a missing .conj()
+  breaks U(3)_L flavor covariance (cf. the historical `He.T @ Wnu` Weinberg-operator bug).
+  Verify with a covariance probe (beta(V Y) == V beta(Y)) before reporting.
+files:
+  - src/intertwiner/rg_gauge_yukawa/**/*.py
+  - src/intertwiner/rg_gauge_yukawa_blackboard/**/*.py
+  - src/intertwiner/spin10_*/**/*.py
+  - src/intertwiner/clifford_yukawa_higgs/**/*.py
+rule:
+  any:
+    - pattern: $A.T @ $B
+    - pattern: $B @ $A.T
+constraints:
+  A:
+    not:
+      regex: "\\.(conj|conjugate)\\(\\)$"

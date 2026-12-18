@@ -1,0 +1,8 @@
+id: flavor-transpose-without-conj
+valid:
+  - "beta = He.conj().T @ Wnu + Wnu @ He.conj()"
+  - "x = Y @ Z"
+  - "x = Y.conj().T @ Y"
+invalid:
+  - "beta = He.T @ Wnu + Wnu @ He"
+  - "k = Wnu @ He.T"

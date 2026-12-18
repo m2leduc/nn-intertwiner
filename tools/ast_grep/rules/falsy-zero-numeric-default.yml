@@ -1,0 +1,18 @@
+id: falsy-zero-numeric-default
+language: python
+severity: warning
+message: "`$A or $B` silently replaces a legitimate 0 / 0.0 with $B; use `$A if $A is not None else $B`."
+note: "AGENTS.md section 4: check falsy-zero values explicitly with `is not None`."
+rule:
+  all:
+    - pattern: $A or $B
+    - not:
+        pattern: os.cpu_count() or $B
+constraints:
+  B:
+    all:
+      - any:
+          - kind: integer
+          - kind: float
+      - not:
+          regex: "^0(\\.0*)?$"

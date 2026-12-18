@@ -1,0 +1,17 @@
+id: unclamped-math-exp
+language: python
+severity: hint
+message: "math.exp($X) without an explicit min(...) clamp can raise OverflowError for large arguments."
+note: |
+  cf. the historical OverflowError in the BDP efficiency at K >~ 1807. Clamp the exponent
+  (math.exp(-min(arg, 700.0))) or prove the argument bounded.
+files:
+  - src/intertwiner/spin10_leptogenesis_cosmo/**/*.py
+  - src/intertwiner/spin10_unification_proton/**/*.py
+  - src/intertwiner/rg_*/**/*.py
+rule:
+  pattern: math.exp($X)
+  not:
+    has:
+      pattern: min($$$ARGS)
+      stopBy: end

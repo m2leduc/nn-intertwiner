@@ -1,0 +1,7 @@
+id: general-eig-on-possibly-hermitian
+valid:
+  - "w, v = np.linalg.eigh(H)"
+  - "w = np.linalg.eigvals(J)"
+invalid:
+  - "w, v = np.linalg.eig(H)"
+  - "w, v = torch.linalg.eig(H)"

@@ -1,0 +1,9 @@
+# ast-grep (https://ast-grep.github.io) advisory physics/numerics rules for agents and developers.
+# Authoritative, CI-failing rules live in tools/physics_lint (pytest). These rules are triage leads:
+#   .venv/bin/ast-grep scan src scripts          # NOTE: use `ast-grep`; `/usr/bin/sg` is shadow-utils
+#   .venv/bin/ast-grep scan --json=compact src   # machine-readable output for agents
+#   .venv/bin/ast-grep test --skip-snapshot-tests
+ruleDirs:
+  - tools/ast_grep/rules
+testConfigs:
+  - testDir: tools/ast_grep/rule-tests

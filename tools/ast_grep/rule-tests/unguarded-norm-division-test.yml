@@ -1,0 +1,8 @@
+id: unguarded-norm-division
+valid:
+  - "u = v / max(np.linalg.norm(v), 1e-12)"
+  - "u = v / torch.clamp(torch.linalg.norm(v), min=1e-12)"
+invalid:
+  - "u = v / np.linalg.norm(v)"
+  - "u = v / torch.linalg.norm(v, dim=-1, keepdim=True)"
+  - "v /= np.linalg.norm(v)"

@@ -1,0 +1,13 @@
+id: expm1-log1p-cancellation
+language: python
+severity: warning
+message: "Catastrophic cancellation for small arguments: use expm1 / log1p."
+rule:
+  any:
+    - pattern: $MOD.exp($X) - 1
+    - pattern: $MOD.exp($X) - 1.0
+    - pattern: $MOD.log(1 + $X)
+    - pattern: $MOD.log(1.0 + $X)
+constraints:
+  MOD:
+    regex: "^(np|numpy|torch|math|jnp)$"
