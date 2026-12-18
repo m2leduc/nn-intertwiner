@@ -14,6 +14,7 @@ from intertwiner._shared import (
     install_shutdown_signal_handlers,
     open_async_pg_connection,
     strict_jsonb,
+    validate_sha256_hex,
 )
 
 # --- Local 9-module mathematical-physics stack ---
@@ -159,14 +160,18 @@ class AsyncBlackboardWorker:
         await cur.execute(SQL_LOAD_PARENTS, (target_hash,))
         parents: list[dict[str, Any]] = list(await cur.fetchall())
         if artifact["artifact_kind"] == "BRIDGE_MORPHISM" and isinstance(artifact["payload"], dict):
-            ep_hashes = [
-                str(h).strip()
-                for h in (
-                    artifact["payload"].get("source_hash"),
-                    artifact["payload"].get("target_hash"),
-                )
-                if isinstance(h, str) and len(h.strip()) == 64
-            ]
+            ep_hashes: list[str] = []
+            for h in (
+                artifact["payload"].get("source_hash"),
+                artifact["payload"].get("target_hash"),
+            ):
+                # Only well-formed SHA-256 hex endpoints reference artifacts; labels and
+                # malformed values are never used as content-addressed lookups.
+                if isinstance(h, str):
+                    try:
+                        ep_hashes.append(validate_sha256_hex(h.strip(), label="bridge endpoint"))
+                    except ValueError:
+                        continue
             if ep_hashes:
                 seen_p = {str(p["canonical_hash"]).strip() for p in parents}
                 await cur.execute(SQL_LOAD_BRIDGE_ENDPOINTS, (ep_hashes,))

@@ -119,15 +119,25 @@ CREATE TABLE blackboard_artifacts (
             )
         ),
 
-    -- BridgeMorphism must always carry explicit commuting_checks
+    -- BridgeMorphism must always carry explicit commuting_checks and non-null string
+    -- endpoint references; any 64-char (hash-shaped) endpoint must be a valid lowercase
+    -- SHA-256 hex digest (fail closed: JSON null / malformed hashes are rejected).
     CONSTRAINT chk_bridge_requires_commuting_checks
         CHECK (
             artifact_kind <> 'BRIDGE_MORPHISM'
             OR (
                 jsonb_typeof(payload->'commuting_checks') = 'array'
                 AND jsonb_array_length(payload->'commuting_checks') > 0
-                AND payload ? 'source_hash'
-                AND payload ? 'target_hash'
+                AND jsonb_typeof(payload->'source_hash') = 'string'
+                AND jsonb_typeof(payload->'target_hash') = 'string'
+                AND (
+                    char_length(payload->>'source_hash') <> 64
+                    OR payload->>'source_hash' ~ '^[0-9a-f]{64}$'
+                )
+                AND (
+                    char_length(payload->>'target_hash') <> 64
+                    OR payload->>'target_hash' ~ '^[0-9a-f]{64}$'
+                )
             )
         )
 );

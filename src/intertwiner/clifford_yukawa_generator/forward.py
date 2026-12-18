@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from intertwiner._contracts import CounterexampleRow
+from intertwiner._shared import validate_sha256_hex
 from intertwiner.off_blackboard_store import LocalArtifactStore
 from intertwiner.spin10_yukawa_observables import (
     DifferentiableSpin10MassExtractor,
@@ -232,10 +233,16 @@ class Spin10YukawaForwardGenerator(
         if blob_store is not None:
             cand_hashes: list[str] = []
             w_bh = row.witness.get("blob_hash")
-            if isinstance(w_bh, str) and len(w_bh) == 64:
-                cand_hashes.append(w_bh)
-            if isinstance(row.target_hash, str) and len(row.target_hash) == 64:
-                cand_hashes.append(row.target_hash)
+            if isinstance(w_bh, str):
+                try:
+                    cand_hashes.append(validate_sha256_hex(w_bh, label="witness blob_hash"))
+                except ValueError:
+                    pass
+            if isinstance(row.target_hash, str):
+                try:
+                    cand_hashes.append(validate_sha256_hex(row.target_hash, label="target_hash"))
+                except ValueError:
+                    pass
             matched_hash: str | None = None
             for ch in cand_hashes:
                 try:

@@ -290,8 +290,21 @@ def test_sql_ddl_files_present_and_complete() -> None:
         "CREATE VIEW v_cross_module_invariant_matches",
         "t_guard_artifact_immutability",
         "t_apply_verification_certificate",
+        # fail-closed bridge endpoint references: non-null strings, 64-char => SHA-256 hex
+        "jsonb_typeof(payload->'source_hash') = 'string'",
+        "jsonb_typeof(payload->'target_hash') = 'string'",
+        "payload->>'source_hash' ~ '^[0-9a-f]{64}$'",
+        "payload->>'target_hash' ~ '^[0-9a-f]{64}$'",
     ]:
         assert required in schema_sql, f"Missing {required} in 01_blackboard_schema.sql"
+
+    mig5_sql = (sql_dir / "05_bridge_endpoint_hash_format.sql").read_text(encoding="utf-8")
+    for required in [
+        "DROP CONSTRAINT IF EXISTS chk_bridge_requires_commuting_checks",
+        "jsonb_typeof(payload->'source_hash') = 'string'",
+        "payload->>'target_hash' ~ '^[0-9a-f]{64}$'",
+    ]:
+        assert required in mig5_sql, f"Missing {required!r} in 05_bridge_endpoint_hash_format.sql"
 
     for required in [
         "CREATE TABLE artifact_blobs",

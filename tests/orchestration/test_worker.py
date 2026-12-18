@@ -100,6 +100,21 @@ def test_blackboard_gateway_validation_and_submit(monkeypatch: pytest.MonkeyPatc
             )
         )
 
+    # Malformed (non-hex) parent hashes must be rejected fail-closed before any insert.
+    with pytest.raises(ValueError, match="Invalid parent_hash"):
+        asyncio.run(
+            gw.submit_artifact(
+                artifact_kind="ALGEBRAIC_SPEC",
+                payload_obj={"cartan_type": "A1"},
+                producer_module="CLIFFORD_GATR",
+                model_version="v1",
+                precision_mode="exact",
+                ood_regime_tag="id",
+                invariance_class="GAUGE_FIXED_REP",
+                parent_hashes=["p" * 64],
+            )
+        )
+
     c_hash = asyncio.run(
         gw.submit_artifact(
             artifact_kind="ALGEBRAIC_SPEC",
@@ -109,7 +124,7 @@ def test_blackboard_gateway_validation_and_submit(monkeypatch: pytest.MonkeyPatc
             precision_mode="exact",
             ood_regime_tag="id",
             invariance_class="GAUGE_FIXED_REP",
-            parent_hashes=["p" * 64],
+            parent_hashes=["a" * 64],
             residual_l2=0.0,
             precision_floor=1e-6,
         )
@@ -132,7 +147,7 @@ def test_blackboard_gateway_validation_and_submit(monkeypatch: pytest.MonkeyPatc
             precision_mode="exact",
             ood_regime_tag="id",
             invariance_class="STRICT_INVARIANT",
-            parent_hashes=["p" * 64],
+            parent_hashes=["a" * 64],
         )
     )
     assert c_dup == c_hash
@@ -1138,8 +1153,8 @@ def test_bridge_gate_verifies_formal_equation_and_fails_closed() -> None:
 
     dispatcher = VerificationGateDispatcher(enable_spinor_screen=False)
     bad_bridge = {
-        "source_hash": None,
-        "target_hash": None,
+        "source_hash": "a" * 64,
+        "target_hash": "b" * 64,
         "source_label": "src",
         "target_label": "tgt",
         "morphism_kind": "DUALITY_INTERTWINER",
@@ -1187,3 +1202,68 @@ def test_bridge_gate_verifies_formal_equation_and_fails_closed() -> None:
     }
     res_ok = dispatcher._verify_bridge_morphism("b" * 64, good_bridge)
     assert res_ok.verdict == "PASS"
+
+
+def test_bridge_gate_rejects_null_and_malformed_endpoint_hashes() -> None:
+    from intertwiner.blackboard_ast import ExprAST
+    from intertwiner.blackboard_worker.dispatcher import VerificationGateDispatcher
+
+    dispatcher = VerificationGateDispatcher(enable_spinor_screen=False)
+
+    def _bridge_payload(source_hash: object, target_hash: object) -> dict[str, Any]:
+        return {
+            "source_hash": source_hash,
+            "target_hash": target_hash,
+            "morphism_kind": "DUALITY_INTERTWINER",
+            "symbol_dictionary": {},
+            "commuting_checks": [
+                {
+                    "source_op": "X",
+                    "target_op": "Y",
+                    "discrepancy_norm": 0.0,
+                    "exact_symbolic_match": True,
+                    "formal_equation": ExprAST(
+                        op="eq",
+                        args=(
+                            ExprAST(op="rat", value={"p": 1, "q": 1}),
+                            ExprAST(op="rat", value={"p": 1, "q": 1}),
+                        ),
+                    ).model_dump(mode="json"),
+                }
+            ],
+            "validity_constraints": [
+                {
+                    "op": "eq",
+                    "args": [
+                        {"op": "rat", "value": {"p": 2, "q": 1}},
+                        {"op": "rat", "value": {"p": 2, "q": 1}},
+                    ],
+                }
+            ],
+            "metric_axioms": [],
+        }
+
+    # 1. 64-char non-hex endpoint (hash-shaped but malformed) must FAIL fail-closed.
+    res_bad_hex = dispatcher._verify_bridge_morphism(
+        "c" * 64, _bridge_payload("z" * 64, "b" * 64)
+    )
+    assert res_bad_hex.verdict == "FAIL"
+    assert res_bad_hex.counterexample_witness is not None
+    assert res_bad_hex.counterexample_witness["violation"] == "INVALID_BRIDGE_ENDPOINT_HASH"
+    assert res_bad_hex.counterexample_witness["failures"][0]["field"] == "source_hash"
+
+    # 2. JSON null endpoint must FAIL (previously passed the SQL `?` presence check).
+    res_null = dispatcher._verify_bridge_morphism(
+        "d" * 64, _bridge_payload(None, "b" * 64)
+    )
+    assert res_null.verdict == "FAIL"
+    assert res_null.counterexample_witness is not None
+    assert res_null.counterexample_witness["violation"] == "INVALID_BRIDGE_ENDPOINT_HASH"
+
+    # 3. Valid 64-char hex endpoints still PASS; a non-64-char label endpoint is allowed
+    #    (labels are references, not content hashes).
+    res_ok = dispatcher._verify_bridge_morphism(
+        "e" * 64, _bridge_payload("a" * 64, "ir_mz_NO_loop2_demo")
+    )
+    assert res_ok.verdict == "PASS"
+    assert res_ok.granted_state == "SYMBOLIC_PASS"

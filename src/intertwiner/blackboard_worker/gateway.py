@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
-from intertwiner._shared import open_async_pg_connection, strict_jsonb
+from intertwiner._shared import open_async_pg_connection, strict_jsonb, validate_sha256_hex
 
 from .models import ArtifactKind, canonical_payload_hash, extract_indexed_exprs
 
@@ -53,6 +53,9 @@ class BlackboardGateway:
         for fname, fval in (("residual_l2", residual_l2), ("precision_floor", precision_floor)):
             if fval is not None and (not math.isfinite(fval) or fval < 0.0):
                 raise ValueError(f"{fname} must be finite and >= 0.0 when provided, got {fval!r}.")
+        # Fail closed: every provenance parent must be a well-formed content hash.
+        for p_hash in parent_hashes:
+            validate_sha256_hex(p_hash, label="parent_hash")
         payload = (
             payload_obj.model_dump(mode="json")
             if isinstance(payload_obj, BaseModel)
