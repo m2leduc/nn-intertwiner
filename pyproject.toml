@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -8,7 +8,8 @@ version = "0.1.0"
 description = "Certificate-gated neuro-symbolic physics blackboard for Spin(10) unification, RG/SINDy discovery, and Lean 4 formalization."
 readme = { file = "README", content-type = "text/markdown" }
 requires-python = ">=3.12"
-license = { text = "MIT" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = [
     "numpy>=1.26",
     "scipy>=1.13",

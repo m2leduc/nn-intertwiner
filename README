@@ -18,3 +18,11 @@ In representation theory, an *intertwiner* is a structure-preserving map between
 * **Structure over scale:** Uses syntax-tree representations and algebraic invariants instead of brute-force text modeling.
 * **Verifiable extrapolation:** Treats every OOD proposal as a formal hypothesis subject to exact symbolic verification rather than statistical fluency.
 
+## Licensing
+
+Three tiers apply to this repository:
+
+- **Code, PostgreSQL schemas, scripts, and Lean 4 proofs** — Apache-2.0 (see `LICENSE`).
+- **Research-data artifacts** (`blackboard_blobs/`, `blackboard_checkpoints/`, `checkpoints.txt`, and equivalent result JSON/NPZ) — CC-BY-4.0 (see `LICENSE-data`).
+- **Paper manuscript, figures, and tables** (`paper/`) — © 2026 Martin Leduc, all rights reserved (see `paper/LICENSE`); figures and tables can be regenerated from the Apache-2.0-licensed generator scripts.
+

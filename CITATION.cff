@@ -5,7 +5,7 @@ message: "If you use this software or its discoveries in your research, please c
 authors:
   - family-names: "Leduc"
     given-names: "Martin"
-    # orcid: "https://orcid.org/0000-0000-0000-0000"
+    orcid: "https://orcid.org/0009-0004-7104-8842"
 repository-code: "https://github.com/m2leduc/nn-intertwiner"
 url: "https://github.com/m2leduc/nn-intertwiner"
 abstract: >-
