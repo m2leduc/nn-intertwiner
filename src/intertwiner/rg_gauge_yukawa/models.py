@@ -68,7 +68,14 @@ class CoupledRGState:
 
     @property
     def mu_gev(self) -> float:
-        return math.exp(self.scale_log_mu)
+        """Convert ln(mu/GeV) without clipping a physical threshold to a different scale."""
+        try:
+            mu = math.exp(self.scale_log_mu)
+        except OverflowError as exc:
+            raise ValueError(f"No finite positive RG scale for ln(mu/GeV) = {self.scale_log_mu}.") from exc
+        if not math.isfinite(mu) or mu <= 0.0:
+            raise ValueError(f"No finite positive RG scale for ln(mu/GeV) = {self.scale_log_mu}.")
+        return mu
 
     def effective_weinberg_gev_inv(self) -> np.ndarray:
         """Total effective Weinberg operator W_eff = W_nu + Y_nu M_R^-1 Y_nu^T."""

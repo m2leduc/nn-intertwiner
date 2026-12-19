@@ -373,8 +373,13 @@ def _integrate_segment_fp64(
     """
     n_R = start_state.n_active_rhn
     t0 = start_state.scale_log_mu
+    if not (math.isfinite(t0) and math.isfinite(t_end)):
+        raise ValueError(f"RG segment log scales must be finite, got start={t0}, end={t_end}.")
     y0 = _pack_state(start_state)
-    t_eval = np.linspace(t0, t_end, max(2, n_points), dtype=np.float64)
+    if not np.all(np.isfinite(y0)):
+        raise ValueError(
+            f"Non-finite initial RG state at ln(mu/GeV) = {t0} (NaN/Inf coupling input)."
+        )
 
     def _rhs(t: float, y: np.ndarray) -> np.ndarray:
         st = _unpack_state(y, t, n_R)
@@ -407,14 +412,10 @@ def _integrate_segment_fp64(
         svals = np.linalg.svd(st.M_R, compute_uv=False)
         return t - math.log(max(float(svals[0]), 1e-30))
 
-    if not np.all(np.isfinite(y0)):
-        raise ValueError(
-            f"Non-finite initial RG state at mu = {math.exp(t0):.6e} GeV "
-            "(NaN/Inf coupling input); refusing to integrate."
-        )
     if _max_coupling(start_state) >= blowup_cap:
         return [start_state], False, True
 
+    t_eval = np.linspace(t0, t_end, max(2, n_points), dtype=np.float64)
     try:
         from scipy.integrate import solve_ivp
 

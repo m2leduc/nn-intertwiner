@@ -83,11 +83,25 @@ def _rat_ast(val: float, *, max_den: int = 10_000) -> ExprAST:
     """Canonical bounded rational AST helper delegating to blackboard_ast.rat_ast_bounded."""
     return rat_ast_bounded(val, max_denom=max_den)
 
-def _normalize_vev_matrix(M: torch.Tensor, min_norm: float = 1e-15) -> torch.Tensor | None:
+def _normalize_vev_matrix(
+    M: torch.Tensor, min_norm: float = 1e-15, *, name: str = "VEV matrix"
+) -> torch.Tensor | None:
+    """Only a finite, negligible VEV may be omitted from the stabilizer constraints."""
     norm = float(torch.linalg.norm(M).item())
-    if not math.isfinite(norm) or norm < min_norm:
+    if not math.isfinite(norm):
+        raise ValueError(f"{name} has a non-finite norm.")
+    if norm < min_norm:
         return None
     return M / norm
+
+
+def _unit_vev_direction(coords: torch.Tensor, name: str) -> torch.Tensor:
+    """A legacy projection needs both basis directions even when a fitted VEV vanishes."""
+    unit = _normalize_vev_matrix(coords, name=name)
+    if unit is None:
+        raise ValueError(f"{name} has insufficient norm for VEV projection.")
+    return unit
+
 
 def _decompose_scale_separated_vev_matrices(
     extractor: DifferentiableSpin10MassExtractor,
@@ -112,9 +126,9 @@ def _decompose_scale_separated_vev_matrices(
                 mats.append(m_p)
     else:
         v126_t = torch.tensor(fit.v126, dtype=torch.complex128, device=dev)
-        dr_unit = extractor.v126_DR / torch.linalg.norm(extractor.v126_DR)
+        dr_unit = _unit_vev_direction(extractor.v126_DR, "v126_DR")
+        dl_unit = _unit_vev_direction(extractor.v126_DL, "v126_DL")
         dr_proj = torch.vdot(dr_unit, v126_t) * dr_unit
-        dl_unit = extractor.v126_DL / torch.linalg.norm(extractor.v126_DL)
         dl_proj = torch.vdot(dl_unit, v126_t) * dl_unit
         v126_ew = v126_t - dr_proj - dl_proj
 
