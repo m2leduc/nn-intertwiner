@@ -150,30 +150,14 @@ def float_to_rational_safe(
     max_denom: int = 10**4,
     zero_tol: float = 1e-15,
 ) -> ExactRational:
-    """
-    Snap to exact small-denominator rational if close; else quantize with scaled
-    denominators so small nonzero physical couplings (< 1/max_denom) are never
-    silently snapped to 0.
-    """
-    if not math.isfinite(val):
-        raise ValueError(f"Cannot convert non-finite float {val!r} to ExactRational.")
-    if val == 0.0 or abs(val) <= zero_tol:
-        return ExactRational(p=0, q=1)
-    try:
-        return ExactRational.from_float(
-            val, tol=strict_tol, max_denominator=max_denom, zero_tol=zero_tol
-        )
-    except ValueError:
-        frac = Fraction(val).limit_denominator(max_denom)
-        if frac == 0 or (abs(val) < 1.0 and abs(float(frac) - val) > 1e-3 * abs(val)):
-            scale_exp = max(0, math.ceil(-math.log10(abs(val))))
-            scaled_den = min(max(max_denom, 10 ** (scale_exp + 4)), 10**18)
-            frac = Fraction(val).limit_denominator(scaled_den)
-        return ExactRational.from_fraction(frac)
+    """Preserve nonzero coefficients above zero_tol within the requested relative tolerance."""
+    return ExactRational.quantize(val, tol=strict_tol, max_denominator=max_denom, zero_tol=zero_tol)
+
 
 def _snap_coeffs_to_rationals(
     coeffs: Sequence[float],
     *,
+    terms: Sequence[BasisTerm] | None = None,
     make_monic: bool = True,
     coeff_tol: float = 1e-8,
     rat_tol: float = 1e-6,
@@ -181,28 +165,37 @@ def _snap_coeffs_to_rationals(
     active_mask: Sequence[bool] | None = None,
 ) -> tuple[list[ExactRational], np.ndarray]:
     """Snap a coefficient vector to ExactRationals and return both rationals and float values."""
-    if active_mask is not None:
-        nz_indices = [
-            i
-            for i, (c, keep) in enumerate(zip(coeffs, active_mask, strict=True))
-            if keep and abs(c) > coeff_tol
-        ]
-    else:
-        nz_indices = [i for i, c in enumerate(coeffs) if abs(c) > coeff_tol]
+    if not math.isfinite(coeff_tol) or coeff_tol < 0:
+        raise ValueError("coeff_tol must be finite and non-negative.")
+    if not all(math.isfinite(c) for c in coeffs):
+        raise ValueError("Non-finite SINDy coefficient before support selection.")
+    if terms is not None and len(coeffs) != len(terms):
+        raise ValueError("SINDy terms must match the coefficient count.")
+    if active_mask is not None and len(active_mask) != len(coeffs):
+        raise ValueError("SINDy active mask must match the coefficient count.")
+    nz_indices = [
+        i for i, c in enumerate(coeffs)
+        if (active_mask is None or active_mask[i]) and abs(c) > coeff_tol
+    ]
     rats = [ExactRational(p=0, q=1) for _ in coeffs]
     snapped = np.zeros(len(coeffs), dtype=np.float64)
     if not nz_indices:
+        # Validate quantization parameters even when the entire row was dropped.
+        float_to_rational_safe(0.0, strict_tol=rat_tol, max_denom=max_denom)
         return rats, snapped
 
-    scale = float(coeffs[nz_indices[0]]) if make_monic else 1.0
-    zero_tol = 0.0 if active_mask is not None else 1e-15
+    # Monic normalization of a pure constant would destroy its magnitude.
+    normalize = make_monic and (terms is None or any(any(terms[i].exponents) for i in nz_indices))
+    scale = float(coeffs[nz_indices[0]]) if normalize else 1.0
     for i in nz_indices:
-        c_scaled = float(coeffs[i] / scale)
+        c_scaled = float(coeffs[i]) / scale
+        if not math.isfinite(c_scaled) or c_scaled == 0:
+            raise ValueError("Unrepresentable scaled SINDy coefficient.")
         rat = float_to_rational_safe(
-            c_scaled, strict_tol=rat_tol, max_denom=max_denom, zero_tol=zero_tol
+            c_scaled, strict_tol=rat_tol, max_denom=max_denom, zero_tol=0.0
         )
         rats[i] = rat
-        snapped[i] = float(rat.p) / float(rat.q)
+        snapped[i] = float(rat.to_fraction())
     return rats, snapped
 
 def linear_combo_to_ast(
@@ -217,25 +210,32 @@ def linear_combo_to_ast(
     active_mask: Sequence[bool] | None = None,
 ) -> tuple[ExprAST, int]:
     """Convert a sparse linear combination of BasisTerms into a canonical ExprAST."""
-    # A pure-constant combination must keep its exact scalar value: monic scaling would
-    # divide by that constant and snap it to Rat(1), destroying the magnitude.
-    nz_idx = [
-        i
-        for i, c in enumerate(coeffs)
-        if (active_mask is None or bool(active_mask[i])) and abs(c) > coeff_tol
-    ]
-    is_pure_constant = bool(nz_idx) and all(
-        all(e == 0 for e in terms[i].exponents) for i in nz_idx
-    )
-    eff_make_monic = make_monic and not is_pure_constant
     rats, _ = _snap_coeffs_to_rationals(
         coeffs,
-        make_monic=eff_make_monic,
+        terms=terms,
+        make_monic=make_monic,
         coeff_tol=coeff_tol,
         rat_tol=rat_tol,
         max_denom=max_denom,
         active_mask=active_mask,
     )
+    canon = _rational_combo_to_ast(rats, terms, names, make_monic=make_monic)
+    return canon, _count_ast_nodes(canon)
+
+
+def _vector_field_component(
+    coeffs: np.ndarray, terms: Sequence[BasisTerm], names: Sequence[str], active_mask: np.ndarray
+) -> tuple[ExprAST, np.ndarray]:
+    """Build numeric and symbolic outputs from the very same rational coefficients."""
+    rats, snapped = _snap_coeffs_to_rationals(
+        coeffs.tolist(), terms=terms, make_monic=False, coeff_tol=0.0, active_mask=active_mask.tolist()
+    )
+    return _rational_combo_to_ast(rats, terms, names, make_monic=False), snapped
+
+
+def _rational_combo_to_ast(
+    rats: Sequence[ExactRational], terms: Sequence[BasisTerm], names: Sequence[str], *, make_monic: bool
+) -> ExprAST:
     ast_terms: list[ExprAST] = []
 
     for i, rat in enumerate(rats):
@@ -250,8 +250,7 @@ def linear_combo_to_ast(
             ast_terms.append(Op("mul", ExprAST(op="rat", value=rat), term_ast))
 
     raw = Rat(0) if not ast_terms else (ast_terms[0] if len(ast_terms) == 1 else ExprAST(op="add", args=ast_terms))
-    canon = canonicalize_ast(raw, make_monic=eff_make_monic)
-    return canon, _count_ast_nodes(canon)
+    return canonicalize_ast(raw, make_monic=make_monic)
 
 def _count_ast_nodes(node: ExprAST) -> int:
     return 1 + sum(_count_ast_nodes(a) for a in node.args)

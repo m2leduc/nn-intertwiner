@@ -92,6 +92,18 @@ The [solver](../src/intertwiner/spin10_leptogenesis_cosmo/boltzmann.py) now reac
 
 The working-tree scan after F6 reported **44 hints** across 212 scanned files. Three grid exponentials moved with the solver. Their arguments are bounded by the log of the finite endpoint, even for the smallest positive binary64 K. A fourth hint, `exp(-depth)`, runs only for finite depth above `1e-6`. It can decay to zero without overflowing. All four remain visible.
 
+### F7–F9 — Rational coefficients and SINDy fitting
+
+At `bbef280`, each of the seven rational quantization matches had a finite-value check. Inspecting support selection, conversion and evaluation together exposed three failure modes.
+
+**F7 — Lost terms.** For 32 equally spaced samples on [0, 1] with `x = t²/2` and `y = 1e20 t`, the fitted equation for x was zero. The selected coefficient `1e-20` had rounded to zero at the denominator limit. This made x spuriously conserved in the emitted field. The global relative residual of `1.64e-16` concealed complete loss of that equation. The [regression](../tests/ml_sindy/test_sindy_fitting.py) checks the coefficient, symbolic equation, hash and predictions together. [Fitting and symmetry extraction](../src/intertwiner/jet_sindy_poincare/basis.py) now construct each numeric row and its AST from the same rationals. A small regression residual alone cannot establish an exact conservation law.
+
+**F8 — Non-finite intermediate results.** A constant derivative of `1e154` overflowed the squared norm, yielding a zero equation and a NaN residual. Separately, the comparison `abs(c) > coeff_tol` silently discarded an active NaN. [STLSQ](../src/intertwiner/jet_sindy_poincare/_regression.py) now accumulates norms with `hypot` and checks weights before thresholding. [Fit results](../src/intertwiner/jet_sindy_poincare/sindy.py) include `residual_l2_by_coordinate` in symbol order, with absolute error for identically zero targets. A deliberately underfit constant model on the F7 trajectory has global error below `1e-12` and relative error about 0.512 on x. These diagnostics do not set an acceptance threshold.
+
+**F9 — Invalid controls.** A NaN tolerance let strict reconstruction accept `0.99996` as 1 with a denominator limit of 120. A NaN magnitude bound admitted `1e14`. The [shared converter](../src/intertwiner/blackboard_ast/models.py) now validates the controls before returning zero and checks each approximation against the requested relative tolerance. The [boundary tests](../tests/core/test_rational_quantization.py) cover invalid limits and subnormal values. See the [conversion policies](blackboard-schema.md#key-exprast-design-guarantees) for the distinction between strict reconstruction and quantization.
+
+The working-tree scan after F7–F9 reported **40 hints** across 213 files. Six denominator searches in three paths became two searches in the shared converter. The third remaining rational hint is in training feature extraction. The rule matches `Fraction(...).limit_denominator(...)`. It cannot see the conversion of a tiny measurement from its round-tripping decimal, so that fallback needs independent tests. No suppressions or rule changes were used.
+
 ## Review the scanner itself
 
 1. Compare the [CI commands](../.github/workflows/ci.yml), scan roots, [configuration](../sgconfig.yml), rule paths, severities and ignore files. Check for disabled rules, filters, narrower globs, swallowed exit statuses and missing fixtures. A zero skipped-file count cannot establish that every intended file was discovered.

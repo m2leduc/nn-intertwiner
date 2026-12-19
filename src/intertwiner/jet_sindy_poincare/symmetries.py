@@ -9,11 +9,10 @@ import numpy as np
 from intertwiner.blackboard_ast import ExactRational, ExprAST
 
 from .basis import (
-    _snap_coeffs_to_rationals,
+    _vector_field_component,
     build_basis_terms,
     eval_basis_and_jacobian,
     float_to_rational_safe,
-    linear_combo_to_ast,
     rref_sparsify,
 )
 from .models import JetDataset, SymmetryGenerator
@@ -153,17 +152,8 @@ def discover_symmetries_and_structure_constants(
         coeff_snapped = np.zeros_like(coeff_mat)
         vf_ast: dict[str, ExprAST] = {}
         for k, sym_name in enumerate(dataset.symbol_names):
-            _, snapped_k = _snap_coeffs_to_rationals(
-                coeff_mat[k], make_monic=False, coeff_tol=0.0, active_mask=active_mat[k].tolist()
-            )
-            coeff_snapped[k] = snapped_k
-            ast_k, _ = linear_combo_to_ast(
-                coeff_mat[k],
-                monoms,
-                dataset.symbol_names,
-                make_monic=False,
-                coeff_tol=0.0,
-                active_mask=active_mat[k].tolist(),
+            ast_k, coeff_snapped[k] = _vector_field_component(
+                coeff_mat[k], monoms, dataset.symbol_names, active_mat[k]
             )
             vf_ast[sym_name] = ast_k
 
@@ -248,7 +238,7 @@ def discover_symmetries_and_structure_constants(
                     rat_c = float_to_rational_safe(float(f_vec[c]), strict_tol=1e-5)
                     if not rat_c.is_zero():
                         pair_rats.append((c, rat_c))
-                        f_snapped[c] = float(rat_c.p) / float(rat_c.q)
+                        f_snapped[c] = float(rat_c.to_fraction())
 
             # Re-verify Lie closure residual strictly AFTER rational snapping
             snapped_resid = float(np.linalg.norm(basis_flat @ f_snapped - br_ab))

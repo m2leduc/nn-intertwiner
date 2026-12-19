@@ -13,11 +13,12 @@ from intertwiner.blackboard_ast import (
     hash_expr_ast,
 )
 
+from ._regression import fit_stlsq
 from .basis import (
     BasisTerm,
     _count_ast_nodes,
     _eval_ast_and_grad,
-    _snap_coeffs_to_rationals,
+    _vector_field_component,
     build_basis_terms,
     eval_basis_and_jacobian,
     linear_combo_to_ast,
@@ -55,6 +56,7 @@ class SINDyVectorField:
     residual_l2: float
     vector_field_asts: dict[str, ExprAST]
     vector_field_hashes: dict[str, str]
+    residual_l2_by_coordinate: tuple[float, ...] = ()  # In symbol_names order.
 
     def eval_F_and_J(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Evaluate F(X) of shape (M, N) and exact Jacobian J_F(X) of shape (M, N, N)."""
@@ -63,14 +65,54 @@ class SINDyVectorField:
         J = np.einsum("np,mpj->mnj", self.coefficients, dPhi)          # (M, N, N)
         return F, J
 
-def _solve_ridge_lstsq(A: np.ndarray, b: np.ndarray, ridge_alpha: float) -> np.ndarray:
-    """Solve min ||A w - b||_2^2 + ridge_alpha ||w||_2^2 via direct SVD lstsq (no normal equations)."""
-    if ridge_alpha > 0.0:
-        n_cols = A.shape[1]
-        A_aug = np.vstack([A, math.sqrt(ridge_alpha) * np.eye(n_cols, dtype=np.float64)])
-        b_aug = np.concatenate([b, np.zeros(n_cols, dtype=np.float64)])
-        return np.asarray(np.linalg.lstsq(A_aug, b_aug, rcond=None)[0], dtype=np.float64)
-    return np.asarray(np.linalg.lstsq(A, b, rcond=None)[0], dtype=np.float64)
+def _pysindy_coefficients(
+    X: np.ndarray, Xdot: np.ndarray, Phi: np.ndarray, terms: list[BasisTerm],
+    poly_degree: int, threshold: float, ridge_alpha: float,
+) -> np.ndarray:
+    if ps is None:
+        raise ImportError("pysindy is not installed; use backend='numpy_stlsq'.")
+    model = ps.SINDy(
+        feature_library=ps.PolynomialLibrary(degree=poly_degree, include_bias=True),
+        optimizer=ps.STLSQ(threshold=threshold, alpha=ridge_alpha, normalize_columns=True),
+    )
+    model.fit(X, x_dot=Xdot)
+    weights = np.asarray(model.coefficients(), dtype=np.float64)
+    if not np.isfinite(weights).all():
+        raise ValueError("Non-finite PySINDy coefficients.")
+    powers = getattr(model.feature_library, "powers_", None)
+    if powers is not None and len(powers) == weights.shape[1]:
+        index = {t.exponents: i for i, t in enumerate(terms)}
+        coeffs = np.zeros((X.shape[1], len(terms)), dtype=np.float64)
+        for j, power in enumerate(powers):
+            exponents = tuple(int(e) for e in power)
+            if exponents in index:
+                coeffs[:, index[exponents]] = weights[:, j]
+        return coeffs
+
+    pred = model.predict(X)
+    if not np.isfinite(pred).all():
+        raise ValueError("Non-finite PySINDy prediction.")
+    coeffs = np.asarray(np.linalg.lstsq(Phi, pred, rcond=None)[0].T, dtype=np.float64)
+    if not np.isfinite(coeffs).all():
+        raise ValueError("Non-finite PySINDy projection.")
+    coeffs[np.abs(coeffs) < threshold] = 0.0
+    return coeffs
+
+
+def _fit_residuals(
+    phi: np.ndarray, coefficients: np.ndarray, targets: np.ndarray
+) -> tuple[float, tuple[float, ...]]:
+    """Relative L2 errors globally and per coordinate, absolute for identically zero targets."""
+    with np.errstate(over="raise", invalid="raise"):
+        errors = np.hypot.reduce(phi @ coefficients.T - targets, axis=0)
+        norms = np.hypot.reduce(targets, axis=0)
+        per_coordinate = errors / np.where(norms == 0, 1.0, norms)
+        total = np.hypot.reduce(norms)
+        residual = np.hypot.reduce(errors) / (1.0 if total == 0 else total)
+    if not math.isfinite(residual) or not np.isfinite(per_coordinate).all():
+        raise ValueError("Non-finite SINDy fit residual.")
+    return float(residual), tuple(float(x) for x in per_coordinate)
+
 
 def fit_jet_sindy(
     dataset: JetDataset,
@@ -88,114 +130,47 @@ def fit_jet_sindy(
     couplings (a_i ~ 1e-2) never lose cubic 2-loop terms to thresholding.
     """
     X, Xdot = dataset.x_all, dataset.xdot_all
-    N = dataset.ambient_dim
-    terms = build_basis_terms(N, poly_degree, include_constant=True, include_inverse=False)
-    P = len(terms)
-    Phi, _ = eval_basis_and_jacobian(X, terms)
-    xdot_global_norm = float(np.linalg.norm(Xdot))
+    if not math.isfinite(threshold) or threshold < 0:
+        raise ValueError("SINDy threshold must be finite and non-negative.")
+    if not math.isfinite(ridge_alpha) or ridge_alpha < 0:
+        raise ValueError("SINDy ridge_alpha must be finite and non-negative.")
+    if not np.isfinite(X).all() or not np.isfinite(Xdot).all():
+        raise ValueError("SINDy fitting requires finite states and derivatives.")
+    terms = build_basis_terms(dataset.ambient_dim, poly_degree, include_constant=True, include_inverse=False)
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            Phi, _ = eval_basis_and_jacobian(X, terms)
+            if not np.isfinite(Phi).all():
+                raise ValueError("Non-finite SINDy library.")
+            if backend == "pysindy":
+                coeffs = _pysindy_coefficients(X, Xdot, Phi, terms, poly_degree, threshold, ridge_alpha)
+            elif backend == "numpy_stlsq":
+                coeffs = fit_stlsq(dataset, Phi, threshold, ridge_alpha, max_iter)
+            else:
+                raise ValueError(f"Unknown SINDy backend: {backend!r}")
+    except FloatingPointError as exc:
+        raise ValueError("Unrepresentable SINDy library or fit.") from exc
 
-    support_mask = np.zeros((N, P), dtype=bool)
-    if backend == "pysindy":
-        if ps is None:
-            raise ImportError("pysindy is not installed; use backend='numpy_stlsq'.")
-        poly_lib = ps.PolynomialLibrary(degree=poly_degree, include_bias=True)
-        model = ps.SINDy(
-            feature_library=poly_lib,
-            optimizer=ps.STLSQ(threshold=threshold, alpha=ridge_alpha, normalize_columns=True),
-        )
-        model.fit(X, x_dot=Xdot)
-        # Preserve PySINDy sparsity by mapping library exponents directly to our canonical BasisTerms
-        ps_coeffs = np.asarray(model.coefficients(), dtype=np.float64)
-        term_to_idx = {t.exponents: idx for idx, t in enumerate(terms)}
-        coeffs = np.zeros((N, P), dtype=np.float64)
-        powers = getattr(model.feature_library, "powers_", None)
-        if powers is not None and len(powers) == ps_coeffs.shape[1]:
-            for ps_j, pwr in enumerate(powers):
-                exp_tup = tuple(int(e) for e in pwr)
-                if exp_tup in term_to_idx:
-                    coeffs[:, term_to_idx[exp_tup]] = ps_coeffs[:, ps_j]
-        else:
-            # Sparse fallback: threshold dense re-projection
-            pred = model.predict(X)
-            coeffs = np.linalg.lstsq(Phi, pred, rcond=None)[0].T
-            coeffs[np.abs(coeffs) < threshold] = 0.0
-        support_mask = coeffs != 0.0
-    else:
-        col_norms = np.linalg.norm(Phi, axis=0)
-        col_norms[col_norms < 1e-15] = 1.0
-        Phi_norm = Phi / col_norms
-
-        coeffs = np.zeros((N, P), dtype=np.float64)
-        dt_span = max(
-            max((float(np.ptp(tv)) for tv in dataset.t_list if tv.size > 1), default=1.0),
-            1.0,
-        )
-        for i in range(N):
-            y = Xdot[:, i]
-            y_norm = float(np.linalg.norm(y))
-            x_i_norm = float(np.linalg.norm(X[:, i]))
-            # Scale-invariant stationary-coordinate guard: only zero out coordinates that
-            # are identically stationary or pure roundoff relative to BOTH global velocity
-            # and their own amplitude (preserving small-scale couplings such as a_e ~ 1e-14).
-            if y_norm == 0.0 or (
-                x_i_norm > 0.0
-                and y_norm <= 1e-15 * xdot_global_norm
-                and y_norm * dt_span <= 1e-14 * x_i_norm
-            ):
-                coeffs[i] = 0.0
-                continue
-            y_scaled = y / y_norm
-
-            # Initial least squares in normalized space via direct SVD lstsq
-            w = _solve_ridge_lstsq(Phi_norm, y_scaled, ridge_alpha)
-
-            active = np.ones(P, dtype=bool)
-            for _ in range(max_iter):
-                contrib = np.abs(w)
-                new_active = contrib >= threshold
-                if not np.any(new_active):
-                    active = np.zeros(P, dtype=bool)
-                    w = np.zeros(P, dtype=np.float64)
-                    break
-                if np.array_equal(new_active, active):
-                    break
-                active = new_active
-                w = np.zeros(P, dtype=np.float64)
-                Phi_sub = Phi_norm[:, active]
-                w[active] = _solve_ridge_lstsq(Phi_sub, y_scaled, ridge_alpha)
-
-            coeffs[i] = (w * y_norm) / col_norms
-            support_mask[i] = active & (coeffs[i] != 0.0)
-
-    # Snap active STLSQ support entries to exact rationals (preserving small physical couplings)
-    # and measure residual_l2 on the snapped coefficients.
     asts: dict[str, ExprAST] = {}
     hashes: dict[str, str] = {}
-    coeffs_snapped = np.zeros_like(coeffs)
+    snapped = np.zeros_like(coeffs)
     for i, name in enumerate(dataset.symbol_names):
-        mask_i = support_mask[i].tolist()
-        _, snapped_i = _snap_coeffs_to_rationals(
-            coeffs[i], make_monic=False, coeff_tol=0.0, active_mask=mask_i
-        )
-        coeffs_snapped[i] = snapped_i
-        ast_i, _ = linear_combo_to_ast(
-            coeffs[i], terms, dataset.symbol_names, make_monic=False, coeff_tol=0.0, active_mask=mask_i
-        )
-        canon_i, h_i = hash_expr_ast(ast_i, make_monic=False)
-        asts[name] = canon_i
-        hashes[name] = h_i
-
-    pred_xdot = Phi @ coeffs_snapped.T
-    residual_l2 = float(np.linalg.norm(pred_xdot - Xdot) / max(xdot_global_norm, 1e-15))
-
+        ast, snapped[i] = _vector_field_component(coeffs[i], terms, dataset.symbol_names, coeffs[i] != 0.0)
+        asts[name], hashes[name] = hash_expr_ast(ast, make_monic=False)
+    try:
+        residual, per_coordinate = _fit_residuals(Phi, snapped, Xdot)
+    except FloatingPointError as exc:
+        raise ValueError("Unrepresentable SINDy fit residual.") from exc
     return SINDyVectorField(
         symbol_names=dataset.symbol_names,
         terms=tuple(terms),
-        coefficients=coeffs_snapped,
-        residual_l2=residual_l2,
+        coefficients=snapped,
+        residual_l2=residual,
         vector_field_asts=asts,
         vector_field_hashes=hashes,
+        residual_l2_by_coordinate=per_coordinate,
     )
+
 
 # =============================================================================
 # 5. Unnamed Conserved Invariant Discovery (dh/dt = 0 + Independence Filter)

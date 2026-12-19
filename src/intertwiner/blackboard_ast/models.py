@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import operator
 from fractions import Fraction
 from typing import Literal
 
@@ -21,6 +22,48 @@ COMMUTATIVE_OPS = frozenset({"add", "mul", "inner", "anticommutator", "eq"})
 ANTISYMMETRIC_OPS = frozenset({"commutator"})
 MULTILINEAR_OPS = frozenset({"wedge", "inner", "commutator", "anticommutator", "trace"})
 POLYNOMIAL_OPS = frozenset({"sym", "rat", "add", "mul", "pow"})
+
+def _snap_fraction(
+    val: float, *, tol: float, max_denominator: int, zero_tol: float, quantize: bool
+) -> Fraction:
+    """Strict reconstruction or scale-aware quantization of a measured float."""
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite float cannot enter blackboard: {val}")
+    for name, param in (("tol", tol), ("zero_tol", zero_tol)):
+        if not math.isfinite(param) or param < 0:
+            raise ValueError(f"{name} must be finite and non-negative.")
+    try:
+        limit = operator.index(max_denominator)
+    except TypeError as exc:
+        raise ValueError("Denominator must be a positive integer.") from exc
+    if isinstance(max_denominator, bool) or limit < 1:
+        raise ValueError("Denominator must be a positive integer.")
+    if abs(val) <= zero_tol:
+        return Fraction(0)
+
+    def acceptable(candidate: Fraction) -> bool:
+        return candidate != 0 and abs(float(candidate) - val) <= tol * abs(val)
+
+    frac = Fraction(val).limit_denominator(limit)
+    if acceptable(frac):
+        return frac
+    # Strict reconstruction (e.g. charges) widens only for small couplings.
+    # Quantized observables and fitted terms may need a finer grid at any scale.
+    if quantize or abs(val) < Fraction(1, limit):
+        places = max(0, math.ceil(-math.log10(abs(val))))
+        digits = 4 if quantize and tol >= 1e-3 else 6
+        scaled = max(limit, min(10 ** (places + digits), 10**18))
+        frac = Fraction(val).limit_denominator(scaled)
+        if acceptable(frac):
+            return frac
+        if quantize and places + digits > 18:
+            # The 10**18 grid cannot resolve every tiny coupling. The shortest
+            # round-tripping decimal has at most 324 fractional places for FP64.
+            frac = Fraction(str(val))
+            if acceptable(frac):
+                return frac
+    raise ValueError(f"Float {val!r} failed exact rational snapping within tol={tol}.")
+
 
 class ExactRational(BaseModel):
     p: int
@@ -54,23 +97,18 @@ class ExactRational(BaseModel):
         max_denominator: int = 10**6,
         zero_tol: float = 1e-15,
     ) -> ExactRational:
-        if not math.isfinite(val):
-            raise ValueError(f"Non-finite float cannot enter blackboard: {val}")
-        if val == 0.0 or abs(val) <= zero_tol:
-            return cls(p=0, q=1)
-        frac = Fraction(val).limit_denominator(max_denominator)
-        if frac == 0 or abs(float(frac) - val) > tol * abs(val):
-            # Preserve legitimate small nonzero physics quantities (e.g. 1e-10)
-            # instead of silently snapping them to 0 when |val| < 1/max_denominator.
-            if abs(val) < 1.0 / max_denominator:
-                scale_exp = math.ceil(-math.log10(abs(val)))
-                scaled_den = min(10 ** (scale_exp + 6), 10**18)
-                frac = Fraction(val).limit_denominator(scaled_den)
-            if frac == 0 or abs(float(frac) - val) > tol * abs(val):
-                raise ValueError(
-                    f"Float {val!r} failed exact rational snapping within tol={tol}."
-                )
-        return cls(p=frac.numerator, q=frac.denominator)
+        return cls.from_fraction(_snap_fraction(
+            val, tol=tol, max_denominator=max_denominator, zero_tol=zero_tol, quantize=False
+        ))
+
+    @classmethod
+    def quantize(
+        cls, val: float, *, tol: float, max_denominator: int, zero_tol: float
+    ) -> ExactRational:
+        """Approximate a measurement, widening the initial denominator limit if needed."""
+        return cls.from_fraction(_snap_fraction(
+            val, tol=tol, max_denominator=max_denominator, zero_tol=zero_tol, quantize=True
+        ))
 
     def to_fraction(self) -> Fraction:
         return Fraction(self.p, self.q)
@@ -144,15 +182,11 @@ def rat_ast_bounded(
     fval = float(val)
     if not math.isfinite(fval):
         raise ValueError(f"Non-finite float cannot be quantized to ExprAST: {val!r}")
-    if bound > 0.0 and abs(fval) > bound:
+    if not math.isfinite(bound) or bound <= 0:
+        raise ValueError("Magnitude bound must be finite and positive.")
+    if abs(fval) > bound:
         raise ValueError(
             f"Float magnitude {abs(fval)!r} exceeds bound {bound!r}; refusing to silently clamp."
         )
-    if abs(fval) <= zero_tol:
-        return Rat(0)
-    frac = Fraction(fval).limit_denominator(max_denom)
-    if frac == 0 or (abs(fval) < 1.0 and abs(float(frac) - fval) > 1e-3 * abs(fval)):
-        scale_exp = max(0, math.ceil(-math.log10(abs(fval))))
-        scaled_den = min(max(max_denom, 10 ** (scale_exp + 4)), 10**18)
-        frac = Fraction(fval).limit_denominator(scaled_den)
-    return ExprAST(op="rat", value=ExactRational.from_fraction(frac))
+    rat = ExactRational.quantize(fval, tol=1e-3, max_denominator=max_denom, zero_tol=zero_tol)
+    return ExprAST(op="rat", value=rat)
