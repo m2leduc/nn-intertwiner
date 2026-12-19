@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
+from fractions import Fraction
 
 import numpy as np
 
@@ -186,12 +187,56 @@ def _eval_invariant_item(
         max_rel_drift=max_rel,
     )
 
+
 def _rational_snap_distance(val: float, max_den: int = 60) -> float:
     """Distance from `val` to nearest small-denominator rational (strong cue for exact physics)."""
-    from fractions import Fraction
-
+    if not math.isfinite(val):
+        raise ValueError("Cannot quantize a non-finite SINDy coefficient.")
     frac = Fraction(float(val)).limit_denominator(max_den)
-    return abs(float(val) - float(frac)) / max(1.0, abs(float(val)))
+    return abs(val - float(frac)) / max(1.0, abs(val))
+
+
+def _term_library(X: np.ndarray, eff_deg: int) -> tuple[np.ndarray, list[int]]:
+    T, D = X.shape
+    # Build monomial library [1, x_i, x_i x_j, (x_i x_j x_k)]
+    cols = [np.ones(T, dtype=np.float64)]
+    degs = [0]
+    for i in range(D):
+        cols.append(X[:, i])
+        degs.append(1)
+    if eff_deg >= 2:
+        for i in range(D):
+            for j in range(i, D):
+                cols.append(X[:, i] * X[:, j])
+                degs.append(2)
+    if eff_deg >= 3:
+        for i in range(D):
+            for j in range(i, D):
+                for k in range(j, D):
+                    cols.append(X[:, i] * X[:, j] * X[:, k])
+                    degs.append(3)
+    return np.column_stack(cols), degs
+
+
+def _col_norm_ridge(A: np.ndarray, B: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return ridge coefficients and the original library column norms."""
+    # Accumulate without squaring unscaled entries such as x**2 = 1e200.
+    try:
+        with np.errstate(over="raise"):
+            norms: np.ndarray = np.hypot.reduce(A, axis=0)
+    except FloatingPointError as exc:
+        raise ValueError("Non-finite SINDy library column norm.") from exc
+    scales = np.maximum(norms, 1e-12)
+    A_n = A / scales[None, :]
+    reg_diag = math.sqrt(1e-10) * np.eye(A.shape[1], dtype=np.float64)
+    A_aug = np.vstack([A_n, reg_diag])
+    B_aug = np.vstack([B, np.zeros((A.shape[1], B.shape[1]), dtype=np.float64)])
+    Xi_n, _, _, _ = np.linalg.lstsq(A_aug, B_aug, rcond=None)
+    coefficients = Xi_n / scales[:, None]
+    if not np.isfinite(coefficients).all():
+        raise ValueError("Non-finite SINDy ridge coefficients.")
+    return np.asarray(coefficients, dtype=np.float64), norms
+
 
 def build_sindy_term_items(
     X: np.ndarray,
@@ -212,66 +257,55 @@ def build_sindy_term_items(
     if D > 7 or T < 16:
         return ()
 
-    # Build monomial library [1, x_i, x_i x_j, (x_i x_j x_k)]
-    cols = [np.ones(T, dtype=np.float64)]
-    degs = [0]
-    for i in range(D):
-        cols.append(X[:, i])
-        degs.append(1)
-    if eff_deg >= 2:
-        for i in range(D):
-            for j in range(i, D):
-                cols.append(X[:, i] * X[:, j])
-                degs.append(2)
-    if eff_deg >= 3:
-        for i in range(D):
-            for j in range(i, D):
-                for k in range(j, D):
-                    cols.append(X[:, i] * X[:, j] * X[:, k])
-                    degs.append(3)
-    Theta = np.column_stack(cols)
-    n_lib = Theta.shape[1]
+    X = np.asarray(X, dtype=np.float64)
+    dX = np.asarray(dX, dtype=np.float64)
+    if dX.shape != X.shape:
+        raise ValueError("SINDy states and derivatives must have matching shapes.")
+    if not (np.isfinite(X).all() and np.isfinite(dX).all()):
+        raise ValueError("SINDy term features require finite states and derivatives.")
+    try:
+        with np.errstate(over="raise", invalid="raise"):
+            Theta, degs = _term_library(X, eff_deg)
+    except FloatingPointError as exc:
+        raise ValueError("Non-finite SINDy monomial library.") from exc
 
-    def _col_norm_ridge(A: np.ndarray, B: np.ndarray) -> np.ndarray:
-        scales = np.maximum(np.linalg.norm(A, axis=0), 1e-12)
-        A_n = A / scales[None, :]
-        reg_diag = math.sqrt(1e-10) * np.eye(A.shape[1], dtype=np.float64)
-        A_aug = np.vstack([A_n, reg_diag])
-        B_aug = np.vstack([B, np.zeros((A.shape[1], B.shape[1]), dtype=np.float64)])
-        Xi_n, _, _, _ = np.linalg.lstsq(A_aug, B_aug, rcond=None)
-        return np.asarray(Xi_n / scales[:, None], dtype=np.float64)
-
+    # Ridge is linear in each target. Use the same units for both halves,
+    # scaling additive floors too. Only coefficient features need physical units.
+    output_scales = np.maximum(1.0, np.max(np.abs(dX), axis=0))
+    targets = dX / output_scales
     # Column-normalized ridge-stabilized full & split-half least squares
-    Xi_full = _col_norm_ridge(Theta, dX)
+    Xi_full, norms = _col_norm_ridge(Theta, targets)
     half = T // 2
-    Xi_h1 = _col_norm_ridge(Theta[:half], dX[:half])
-    Xi_h2 = _col_norm_ridge(Theta[half:], dX[half:])
+    Xi_h1, _ = _col_norm_ridge(Theta[:half], targets[:half])
+    Xi_h2, _ = _col_norm_ridge(Theta[half:], targets[half:])
 
-    col_norms = np.linalg.norm(Theta, axis=0) + 1e-12
+    col_norms = norms + 1e-12
     true_set = set(true_support_pairs)
     items: list[SINDyTermTrainingItem] = []
 
     for out_d in range(D):
-        y = dX[:, out_d]
-        y_norm = float(np.linalg.norm(y)) + 1e-12
+        scale = float(output_scales[out_d])
+        y = targets[:, out_d]
+        y_norm = float(np.linalg.norm(y)) + 1e-12 / scale
         pred_all = Theta @ Xi_full[:, out_d]
         base_res = float(np.linalg.norm(y - pred_all)) / y_norm
         contrib = np.abs(Xi_full[:, out_d]) * col_norms / y_norm
         max_c = float(np.max(contrib)) + 1e-12
 
-        for lib_k in range(n_lib):
-            c_val = float(Xi_full[lib_k, out_d])
+        for lib_k in range(Theta.shape[1]):
+            scaled_c = float(Xi_full[lib_k, out_d])
+            c_val = scaled_c * scale
             rel_contrib = float(contrib[lib_k])
             rel_to_dom = rel_contrib / max_c
 
             # Drop-one residual jump when removing term lib_k
-            pred_drop = pred_all - c_val * Theta[:, lib_k]
+            pred_drop = pred_all - scaled_c * Theta[:, lib_k]
             drop_res = float(np.linalg.norm(y - pred_drop)) / y_norm
             delta_res = max(0.0, drop_res - base_res)
 
             # Split-half coefficient stability (CV)
             c1, c2 = float(Xi_h1[lib_k, out_d]), float(Xi_h2[lib_k, out_d])
-            split_cv = abs(c1 - c2) / (abs(c1) + abs(c2) + 1e-10)
+            split_cv = abs(c1 - c2) / (abs(c1) + abs(c2) + 1e-10 / scale)
             rat_dist = _rational_snap_distance(c_val)
 
             feat = np.array(
@@ -287,6 +321,8 @@ def build_sindy_term_items(
                 ],
                 dtype=np.float64,
             )
+            if not np.isfinite(feat).all():
+                raise ValueError(f"Non-finite SINDy features for output {out_d}, term {lib_k}.")
             items.append(SINDyTermTrainingItem(is_true_term=((out_d, lib_k) in true_set), features=feat))
 
     # Balance true and spurious terms if a generator rng is supplied

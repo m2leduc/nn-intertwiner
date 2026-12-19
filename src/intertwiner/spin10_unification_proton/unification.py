@@ -74,7 +74,10 @@ def _integrate_alpha_inv_2loop(
     def _rhs(vec: np.ndarray) -> np.ndarray:
         # Sign-preserving floor: a Landau-pole crossing (alpha_inv < 0) must not flip sign.
         safe = _safe_alpha_inv(vec)
-        return c1 + c2 @ (1.0 / safe)
+        # Explicit annotation: mypy >= 2.5 infers Any for scalar/ndarray division and @ on
+        # unparameterized ndarray; the annotation restores the declared return type.
+        result: np.ndarray = c1 + c2 @ (1.0 / safe)
+        return result
 
     for _ in range(max(1, n_steps)):
         k1 = _rhs(y)

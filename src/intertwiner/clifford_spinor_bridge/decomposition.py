@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from fractions import Fraction
 
 import numpy as np
 import torch
@@ -71,12 +71,19 @@ class SpinorDecompositionResult:
     witten_parity_error: str | None = None
 
 def _snap_rational_clean(val: float, tol: float = 1e-5, max_den: int = 120) -> ExactRational:
+    """Discard sub-threshold noise, then widen the denominator search at fixed relative tolerance."""
+    if not math.isfinite(tol) or tol < 0:
+        raise ValueError("Rational snapping tolerance must be finite and non-negative.")
+    if max_den < 1:
+        raise ValueError("The initial denominator limit must be positive.")
     if abs(val) < 1e-9:
         return ExactRational(p=0, q=1)
     try:
         return ExactRational.from_float(val, tol=tol, max_denominator=max_den)
     except ValueError:
-        return ExactRational.from_fraction(Fraction(val).limit_denominator(10**4))
+        if not math.isfinite(val) or max_den >= 10_000:
+            raise
+        return ExactRational.from_float(val, tol=tol, max_denominator=10_000)
 
 def _commutant_nullspace(
     reps: np.ndarray, *, eig_tol: float = 1e-10
