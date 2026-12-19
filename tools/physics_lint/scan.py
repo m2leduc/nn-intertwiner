@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,21 +30,19 @@ class ScanReport:
 
 
 def apply_allowlist(findings: Sequence[Finding], allowlist: Sequence[AllowEntry]) -> ScanReport:
-    """Split findings into violations / allowed and detect stale or unjustified entries."""
-    invalid = tuple(e for e in allowlist if len(e.reason.strip()) < _MIN_REASON_LEN)
-    valid = {e.key: e for e in allowlist if e not in invalid}
+    """Consume each unique, justified exception once in deterministic source order."""
+    counts = Counter(e.key for e in allowlist)
+    invalid = tuple(e for e in allowlist if counts[e.key] > 1 or len(e.reason.strip()) < _MIN_REASON_LEN)
+    remaining = {e.key: e for e in allowlist if e not in invalid}
     violations: list[Finding] = []
     allowed: list[Finding] = []
-    used: set[tuple[str, str, str, str]] = set()
     for f in sorted(findings):
         key = (f.rule_id, f.path, f.scope, f.detail)
-        if key in valid:
+        if remaining.pop(key, None) is not None:
             allowed.append(f)
-            used.add(key)
         else:
             violations.append(f)
-    stale = tuple(e for k, e in valid.items() if k not in used)
-    return ScanReport(tuple(violations), tuple(allowed), stale, invalid)
+    return ScanReport(tuple(violations), tuple(allowed), tuple(remaining.values()), invalid)
 
 
 def _collect(root: Path) -> list[Finding]:

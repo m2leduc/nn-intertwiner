@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 from .allowlist import ALLOWLIST
@@ -14,7 +15,10 @@ from .scan import ScanReport, scan_repository
 def _render_text(report: ScanReport) -> str:
     lines = [f"{f.path}:{f.line}: {f.rule_id} [{f.scope}] {f.detail} -- {f.message}" for f in report.violations]
     lines += [f"STALE allow-list entry: {e.key}" for e in report.stale_entries]
-    lines += [f"INVALID allow-list entry (reason too short): {e.key}" for e in report.invalid_entries]
+    invalid_counts = Counter(e.key for e in report.invalid_entries)
+    for key, count in invalid_counts.items():
+        problem = f"duplicate key, {count} entries" if count > 1 else "reason too short"
+        lines.append(f"INVALID allow-list entry ({problem}): {key}")
     lines.append(
         f"physics-lint: {len(report.violations)} violation(s), {len(report.allowed)} allow-listed, "
         f"{len(report.stale_entries)} stale, {len(report.invalid_entries)} invalid"

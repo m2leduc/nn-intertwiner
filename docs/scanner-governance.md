@@ -48,11 +48,11 @@ For a compact review, redirect `.venv/bin/ast-grep scan --inspect summary --json
 
 The [allow-list](../tools/physics_lint/allowlist.py) records rule ID, repository path, qualified scope, detail and reason. The first four fields form the key. The [matcher](../tools/physics_lint/scan.py) checks that each key is used and reasons contain at least 20 characters after trimming. It cannot verify the reason.
 
-The December 2026 review found **13 entries**. Three PL001 cases rely on real-valued nullspaces. Nine PL002 cases use range bases, Dirac rotations or intermediate Takagi seeds. The single PL003 case reuses a [Cartan inverse](../src/intertwiner/clifford_spinor_bridge/witten.py) after a singular-value check. These justifications depend on the input types, callers and subsequent operations remaining valid.
+The December 2026 [operation-by-operation audit](physics-lint-audit.md) found **13 entries**. Three PL001 cases rely on real-valued nullspaces. Nine PL002 cases use range bases, Dirac rotations or intermediate Takagi seeds. The single PL003 case reuses a [Cartan inverse](../src/intertwiner/clifford_spinor_bridge/witten.py) after a singular-value check. These justifications depend on the input types, callers and subsequent operations remaining valid.
 
-**Known gap.** In a synthetic copy of the `_svd_ascending` scope, two `torch.linalg.svd(M)` assignments matched one PL002 entry. Both were accepted. The matcher tracks used keys as a set, so it does not enforce one finding per entry or reject duplicate entries. Some details are shortened to 80 characters. An unchanged key can also hide a changed assumption, such as a matrix becoming complex.
+**One-to-one matching.** At `3d2f758`, two synthetic `torch.linalg.svd(M)` assignments in `_svd_ascending` both passed with one exception. The matcher now consumes each valid key once and rejects every copy of a duplicate key. A repeated occurrence fails even on the same line. Unused entries still fail as stale.
 
-When reviewing an exception, compare the raw occurrence count and inspect the full operation and its producers. Require a reason, a regression or independent calculation, and explicit approval for any exception change. A future one-to-one check and an expression fingerprint would detect some drift. Neither would detect every change in upstream semantics.
+**Remaining limits.** Inspect all occurrences, their producers and their consumers. Matching order cannot establish which occurrence was reviewed. Details can be shortened to 80 characters. Replacing an expression at the same key or changing an upstream dtype can evade the check. Require a reason, a regression or independent calculation, and explicit approval for any exception change.
 
 ## Advisory review record
 
@@ -77,6 +77,12 @@ The December 2026 scan using ast-grep 0.51.4 found 48 hints before the stiff Lya
 - **F5 — RG diagnostics.** At log scale 710, [error formatting](../src/intertwiner/rg_gauge_yukawa/rge.py) raised an overflow while reporting invalid input. A scale of 40 produced the intended validation error. Report the log scale directly for out-of-range inputs.
 
 F2–F5 were open observations at review time. This record does not suppress them or claim that a later revision still reproduces them.
+
+### Follow-up after the five findings
+
+By `3d2f758`, [F2](../tests/clifford_yukawa/test_spinor_decomposition.py), [F3](../tests/ml_sindy/test_sindy_term_features.py), [F4](../tests/clifford_yukawa/test_yukawa_vev_decomposition.py) and [F5](../tests/rg_cosmo/test_rg_scales.py) had regression tests. The scan returned 43 hints. F3 still matches despite a finiteness guard, and the RG scale property still matches despite rejecting unrepresentable conversions.
+
+The [proton-decay follow-up](../tests/rg_cosmo/test_proton_decay_factors.py) reproduced a precision loss near zero beta and overflow in a synthetic spectrum. None of the 56 intermediate coefficients across the four chains and both bidoublet and Sigma switches vanishes. The [implementation](../src/intertwiner/spin10_unification_proton/proton_decay.py) now sums logarithms and rejects unrepresentable factors. The exponential still matches the hint. Clamping it would change the predicted lifetime. The total remained 43, although the matched operation changed.
 
 ## Review the scanner itself
 

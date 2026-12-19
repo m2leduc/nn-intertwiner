@@ -17,7 +17,7 @@ from tools.physics_lint import (
     check_sql_source,
     scan_repository,
 )
-from tools.physics_lint.__main__ import main
+from tools.physics_lint.__main__ import _render_text, main
 
 
 def _py(src: str) -> list[Finding]:
@@ -183,6 +183,34 @@ def test_apply_allowlist_splits_and_reports_stale_and_invalid() -> None:
         violations=(miss,), allowed=(hit,), stale_entries=(stale,), invalid_entries=(short,)
     )
     assert report.ok is False
+
+
+def test_exception_covers_only_one_occurrence_even_on_the_same_line() -> None:
+    entry = AllowEntry("PL002", "m.py", "seed", "M", "Takagi seed followed by phase alignment")
+    src = "def seed(M):\n    U, s, _ = torch.linalg.svd(M)\n"
+    hit = Finding("PL002", "m.py", 2, "seed", "M")
+    assert apply_allowlist(_py(src), [entry]) == ScanReport((), (hit,), (), ())
+    repeated = src.rstrip() + "; V, t, _ = torch.linalg.svd(M)\n"
+    assert apply_allowlist(_py(repeated), [entry]) == ScanReport((hit,), (hit,), (), ())
+    later = Finding("PL002", "m.py", 5, "seed", "M")
+    assert apply_allowlist([later, hit], [entry]) == ScanReport((later,), (hit,), (), ())
+
+
+@pytest.mark.parametrize("reason", ["Another sufficiently long justification", "short"])
+def test_duplicate_keys_invalidate_every_copy(reason: str) -> None:
+    hit = Finding("PL003", "a.py", 3, "f", "A")
+    good = AllowEntry("PL003", "a.py", "f", "A", "verified non-degenerate 2x2 Gram matrix")
+    duplicate = AllowEntry("PL003", "a.py", "f", "A", reason)
+    entries = (good, duplicate)
+    assert apply_allowlist([hit], entries) == ScanReport((hit,), (), (), entries)
+    assert apply_allowlist([], entries) == ScanReport((), (), (), entries)
+    assert apply_allowlist([hit], [good, good]) == ScanReport((hit,), (), (), (good, good))
+    report = apply_allowlist([hit], entries)
+    assert not report.ok
+    assert _render_text(report).splitlines()[1:] == [
+        f"INVALID allow-list entry (duplicate key, 2 entries): {good.key}",
+        "physics-lint: 1 violation(s), 0 allow-listed, 0 stale, 2 invalid",
+    ]
 
 
 def _make_repo(tmp_path: Path, body: str) -> Path:

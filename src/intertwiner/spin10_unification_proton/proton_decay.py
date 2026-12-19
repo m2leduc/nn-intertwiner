@@ -71,19 +71,53 @@ def _short_distance_rg_factor(
     """
     Evaluate 1-loop short-distance enhancement prod_i (alpha_i(lo)/alpha_i(hi))^(-gamma_i/b_i)
     with exact smooth limit exp(gamma_i * delta_t / (2*pi*alpha_inv_hi)) when b_i == 0.
+    Reject nonpositive inverse couplings and unrepresentable factors. Clipping either
+    would change the inferred lifetime and potentially the exclusion decision.
     """
-    prod_val = 1.0
-    for idx in range(len(b)):
-        bi = float(b[idx])
-        gi = float(gamma[idx])
-        ahi = max(float(a_inv_hi[idx]), 1e-6)
-        alo = max(float(a_inv_lo[idx]), 1e-6)
-        if abs(bi) < 1e-12:
-            prod_val *= math.exp(gi * delta_t / (2.0 * math.pi * ahi))
+    if not math.isfinite(delta_t):
+        raise ValueError("Short-distance RG interval must be finite.")
+    span = float(delta_t) / math.tau
+    logs: list[float] = []
+    for row in zip(a_inv_hi, a_inv_lo, gamma, b, strict=True):
+        ahi, alo, gi, bi = map(float, row)
+        if not (math.isfinite(ahi) and ahi > 0 and math.isfinite(alo) and alo > 0):
+            raise ValueError("Short-distance RG inverse couplings must be finite and positive.")
+        if not (math.isfinite(gi) and math.isfinite(bi)):
+            raise ValueError("Short-distance RG coefficients must be finite.")
+
+        # At one loop alo - ahi = b * span. Recover the small increment before
+        # rounding the endpoints, but preserve distinct matched/two-loop endpoints.
+        change = alo - ahi
+        running = bi * span
+        if bi == 0.0:
+            term = gi * span / ahi
+        elif abs(running) <= 0.5 * ahi and abs(change - running) <= math.ulp(ahi) + math.ulp(alo):
+            x = running / ahi
+            term = gi * span / ahi * (math.log1p(x) / x if x else 1.0)
         else:
-            ratio = min(max(ahi / alo, 1e-6), 1e6)
-            prod_val *= ratio ** (-gi / bi)
-    return float(prod_val)
+            log_ratio = math.log1p(change / ahi) if abs(change) <= 0.5 * ahi else math.log(alo) - math.log(ahi)
+            term = gi * log_ratio / bi
+        if not math.isfinite(term):
+            raise ValueError("Non-finite logarithm of short-distance RG factor.")
+        logs.append(term)
+
+    # Individual factors can overflow even when their product is representable.
+    try:
+        factor = math.exp(math.fsum(logs))
+    except OverflowError as exc:
+        raise ValueError("Overflow in short-distance RG factor.") from exc
+    if not math.isfinite(factor) or factor <= 0.0:
+        raise ValueError("Unrepresentable short-distance RG factor.")
+    return factor
+
+
+def _wilson_square(amplitude: float) -> float:
+    """Allow exact channel cancellations but reject loss of range when squaring."""
+    squared = amplitude * amplitude
+    if not math.isfinite(squared) or (squared == 0.0 and amplitude != 0.0):
+        raise ValueError("Unrepresentable squared proton-decay Wilson coefficient.")
+    return squared
+
 
 LATTICE_W0_PRESETS: dict[str, tuple[float, float]] = {
     "aoki_2017": (0.131, 0.013),
@@ -227,6 +261,8 @@ def compute_proton_decay_e_pi0(
     A_int = _short_distance_rg_factor(a_inv_gut_int, a_inv_mi_int, gamma_int, b_int, dt_int)
     A_SL = A_SL_sm * A_int
     A_SR = A_SR_sm * A_int
+    if not all(math.isfinite(a) and a > 0.0 for a in (A_SL, A_SR)):
+        raise ValueError("Unrepresentable combined short-distance RG factor.")
 
     # Extract exact SO(10) chiral-flip flavor amplitudes (V_f^dag U_g^*)_{ij} from
     # fitted boundary if provided (default minimal symmetric limit with |V_ud|=0.9742, |V_us|=0.2254).
@@ -302,11 +338,13 @@ def compute_proton_decay_e_pi0(
     kin = (M_PROTON_GEV / (32.0 * math.pi)) * ((1.0 - (M_PI0_GEV / M_PROTON_GEV) ** 2) ** 2)
     kin_piplus = (M_PROTON_GEV / (32.0 * math.pi)) * ((1.0 - (M_PIPLUS_GEV / M_PROTON_GEV) ** 2) ** 2)
     g2_over_m2 = (4.0 * math.pi * unif.alpha_gut) / (unif.m_gut_gev ** 2)
-    pref_sq = (resolved_A_L ** 2) * (g2_over_m2 ** 2)
-    wilson_sq = pref_sq * ((A_SR * c_SR) ** 2 + (A_SL * c_SL) ** 2)
-    wilson_mu_sq = pref_sq * ((A_SR * c_SR_mu) ** 2 + (A_SL * c_SL_mu) ** 2)
+    # Apply the small dimensionful prefactor before squaring large enhancements.
+    w_sr = resolved_A_L * g2_over_m2 * A_SR
+    w_sl = resolved_A_L * g2_over_m2 * A_SL
+    wilson_sq = _wilson_square(math.hypot(w_sr * c_SR, w_sl * c_SL))
+    wilson_mu_sq = _wilson_square(math.hypot(w_sr * c_SR_mu, w_sl * c_SL_mu))
     # Exact SU(2) isospin factor |<pi+|(ud)_R d_L|p>|^2 = 2 W_0^2 for p -> nu_bar pi+
-    wilson_nu_sq = 2.0 * pref_sq * (A_SL ** 2) * c_SL_nu_sq
+    wilson_nu_sq = _wilson_square(w_sl * math.sqrt(2.0 * c_SL_nu_sq))
 
     gamma_central = kin * (w0_lattice_gev2 ** 2) * wilson_sq
     gamma_hi = kin * ((w0_lattice_gev2 + w0_err_gev2) ** 2) * wilson_sq

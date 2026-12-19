@@ -161,7 +161,7 @@ def test_reject_external_target_and_missing_server(
         (client.ROOT / ".venv/other.py", "Expected an existing .py"),
         (SOURCE, "Local Pyright missing"),
     ]:
-        with pytest.raises(SystemExit) as exc:
+        with pytest.raises(SystemExit, match="2") as exc:
             cli.main(["callers", str(path), "request"])
         assert exc.value.code == 2
         assert message in capsys.readouterr().err
