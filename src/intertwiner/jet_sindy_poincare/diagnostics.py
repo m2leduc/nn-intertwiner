@@ -10,7 +10,7 @@ import torch
 
 from intertwiner.rg_beta_generator import JetSpaceSample
 
-from ._spectral_helpers import filter_resdmd_eigenmodes, propagate_stiff_schur_qr
+from ._spectral_helpers import MAX_STEP_NORM, filter_resdmd_eigenmodes, propagate_stiff_schur_qr
 from .basis import build_basis_terms, eval_basis_and_jacobian
 from .models import DynamicalInvariantSpec, SymbolDecl, hash_dynamical_spec, pack_jet_trajectories
 from .poincare import (
@@ -34,13 +34,10 @@ try:
 except ImportError:
     pass
 
-_scipy_expm: Any = None
 _scipy_cubic_spline: Any = None
 try:
     from scipy.interpolate import CubicSpline as _cubic_spline_imported
-    from scipy.linalg import expm as _expm_imported
 
-    _scipy_expm = _expm_imported
     _scipy_cubic_spline = _cubic_spline_imported
 except ImportError:
     pass
@@ -92,60 +89,19 @@ def estimate_lyapunov_spectrum(
             diag = np.maximum(np.abs(np.diag(R)), 1e-300)
             log_sum += np.log(diag)
             total_time += abs(dt)
-        elif _scipy_expm is not None and stiffness <= 512.0:
-            # A-stable sub-stepped matrix exponential with per-substep QR re-orthonormalization
-            n_sub = min(64, max(2, int(math.ceil(stiffness / 8.0))))
-            h_sub = dt / float(n_sub)
-            step_ok = True
-            Q_cur = Q
-            sub_log = np.zeros(N, dtype=np.float64)
-            for s in range(n_sub):
-                alpha = (s + 0.5) / float(n_sub)
-                J_sub = (1.0 - alpha) * J0 + alpha * J1
-                M_sub = np.asarray(_scipy_expm(h_sub * J_sub), dtype=np.float64)
-                if not np.all(np.isfinite(M_sub)):
-                    step_ok = False
-                    break
-                Q_next = M_sub @ Q_cur
-                if not np.all(np.isfinite(Q_next)):
-                    step_ok = False
-                    break
-                Q_cur, R = np.linalg.qr(Q_next)
-                sub_log += np.log(np.maximum(np.abs(np.diag(R)), 1e-300))
-            if step_ok and np.all(np.isfinite(sub_log)):
-                Q = Q_cur
-                log_sum += sub_log
-                total_time += abs(dt)
-        elif stiffness > 512.0:
-            # Overflow-free Schur-QR tangent propagator: rotates Q into the descending
-            # Re(lambda) real Schur basis and accumulates exact Liouville-consistent log|R_ii|.
-            schur_res = propagate_stiff_schur_qr(Q, 0.5 * (J0 + J1), dt)
-            if schur_res is not None:
-                Q, delta_log = schur_res
-                log_sum += delta_log
-                total_time += abs(dt)
         else:
-            n_sub = min(256, max(2, int(math.ceil(stiffness / 0.25))))
-            h_sub = dt / float(n_sub)
-            step_ok = True
-            Q_cur = Q
-            sub_log = np.zeros(N, dtype=np.float64)
-            for s in range(n_sub):
-                a0 = s / float(n_sub)
-                a1 = (s + 1) / float(n_sub)
-                Ja = (1.0 - a0) * J0 + a0 * J1
-                Jb = (1.0 - a1) * J0 + a1 * J1
-                Q_mid = Q_cur + 0.5 * h_sub * (Ja @ Q_cur)
-                Q_next = Q_cur + h_sub * (0.5 * (Ja + Jb) @ Q_mid)
-                if not np.all(np.isfinite(Q_next)):
-                    step_ok = False
-                    break
-                Q_cur, R = np.linalg.qr(Q_next)
-                sub_log += np.log(np.maximum(np.abs(np.diag(R)), 1e-300))
-            if step_ok and np.all(np.isfinite(sub_log)):
-                Q = Q_cur
-                log_sum += sub_log
-                total_time += abs(dt)
+            # Sample changing Jacobians at subinterval midpoints. The exponential
+            # QR helper independently controls conditioning within each interval.
+            n_sub = 1 if np.array_equal(J0, J1) else min(64, max(2, math.ceil(stiffness / MAX_STEP_NORM)))
+            for step in range(n_sub):
+                alpha = (step + 0.5) / n_sub
+                jac = (1.0 - alpha) * J0 + alpha * J1
+                result = propagate_stiff_schur_qr(Q, jac, dt / n_sub)
+                if result is None:
+                    raise FloatingPointError(f"Invalid tangent QR factor at trajectory interval {k}")
+                Q, delta_log = result
+                log_sum += delta_log
+            total_time += abs(dt)
 
     if total_time < 1e-12 or not np.all(np.isfinite(log_sum)):
         return [0.0] * N

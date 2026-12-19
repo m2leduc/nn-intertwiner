@@ -4,17 +4,10 @@ Start with a specific claim, its domain and the convention used by the caller. K
 
 ## Four review steps
 
-1. **Scan the diff.** From the checkout root run the commands below. Resolve authoritative lint findings. Check the scope and reason of every relevant exception. Treat ast-grep matches as leads.
+1. **Scan the diff.** For a physics change, run the [scanner checks](scanner-governance.md#reproduce-the-scan) from the checkout root. Resolve authoritative lint findings. Check the scope and reason of every relevant exception. Treat ast-grep matches as leads.
 2. **Isolate the computation.** Use Serena's `find_symbol` and `find_referencing_symbols` or local search to trace inputs through the kernel to the first consumer. Record shapes, units, basis, signs and singular cases.
 3. **Check the claim.** Derive an independent expected result. Use exact rationals, the local review tools or the existing GAP/SLA and Lean gates. Record inputs and outputs. A timeout, unavailable tool or solver returning unknown leaves the claim unresolved.
-4. **Probe the numerics.** Use a local RNG and include a boundary case and a failing control. Check finite values before comparing. Vary the scale, phase or basis, then minimize any counterexample into a domain regression. Run the validation gates in [AGENTS.md](../AGENTS.md#6-mandatory-validation-gate-before-completion).
-
-```sh
-.venv/bin/python -m tools.physics_lint
-.venv/bin/ast-grep test --skip-snapshot-tests
-.venv/bin/ast-grep scan src scripts
-.venv/bin/pytest -v tests/*/test_*_properties.py
-```
+4. **Probe the numerics.** Use a local RNG and include a boundary case and a failing control. Check finite values before comparing. Vary the scale, phase or basis, then minimize any counterexample into a domain regression. Select the [affected tests](test-selection.md) under [AGENTS.md §6](../AGENTS.md#6-risk-based-validation-before-completion).
 
 ## Domain checks
 

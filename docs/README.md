@@ -12,6 +12,9 @@
 | [Physics Engines & Phenomenology](physics-engines.md) | Clifford/$\text{Spin}(10)$ spinor & Yukawa engines, NuFIT 6.0 NO/IO benchmarks, 1/2-loop coupled RG flows, two-stage Pati–Salam/Left–Right unification & proton decay, flavored leptogenesis & cosmology, equivariant simplicial/QEC GNNs, and Jet-Space SINDy / AI Poincaré. |
 | [Search Loop & Training Generators](search-and-training.md) | UCB1 + MAP-Elites outer search controller, counterexample-to-repair compilation, UV–IR target shooting, and the three-family amortized training generators with CEGAR replay. |
 | [Operations, CLI & Testing](operations-and-cli.md) | Installation, Docker Compose stack (PostgreSQL 16 + GAP/SLA + Lean 4), full `intertwiner` CLI reference, CLI dashboard, `pytest` offline/live suites, and CI workflows. |
+| [Math review protocol](math-review-protocol.md) | Isolate a claim, verify it symbolically and probe its numerical limits. |
+| [Scanner governance](scanner-governance.md) | Enforced rules, advisory findings, exception review, reproducible evidence and blind spots. |
+| [Test selection](test-selection.md) | Choose local tests with short offline queries, expand for risk and preserve CI gates. |
 | [Roadmap](roadmap.md) | Open physics completeness, neuro-symbolic autonomy, and repository engineering milestones. |
 
 ## Quick Orientation
@@ -32,4 +35,4 @@ flowchart LR
 2. **Run offline verification:** `pytest -v` exercises all core modules, training generators, and CLI entrypoints without requiring GAP, Lean 4, or PostgreSQL.
 3. **Launch the full stack:** `docker compose up -d` starts PostgreSQL 16 with automatic DDL migrations, the unified verification worker, and the 4-arm NO/IO search controller.
 
-> **Source Material:** These guides are organized from the original design transcript preserved in [Neuro-SymbolicPhysicsStack.md](Neuro-SymbolicPhysicsStack.md).
+> **Source Material:** These guides are organized from the original design transcript named `Neuro-SymbolicPhysicsStack.md`.

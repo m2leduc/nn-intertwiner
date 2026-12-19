@@ -8,7 +8,8 @@ This file defines mandatory conventions, invariants, and validation gates for al
 
 - `src/intertwiner/` — Core neuro-symbolic physics stack (AST, off-blackboard content-addressed store, Clifford algebra & Spin(10) Higgs/Yukawa engine, RG/unification/proton-decay/leptogenesis physics, GAP/SLA Lie & branching verifiers, Jet-SINDy / AI Poincaré discovery, Lean 4 formalization, equivariant simplicial/Tanner GNNs, training generators, blackboard workers/controller/dashboard/CLI).
 - `src/intertwiner/sql/` — PostgreSQL DDL schemas and migrations (`01_blackboard_schema.sql`, `02_artifact_blobs_migration.sql`).
-- `tests/` — Offline and live integration/regression suites (`test_full_stack_integration.py`, `test_training_generators.py`, and regression suites).
+- `tests/` — Offline and live integration/regression suites (`test_integration_*.py`, domain suites, and `tests/tools/`).
+- `tools/physics_lint/` and `tools/ast_grep/` — Enforcement and advisory review rules, respectively.
 - `.github/workflows/ci.yml` — Automated CI checks.
 
 ---
@@ -103,29 +104,25 @@ Use these conventions for all generated or modified Python code (matches `pyproj
 
 ---
 
-## 6. Mandatory Validation Gate Before Completion
-For physics and mathematics reviews, follow the [math review protocol](docs/math-review-protocol.md).
+## 6. Risk-based validation before completion
 
-Before declaring any task or PR complete, run and pass **all** of the following checks from the repository root:
+Run from the repository root. **At checkpoints, rerun the smallest test that exercises the change.** Before handoff, pass the most demanding applicable checks below. Reuse results only while the relevant code, inputs and environment are unchanged. Never run multiple full suites concurrently. Full offline tests and the 75% coverage floor remain mandatory in CI.
+
+| Change | Local validation |
+| --- | --- |
+| Read-only review, prose or documentation only | Check the claims, links, examples or commands that changed. No routine pytest, type check or coverage run. |
+| Test-only or isolated implementation change | Run the changed tests, the owning module's regression suite and direct consumer tests. Include a negative control for a defect fix. |
+| Domain behavior or numerical algorithm | Add the affected domain tests, invariant/property checks and relevant cross-domain integrations. Verify numerical corrections against an independent reference. |
+| Shared contracts, common infrastructure, dependency or collection changes, broad refactors, or uncertain impact after a short lookup | Run the full offline suite once with `.venv/bin/pytest -v`. |
+
+For Python changes require zero errors from `.venv/bin/ruff check src tests tools` plus any changed scripts, and `.venv/bin/mypy src/intertwiner tools`. For physics or mathematics work follow the [review protocol](docs/math-review-protocol.md). For scanner changes also run both scanners and their fixtures as described in [scanner governance](docs/scanner-governance.md).
+
+**Select tests with bounded queries.** Check changed paths, including staged and new files. Run the known owning test directly. For unclear consumers, follow the [test selection guide](docs/test-selection.md) with `rg` and ast-grep. If aliases, re-exports or same-named symbols leave ambiguity, use the [optional Pyright queries](docs/test-selection.md#when-a-language-server-helps) for one hop at a time. Mypy remains the required type checker. Do not build a repository-wide graph, collect runtime traces or start an LSP for every edit. Empty or ambiguous search results cannot establish that a change is safe. Widen the scope for dynamic dispatch, fixtures, generated code, subprocesses and external contracts.
+
+**Live verification.** For changes to Lean 4, GAP/SLA or PostgreSQL code, run `.venv/bin/pytest -v --run-live` when the corresponding tools are available. This includes the offline suite, so run it once instead of scheduling a second full pass. When touching Lean emitters or preludes, also verify an existing exported Lake project. Report unavailable services and skipped checks.
 
 ```bash
-# 1. Lint (must be 0 errors)
-.venv/bin/ruff check src tests
-
-# 2. Static type checking (must be 0 errors)
-.venv/bin/mypy src/intertwiner
-
-# 3. Full offline test suite (must be 0 failures)
-.venv/bin/pytest -v
-```
-
-When modifying Lean 4, GAP/SLA, or PostgreSQL code (and the corresponding tools are available in the environment):
-
-```bash
-# 4. Live verification gates (when lean / gap / BLACKBOARD_TEST_DSN are available)
-.venv/bin/pytest -v --run-live
-
-# 4a. Live PostgreSQL inside agent-sandbox (no external forward needed; AF_UNIX is EPERM,
+# Live PostgreSQL inside agent-sandbox (no external forward needed; AF_UNIX is EPERM,
 #     so always use TCP on 127.0.0.1). The packaged 16/main cluster is uninitialized — instead
 #     run a scratch RAM-backed cluster in /tmp on port 5433:
 #       export PATH=/usr/lib/postgresql/16/bin:$PATH
@@ -136,25 +133,30 @@ When modifying Lean 4, GAP/SLA, or PostgreSQL code (and the corresponding tools 
 #     worker test before the init-db idempotence test), then run the live suites:
 #       export BLACKBOARD_TEST_DSN="host=127.0.0.1 port=5433 dbname=intertwiner_test user=$USER"
 #       .venv/bin/intertwiner init-db --dsn "$BLACKBOARD_TEST_DSN"
-#       .venv/bin/pytest -v --run-live                      # all 11 live tests
-#       .venv/bin/pytest -v --run-live -m postgres           # just the 4 PostgreSQL tests
+#       .venv/bin/pytest -v --run-live                      # all live tests
+#       .venv/bin/pytest -v --run-live -m postgres           # PostgreSQL tests only
 #     Notes: /tmp/pgdata is RAM-backed and discarded on sandbox exit (re-init each session).
 #     CI equivalent: .github/workflows/ci.yml `live-verification-gates` job (postgres:16
 #     service on 127.0.0.1:5432, GAP+SLA, Lean v4.35.0); the offline lint/type/test job
 #     (`Lint & Offline Integration`) runs on the single supported Python 3.12.
 
-# 4b. When touching Lean 4 emitters/preludes and an exported Lake project exists:
-.venv/bin/intertwiner verify-lean <lake_dir>
+# When touching Lean 4 emitters/preludes, set LAKE_DIR to the existing exported project.
+.venv/bin/intertwiner verify-lean "$LAKE_DIR"
+```
 
-# 5. Branch & line coverage check (matches CI offline-suite gate)
-#    NOTE: This gate roughly doubles the offline suite runtime (~5-10 min).
-#    Ask the user for permission before running it locally; CI enforces the floor on every PR.
+**Coverage requires prior user permission.** Local coverage is optional. Never queue or start a coverage run without explicit approval, including as part of a combined validation command. CI enforces branch and line coverage. Never lower the floor or add blanket suppressions. When approved, use the following command in place of a duplicate offline run.
+
+```bash
 .venv/bin/pytest -v --cov=src/intertwiner --cov-branch --cov-report=term-missing:skip-covered --cov-fail-under=75
 ```
 
-- **Coverage Policy:** Use `pytest-cov` (`coverage.py`) with `--cov-branch` rather than ad-hoc line tracers; keep CI's `--cov-fail-under` floor passing without adding blanket `# pragma: no cover` suppressions. Because the coverage run is expensive, agents must ask the user before executing gate 5 locally — CI already enforces the floor on every PR, so local runs are optional and only needed when coverage-sensitive changes are made.
+### Scanner governance
 
-### Reporting Requirements
-- Summarize all modified files with clickable file links.
-- Report exact command outputs/counts for `ruff`, `mypy`, and `pytest`.
-- Explicitly call out any skipped live tests (e.g., missing GAP or PostgreSQL) and any design decisions requiring user input.
+- Preserve the [authoritative physics lint](tools/physics_lint/) gate and the unfiltered [advisory scan](sgconfig.yml). No inline suppressions, silent scope reductions, cosmetic rewrites to evade detection, or bulk acceptance of findings.
+- Obtain explicit human approval for changes to exceptions, suppression policy or scan scope. Identify the exact operation, mathematical justification and regression evidence. Never weaken a verification gate to clear a finding.
+- Review changes to rules, fixtures, ignore files, lint drivers and CI invocations as verification changes. Test both a known violation and a legitimate control. Report unresolved findings separately from verified defects. A clean scan cannot confer a verification status.
+
+### Reporting requirements
+
+- Link modified files. State the selected scope and why, exact results for commands run, and significant omissions or blockers. Explicitly identify skipped live tests and decisions needing user input.
+- Distinguish a focused pass from a full pass. Do not rerun expensive checks solely to populate a report.
