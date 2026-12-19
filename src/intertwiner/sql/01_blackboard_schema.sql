@@ -253,7 +253,10 @@ CREATE TABLE verification_certificates (
     CONSTRAINT chk_pass_requires_granted_state
         CHECK (
             verdict <> 'PASS'
-            OR granted_state IN ('NUMERICAL_PASS', 'SYMBOLIC_PASS', 'FORMALLY_PROVEN')
+            OR (
+                granted_state IS NOT NULL
+                AND granted_state IN ('NUMERICAL_PASS', 'SYMBOLIC_PASS', 'FORMALLY_PROVEN')
+            )
         ),
     CONSTRAINT chk_nonpass_forbids_granted_state
         CHECK (verdict = 'PASS' OR granted_state IS NULL),

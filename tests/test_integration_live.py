@@ -558,6 +558,81 @@ def test_live_lean4_hardening_warnings_auditor_and_pp_all_unmasking(tmp_path: Pa
 
 
 @pytest.mark.postgres
+def test_live_postgres_pass_requires_granted_state() -> None:
+    import psycopg
+
+    target = uuid.uuid4().hex + uuid.uuid4().hex
+    insert = """
+        INSERT INTO verification_certificates (
+            target_hash, verifier_engine, verdict, granted_state, checked_axioms, proof_or_log_hash
+        ) VALUES (%s, 'SYMPY', %s, %s, ARRAY['test_axiom'], %s)
+    """
+    with psycopg.connect(os.environ["BLACKBOARD_TEST_DSN"]) as conn, conn.transaction(force_rollback=True):
+        conn.execute(
+            """
+            INSERT INTO blackboard_artifacts (
+                artifact_id, canonical_hash, artifact_kind, producer_module, model_version,
+                precision_mode, ood_regime_tag, invariance_class, payload
+            ) VALUES (%s, %s, 'DYNAMICAL_INVARIANT', 'jet_sindy', 'grant_test',
+                      'fp64', 'pytest', 'STRICT_INVARIANT', '{}'::jsonb)
+            """,
+            (uuid.uuid4(), target),
+        )
+        for invalid in (None, "CONJECTURED", "REFUTED"):
+            with pytest.raises(psycopg.errors.CheckViolation, match="chk_pass_requires_granted_state"):
+                with conn.transaction():
+                    conn.execute(insert, (target, "PASS", invalid, "0" * 64))
+        assert conn.execute(
+            "SELECT count(*) FROM verification_certificates WHERE target_hash = %s", (target,)
+        ).fetchone() == (0,)
+        for verdict, grant, expected in (
+            ("UNDECIDED", None, "CONJECTURED"),
+            ("PASS", "NUMERICAL_PASS", "NUMERICAL_PASS"),
+            ("PASS", "SYMBOLIC_PASS", "SYMBOLIC_PASS"),
+        ):
+            conn.execute(insert, (target, verdict, grant, "1" * 64))
+            assert conn.execute(
+                "SELECT epistemic_state FROM blackboard_artifacts WHERE canonical_hash = %s", (target,)
+            ).fetchone() == (expected,)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("legacy_null", [False, True])
+def test_live_postgres_grant_upgrade_preserves_history(legacy_null: bool) -> None:
+    import psycopg
+
+    migration = Path(__file__).resolve().parents[1] / "src/intertwiner/sql/06_pass_requires_granted_state.sql"
+    with psycopg.connect(os.environ["BLACKBOARD_TEST_DSN"], autocommit=True) as conn:
+        # Replay only the affected columns in a session-local table. The migration
+        # commits its own transaction, so exclude public from name resolution.
+        conn.execute("SET search_path TO pg_temp")
+        conn.execute("""
+            CREATE TEMP TABLE verification_certificates (
+                verdict TEXT NOT NULL,
+                granted_state TEXT,
+                CONSTRAINT chk_pass_requires_granted_state CHECK (
+                    verdict <> 'PASS'
+                    OR granted_state IN ('NUMERICAL_PASS', 'SYMBOLIC_PASS', 'FORMALLY_PROVEN')
+                )
+            )
+        """)
+        conn.execute("INSERT INTO verification_certificates VALUES ('PASS', 'SYMBOLIC_PASS')")
+        if legacy_null:
+            conn.execute("INSERT INTO verification_certificates VALUES ('PASS', NULL)")
+        rows = conn.execute("SELECT * FROM verification_certificates ORDER BY granted_state").fetchall()
+        for _ in range(2):
+            conn.execute(migration.read_text(encoding="utf-8"))
+            assert conn.execute("""
+                SELECT convalidated FROM pg_constraint
+                WHERE conrelid = 'pg_temp.verification_certificates'::regclass
+                  AND conname = 'chk_pass_requires_granted_state'
+            """).fetchone() == (not legacy_null,)
+            with pytest.raises(psycopg.errors.CheckViolation, match="chk_pass_requires_granted_state"):
+                conn.execute("INSERT INTO verification_certificates VALUES ('PASS', NULL)")
+            assert conn.execute("SELECT * FROM verification_certificates ORDER BY granted_state").fetchall() == rows
+
+
+@pytest.mark.postgres
 def test_live_postgres_nan_rejection_and_init_db_idempotence() -> None:
     import psycopg
 

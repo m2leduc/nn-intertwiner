@@ -306,6 +306,16 @@ def test_sql_ddl_files_present_and_complete() -> None:
     ]:
         assert required in mig5_sql, f"Missing {required!r} in 05_bridge_endpoint_hash_format.sql"
 
+    # Bootstrap and upgrade must enforce the same complete predicate. A bare
+    # IN check yields UNKNOWN for NULL, which PostgreSQL accepts in CHECK.
+    grant_check = (
+        "CONSTRAINT chk_pass_requires_granted_state CHECK ( verdict <> 'PASS' OR ( "
+        "granted_state IS NOT NULL AND granted_state IN ('NUMERICAL_PASS', 'SYMBOLIC_PASS', 'FORMALLY_PROVEN') ) )"
+    )
+    mig6_sql = (sql_dir / "06_pass_requires_granted_state.sql").read_text(encoding="utf-8")
+    for sql in (schema_sql, mig6_sql):
+        assert grant_check in " ".join(sql.split())
+
     for required in [
         "CREATE TABLE artifact_blobs",
         "CREATE TABLE artifact_blob_links",

@@ -39,6 +39,12 @@ _MIGRATION_SENTINELS: dict[str, tuple[str, ...]] = {
 
 _MIGRATION_ADVISORY_LOCK_KEY = "intertwiner_schema_migrations"
 
+
+def _log_migration_warning(diag: Any) -> None:
+    if diag.severity_nonlocalized == "WARNING":
+        logger.warning("PostgreSQL migration warning: %s", diag.message_primary)
+
+
 def _cmd_init_db(dsn: str) -> None:
     if not dsn:
         raise ValueError("PostgreSQL DSN is required (--dsn or INTERTWINER_DSN / DATABASE_URL).")
@@ -59,6 +65,7 @@ def _cmd_init_db(dsn: str) -> None:
     except (TypeError, ValueError):
         pass
     with psycopg.connect(dsn, **connect_kwargs) as conn:
+        conn.add_notice_handler(_log_migration_warning)
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_lock(hashtext(%s))", (_MIGRATION_ADVISORY_LOCK_KEY,))
             try:

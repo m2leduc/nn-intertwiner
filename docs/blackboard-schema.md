@@ -85,6 +85,30 @@ Three database-level guarantees enforce rigor even if a neural producer misbehav
 2. **Cross-Model `ExprAST` Collision Indexing:** Every canonicalized `ExprAST` inside an artifact (Clifford Casimirs, RG 2-loop $\beta$-functions, SINDy conserved invariants, and `BridgeMorphism` dictionaries) is indexed by `expr_hash` in `expr_ast_index`. Cross-domain invariant discovery becomes an indexed SQL self-join via `v_cross_module_invariant_matches`.
 3. **Automatic Counterexample Routing:** Every `verification_certificates` insert with `verdict = 'FAIL'` requires a non-null `counterexample_witness`, automatically populates `counterexample_feedback` for the originating producer's replay buffer, and emits a `pg_notify` event.
 
+### Certificate grants and historical audit
+
+The [certificate constraint](../src/intertwiner/sql/01_blackboard_schema.sql) requires an explicit `NUMERICAL_PASS`, `SYMBOLIC_PASS`, or `FORMALLY_PROVEN` grant on every `PASS`. Separate checks restrict the engine for symbolic and formal grants. All other verdicts require a null grant.
+
+Before [migration 06](../src/intertwiner/sql/06_pass_requires_granted_state.sql), a null grant made the membership test evaluate to SQL `UNKNOWN`, which PostgreSQL accepts in a `CHECK`. This allowed a malformed certificate into the audit log. The promotion trigger left the artifact unchanged because the null grant had no higher rank. The [live regressions](../tests/test_integration_live.py) exercise both certificate insertion and artifact state.
+
+Migration 06 replaces the constraint atomically and validates existing rows. If an old row violates it, PostgreSQL still enforces the new constraint on inserts, preserves the append-only history, and emits a warning. In that case `convalidated` remains false. A recorded migration alone does not establish that all historical rows satisfy the rule.
+
+Use these read-only checks to identify affected certificates and inspect validation status.
+
+```sql
+SELECT cert_id, target_hash, verifier_engine, created_at
+FROM verification_certificates
+WHERE verdict = 'PASS' AND granted_state IS NULL
+ORDER BY cert_id;
+
+SELECT convalidated
+FROM pg_constraint
+WHERE conrelid = 'verification_certificates'::regclass
+  AND conname = 'chk_pass_requires_granted_state';
+```
+
+Preserve the original records for audit. A missing grant conveys no certified state. If a result is still needed, rerun the appropriate verifier and record its actual outcome in a new certificate. This does not retroactively validate the old row.
+
 ### Common Operational SQL Queries
 
 **Inspect recent discoveries:**

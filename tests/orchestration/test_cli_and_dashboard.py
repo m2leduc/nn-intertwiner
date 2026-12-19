@@ -21,10 +21,14 @@ def test_cli_init_db_migrations_and_sqlstate_handling(monkeypatch: pytest.Monkey
             self.sqlstate = sqlstate
 
     class _FakeCur:
-        def __init__(self, *, already_applied: bool = False, fail_state: str | None = None, missing_sentinel: bool = False) -> None:
+        def __init__(
+            self, *, already_applied: bool = False, fail_state: str | None = None,
+            missing_sentinel: bool = False, fail_script: str = "CREATE TABLE blackboard_artifacts",
+        ) -> None:
             self.already_applied = already_applied
             self.fail_state = fail_state
             self.missing_sentinel = missing_sentinel
+            self.fail_script = fail_script
 
         def __enter__(self) -> _FakeCur:
             return self
@@ -34,7 +38,7 @@ def test_cli_init_db_migrations_and_sqlstate_handling(monkeypatch: pytest.Monkey
 
         def execute(self, sql: str, params: Any = None) -> None:
             executed.append(sql.strip())
-            if self.fail_state and ("BEGIN" in sql or "CREATE TABLE" in sql) and "intertwiner_schema_migrations" not in sql:
+            if self.fail_state and self.fail_script in sql:
                 raise _FakePgError(self.fail_state)
 
         def fetchall(self) -> list[tuple[str]]:
@@ -46,6 +50,7 @@ def test_cli_init_db_migrations_and_sqlstate_handling(monkeypatch: pytest.Monkey
                 ("03_indexes_and_immutability_migration.sql",),
                 ("04_schema_parity_and_index_alignment.sql",),
                 ("05_bridge_endpoint_hash_format.sql",),
+                ("06_pass_requires_granted_state.sql",),
             ]
 
         def fetchone(self) -> tuple[str | None]:
@@ -53,6 +58,9 @@ def test_cli_init_db_migrations_and_sqlstate_handling(monkeypatch: pytest.Monkey
 
     def _install_fake_psycopg(cur: _FakeCur) -> None:
         class _FakeConn:
+            def add_notice_handler(self, handler: Any) -> None:
+                assert handler is cli_cmds._log_migration_warning
+
             def __enter__(self) -> _FakeConn:
                 return self
 
@@ -75,16 +83,29 @@ def test_cli_init_db_migrations_and_sqlstate_handling(monkeypatch: pytest.Monkey
     cli_cmds.main(["init-db", "--dsn", "postgresql://fake"])
     assert not any("INSERT INTO intertwiner_schema_migrations" in s for s in executed)
 
-    _install_fake_psycopg(_FakeCur(fail_state="42P07", missing_sentinel=False))
-    cli_cmds.main(["init-db", "--dsn", "postgresql://fake"])
+    for name in cli_cmds._MIGRATION_SENTINELS:
+        script = cli_cmds.resources.files("intertwiner.sql").joinpath(name).read_text(encoding="utf-8")
+        _install_fake_psycopg(_FakeCur(fail_state="42P07", fail_script=script))
+        cli_cmds.main(["init-db", "--dsn", "postgresql://fake"])
 
     _install_fake_psycopg(_FakeCur(fail_state="42P07", missing_sentinel=True))
     with pytest.raises(RuntimeError, match="required objects are missing"):
         cli_cmds.main(["init-db", "--dsn", "postgresql://fake"])
 
+    # A pre-existing table cannot attest to the contents of a replacement CHECK.
+    _install_fake_psycopg(_FakeCur(fail_state="42710", fail_script="VALIDATE CONSTRAINT chk_pass_requires_granted_state"))
+    with pytest.raises(RuntimeError, match="06_pass_requires_granted_state.sql.*failing closed"):
+        cli_cmds.main(["init-db", "--dsn", "postgresql://fake"])
+
     _install_fake_psycopg(_FakeCur(fail_state="42000"))
     with pytest.raises(_FakePgError, match="42000"):
         cli_cmds.main(["init-db", "--dsn", "postgresql://fake"])
+
+
+def test_migration_warning_is_visible(caplog: pytest.LogCaptureFixture) -> None:
+    cli_cmds._log_migration_warning(SimpleNamespace(severity_nonlocalized="NOTICE", message_primary="benign"))
+    cli_cmds._log_migration_warning(SimpleNamespace(severity_nonlocalized="WARNING", message_primary="audit history"))
+    assert caplog.messages == ["PostgreSQL migration warning: audit history"]
 
 
 def test_cli_worker_dispatch_mocked(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -29,7 +29,7 @@ pip install --extra-index-url https://download.pytorch.org/whl/cpu -e ".[all]"
 
 ## 2. Docker Compose Stack (PostgreSQL 16 + GAP/SLA + Lean 4)
 
-The repository bundles a reproducible `Dockerfile` (Python 3.12 + GAP with official `sla` in `/usr/share/gap/pkg/sla` + `elan`/Lean 4 in `/opt/elan`) and `docker-compose.yml` that auto-applies `src/intertwiner/sql/01_blackboard_schema.sql` and `02_artifact_blobs_migration.sql` on first PostgreSQL boot.
+The repository bundles a reproducible `Dockerfile` (Python 3.12 + GAP with official `sla` in `/usr/share/gap/pkg/sla` + `elan`/Lean 4 in `/opt/elan`). On first PostgreSQL boot with an empty data volume, [Docker Compose](../docker-compose.yml) mounts the [numbered SQL scripts](../src/intertwiner/sql/) for automatic initialization. Use `intertwiner init-db` to upgrade existing volumes.
 
 ```bash
 # Run the full containerized stack (Postgres + Worker + Controller):
@@ -136,10 +136,12 @@ sudo docker compose down -v
 Installed via `pyproject.toml` (`intertwiner = "intertwiner.cli:main"`), the CLI exposes five subcommands:
 
 ### `intertwiner init-db`
-Applies `01_blackboard_schema.sql` and `02_artifact_blobs_migration.sql` to a PostgreSQL database.
+Applies the bundled SQL scripts in filename order and records completed scripts in `intertwiner_schema_migrations`. Repeated runs skip recorded scripts.
 ```bash
 intertwiner init-db --dsn "postgresql://localhost/physics_blackboard"
 ```
+
+Migration 06 enforces explicit grants for `PASS` certificates. Schedule the upgrade when a table lock and validation scan of `verification_certificates` are acceptable. If the CLI warns about historical certificates, follow the [certificate audit procedure](blackboard-schema.md#certificate-grants-and-historical-audit). The warning is emitted during migration and may be absent on subsequent runs.
 
 ### `intertwiner worker`
 Runs `UnifiedAsyncBlackboardWorker` (SymPy + GAP/SLA + Spinor/Yukawa + auto-queued Lean 4 formalization).
@@ -367,7 +369,11 @@ Troubleshooting:
 │   ├── sindy_training_generator.py    # 7-family dynamical curriculum & CEGAR SINDy pruner trainer
 │   └── sql/
 │       ├── 01_blackboard_schema.sql
-│       └── 02_artifact_blobs_migration.sql
+│       ├── 02_artifact_blobs_migration.sql
+│       ├── 03_indexes_and_immutability_migration.sql
+│       ├── 04_schema_parity_and_index_alignment.sql
+│       ├── 05_bridge_endpoint_hash_format.sql
+│       └── 06_pass_requires_granted_state.sql
 └── tests/
     ├── conftest.py
     ├── test_full_stack_integration.py
