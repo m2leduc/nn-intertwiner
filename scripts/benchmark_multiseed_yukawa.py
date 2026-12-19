@@ -291,7 +291,7 @@ def _print_summary(rows: list[dict[str, Any]]) -> None:
             chk.split(":")[0] for r in grp for chk in (r.get("failing_checks") or [])
         )
         dom_counts = Counter(
-            r["dominant_sector"].split("(")[0] for r in grp if (r.get("chi2_mz") or 1e9) > 35.0
+            r["dominant_sector"].split("(")[0] for r in grp if (r["chi2_mz"] if r.get("chi2_mz") is not None else 1e9) > 35.0
         )
         sector_hits = Counter(r["sign_sector"] for r in grp if r.get("all_gates_passed"))
         passing = [r for r in grp if r.get("all_gates_passed")]

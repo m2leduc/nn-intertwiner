@@ -1059,3 +1059,16 @@ def test_live_postgres_negative_immutability_dag_and_constraints() -> None:
         conn.rollback()
 
 
+
+
+@pytest.mark.gap
+def test_review_levi_branching() -> None:
+    from tools.physics_review_mcp import check_lie_branching
+
+    terms = check_lie_branching("A2", "A1 + U1", 2, [1, 0])
+    assert sorted(terms, key=lambda term: term["dimensions"]) == [
+        {"weights": ((0,),), "dimensions": (1,), "charges": ["-2"], "multiplicity": 1},
+        {"weights": ((1,),), "dimensions": (2,), "charges": ["1"], "multiplicity": 1},
+    ]
+    with pytest.raises(ValueError, match="deleted root yields a different subgroup"):
+        check_lie_branching("A3", "A2 + U1", 2, [1, 0, 0])

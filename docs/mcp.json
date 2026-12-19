@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "serena": {
+      "command": "serena",
+      "args": ["start-mcp-server", "--project", "/absolute/path/to/checkout"]
+    },
+    "physics-review": {
+      "cwd": "/absolute/path/to/checkout",
+      "command": "/absolute/path/to/checkout/.venv/bin/python",
+      "args": ["-m", "tools.physics_review_mcp"]
+    }
+  }
+}

@@ -31,6 +31,7 @@ sindy = [
 topology = [
     "ripser>=0.6",
 ]
+review = ["mcp>=1.12,<2", "z3-solver>=4.13"]
 dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.24",

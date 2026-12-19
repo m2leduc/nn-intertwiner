@@ -104,6 +104,7 @@ Use these conventions for all generated or modified Python code (matches `pyproj
 ---
 
 ## 6. Mandatory Validation Gate Before Completion
+For physics and mathematics reviews, follow the [math review protocol](docs/math-review-protocol.md).
 
 Before declaring any task or PR complete, run and pass **all** of the following checks from the repository root:
 
@@ -146,10 +147,12 @@ When modifying Lean 4, GAP/SLA, or PostgreSQL code (and the corresponding tools 
 .venv/bin/intertwiner verify-lean <lake_dir>
 
 # 5. Branch & line coverage check (matches CI offline-suite gate)
+#    NOTE: This gate roughly doubles the offline suite runtime (~5-10 min).
+#    Ask the user for permission before running it locally; CI enforces the floor on every PR.
 .venv/bin/pytest -v --cov=src/intertwiner --cov-branch --cov-report=term-missing:skip-covered --cov-fail-under=75
 ```
 
-- **Coverage Policy:** Use `pytest-cov` (`coverage.py`) with `--cov-branch` rather than ad-hoc line tracers; keep CI's `--cov-fail-under` floor passing without adding blanket `# pragma: no cover` suppressions.
+- **Coverage Policy:** Use `pytest-cov` (`coverage.py`) with `--cov-branch` rather than ad-hoc line tracers; keep CI's `--cov-fail-under` floor passing without adding blanket `# pragma: no cover` suppressions. Because the coverage run is expensive, agents must ask the user before executing gate 5 locally — CI already enforces the floor on every PR, so local runs are optional and only needed when coverage-sensitive changes are made.
 
 ### Reporting Requirements
 - Summarize all modified files with clickable file links.
