@@ -84,6 +84,14 @@ By `3d2f758`, [F2](../tests/clifford_yukawa/test_spinor_decomposition.py), [F3](
 
 The [proton-decay follow-up](../tests/rg_cosmo/test_proton_decay_factors.py) reproduced a precision loss near zero beta and overflow in a synthetic spectrum. None of the 56 intermediate coefficients across the four chains and both bidoublet and Sigma switches vanishes. The [implementation](../src/intertwiner/spin10_unification_proton/proton_decay.py) now sums logarithms and rejects unrepresentable factors. The exponential still matches the hint. Clamping it would change the predicted lifetime. The total remained 43, although the matched operation changed.
 
+### F6 — Weak-washout decay completion
+
+At `140b528`, three exponential hints led to a [synthetic two-flavor regression](../tests/rg_cosmo/test_boltzmann.py). With thermal initial abundance and `K1 = 1e-10`, the cutoff at `z = 20000` left `N1 = 0.97959`. The evaluator accepted a predicted-to-observed baryon asymmetry ratio of 0.75552 in the window [0.25, 4]. Independent DOP853 integration of the same equations in log z gave 0.75554 there and 38.16161 at both 1.2 million and 1.5 million. This establishes a numerical false pass for the synthetic boundary. Its incidence in viable fits is unknown.
+
+The [solver](../src/intertwiner/spin10_leptogenesis_cosmo/boltzmann.py) now reaches at least `12 / sqrt(K)` for positive K, rejects remaining abundance above `1e-18`, and integrates the residual ΔL = 2 washout analytically. Exactly zero K leaves the population unchanged. For zero initial abundance, evolving `Delta - eps N1` avoids cancellation of production against decay. The regression checks the quadratic weak limit independently. These checks address the integration endpoint. They do not certify the model or bound all time-discretization errors.
+
+The working-tree scan after F6 reported **44 hints** across 212 scanned files. Three grid exponentials moved with the solver. Their arguments are bounded by the log of the finite endpoint, even for the smallest positive binary64 K. A fourth hint, `exp(-depth)`, runs only for finite depth above `1e-6`. It can decay to zero without overflowing. All four remain visible.
+
 ## Review the scanner itself
 
 1. Compare the [CI commands](../.github/workflows/ci.yml), scan roots, [configuration](../sgconfig.yml), rule paths, severities and ignore files. Check for disabled rules, filters, narrower globs, swallowed exit statuses and missing fixtures. A zero skipped-file count cannot establish that every intended file was discovered.

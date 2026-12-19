@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -9,13 +8,7 @@ import numpy as np
 from intertwiner._contracts import GUTYukawaBoundaryExport
 from intertwiner.rg_gauge_yukawa import CoupledRGResult, takagi_factorization
 
-try:
-    from scipy.linalg import expm as _scipy_expm
-    from scipy.special import kn as _scipy_kn
-except ImportError:
-    _scipy_expm = None
-    _scipy_kn = None
-
+from .boltzmann import _matrix_expm, _solve_flavored_boltzmann_ode
 from .constants import (
     C_ELL_1FLAV,
     C_ELL_2FLAV,
@@ -28,51 +21,12 @@ from .constants import (
     BoltzmannSolverMode,
     FlavorRegime,
     InitialAbundance,
-    equilibrium_neutrino_mass_ev,
 )
 from .cp_asymmetry import (
     FlavoredCPAsymmetryReport,
     compute_flavored_cp_asymmetries,
     extract_rg_cp_report,
 )
-
-# Precomputed quadrature grid for pure-NumPy K_1(z), K_2(z) fallback (accuracy < 1e-13 for z >= 0.05)
-_BESSEL_T_GRID = np.linspace(0.0, 9.0, 145, dtype=np.float64)
-_BESSEL_COSH_T = np.cosh(_BESSEL_T_GRID)
-_BESSEL_COSH_2T = np.cosh(2.0 * _BESSEL_T_GRID)
-_BESSEL_DT = float(_BESSEL_T_GRID[1] - _BESSEL_T_GRID[0])
-_BDP_OMEGA = 0.186  # Buchmuller-Di Bari-Plumacher (2005) Eq. (2.11) Delta L = 2 washout constant
-
-
-def _bessel_k1_k2(z: float) -> tuple[float, float]:
-    """Evaluate modified Bessel functions K_1(z), K_2(z) using SciPy or super-exponential trapezoid."""
-    if _scipy_kn is not None:
-        return float(_scipy_kn(1, z)), float(_scipy_kn(2, z))
-    w = np.exp(-z * _BESSEL_COSH_T)
-    f1 = w * _BESSEL_COSH_T
-    f2 = w * _BESSEL_COSH_2T
-    k1 = _BESSEL_DT * (0.5 * f1[0] + float(np.sum(f1[1:-1])) + 0.5 * f1[-1])
-    k2 = _BESSEL_DT * (0.5 * f2[0] + float(np.sum(f2[1:-1])) + 0.5 * f2[-1])
-    return k1, k2
-
-
-def _matrix_expm(mat: np.ndarray) -> np.ndarray:
-    if _scipy_expm is not None:
-        return np.asarray(_scipy_expm(mat), dtype=np.float64)
-    norm = float(np.linalg.norm(mat, ord=np.inf))
-    s = max(0, int(math.ceil(math.log2(max(norm, 1e-12)))) + 2)
-    A = mat / (2.0 ** s)
-    n = A.shape[0]
-    I_n = np.eye(n, dtype=np.float64)
-    A2 = A @ A
-    A3 = A2 @ A
-    A4 = A2 @ A2
-    U = A + (1.0 / 6.0) * A3
-    V = I_n + 0.5 * A2 + (1.0 / 24.0) * A4
-    R = np.linalg.solve(V - U, V + U)
-    for _ in range(s):
-        R = R @ R
-    return np.asarray(R, dtype=np.float64)
 
 
 def _bdp_efficiency_analytic(
@@ -140,116 +94,6 @@ def _regime_projection(
         K_v = np.array([K_flav["e"], K_flav["mu"], K_flav["tau"]], dtype=np.float64)
         C_mat = C_ELL_3FLAV + h_w * C_PHI_3FLAV
     return labels, eps_v, K_v, C_mat
-
-
-def _solve_flavored_boltzmann_ode(
-    eps_v: np.ndarray,
-    K_v: np.ndarray,
-    C_mat: np.ndarray,
-    *,
-    initial_abundance: InitialAbundance = "thermal",
-    z_min: float = 0.05,
-    n_steps: int = 320,
-    M_1_gev: float | None = None,
-    m_nu_light_ev: Sequence[float] | None = None,
-    v_ew_gev: float = 174.104,
-    include_scatterings: bool = True,
-    c_scattering_dl1: float = 0.20,
-) -> tuple[np.ndarray, float]:
-    """
-    Integrate the coupled flavored leptogenesis Boltzmann equations in log-z:
-      dN_N1 / dz        = -(D(z) + S(z)) * (N_N1 - N_N1^eq(z))
-      dN_{Delta_a} / dz = -eps_a * (D(z) + S(z)) * (N_N1 - N_N1^eq(z))
-                          - sum_b [P_a * (W_ID(z) + W_S(z)) + Delta_W_a(z)] * C_{ab} * N_{Delta_b}
-    Includes Giudice et al. (2004) Delta L = 1 top/gauge scatterings (S, W_S) and
-    Buchmuller-Di Bari-Plumacher (2005) RIS-subtracted Delta L = 2 washout Delta_W(z).
-    """
-    K_tot = float(np.sum(K_v))
-    n_f = len(eps_v)
-    if K_tot < 1e-14:
-        return np.zeros(n_f, dtype=np.float64), 0.0
-
-    P_v = K_v / K_tot
-    z_max = min(
-        20000.0,
-        max(55.0, 20.0 + 6.0 * math.log1p(K_tot), 12.0 / math.sqrt(max(K_tot, 1e-10))),
-    )
-    eff_steps = min(2400, max(80, n_steps, int(80.0 * math.log(z_max / z_min))))
-    u_grid = np.linspace(math.log(z_min), math.log(z_max), eff_steps, dtype=np.float64)
-
-    dl2_amp = 0.0
-    if (
-        M_1_gev is not None
-        and m_nu_light_ev is not None
-        and len(m_nu_light_ev) > 0
-        and math.isfinite(M_1_gev)
-        and M_1_gev > 0.0
-    ):
-        m_bar_sq_gev2 = sum((float(m) * 1e-9) ** 2 for m in m_nu_light_ev if math.isfinite(float(m)))
-        m_star_gev = equilibrium_neutrino_mass_ev(v_ew_gev=v_ew_gev) * 1e-9
-        dl2_amp = _BDP_OMEGA * (M_1_gev * m_bar_sq_gev2) / max((v_ew_gev ** 2) * m_star_gev, 1e-300)
-
-    c_scatt = max(0.0, float(c_scattering_dl1)) if include_scatterings else 0.0
-
-    _, k2_0 = _bessel_k1_k2(z_min)
-    n_eq_0 = 0.5 * (z_min ** 2) * k2_0
-    N_N1 = n_eq_0 if initial_abundance == "thermal" else 0.0
-    N_del = np.zeros(n_f, dtype=np.float64)
-
-    W_mat_base = np.diag(P_v) @ C_mat
-    W_dl2_base = (1.0 / n_f) * C_mat
-    I_f = np.eye(n_f, dtype=np.float64)
-
-    def _rates(z: float) -> tuple[float, float, float, float]:
-        z2 = z * z
-        s_rate = (c_scatt * K_tot) / (1.0 + 0.25 * z2) if c_scatt > 0.0 else 0.0
-        dl2_rate = dl2_amp * (z2 / ((1.0 + z2) ** 2)) if dl2_amp > 0.0 else 0.0
-        if z > 85.0:
-            d_tot = K_tot * z * (1.0 - 1.5 / z) + s_rate
-            return 0.0, d_tot, 0.0, dl2_rate
-        k1, k2 = _bessel_k1_k2(z)
-        n_eq = 0.5 * z2 * k2
-        D = K_tot * z * (k1 / max(k2, 1e-300))
-        W_id = 0.25 * K_tot * (z ** 3) * k1
-        W_s = 0.5 * n_eq * s_rate
-        return n_eq, D + s_rate, W_id + W_s, dl2_rate
-
-    for idx in range(len(u_grid) - 1):
-        ua, ub = float(u_grid[idx]), float(u_grid[idx + 1])
-        z_a = math.exp(ua)
-        z_m = math.exp(0.5 * (ua + ub))
-        z_b = math.exp(ub)
-
-        n_eq_m, D_m, W_dl1_m, W_dl2_m = _rates(z_m)
-        dz = z_b - z_a
-
-        decay_exp = math.exp(-min(D_m * dz, 700.0))
-        n_eq_a, _, _, _ = _rates(z_a)
-        n_eq_b, _, _, _ = _rates(z_b)
-        dn_eq = n_eq_b - n_eq_a
-
-        if D_m * dz > 1e-6:
-            N_N1_next = (
-                n_eq_b
-                + (N_N1 - n_eq_a) * decay_exp
-                - (dn_eq / (D_m * dz)) * (1.0 - decay_exp)
-            )
-        else:
-            N_N1_next = N_N1 - D_m * dz * (N_N1 - n_eq_m)
-
-        src_step = -(N_N1_next - N_N1)
-        source_vec = -eps_v * src_step
-
-        W_step = (W_dl1_m * dz) * W_mat_base + (W_dl2_m * dz) * W_dl2_base
-        stiffness = float(np.linalg.norm(W_step, ord=2))
-        if stiffness > 2.0:
-            N_del = np.linalg.solve(I_f + W_step, N_del + source_vec)
-        else:
-            M_half = 0.5 * W_step
-            N_del = np.linalg.solve(I_f + M_half, (I_f - M_half) @ N_del + source_vec)
-        N_N1 = N_N1_next
-
-    return N_del, N_N1
 
 
 def _compute_n2_surviving_eta_b(

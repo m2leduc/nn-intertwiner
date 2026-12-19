@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .boltzmann import _solve_flavored_boltzmann_ode
 from .constants import (
     A_SPHALERON_SM,
     DESI_DR2_LCDM_SUM_MNU_EV,
@@ -42,7 +43,6 @@ from .cp_asymmetry import (
 from .leptogenesis import (
     LeptogenesisReport,
     _bdp_efficiency_analytic,
-    _solve_flavored_boltzmann_ode,
     evaluate_flavored_leptogenesis,
     select_flavor_regime,
 )
