@@ -911,3 +911,73 @@ def test_cp1_toolchain_pin_audit_axioms_and_auditor_hardening(
     assert any(
         "Audit/Backdoor.lean" in msg for msg in r_extra["gates"]["gate1_static"]["template_violations"]
     )
+
+
+def test_prelude_rep_exact_divisibility_and_soundness_emission() -> None:
+    """MJ-16: prelude_rep uses checked exactDiv (zero unguarded truncating divisions) and emits _sound proofs."""
+    from intertwiner.lean4_verifier_plugin import (
+        LEAN4_CORE_PRELUDE,
+        compile_algebraic_spec_obligations,
+        scan_lean_source_static,
+    )
+    from intertwiner.lean4_verifier_plugin.prelude_rep import LEAN4_REP_PRELUDE
+
+    # Zero unguarded truncating divisions (`if den == 0 then 0 else ... / den`) remain in prelude_rep
+    assert "if den == 0 then 0 else" not in LEAN4_REP_PRELUDE
+    assert "def exactDiv (num den : Int) : Option Int :=" in LEAN4_REP_PRELUDE
+    assert "if den > 0 && num % den == 0 then some (num / den) else none" in LEAN4_REP_PRELUDE
+
+    # Core soundness theorems and negative controls present
+    for symbol in (
+        "theorem exactDiv_sound",
+        "theorem exactDiv_none_of_le_zero",
+        "theorem exactDiv_none_of_not_mul",
+        "theorem ratNorm_sound",
+        "theorem ratEq_sound",
+        "theorem ratIsZero_sound",
+        "theorem mixedGaugeU1Sum_equiv_raw",
+        "theorem cubicU1Sum_equiv_raw",
+        "theorem mixedGravU1Sum_equiv_raw",
+        "theorem validSpectrum_sound",
+        "theorem checkCubicNonAbelian_sound",
+        "theorem checkMixedGaugeU1_sound",
+        "theorem checkCubicU1_sound",
+        "theorem checkMixedGravU1_sound",
+        "theorem checkWittenZ2_sound",
+        "theorem allFiveAnomaliesCancel_sound",
+        "#guard exactDiv 7 3 == none",
+        "#guard exactDiv (-7) 3 == none",
+        "#guard exactDiv 6 0 == none",
+    ):
+        assert symbol in LEAN4_REP_PRELUDE
+
+    assert scan_lean_source_static(LEAN4_CORE_PRELUDE, allow_approved_limits=False) == []
+
+    # Algebraic compiler emits reflection _sound proofs instead of bare `check* ... = true := by decide`
+    sm_dynkin_payload = {
+        "cartan_type": "D5",
+        "subgroup_cartan": "A2 + A1 + U1",
+        "uv_dynkin_labels": [0, 0, 0, 0, 1],
+        "chiral_anomaly_terms": [
+            {"multiplicity": 1, "factor_weights": [[1, 0], [1]], "u1_charges": [{"p": 1, "q": 6}]},
+            {"multiplicity": 1, "factor_weights": [[0, 1], [0]], "u1_charges": [{"p": -2, "q": 3}]},
+            {"multiplicity": 1, "factor_weights": [[0, 1], [0]], "u1_charges": [{"p": 1, "q": 3}]},
+            {"multiplicity": 1, "factor_weights": [[0, 0], [1]], "u1_charges": [{"p": -1, "q": 2}]},
+            {"multiplicity": 1, "factor_weights": [[0, 0], [0]], "u1_charges": [{"p": 1, "q": 1}]},
+            {"multiplicity": 1, "factor_weights": [[0, 0], [0]], "u1_charges": [{"p": 0, "q": 1}]},
+        ],
+    }
+    bundle = compile_algebraic_spec_obligations(sm_dynkin_payload)
+    assert scan_lean_source_static(bundle.lean_source, allow_approved_limits=False) == []
+    for sound_thm in (
+        "PhysicsBlackboard.validSpectrum_sound",
+        "PhysicsBlackboard.checkCubicNonAbelian_sound",
+        "PhysicsBlackboard.checkMixedGaugeU1_sound",
+        "PhysicsBlackboard.checkCubicU1_sound",
+        "PhysicsBlackboard.checkMixedGravU1_sound",
+        "PhysicsBlackboard.checkWittenZ2_sound",
+        "PhysicsBlackboard.irrepDim? algebraic_uv_factor [0, 0, 0, 0, 1] = some algebraic_uv_dim",
+    ):
+        assert sound_thm in bundle.lean_source
+    assert "checkCubicNonAbelian algebraic_gauge_factors algebraic_chiral_spectrum = true := by decide" not in bundle.lean_source
+

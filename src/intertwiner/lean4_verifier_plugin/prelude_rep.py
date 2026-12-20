@@ -1,18 +1,21 @@
 from __future__ import annotations
 
+from .prelude_rep_rat import LEAN4_REP_RAT_SOUNDNESS
+from .prelude_rep_sound import LEAN4_REP_SOUNDNESS
+
 # =============================================================================
 # Lean 4 Zero-Mathlib Classical Lie Algebra Representation & 5-Channel Anomaly Prelude
 # =============================================================================
 # Computes directly from Bourbaki Dynkin labels for classical simple Lie algebras
 # A_n (n >= 1), B_n (n >= 1), C_n (n >= 1), D_n (n >= 3):
-#   - Exact Weyl dimension dim(lambda)
+#   - Exact Weyl dimension dim(lambda) with checked exact divisibility (`exactDiv`)
 #   - Exact doubled Dynkin index 2*T(lambda) (normalized 2*T(fund SU(N)) = 1)
 #   - Exact Okubo / Banks-Georgi cubic anomaly A(lambda) for A_{n >= 2} & D_3 = A_3
 #   - Exact Witten Z2 global anomaly parity (2*T mod 2) for A_1, B_1, B_2, C_n
 #   - All 5 4D anomaly channels for reductive groups G = prod_a G_a x U(1)^t:
 #       [G_a]^3, [G_a]^2 U(1)_u, U(1)_u U(1)_v U(1)_w, [Grav]^2 U(1)_u, Witten Z2
 
-LEAN4_REP_PRELUDE = r"""
+_LEAN4_REP_DEFS = r"""
 -- ============================================================================
 -- Classical Representation Theory & 5-Channel 4D Anomaly Certification Engine
 -- ============================================================================
@@ -40,6 +43,9 @@ structure ChiralTerm where
   u1 : List RatPair
   deriving DecidableEq, Repr
 
+def exactDiv (num den : Int) : Option Int :=
+  if den > 0 && num % den == 0 then some (num / den) else none
+
 def ratNorm (p q : Int) : RatPair :=
   if q == 0 then { p := 0, q := 0 }
   else
@@ -49,6 +55,15 @@ def ratNorm (p q : Int) : RatPair :=
     if g > 1 then { p := p' / g, q := q' / g } else { p := p', q := q' }
 
 def ratZero : RatPair := { p := 0, q := 1 }
+
+def ratAddRaw (a b : RatPair) : RatPair :=
+  { p := a.p * b.q + b.p * a.q, q := a.q * b.q }
+
+def ratMulRaw (a b : RatPair) : RatPair :=
+  { p := a.p * b.p, q := a.q * b.q }
+
+def ratScaleRaw (k : Int) (a : RatPair) : RatPair :=
+  { p := k * a.p, q := a.q }
 
 def ratAdd (a b : RatPair) : RatPair :=
   ratNorm (a.p * b.q + b.p * a.q) (a.q * b.q)
@@ -61,6 +76,9 @@ def ratScaleInt (k : Int) (a : RatPair) : RatPair :=
 
 def ratIsZero (a : RatPair) : Bool :=
   a.q > 0 && a.p == 0
+
+def ratEq (a b : RatPair) : Bool :=
+  a.q > 0 && b.q > 0 && a.p * b.q == b.p * a.q
 
 def validSimpleFactor (f : SimpleFactor) : Bool :=
   match f.family with
@@ -99,80 +117,98 @@ def descStepInts : Nat → Int → Int → List Int
   | 0, _, _ => []
   | k + 1, start, step => start :: descStepInts k (start - step) step
 
-def weylDimA (n : Nat) (lam : List Nat) : Int :=
-  let bigN := n + 1
-  let ps := (suffixSums lam).map Int.ofNat ++ [0]
-  let rho := descStepInts bigN (Int.ofNat n) 1
-  let shifted := zipAddInt ps rho
-  let num := pairProd (fun x y => x - y) shifted
-  let den := pairProd (fun x y => x - y) rho
-  if den == 0 then 0 else num / den
-
-def doubledDynkinA (n : Nat) (lam : List Nat) : Int :=
-  let bigN := Int.ofNat (n + 1)
-  let d := weylDimA n lam
-  let ps := (suffixSums lam).map Int.ofNat ++ [0]
-  let s1 := listSumInt ps
-  let s2 := listSumInt (ps.map (fun x => x * x))
-  let twoRho := descStepInts (n + 1) (Int.ofNat n) 2
-  let sRho := listSumInt (List.zipWith (fun a b => a * b) twoRho ps)
-  let num := d * (bigN * (s2 + sRho) - s1 * s1)
-  let den := bigN * (bigN * bigN - 1)
-  if den == 0 then 0 else num / den
-
-def cubicAnomalyA (n : Nat) (lam : List Nat) : Int :=
-  if n < 2 then 0
+def weylDimA? (n : Nat) (lam : List Nat) : Option Int :=
+  if n == 0 || lam.length != n then none
   else
-    let bigN := Int.ofNat (n + 1)
-    let d := weylDimA n lam
+    let bigN := n + 1
     let ps := (suffixSums lam).map Int.ofNat ++ [0]
-    let rho := descStepInts (n + 1) (Int.ofNat n) 1
-    let ls := zipAddInt ps rho
-    let lSum := listSumInt ls
-    let centered := ls.map (fun x => bigN * x - lSum)
-    let s3 := listSumInt (centered.map (fun x => x * x * x))
-    let num := 2 * d * s3
-    let den := bigN * bigN * (bigN * bigN - 1) * (bigN * bigN - 4)
-    if den == 0 then 0 else num / den
+    let rho := descStepInts bigN (Int.ofNat n) 1
+    let shifted := zipAddInt ps rho
+    let num := pairProd (fun x y => x - y) shifted
+    let den := pairProd (fun x y => x - y) rho
+    exactDiv num den
+
+def doubledDynkinA? (n : Nat) (lam : List Nat) : Option Int :=
+  match weylDimA? n lam with
+  | none => none
+  | some d =>
+    let bigN := Int.ofNat (n + 1)
+    let ps := (suffixSums lam).map Int.ofNat ++ [0]
+    let s1 := listSumInt ps
+    let s2 := listSumInt (ps.map (fun x => x * x))
+    let twoRho := descStepInts (n + 1) (Int.ofNat n) 2
+    let sRho := listSumInt (List.zipWith (fun a b => a * b) twoRho ps)
+    let num := d * (bigN * (s2 + sRho) - s1 * s1)
+    let den := bigN * (bigN * bigN - 1)
+    exactDiv num den
+
+def cubicAnomalyA? (n : Nat) (lam : List Nat) : Option Int :=
+  if n == 0 || lam.length != n then none
+  else if n < 2 then some 0
+  else
+    match weylDimA? n lam with
+    | none => none
+    | some d =>
+      let bigN := Int.ofNat (n + 1)
+      let ps := (suffixSums lam).map Int.ofNat ++ [0]
+      let rho := descStepInts (n + 1) (Int.ofNat n) 1
+      let ls := zipAddInt ps rho
+      let lSum := listSumInt ls
+      let centered := ls.map (fun x => bigN * x - lSum)
+      let s3 := listSumInt (centered.map (fun x => x * x * x))
+      let num := 2 * d * s3
+      let den := bigN * bigN * (bigN * bigN - 1) * (bigN * bigN - 4)
+      exactDiv num den
 
 def orthDoubledB (n : Nat) (lam : List Nat) : List Int :=
   let last := Int.ofNat (lam.getD (n - 1) 0)
   let body := (suffixSums (lam.take (n - 1))).map (fun s => 2 * Int.ofNat s + last)
   body ++ [last]
 
-def weylDimB (n : Nat) (lam : List Nat) : Int :=
-  let w := orthDoubledB n lam
-  let r := descStepInts n (Int.ofNat (2 * n - 1)) 2
-  let u := zipAddInt w r
-  let num := listProdInt u * pairProd (fun x y => (x - y) * (x + y)) u
-  let den := listProdInt r * pairProd (fun x y => (x - y) * (x + y)) r
-  if den == 0 then 0 else num / den
-
-def doubledDynkinB (n : Nat) (lam : List Nat) : Int :=
-  if n == 1 then doubledDynkinA 1 lam
+def weylDimB? (n : Nat) (lam : List Nat) : Option Int :=
+  if n == 0 || lam.length != n then none
   else
-    let d := weylDimB n lam
     let w := orthDoubledB n lam
     let r := descStepInts n (Int.ofNat (2 * n - 1)) 2
-    let dot := casimirDotInt w r
-    let den := 4 * Int.ofNat n * Int.ofNat (2 * n + 1)
-    if den == 0 then 0 else (d * dot) / den
+    let u := zipAddInt w r
+    let num := listProdInt u * pairProd (fun x y => (x - y) * (x + y)) u
+    let den := listProdInt r * pairProd (fun x y => (x - y) * (x + y)) r
+    exactDiv num den
 
-def weylDimC (n : Nat) (lam : List Nat) : Int :=
-  let v := (suffixSums lam).map Int.ofNat
-  let r := descStepInts n (Int.ofNat n) 1
-  let u := zipAddInt v r
-  let num := listProdInt u * pairProd (fun x y => (x - y) * (x + y)) u
-  let den := listProdInt r * pairProd (fun x y => (x - y) * (x + y)) r
-  if den == 0 then 0 else num / den
+def doubledDynkinB? (n : Nat) (lam : List Nat) : Option Int :=
+  if n == 0 || lam.length != n then none
+  else if n == 1 then doubledDynkinA? 1 lam
+  else
+    match weylDimB? n lam with
+    | none => none
+    | some d =>
+      let w := orthDoubledB n lam
+      let r := descStepInts n (Int.ofNat (2 * n - 1)) 2
+      let dot := casimirDotInt w r
+      let den := 4 * Int.ofNat n * Int.ofNat (2 * n + 1)
+      exactDiv (d * dot) den
 
-def doubledDynkinC (n : Nat) (lam : List Nat) : Int :=
-  let d := weylDimC n lam
-  let v := (suffixSums lam).map Int.ofNat
-  let r := descStepInts n (Int.ofNat n) 1
-  let dot := casimirDotInt v r
-  let den := 2 * Int.ofNat n * Int.ofNat (2 * n + 1)
-  if den == 0 then 0 else (d * dot) / den
+def weylDimC? (n : Nat) (lam : List Nat) : Option Int :=
+  if n == 0 || lam.length != n then none
+  else
+    let v := (suffixSums lam).map Int.ofNat
+    let r := descStepInts n (Int.ofNat n) 1
+    let u := zipAddInt v r
+    let num := listProdInt u * pairProd (fun x y => (x - y) * (x + y)) u
+    let den := listProdInt r * pairProd (fun x y => (x - y) * (x + y)) r
+    exactDiv num den
+
+def doubledDynkinC? (n : Nat) (lam : List Nat) : Option Int :=
+  if n == 0 || lam.length != n then none
+  else
+    match weylDimC? n lam with
+    | none => none
+    | some d =>
+      let v := (suffixSums lam).map Int.ofNat
+      let r := descStepInts n (Int.ofNat n) 1
+      let dot := casimirDotInt v r
+      let den := 2 * Int.ofNat n * Int.ofNat (2 * n + 1)
+      exactDiv (d * dot) den
 
 def orthDoubledD (n : Nat) (lam : List Nat) : List Int :=
   let a := Int.ofNat (lam.getD (n - 2) 0)
@@ -180,50 +216,70 @@ def orthDoubledD (n : Nat) (lam : List Nat) : List Int :=
   let body := (suffixSums (lam.take (n - 2))).map (fun s => 2 * Int.ofNat s + a + b)
   body ++ [a + b, b - a]
 
-def weylDimD (n : Nat) (lam : List Nat) : Int :=
-  let w := orthDoubledD n lam
-  let r := descStepInts n (Int.ofNat (2 * n - 2)) 2
-  let u := zipAddInt w r
-  let num := pairProd (fun x y => (x - y) * (x + y)) u
-  let den := pairProd (fun x y => (x - y) * (x + y)) r
-  if den == 0 then 0 else num / den
+def weylDimD? (n : Nat) (lam : List Nat) : Option Int :=
+  if n < 3 || lam.length != n then none
+  else
+    let w := orthDoubledD n lam
+    let r := descStepInts n (Int.ofNat (2 * n - 2)) 2
+    let u := zipAddInt w r
+    let num := pairProd (fun x y => (x - y) * (x + y)) u
+    let den := pairProd (fun x y => (x - y) * (x + y)) r
+    exactDiv num den
 
-def doubledDynkinD (n : Nat) (lam : List Nat) : Int :=
-  let d := weylDimD n lam
-  let w := orthDoubledD n lam
-  let r := descStepInts n (Int.ofNat (2 * n - 2)) 2
-  let dot := casimirDotInt w r
-  let den := 4 * Int.ofNat n * Int.ofNat (2 * n - 1)
-  if den == 0 then 0 else (d * dot) / den
+def doubledDynkinD? (n : Nat) (lam : List Nat) : Option Int :=
+  if n < 3 || lam.length != n then none
+  else
+    match weylDimD? n lam with
+    | none => none
+    | some d =>
+      let w := orthDoubledD n lam
+      let r := descStepInts n (Int.ofNat (2 * n - 2)) 2
+      let dot := casimirDotInt w r
+      let den := 4 * Int.ofNat n * Int.ofNat (2 * n - 1)
+      exactDiv (d * dot) den
 
-def irrepDim (f : SimpleFactor) (lam : List Nat) : Int :=
-  if !validSimpleFactor f || lam.length != f.rank then 0
+def irrepDim? (f : SimpleFactor) (lam : List Nat) : Option Int :=
+  if !validSimpleFactor f || lam.length != f.rank then none
   else
     match f.family with
-    | .A => weylDimA f.rank lam
-    | .B => weylDimB f.rank lam
-    | .C => weylDimC f.rank lam
-    | .D => weylDimD f.rank lam
+    | .A => weylDimA? f.rank lam
+    | .B => weylDimB? f.rank lam
+    | .C => weylDimC? f.rank lam
+    | .D => weylDimD? f.rank lam
 
-def irrepDoubledDynkin (f : SimpleFactor) (lam : List Nat) : Int :=
-  if !validSimpleFactor f || lam.length != f.rank then 0
+def irrepDoubledDynkin? (f : SimpleFactor) (lam : List Nat) : Option Int :=
+  if !validSimpleFactor f || lam.length != f.rank then none
   else
     match f.family with
-    | .A => doubledDynkinA f.rank lam
-    | .B => doubledDynkinB f.rank lam
-    | .C => doubledDynkinC f.rank lam
-    | .D => doubledDynkinD f.rank lam
+    | .A => doubledDynkinA? f.rank lam
+    | .B => doubledDynkinB? f.rank lam
+    | .C => doubledDynkinC? f.rank lam
+    | .D => doubledDynkinD? f.rank lam
 
-def irrepCubicAnomaly (f : SimpleFactor) (lam : List Nat) : Int :=
-  if !validSimpleFactor f || lam.length != f.rank then 0
+def irrepCubicAnomaly? (f : SimpleFactor) (lam : List Nat) : Option Int :=
+  if !validSimpleFactor f || lam.length != f.rank then none
   else
     match f.family with
-    | .A => cubicAnomalyA f.rank lam
+    | .A => cubicAnomalyA? f.rank lam
     | .D =>
       if f.rank == 3 then
-        cubicAnomalyA 3 [lam.getD 1 0, lam.getD 0 0, lam.getD 2 0]
-      else 0
-    | _ => 0
+        cubicAnomalyA? 3 [lam.getD 1 0, lam.getD 0 0, lam.getD 2 0]
+      else some 0
+    | _ => some 0
+
+def irrepDim (f : SimpleFactor) (lam : List Nat) : Int :=
+  (irrepDim? f lam).getD 0
+
+def irrepDoubledDynkin (f : SimpleFactor) (lam : List Nat) : Int :=
+  (irrepDoubledDynkin? f lam).getD 0
+
+def irrepCubicAnomaly (f : SimpleFactor) (lam : List Nat) : Int :=
+  (irrepCubicAnomaly? f lam).getD 0
+
+def validIrrepExact (f : SimpleFactor) (lam : List Nat) : Bool :=
+  match irrepDim? f lam, irrepDoubledDynkin? f lam, irrepCubicAnomaly? f lam with
+  | some d, some _, some _ => d > 0
+  | _, _, _ => false
 
 def hasWittenZ2 (f : SimpleFactor) : Bool :=
   match f.family with
@@ -244,17 +300,21 @@ def otherFactorsDim (dims : List Int) (skipIdx : Nat) : Int :=
     | d :: ds => (if idx == skipIdx then 1 else d) * go (idx + 1) ds
   go 0 dims
 
+def validFactorWeights (factors : List SimpleFactor) (terms : List ChiralTerm) : Bool :=
+  factors.all validSimpleFactor
+  && terms.all (fun t =>
+    t.weights.length == factors.length
+    && (List.zipWith (fun f w => w.length == f.rank && validIrrepExact f w) factors t.weights).all id)
+
+def validU1Charges (nU1 : Nat) (terms : List ChiralTerm) : Bool :=
+  terms.all (fun t => t.u1.length == nU1 && t.u1.all (fun q => q.q > 0))
+
 def validSpectrum (factors : List SimpleFactor) (nU1 : Nat) (terms : List ChiralTerm) : Bool :=
   !terms.isEmpty
   && (factors.length > 0 || nU1 > 0)
-  && factors.all validSimpleFactor
-  && terms.all (fun t =>
-    t.mult > 0
-    && t.weights.length == factors.length
-    && t.u1.length == nU1
-    && t.u1.all (fun q => q.q > 0)
-    && (List.zipWith (fun f w => w.length == f.rank) factors t.weights).all id
-    && termTotalDim factors t > 0)
+  && validFactorWeights factors terms
+  && validU1Charges nU1 terms
+  && terms.all (fun t => t.mult > 0 && termTotalDim factors t > 0)
 
 def spectrumTotalDim (factors : List SimpleFactor) (terms : List ChiralTerm) : Int :=
   terms.foldl (fun acc t => acc + Int.ofNat t.mult * termTotalDim factors t) 0
@@ -275,6 +335,15 @@ def mixedGaugeU1Sum (factors : List SimpleFactor) (terms : List ChiralTerm) (a u
     let coeff := Int.ofNat t.mult * irrepDoubledDynkin fac w * otherFactorsDim dims a
     ratAdd acc (ratScaleInt coeff q)) ratZero
 
+def mixedGaugeU1SumRaw (factors : List SimpleFactor) (terms : List ChiralTerm) (a u : Nat) : RatPair :=
+  let fac := factors.getD a { family := .A, rank := 0 }
+  terms.foldl (fun acc t =>
+    let dims := termFactorDims factors t.weights
+    let w := t.weights.getD a []
+    let q := t.u1.getD u ratZero
+    let coeff := Int.ofNat t.mult * irrepDoubledDynkin fac w * otherFactorsDim dims a
+    ratAddRaw acc (ratScaleRaw coeff q)) ratZero
+
 def cubicU1Sum (factors : List SimpleFactor) (terms : List ChiralTerm) (u v w : Nat) : RatPair :=
   terms.foldl (fun acc t =>
     let d := termTotalDim factors t
@@ -284,11 +353,26 @@ def cubicU1Sum (factors : List SimpleFactor) (terms : List ChiralTerm) (u v w : 
     let q3 := ratMul (ratMul qu qv) qw
     ratAdd acc (ratScaleInt (Int.ofNat t.mult * d) q3)) ratZero
 
+def cubicU1SumRaw (factors : List SimpleFactor) (terms : List ChiralTerm) (u v w : Nat) : RatPair :=
+  terms.foldl (fun acc t =>
+    let d := termTotalDim factors t
+    let qu := t.u1.getD u ratZero
+    let qv := t.u1.getD v ratZero
+    let qw := t.u1.getD w ratZero
+    let q3 := ratMulRaw (ratMulRaw qu qv) qw
+    ratAddRaw acc (ratScaleRaw (Int.ofNat t.mult * d) q3)) ratZero
+
 def mixedGravU1Sum (factors : List SimpleFactor) (terms : List ChiralTerm) (u : Nat) : RatPair :=
   terms.foldl (fun acc t =>
     let d := termTotalDim factors t
     let qu := t.u1.getD u ratZero
     ratAdd acc (ratScaleInt (Int.ofNat t.mult * d) qu)) ratZero
+
+def mixedGravU1SumRaw (factors : List SimpleFactor) (terms : List ChiralTerm) (u : Nat) : RatPair :=
+  terms.foldl (fun acc t =>
+    let d := termTotalDim factors t
+    let qu := t.u1.getD u ratZero
+    ratAddRaw acc (ratScaleRaw (Int.ofNat t.mult * d) qu)) ratZero
 
 def wittenZ2Sum (factors : List SimpleFactor) (terms : List ChiralTerm) (a : Nat) : Int :=
   let fac := factors.getD a { family := .A, rank := 0 }
@@ -303,23 +387,31 @@ def allNatBelow (n : Nat) (p : Nat → Bool) : Bool :=
   (List.range n).all p
 
 def checkCubicNonAbelian (factors : List SimpleFactor) (terms : List ChiralTerm) : Bool :=
-  allNatBelow factors.length (fun a => cubicNonAbelianSum factors terms a == 0)
+  validFactorWeights factors terms
+  && allNatBelow factors.length (fun a => cubicNonAbelianSum factors terms a == 0)
 
 def checkMixedGaugeU1 (factors : List SimpleFactor) (nU1 : Nat) (terms : List ChiralTerm) : Bool :=
-  allNatBelow factors.length (fun a =>
+  validFactorWeights factors terms
+  && validU1Charges nU1 terms
+  && allNatBelow factors.length (fun a =>
     allNatBelow nU1 (fun u => ratIsZero (mixedGaugeU1Sum factors terms a u)))
 
 def checkCubicU1 (factors : List SimpleFactor) (nU1 : Nat) (terms : List ChiralTerm) : Bool :=
-  allNatBelow nU1 (fun u =>
+  validFactorWeights factors terms
+  && validU1Charges nU1 terms
+  && allNatBelow nU1 (fun u =>
     allNatBelow nU1 (fun v =>
       allNatBelow nU1 (fun w =>
         ratIsZero (cubicU1Sum factors terms u v w))))
 
 def checkMixedGravU1 (factors : List SimpleFactor) (nU1 : Nat) (terms : List ChiralTerm) : Bool :=
-  allNatBelow nU1 (fun u => ratIsZero (mixedGravU1Sum factors terms u))
+  validFactorWeights factors terms
+  && validU1Charges nU1 terms
+  && allNatBelow nU1 (fun u => ratIsZero (mixedGravU1Sum factors terms u))
 
 def checkWittenZ2 (factors : List SimpleFactor) (terms : List ChiralTerm) : Bool :=
-  allNatBelow factors.length (fun a =>
+  validFactorWeights factors terms
+  && allNatBelow factors.length (fun a =>
     let fac := factors.getD a { family := .A, rank := 0 }
     if hasWittenZ2 fac then (wittenZ2Sum factors terms a % 2) == 0 else true)
 
@@ -330,69 +422,8 @@ def allFiveAnomaliesCancel (factors : List SimpleFactor) (nU1 : Nat) (terms : Li
   && checkCubicU1 factors nU1 terms
   && checkMixedGravU1 factors nU1 terms
   && checkWittenZ2 factors terms
-
--- ============================================================================
--- Positive & Negative #guard Regression Suite for Representation & Anomaly Engine
--- ============================================================================
-
--- Classical dimensions, Dynkin indices & Okubo cubic anomalies
-#guard irrepDim { family := .A, rank := 2 } [1, 0] == 3
-#guard irrepDim { family := .A, rank := 4 } [0, 0, 0, 1] == 5
-#guard irrepDim { family := .A, rank := 4 } [0, 1, 0, 0] == 10
-#guard irrepDim { family := .D, rank := 5 } [0, 0, 0, 0, 1] == 16
-#guard irrepDim { family := .B, rank := 2 } [0, 1] == 4
-#guard irrepDim { family := .C, rank := 3 } [1, 0, 0] == 6
-#guard irrepDoubledDynkin { family := .A, rank := 1 } [1] == 1
-#guard irrepDoubledDynkin { family := .B, rank := 2 } [0, 1] == 1
-#guard irrepDoubledDynkin { family := .C, rank := 3 } [1, 0, 0] == 1
-#guard irrepDoubledDynkin { family := .D, rank := 5 } [0, 0, 0, 0, 1] == 4
-#guard irrepCubicAnomaly { family := .A, rank := 2 } [1, 0] == 1
-#guard irrepCubicAnomaly { family := .A, rank := 2 } [0, 1] == -1
-#guard irrepCubicAnomaly { family := .A, rank := 4 } [0, 0, 0, 1] == -1
-#guard irrepCubicAnomaly { family := .A, rank := 4 } [0, 1, 0, 0] == 1
-#guard irrepCubicAnomaly { family := .D, rank := 3 } [0, 1, 0] == 1
-#guard irrepCubicAnomaly { family := .D, rank := 3 } [0, 0, 1] == -1
-
--- Positive: 1 generation of Standard Model (SU(3)_C x SU(2)_L x U(1)_Y) from Dynkin labels
-#guard
-  let smFactors : List SimpleFactor := [{ family := .A, rank := 2 }, { family := .A, rank := 1 }]
-  let smGen : List ChiralTerm := [
-    { mult := 1, weights := [[1, 0], [1]], u1 := [{ p := 1, q := 6 }] },
-    { mult := 1, weights := [[0, 1], [0]], u1 := [{ p := -2, q := 3 }] },
-    { mult := 1, weights := [[0, 1], [0]], u1 := [{ p := 1, q := 3 }] },
-    { mult := 1, weights := [[0, 0], [1]], u1 := [{ p := -1, q := 2 }] },
-    { mult := 1, weights := [[0, 0], [0]], u1 := [{ p := 1, q := 1 }] },
-    { mult := 1, weights := [[0, 0], [0]], u1 := [{ p := 0, q := 1 }] }
-  ]
-  allFiveAnomaliesCancel smFactors 1 smGen && spectrumTotalDim smFactors smGen == 16
-
--- Positive: SU(5) 5bar + 10 + 1
-#guard
-  let su5 : List SimpleFactor := [{ family := .A, rank := 4 }]
-  let su5Gen : List ChiralTerm := [
-    { mult := 1, weights := [[0, 0, 0, 1]], u1 := [] },
-    { mult := 1, weights := [[0, 1, 0, 0]], u1 := [] },
-    { mult := 1, weights := [[0, 0, 0, 0]], u1 := [] }
-  ]
-  allFiveAnomaliesCancel su5 0 su5Gen && spectrumTotalDim su5 su5Gen == 16
-
--- Positive: SO(10) 16 spinor
-#guard
-  let so10 : List SimpleFactor := [{ family := .D, rank := 5 }]
-  let spin16 : List ChiralTerm := [{ mult := 1, weights := [[0, 0, 0, 0, 1]], u1 := [] }]
-  allFiveAnomaliesCancel so10 0 spin16 && spectrumTotalDim so10 spin16 == 16
-
--- Negative: single SU(2) doublet fails Witten Z2 anomaly
-#guard
-  let su2 : List SimpleFactor := [{ family := .A, rank := 1 }]
-  let oneDoublet : List ChiralTerm := [{ mult := 1, weights := [[1]], u1 := [] }]
-  !allFiveAnomaliesCancel su2 0 oneDoublet && !checkWittenZ2 su2 oneDoublet
-
--- Negative: SM terms attached to A1 (wrong gauge group) rejected by validSpectrum
-#guard
-  let fakeA1 : List SimpleFactor := [{ family := .A, rank := 1 }]
-  let smTerm : List ChiralTerm := [{ mult := 1, weights := [[1, 0], [1]], u1 := [{ p := 1, q := 6 }] }]
-  !allFiveAnomaliesCancel fakeA1 0 smTerm
 """
+
+LEAN4_REP_PRELUDE = _LEAN4_REP_DEFS + "\n" + LEAN4_REP_RAT_SOUNDNESS + "\n" + LEAN4_REP_SOUNDNESS
 
 __all__ = ["LEAN4_REP_PRELUDE"]

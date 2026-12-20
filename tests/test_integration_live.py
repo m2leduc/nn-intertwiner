@@ -1331,3 +1331,109 @@ def test_review_levi_branching() -> None:
     ]
     with pytest.raises(ValueError, match="deleted root yields a different subgroup"):
         check_lie_branching("A3", "A2 + U1", 2, [1, 0, 0])
+
+
+@pytest.mark.lean4
+def test_live_prelude_rep_exact_divisibility_soundness_and_lake_audit(tmp_path: Path) -> None:
+    """MJ-16 live gate: exactDiv negative control (den ∤ num), _sound theorems & Gate 1-3 Lake audit."""
+    import subprocess
+
+    from intertwiner.lean4_verifier_plugin import (
+        LEAN4_CORE_PRELUDE,
+        LEAN4_PUBLICATION_AUDITOR_SOURCE,
+        LEAN_TOOLCHAIN,
+        STRICT_LEAN_CLI_FLAGS,
+        Lean4VerifierPlugin,
+        compile_algebraic_spec_obligations,
+        render_lakefile_toml,
+        verify_lake_project,
+    )
+
+    sm_payload = {
+        "cartan_type": "D5",
+        "subgroup_cartan": "A2 + A1 + U1",
+        "uv_dynkin_labels": [0, 0, 0, 0, 1],
+        "chiral_anomaly_terms": [
+            {"multiplicity": 1, "factor_weights": [[1, 0], [1]], "u1_charges": [{"p": 1, "q": 6}]},
+            {"multiplicity": 1, "factor_weights": [[0, 1], [0]], "u1_charges": [{"p": -2, "q": 3}]},
+            {"multiplicity": 1, "factor_weights": [[0, 1], [0]], "u1_charges": [{"p": 1, "q": 3}]},
+            {"multiplicity": 1, "factor_weights": [[0, 0], [1]], "u1_charges": [{"p": -1, "q": 2}]},
+            {"multiplicity": 1, "factor_weights": [[0, 0], [0]], "u1_charges": [{"p": 1, "q": 1}]},
+            {"multiplicity": 1, "factor_weights": [[0, 0], [0]], "u1_charges": [{"p": 0, "q": 1}]},
+        ],
+    }
+
+    # 1. Per-artifact Lean 4 verification upgrades SM Dynkin-label _sound obligations to FORMALLY_PROVEN
+    plugin = Lean4VerifierPlugin()
+    res = plugin.verify_artifact(
+        canonical_hash="f" * 64,
+        artifact_kind="ALGEBRAIC_SPEC",
+        payload=sm_payload,
+        current_epistemic_state="SYMBOLIC_PASS",
+    )
+    assert res.verdict == "PASS", res.counterexample_witness
+    assert res.granted_state == "FORMALLY_PROVEN"
+
+    # 2. Negative control: den ∤ num (7 / 3 truncates to 2, but exactDiv 7 3 must reject some 2)
+    neg_file = tmp_path / "NegExactDiv.lean"
+    neg_file.write_text(
+        LEAN4_CORE_PRELUDE
+        + "\ntheorem forged_trunc_div : PhysicsBlackboard.exactDiv 7 3 = some 2 := by decide\n",
+        encoding="utf-8",
+    )
+    neg_proc = subprocess.run(
+        ["lean", *STRICT_LEAN_CLI_FLAGS, str(neg_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert neg_proc.returncode != 0
+
+    # 3. Full Lake Gate 1-3 audit (including PublicationAudit strict_guards junk-value check)
+    bundle = compile_algebraic_spec_obligations(sm_payload)
+    lake_dir = tmp_path / "rep_sound_lake"
+    lib_dir = lake_dir / "IntertwinerProofs"
+    audit_dir = lake_dir / "Audit"
+    lib_dir.mkdir(parents=True)
+    audit_dir.mkdir(parents=True)
+    (lake_dir / "lean-toolchain").write_text(f"{LEAN_TOOLCHAIN}\n", encoding="utf-8")
+    (lake_dir / "lakefile.toml").write_text(
+        render_lakefile_toml(lib_name="IntertwinerProofs", include_auditor=True),
+        encoding="utf-8",
+    )
+    (lib_dir / "CorePrelude.lean").write_text(LEAN4_CORE_PRELUDE, encoding="utf-8")
+
+    # Strip the embedded prelude and #print axioms from the standalone artifact source into a Lake module
+    body_lines = [
+        line
+        for line in bundle.lean_source[len(LEAN4_CORE_PRELUDE) :].splitlines()
+        if not line.strip().startswith("#print axioms")
+    ]
+    mod_src = (
+        "import IntertwinerProofs.CorePrelude\n\n"
+        "namespace IntertwinerProof_sm_dynkin\n\n"
+        + "\n".join(body_lines)
+        + "\n\nend IntertwinerProof_sm_dynkin\n"
+    )
+    (lib_dir / "SmDynkin.lean").write_text(mod_src, encoding="utf-8")
+    (lake_dir / "IntertwinerProofs.lean").write_text(
+        "import IntertwinerProofs.CorePrelude\nimport IntertwinerProofs.SmDynkin\n",
+        encoding="utf-8",
+    )
+    (lake_dir / "AuditAxioms.lean").write_text(
+        "import IntertwinerProofs\n"
+        + "\n".join(f"#print axioms IntertwinerProof_sm_dynkin.{t}" for t in bundle.theorem_names)
+        + "\n",
+        encoding="utf-8",
+    )
+    (audit_dir / "PublicationAudit.lean").write_text(LEAN4_PUBLICATION_AUDITOR_SOURCE, encoding="utf-8")
+
+    report = verify_lake_project(lake_dir, paranoid=False, strict_toolchain=True)
+    assert report["ok"] is True, report
+    assert report["gates"]["gate1_static"]["ok"] is True
+    assert report["gates"]["gate2_build"]["ok"] is True
+    gate3 = report["gates"]["gate3_audit"]
+    assert gate3["ok"] is True
+    assert gate3["native_audit"]["forbidden_axioms"] == {}
+    assert gate3["native_audit"]["junk_value_findings"] == []
+

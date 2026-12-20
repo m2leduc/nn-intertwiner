@@ -316,6 +316,11 @@ class Lean4VerifierPlugin:
                 elapsed_ms=int((time.perf_counter() - t0) * 1000),
             )
 
+        # Provenance boundary: legacy pre-computed scalar anomaly-sum specs trust externally
+        # supplied per-multiplet invariants and therefore require a SYMBOLIC_PASS GAP/SLA parent.
+        # Dynkin-label spectra bypass this gate because `prelude_rep.py` evaluates Bourbaki
+        # Weyl/Dynkin/Okubo invariants inside Lean (exact-divisibility + reflection soundness);
+        # UV->IR branching provenance itself remains anchored by GAP/SLA when parent chains exist.
         if artifact_kind == "ALGEBRAIC_SPEC" and require_gap_provenance and not has_dynkin_label_spectrum(payload):
             has_gap_parent = any(
                 str(p.get("epistemic_state", "")) in ("SYMBOLIC_PASS", "FORMALLY_PROVEN")
@@ -338,8 +343,9 @@ class Lean4VerifierPlugin:
                     counterexample_witness={
                         "violation": "MISSING_GAP_SLA_PROVENANCE",
                         "detail": (
-                            "ALGEBRAIC_SPEC FORMALLY_PROVEN promotion requires a SYMBOLIC_PASS "
-                            "GAP/SLA parent artifact until Dynkin-label invariants are derived in Lean."
+                            "Legacy scalar ALGEBRAIC_SPEC FORMALLY_PROVEN promotion requires a "
+                            "SYMBOLIC_PASS GAP/SLA parent artifact (or an explicit Dynkin-label "
+                            "spectrum certified via prelude_rep.py)."
                         ),
                     },
                     elapsed_ms=int((time.perf_counter() - t0) * 1000),

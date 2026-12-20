@@ -220,40 +220,79 @@ def compile_dynkin_anomaly_blocks(
     theorems: list[str] = []
     axioms: list[str] = []
 
+    pb = "PhysicsBlackboard"
+    gf, nu, cs = "algebraic_gauge_factors", "algebraic_n_u1", "algebraic_chiral_spectrum"
     checks = [
         (
             "algebraic_dynkin_spectrum_valid",
-            "PhysicsBlackboard.validSpectrum algebraic_gauge_factors algebraic_n_u1 algebraic_chiral_spectrum = true",
+            (
+                f"{cs} ≠ [] ∧ ({gf}.length > 0 ∨ {nu} > 0) ∧ "
+                f"(∀ f ∈ {gf}, {pb}.validSimpleFactor f = true) ∧ "
+                f"(∀ t ∈ {cs}, t.mult > 0 ∧ t.weights.length = {gf}.length ∧ t.u1.length = {nu} ∧ "
+                f"(∀ q ∈ t.u1, q.Valid) ∧ (∀ a, a < {gf}.length → "
+                f"let fac := {gf}.getD a {{ family := .A, rank := 0 }}; let w := t.weights.getD a []; "
+                f"w.length = fac.rank ∧ ∃ d t2 cub, {pb}.irrepDim? fac w = some d ∧ d > 0 ∧ "
+                f"{pb}.irrepDoubledDynkin? fac w = some t2 ∧ {pb}.irrepCubicAnomaly? fac w = some cub) ∧ "
+                f"{pb}.termTotalDim {gf} t > 0)"
+            ),
+            f"{pb}.validSpectrum_sound {gf} {nu} {cs} (by decide)",
             "LEAN4_DYNKIN_SPECTRUM_VALID",
         ),
         (
             "algebraic_dynkin_cubic_nonabelian_zero",
-            "PhysicsBlackboard.checkCubicNonAbelian algebraic_gauge_factors algebraic_chiral_spectrum = true",
+            (
+                f"{pb}.validFactorWeights {gf} {cs} = true ∧ "
+                f"(∀ a, a < {gf}.length → {pb}.cubicNonAbelianSum {gf} {cs} a = 0)"
+            ),
+            f"{pb}.checkCubicNonAbelian_sound {gf} {cs} (by decide)",
             "LEAN4_DYNKIN_CUBIC_NONABELIAN_ZERO",
         ),
         (
             "algebraic_dynkin_mixed_gauge_u1_zero",
-            "PhysicsBlackboard.checkMixedGaugeU1 algebraic_gauge_factors algebraic_n_u1 algebraic_chiral_spectrum = true",
+            (
+                f"{pb}.validFactorWeights {gf} {cs} = true ∧ {pb}.validU1Charges {nu} {cs} = true ∧ "
+                f"(∀ a u, a < {gf}.length → u < {nu} → "
+                f"({pb}.mixedGaugeU1Sum {gf} {cs} a u).Equiv {pb}.ratZero ∧ "
+                f"({pb}.mixedGaugeU1SumRaw {gf} {cs} a u).Equiv {pb}.ratZero)"
+            ),
+            f"{pb}.checkMixedGaugeU1_sound {gf} {nu} {cs} (by decide)",
             "LEAN4_DYNKIN_MIXED_GAUGE_U1_ZERO",
         ),
         (
             "algebraic_dynkin_cubic_u1_zero",
-            "PhysicsBlackboard.checkCubicU1 algebraic_gauge_factors algebraic_n_u1 algebraic_chiral_spectrum = true",
+            (
+                f"{pb}.validFactorWeights {gf} {cs} = true ∧ {pb}.validU1Charges {nu} {cs} = true ∧ "
+                f"(∀ u v w, u < {nu} → v < {nu} → w < {nu} → "
+                f"({pb}.cubicU1Sum {gf} {cs} u v w).Equiv {pb}.ratZero ∧ "
+                f"({pb}.cubicU1SumRaw {gf} {cs} u v w).Equiv {pb}.ratZero)"
+            ),
+            f"{pb}.checkCubicU1_sound {gf} {nu} {cs} (by decide)",
             "LEAN4_DYNKIN_CUBIC_U1_ZERO",
         ),
         (
             "algebraic_dynkin_mixed_grav_u1_zero",
-            "PhysicsBlackboard.checkMixedGravU1 algebraic_gauge_factors algebraic_n_u1 algebraic_chiral_spectrum = true",
+            (
+                f"{pb}.validFactorWeights {gf} {cs} = true ∧ {pb}.validU1Charges {nu} {cs} = true ∧ "
+                f"(∀ u, u < {nu} → ({pb}.mixedGravU1Sum {gf} {cs} u).Equiv {pb}.ratZero ∧ "
+                f"({pb}.mixedGravU1SumRaw {gf} {cs} u).Equiv {pb}.ratZero)"
+            ),
+            f"{pb}.checkMixedGravU1_sound {gf} {nu} {cs} (by decide)",
             "LEAN4_DYNKIN_MIXED_GRAV_U1_ZERO",
         ),
         (
             "algebraic_dynkin_witten_z2_zero",
-            "PhysicsBlackboard.checkWittenZ2 algebraic_gauge_factors algebraic_chiral_spectrum = true",
+            (
+                f"{pb}.validFactorWeights {gf} {cs} = true ∧ "
+                f"(∀ a, a < {gf}.length → "
+                f"{pb}.hasWittenZ2 ({gf}.getD a {{ family := .A, rank := 0 }}) = true → "
+                f"∃ k : Int, {pb}.wittenZ2Sum {gf} {cs} a = 2 * k)"
+            ),
+            f"{pb}.checkWittenZ2_sound {gf} {cs} (by decide)",
             "LEAN4_DYNKIN_WITTEN_Z2_ZERO",
         ),
     ]
-    for thm_name, prop_str, ax_name in checks:
-        blocks.append(f"theorem {thm_name} : {prop_str} := by decide")
+    for thm_name, prop_str, proof_str, ax_name in checks:
+        blocks.append(f"theorem {thm_name} :\n    {prop_str} :=\n  {proof_str}")
         blocks.append(f"#print axioms {thm_name}")
         theorems.append(thm_name)
         axioms.append(ax_name)
@@ -277,6 +316,7 @@ def compile_dynkin_anomaly_blocks(
             f"def algebraic_uv_dim : Int := PhysicsBlackboard.irrepDim algebraic_uv_factor {uv_lam_lean}",
             (
                 f"theorem {thm_dim} : "
+                f"PhysicsBlackboard.irrepDim? algebraic_uv_factor {uv_lam_lean} = some algebraic_uv_dim ∧ "
                 "PhysicsBlackboard.spectrumTotalDim algebraic_gauge_factors algebraic_chiral_spectrum = algebraic_uv_dim "
                 "∧ algebraic_uv_dim > 0 := by decide"
             ),
