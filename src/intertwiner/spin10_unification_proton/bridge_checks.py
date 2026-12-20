@@ -36,7 +36,7 @@ def build_unification_proton_bridge_checks(
         CommutingCheck(
             source_op="unification_two_stage_convergence",
             target_op=f"2-loop {unif.chain} gauge unification converged within solver tolerance",
-            discrepancy_norm=0.0 if unif.converged else (unif.residual_norm if res_fin else 1e12),
+            discrepancy_norm=unif.residual_norm if res_fin else 1e12,
             exact_symbolic_match=unif.converged,
         ),
         CommutingCheck(

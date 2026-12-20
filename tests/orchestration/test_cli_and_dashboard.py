@@ -117,6 +117,76 @@ def test_migration_warning_is_visible(caplog: pytest.LogCaptureFixture) -> None:
     assert caplog.messages == ["PostgreSQL migration warning: audit history"]
 
 
+def test_cli_init_db_strict_and_unvalidated_summary(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    class _AuditCur:
+        def __init__(self, unvalidated_rows: list[tuple[str, str]]) -> None:
+            self.unvalidated_rows = unvalidated_rows
+            self.last_sql = ""
+
+        def __enter__(self) -> _AuditCur:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def execute(self, sql: str, _params: Any = None) -> None:
+            self.last_sql = sql
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            if "FROM pg_constraint" in self.last_sql:
+                return self.unvalidated_rows
+            if "FROM intertwiner_schema_migrations" in self.last_sql:
+                return [
+                    ("01_blackboard_schema.sql",),
+                    ("02_artifact_blobs_migration.sql",),
+                    ("03_indexes_and_immutability_migration.sql",),
+                    ("04_schema_parity_and_index_alignment.sql",),
+                    ("05_bridge_endpoint_hash_format.sql",),
+                    ("06_pass_requires_granted_state.sql",),
+                    ("07_bridge_endpoint_contract.sql",),
+                    ("08_exact_anomaly_declarations.sql",),
+                ]
+            return []
+
+    class _AuditConn:
+        def __init__(self, cur: _AuditCur) -> None:
+            self._cur = cur
+
+        def add_notice_handler(self, _handler: Any) -> None:
+            return None
+
+        def __enter__(self) -> _AuditConn:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def cursor(self) -> _AuditCur:
+            return self._cur
+
+    unval = [("verification_certificates", "chk_pass_requires_granted_state")]
+    monkeypatch.setitem(
+        sys.modules,
+        "psycopg",
+        SimpleNamespace(Error=RuntimeError, connect=lambda _dsn, **_kw: _AuditConn(_AuditCur(unval))),
+    )
+    caplog.clear()
+    cli_cmds.main(["init-db", "--dsn", "postgresql://fake"])
+    assert any("remain NOT VALID" in m and "chk_pass_requires_granted_state" in m for m in caplog.messages)
+
+    with pytest.raises(RuntimeError, match="Strict init-db failed.*chk_pass_requires_granted_state"):
+        cli_cmds.main(["init-db", "--dsn", "postgresql://fake", "--strict"])
+
+    monkeypatch.setitem(
+        sys.modules,
+        "psycopg",
+        SimpleNamespace(Error=RuntimeError, connect=lambda _dsn, **_kw: _AuditConn(_AuditCur([]))),
+    )
+    cli_cmds.main(["init-db", "--dsn", "postgresql://fake", "--strict"])
+
+
 def test_cli_worker_dispatch_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
     import intertwiner.unified_blackboard_worker as ubw
 

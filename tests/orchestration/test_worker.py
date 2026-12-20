@@ -684,15 +684,15 @@ def test_dispatcher_verifies_abelian_empty_dict_structure_constants() -> None:
 
 
 def test_worker_id_strict_jsonb_and_p0002_terminal_handling(monkeypatch: pytest.MonkeyPatch) -> None:
-    from intertwiner._shared import default_worker_id, strict_jsonb
+    from intertwiner._shared import default_worker_id, sanitize_json, strict_jsonb
 
     w1 = default_worker_id("gate-worker")
     w2 = default_worker_id("gate-worker")
     assert w1 != w2 and w1.startswith("gate-worker-")
 
     with pytest.raises(ValueError, match="Out of range float values"):
-        strict_jsonb({"bad": float("nan")}, sanitize=False, jsonb_cls=lambda x: x)
-    assert strict_jsonb({"bad": float("nan")}, sanitize=True, jsonb_cls=lambda x: x) == {"bad": None}
+        strict_jsonb({"bad": float("nan")}, jsonb_cls=lambda x: x)
+    assert strict_jsonb(sanitize_json({"bad": float("nan")}), jsonb_cls=lambda x: x) == {"bad": None}
 
     executed, _script, _disp, worker, conn = _install_fake_worker_psycopg(monkeypatch)
     gate_nan_witness = GateEvaluationResult(
@@ -1316,7 +1316,12 @@ async def test_inmemory_store_submit_rejects_unknown_parent_and_skips_gauge_fixe
     store_gf = InMemoryBlackboardStore(dispatcher=_FakeDispatcher())  # type: ignore[arg-type]
     await store_gf.submit(
         artifact_kind="ALGEBRAIC_SPEC",
-        payload={"cartan_type": "A1"},
+        payload={
+            "cartan_type": "A1",
+            "anomaly_cubic_gauge": {"p": 0, "q": 1},
+            "anomaly_mixed_grav": {"p": 0, "q": 1},
+            "witten_su2_parity": 0,
+        },
         producer_module="clifford_gatr",
         model_version="v1",
         precision_mode="exact",
@@ -1459,3 +1464,51 @@ def test_bridge_gate_rejects_null_and_malformed_endpoint_hashes() -> None:
     )
     assert res_ok.verdict == "PASS"
     assert res_ok.granted_state == "SYMBOLIC_PASS"
+
+
+def test_symmetry_chain_beta_derivation_audit_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    import intertwiner.blackboard_worker.dispatcher as disp_mod
+    from intertwiner.blackboard_ast import Sym
+    from intertwiner.gap_sla_chain import SymmetryBreakingChainSpec
+
+    disp = VerificationGateDispatcher(gap_binary="gap")
+    disp._has_gap = True
+    fake_cert = SimpleNamespace(
+        verdict="PASS",
+        checked_axioms=["MULTI_STAGE_ANOMALY_CANCELLATION"],
+        proof_or_log_hash="b" * 64,
+        counterexample_witness=None,
+    )
+    fake_stage = SimpleNamespace(step_name="step_ir")
+    fake_analysis = SimpleNamespace(stages=[fake_stage])
+    monkeypatch.setattr(disp_mod, "verify_symmetry_breaking_chain", lambda *_a, **_kw: (fake_cert, fake_analysis))
+
+    payload = SymmetryBreakingChainSpec(
+        canonical_hash="a" * 64,
+        chain_name="demo",
+        uv_cartan_type="D5",
+        steps=[],
+        chiral_spectrum=[],
+    ).model_dump(mode="json")
+
+    fake_rg = SimpleNamespace(
+        coupling_names=("g1",),
+        beta_hashes_2loop={"g1": "c" * 64},
+        beta_asts_2loop={"g1": Sym("g1")},
+    )
+    monkeypatch.setattr(disp_mod, "build_rg_system_from_stage", lambda *_a, **_kw: fake_rg)
+    res_derived = disp.evaluate(canonical_hash="d" * 64, artifact_kind="SYMMETRY_CHAIN", payload=payload)
+    assert res_derived.verdict == "PASS"
+    assert "RG_BETA_2LOOP_DERIVED" in res_derived.checked_axioms
+    assert "RG_BETA_2LOOP_DERIVATION_SKIPPED" not in res_derived.checked_axioms
+
+    def _raise_rg(*_a: Any, **_kw: Any) -> Any:
+        raise ValueError("synthetic rg failure")
+
+    monkeypatch.setattr(disp_mod, "build_rg_system_from_stage", _raise_rg)
+    res_skipped = disp.evaluate(canonical_hash="d" * 64, artifact_kind="SYMMETRY_CHAIN", payload=payload)
+    assert res_skipped.verdict == "PASS"
+    assert "RG_BETA_2LOOP_DERIVATION_SKIPPED" in res_skipped.checked_axioms
+    assert "RG_BETA_2LOOP_DERIVED" not in res_skipped.checked_axioms

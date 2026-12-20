@@ -8,18 +8,21 @@ from typing import Literal
 import numpy as np
 import sympy as sp
 import torch
-from sympy.polys.matrices import DomainMatrix
 
 from intertwiner.blackboard_ast import (
     ExprAST,
+    Op,
     Rat,
+    Sym,
     ast_to_sympy,
+    canonicalize_ast,
     hash_expr_ast,
     sympy_to_ast,
 )
 from intertwiner.gap_lie_verifier import compute_jacobiator, normalize_structure_constants
 from intertwiner.jet_sindy_poincare import DynamicalInvariantSpec, hash_dynamical_spec
 
+from ._casimir_intertwiner import _poly_to_monomial_dict, _solve_intertwiner_nullspace_exact
 from .algebra import CliffordBivectorAlgebra
 from .embedding import find_clifford_bivector_embedding
 from .models import (
@@ -31,75 +34,6 @@ from .models import (
     hash_bridge_morphism,
 )
 
-_MAX_INTERTWINER_VARS = 400
-
-
-def _solve_intertwiner_nullspace_exact(
-    rho_mats: Sequence[sp.Matrix],
-    ad_mats: Sequence[sp.Matrix],
-    d: int,
-    n_indep: int,
-) -> list[sp.Matrix]:
-    """
-    Solve the exact rational intertwining system
-        (I_d (x) rho_a + ad_a (x) I_{n_indep}) vec(U) = 0   for a = 0..d-1
-    using incremental sparse DomainMatrix nullspace intersection over QQ,
-    avoiding dense (d^2 * n_indep) x (d * n_indep) SymPy matrix blowup.
-    """
-    n_vars = d * n_indep
-    if n_vars == 0 or n_vars > _MAX_INTERTWINER_VARS:
-        return []
-
-    V = DomainMatrix.eye(n_vars, sp.QQ)
-    for a in range(d):
-        if V.shape[1] == 0:
-            return []
-        rho_a = rho_mats[a]
-        ad_a = ad_mats[a]
-        rows_dict: dict[int, dict[int, object]] = {}
-        # Collect sparse non-zero entries of I_d (x) rho_a + ad_a (x) I_{n_indep}
-        for c in range(d):
-            base_r = c * n_indep
-            for r_idx in range(n_indep):
-                row_idx = base_r + r_idx
-                row_map: dict[int, object] = {}
-                for j in range(n_indep):
-                    val_rho = rho_a[r_idx, j]
-                    if val_rho != 0:
-                        col_idx = base_r + j
-                        row_map[col_idx] = sp.QQ(int(val_rho.p), int(val_rho.q))
-                for k in range(d):
-                    val_ad = ad_a[c, k]
-                    if val_ad != 0:
-                        col_idx = k * n_indep + r_idx
-                        prev = row_map.get(col_idx)
-                        q_val = sp.QQ(int(val_ad.p), int(val_ad.q))
-                        updated = q_val if prev is None else prev + q_val
-                        if updated == 0:
-                            row_map.pop(col_idx, None)
-                        else:
-                            row_map[col_idx] = updated
-                if row_map:
-                    rows_dict[row_idx] = row_map
-        if not rows_dict:
-            continue
-        B_a = DomainMatrix(rows_dict, (n_vars, n_vars), sp.QQ)
-        M_a = B_a * V
-        K_a = M_a.nullspace().transpose()
-        V = V * K_a
-
-    if V.shape[1] == 0:
-        return []
-    V_mat = V.to_Matrix()
-    return [V_mat.col(j) for j in range(V_mat.cols)]
-
-
-def _poly_to_monomial_dict(expr: sp.Expr, syms: Sequence[sp.Symbol]) -> dict[tuple[int, ...], Fraction]:
-    poly = sp.Poly(sp.expand(expr), *syms, domain=sp.QQ)
-    return {
-        exp: Fraction(int(c.numerator), int(c.denominator))
-        for exp, c in poly.as_dict().items()
-    }
 
 def synthesize_clifford_casimirs(
     spec: DynamicalInvariantSpec,
@@ -299,31 +233,61 @@ def synthesize_clifford_casimirs(
     c2_hash: str | None = None
     matched_idx: int | None = None
 
+    vc_list: list[ExprAST] = []
     if c2_expr != 0:
         c2_ast, c2_hash = hash_expr_ast(sympy_to_ast(c2_expr), make_monic=True)
         c2_inv_ok = all(_lie_deriv(a, c2_expr) == 0 for a in range(d))
+        p_raw = sp.Poly(c2_expr, *syms, domain=sp.QQ).LC()
+        p_monic = sp.Poly(sp.expand(ast_to_sympy(c2_ast)), *syms, domain=sp.QQ).LC()
+        raw_scale = Fraction(int(p_raw.numerator), int(p_raw.denominator)) / Fraction(
+            int(p_monic.numerator), int(p_monic.denominator)
+        )
+        c2_sym_scaled = (
+            Sym("Cl_Casimir_2")
+            if raw_scale == 1
+            else Op("mul", Rat(raw_scale.numerator, raw_scale.denominator), Sym("Cl_Casimir_2"))
+        )
+        c2_def_eq = Op("eq", c2_sym_scaled, canonicalize_ast(sympy_to_ast(c2_expr), make_monic=False))
+        if c2_inv_ok:
+            vc_list.append(c2_def_eq)
         checks.append(
             CommutingCheck(
                 source_op="L_a(Cl_Casimir_2)",
                 target_op="0",
                 discrepancy_norm=0.0 if c2_inv_ok else 1.0,
                 exact_symbolic_match=c2_inv_ok,
+                formal_equation=c2_def_eq if c2_inv_ok else None,
             )
         )
-        # Check if any strict scalar invariant in DynamicalInvariantSpec matches Cl_Casimir_2
+        c2_monic_expr = sp.expand(ast_to_sympy(c2_ast))
+        lc_c2 = Fraction(int(p_monic.numerator), int(p_monic.denominator))
+        # Match strict scalars up to exact rational factor lambda = lc(inv)/lc(C_2) in Q^x
         for idx in strict_scalars:
-            _, h_sc = hash_expr_ast(spec.conserved_invariants[idx].expr, make_monic=True)
-            if h_sc == c2_hash:
-                matched_idx = idx
-                checks.append(
-                    CommutingCheck(
-                        source_op=f"conserved_invariants[{idx}]",
-                        target_op="Cl_Casimir_2",
-                        discrepancy_norm=0.0,
-                        exact_symbolic_match=True,
-                    )
+            inv_ast_raw = spec.conserved_invariants[idx].expr
+            _, h_sc = hash_expr_ast(inv_ast_raw, make_monic=True)
+            if h_sc != c2_hash:
+                continue
+            inv_expr = sp.expand(ast_to_sympy(inv_ast_raw))
+            p_inv = sp.Poly(inv_expr, *syms, domain=sp.QQ).LC()
+            lam = Fraction(int(p_inv.numerator), int(p_inv.denominator)) / lc_c2
+            if lam == 0 or sp.expand(inv_expr - sp.Rational(lam.numerator, lam.denominator) * c2_monic_expr) != 0:
+                continue
+            matched_idx = idx
+            rhs_scaled = (
+                Sym("Cl_Casimir_2") if lam == 1 else Op("mul", Rat(lam.numerator, lam.denominator), Sym("Cl_Casimir_2"))
+            )
+            match_eq = Op("eq", canonicalize_ast(inv_ast_raw, make_monic=False), rhs_scaled)
+            vc_list.append(match_eq)
+            checks.append(
+                CommutingCheck(
+                    source_op=f"conserved_invariants[{idx}]",
+                    target_op="Cl_Casimir_2",
+                    discrepancy_norm=0.0,
+                    exact_symbolic_match=True,
+                    formal_equation=match_eq,
                 )
-                break
+            )
+            break
 
     # Exact grade-4 Pfaffian components: <M(x), M(x)>_4 (emit only G_IR-invariant components)
     pfaffian_asts: dict[str, ExprAST] = {}
@@ -348,6 +312,7 @@ def synthesize_clifford_casimirs(
         matched_scalar_invariant_index=matched_idx,
         pfaffian_4_asts=pfaffian_asts,
         invariant_checks=checks,
+        validity_constraints=tuple(vc_list),
     )
 
 def propose_clifford_bridge_morphism(
@@ -434,7 +399,7 @@ def propose_clifford_bridge_morphism(
         morphism_kind=kind,
         symbol_dictionary=sym_dict,
         commuting_checks=all_checks,
-        validity_constraints=[],
+        validity_constraints=list(inv_synth.validity_constraints),
         metric_axioms=alg.metric_validity_constraints(),
     )
     accepted = emb.exact_symbolic_verified and all(c.exact_symbolic_match for c in all_checks)

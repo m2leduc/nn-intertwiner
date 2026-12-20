@@ -1327,3 +1327,103 @@ def test_inmemory_store_mirrors_pg_rank_monotonicity_and_terminal_guards() -> No
     # PASS on a terminal state -> no change either.
     _apply(_res("PASS", "SYMBOLIC_PASS"))
     assert store.artifacts[c_hash].epistemic_state == "FORMALLY_PROVEN"
+
+
+def test_inmemory_store_sql_01_08_schema_and_trigger_parity() -> None:
+    from intertwiner.blackboard_controller.models import apply_gate_result
+    from intertwiner.blackboard_worker import GateEvaluationResult
+
+    store = InMemoryBlackboardStore()
+    c_hash = "e" * 64
+    store.artifacts[c_hash] = BlackboardArtifactRow(
+        canonical_hash=c_hash,
+        artifact_kind="ALGEBRAIC_SPEC",
+        producer_module="clifford_gatr",
+        epistemic_state="CONJECTURED",
+        ood_regime_tag="test",
+        payload={"cartan_type": "A1"},
+    )
+
+    def _cert(
+        verdict: str,
+        granted: str | None,
+        *,
+        engine: str = "SYMPY",
+        witness: dict[str, Any] | None = None,
+    ) -> GateEvaluationResult:
+        return GateEvaluationResult(
+            target_hash=c_hash,
+            verifier_engine=engine,  # type: ignore[arg-type]
+            verdict=verdict,  # type: ignore[arg-type]
+            granted_state=granted,  # type: ignore[arg-type]
+            checked_axioms=["AX"],
+            proof_or_log_hash="0" * 64,
+            counterexample_witness=witness,
+            elapsed_ms=0,
+        )
+
+    # Migration 06 & schema checks on verification_certificates
+    with pytest.raises(ValueError, match="chk_pass_requires_granted_state"):
+        apply_gate_result(
+            store, c_hash, artifact_kind="DYNAMICAL_INVARIANT", producer_module="jet_sindy",
+            ood_regime_tag="t", payload={}, invariance_class="STRICT_INVARIANT",
+            gate_res=_cert("PASS", None),
+        )
+    with pytest.raises(ValueError, match="chk_pass_forbids_witness"):
+        apply_gate_result(
+            store, c_hash, artifact_kind="DYNAMICAL_INVARIANT", producer_module="jet_sindy",
+            ood_regime_tag="t", payload={}, invariance_class="STRICT_INVARIANT",
+            gate_res=_cert("PASS", "NUMERICAL_PASS", witness={"violation": "W"}),
+        )
+    with pytest.raises(ValueError, match="chk_formally_proven_requires_lean4"):
+        apply_gate_result(
+            store, c_hash, artifact_kind="DYNAMICAL_INVARIANT", producer_module="jet_sindy",
+            ood_regime_tag="t", payload={}, invariance_class="STRICT_INVARIANT",
+            gate_res=_cert("PASS", "FORMALLY_PROVEN", engine="SYMPY"),
+        )
+    with pytest.raises(ValueError, match="chk_symbolic_pass_requires_symbolic_engine"):
+        apply_gate_result(
+            store, c_hash, artifact_kind="DYNAMICAL_INVARIANT", producer_module="jet_sindy",
+            ood_regime_tag="t", payload={}, invariance_class="STRICT_INVARIANT",
+            gate_res=_cert("PASS", "SYMBOLIC_PASS", engine="PYTORCH_SPINOR"),
+        )
+    with pytest.raises(ValueError, match="chk_fail_requires_witness"):
+        apply_gate_result(
+            store, c_hash, artifact_kind="DYNAMICAL_INVARIANT", producer_module="jet_sindy",
+            ood_regime_tag="t", payload={}, invariance_class="STRICT_INVARIANT",
+            gate_res=_cert("FAIL", None),
+        )
+    # Migration 08: ALGEBRAIC_SPEC promotion requires valid zero anomaly fields
+    with pytest.raises(ValueError, match="chk_algebraic_anomaly_free_on_pass"):
+        apply_gate_result(
+            store, c_hash, artifact_kind="ALGEBRAIC_SPEC", producer_module="clifford_gatr",
+            ood_regime_tag="t", payload={"cartan_type": "A1"}, invariance_class="STRICT_INVARIANT",
+            gate_res=_cert("PASS", "SYMBOLIC_PASS", engine="GAP_SLA"),
+        )
+
+    # submit enforces chk_no_raw_latents and parent SHA-256 format
+    with pytest.raises(ValueError, match="chk_no_raw_latents"):
+        asyncio.run(
+            store.submit(
+                artifact_kind="ALGEBRAIC_SPEC",
+                payload={"nested": {"hidden_state": [1.0, 2.0]}},
+                producer_module="clifford_gatr",
+                model_version="v1",
+                precision_mode="exact",
+                ood_regime_tag="t",
+                invariance_class="STRICT_INVARIANT",
+            )
+        )
+    with pytest.raises(ValueError, match="parent_hash.*expected 64 lowercase hex chars"):
+        asyncio.run(
+            store.submit(
+                artifact_kind="ALGEBRAIC_SPEC",
+                payload={"cartan_type": "A1"},
+                producer_module="clifford_gatr",
+                model_version="v1",
+                precision_mode="exact",
+                ood_regime_tag="t",
+                invariance_class="STRICT_INVARIANT",
+                parent_hashes=("not_a_sha256",),
+            )
+        )

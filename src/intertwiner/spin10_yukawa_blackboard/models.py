@@ -42,7 +42,7 @@ ConfigGridKey = tuple[TextureMode, NeutrinoOrdering, bool, float]
 
 @dataclass(frozen=True)
 class YukawaAcceptanceGates:
-    """Hard verification criteria gating UV BridgeMorphism promotion to SYMBOLIC_PASS."""
+    """Hard verification criteria gating UV BridgeMorphism promotion to NUMERICAL_PASS."""
     max_chi2_accept: float = 25.0
     require_perturbativity: bool = True
     require_leptogenesis_mr1: bool = True
@@ -188,38 +188,51 @@ def package_yukawa_fit_as_bridge(
         and (not higgs_rep.is_net_chiral)
     )
     if g.require_su3_u1em_unbroken:
+        unb_disc = float(
+            abs(higgs_rep.unbroken_dim - 9)
+            + abs(higgs_rep.u1_center_dim - 1)
+            + (0 if higgs_rep.is_anomaly_free else 1)
+            + (1 if higgs_rep.is_net_chiral else 0)
+        )
         extra_checks.append(
             CommutingCheck(
                 source_op="yukawa_unbroken_su3_u1em_gate",
                 target_op="dim(h)=9, U1=1, vector_like_16",
-                discrepancy_norm=0.0 if unb_ok else float(abs(higgs_rep.unbroken_dim - 9) + abs(higgs_rep.u1_center_dim - 1)),
+                discrepancy_norm=0.0 if unb_ok else unb_disc,
                 exact_symbolic_match=unb_ok,
             )
         )
 
-    color_ok = viab.color_universality_err < g.color_tol
+    color_fin = math.isfinite(viab.color_universality_err)
+    color_ok = color_fin and (0.0 <= viab.color_universality_err < g.color_tol)
     extra_checks.append(
         CommutingCheck(
             source_op="yukawa_color_universality_gate",
             target_op="max_color |M_q(c) - M_q_bar| < tol",
-            discrepancy_norm=0.0 if color_ok else viab.color_universality_err,
+            discrepancy_norm=viab.color_universality_err if color_fin else 1e9,
             exact_symbolic_match=color_ok,
         )
     )
 
     pert_ok = (not g.require_perturbativity) or viab.is_perturbative
-    max_y_eff = max(viab.max_yukawa_abs, viab.max_yukawa_spec)
+    max_y_fin = math.isfinite(viab.max_yukawa_abs) and math.isfinite(viab.max_yukawa_spec)
+    max_y_eff = max(viab.max_yukawa_abs, viab.max_yukawa_spec) if max_y_fin else float("nan")
+    pert_exc = max(0.0, max_y_eff - tgt.max_yukawa_entry) if max_y_fin else 1e9
     extra_checks.append(
         CommutingCheck(
             source_op="yukawa_perturbativity_gate",
             target_op=f"max|Y_ij|, ||Y||_2 <= {tgt.max_yukawa_entry:.4f}",
-            discrepancy_norm=0.0 if pert_ok else max(0.0, max_y_eff - tgt.max_yukawa_entry),
+            discrepancy_norm=0.0 if pert_ok else pert_exc,
             exact_symbolic_match=pert_ok,
         )
     )
 
     mr1_ok = (not g.require_leptogenesis_mr1) or viab.leptogenesis_ok
-    mr1_def = max(0.0, math.log10(tgt.min_mr1_gev) - math.log10(max(viab.mr1_gev, 1.0)))
+    mr1_def = (
+        max(0.0, math.log10(tgt.min_mr1_gev) - math.log10(max(viab.mr1_gev, 1.0)))
+        if math.isfinite(viab.mr1_gev)
+        else 1e9
+    )
     extra_checks.append(
         CommutingCheck(
             source_op="yukawa_leptogenesis_mr1_gate",
@@ -230,7 +243,11 @@ def package_yukawa_fit_as_bridge(
     )
 
     mr3_ok = (not g.require_sub_gut_mr3) or viab.sub_gut_mr_ok
-    mr3_exc = max(0.0, math.log10(max(viab.mr3_gev, 1.0)) - math.log10(tgt.max_mr3_gev))
+    mr3_exc = (
+        max(0.0, math.log10(max(viab.mr3_gev, 1.0)) - math.log10(tgt.max_mr3_gev))
+        if math.isfinite(viab.mr3_gev)
+        else 1e9
+    )
     extra_checks.append(
         CommutingCheck(
             source_op="yukawa_sub_gut_mr3_gate",

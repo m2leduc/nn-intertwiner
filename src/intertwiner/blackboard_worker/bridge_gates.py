@@ -347,11 +347,11 @@ class _BridgeAndComplexGateMixin:
             except (ValidationError, ValueError, TypeError, RecursionError) as exc:
                 failures.append({"violation": "INVALID_METRIC_AXIOM_AST", "index": m_idx, "error": str(exc)})
 
-        # 5. Inspect actual payload symbols for Spin(10) / Clifford / Yukawa invariants
-        #    (never trigger via naive hash substrings or check only a verifier-local singleton).
+        # 5. Inspect actual payload symbols for Spin(10) / Spinor / Yukawa invariants
+        #    (keep pure Clifford Casimir Cl_Casimir_2 / Cl_Pf4_* under SYMPY).
         engine: VerifierEngine = "SYMPY"
         spin10_markers = any(
-            k.startswith(("Cl_", "Yukawa_", "Spin10_", "Higgs_", "Unbroken_", "U1_Center_"))
+            k.startswith(("Spinor_", "Yukawa_", "Spin10_", "Higgs_", "Unbroken_", "U1_Center_"))
             or k in ("unbroken_dim", "u1_center_dim")
             for k in bridge.symbol_dictionary
         )

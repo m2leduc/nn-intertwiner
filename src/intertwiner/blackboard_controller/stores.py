@@ -19,7 +19,12 @@ from intertwiner.blackboard_worker import (
 )
 from intertwiner.clifford_bridge_proposer import bridge_parent_hashes
 
-from .models import BlackboardArtifactRow, CrossModelMatchRow, apply_gate_result
+from .models import (
+    BlackboardArtifactRow,
+    CrossModelMatchRow,
+    apply_gate_result,
+    validate_inmemory_submission,
+)
 
 psycopg: Any = None
 dict_row: Any = None
@@ -404,6 +409,7 @@ class InMemoryBlackboardStore:
             raise ValueError(f"residual_l2 must be finite and >= 0 (got {residual_l2!r})")
         if precision_floor is not None and (not math.isfinite(precision_floor) or precision_floor < 0.0):
             raise ValueError(f"precision_floor must be finite and >= 0 (got {precision_floor!r})")
+        validate_inmemory_submission(payload, parent_hashes)
         c_hash = canonical_payload_hash(artifact_kind, payload)
         if c_hash in self.artifacts:
             return c_hash

@@ -1007,3 +1007,107 @@ def test_cp3_fail_closed_landau_cosmo_provenance_and_n2_ode_diagnostic(
         c.source_op == "coupled_rg_no_landau_pole" and not c.exact_symbolic_match
         for c in rt_np.bridge.commuting_checks
     )
+
+
+def test_cp6_discrepancy_norm_unmasking_and_zero_on_fail_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dataclasses
+    from types import SimpleNamespace
+
+    import intertwiner.spin10_yukawa_blackboard.models as yk_models
+    from intertwiner.rg_gauge_yukawa_blackboard.verifier import verify_gut_boundary_at_mz
+    from intertwiner.spin10_leptogenesis_cosmo import (
+        build_leptogenesis_cosmo_bridge_checks,
+        evaluate_cosmology_and_0nubb,
+        evaluate_flavored_leptogenesis,
+    )
+    from intertwiner.spin10_unification_proton import (
+        build_unification_proton_bridge_checks,
+        compute_proton_decay_e_pi0,
+        solve_two_stage_unification,
+    )
+    from intertwiner.spin10_yukawa_blackboard import GUTYukawaBoundaryExport
+    from intertwiner.spin10_yukawa_blackboard.models import (
+        YukawaAcceptanceGates,
+        package_yukawa_fit_as_bridge,
+    )
+
+    # 1. spin10_unification_proton: residual_norm unmasked even when converged=True
+    unif = solve_two_stage_unification(chain="PS_422", loop_order=2)
+    assert unif.converged and unif.residual_norm > 0.0
+    pdecay = compute_proton_decay_e_pi0(unif)
+    u_chks, _ = build_unification_proton_bridge_checks(unif, pdecay)
+    conv_chk = next(c for c in u_chks if c.source_op == "unification_two_stage_convergence")
+    assert conv_chk.exact_symbolic_match is True
+    assert conv_chk.discrepancy_norm == unif.residual_norm
+
+    # 2. cosmo.py: eta_B_total == 0.0 yields strictly positive sign-gate discrepancy_norm
+    eye3 = np.eye(3, dtype=np.complex128)
+    boundary = GUTYukawaBoundaryExport(
+        bridge_hash="a" * 64, config_label="c", v_ew_gev=174.104,
+        Y_u=0.5 * eye3, Y_d=0.1 * eye3, Y_e=0.1 * eye3, Y_nu=0.2 * eye3,
+        M_R_gev=np.diag([1e10, 1e11, 1e12]).astype(np.complex128),
+        M_L_gev=np.zeros((3, 3), dtype=np.complex128),
+        M_nu_light_ev=np.diag([0.001, 0.009, 0.050]).astype(np.complex128),
+    )
+    lepto_real = evaluate_flavored_leptogenesis(boundary, solver_mode="boltzmann_ode")
+    lepto_zero = dataclasses.replace(
+        lepto_real, eta_B_total=0.0, eta_B_ratio=0.0, has_correct_sign=False
+    )
+    cosmo_stub = dataclasses.replace(
+        evaluate_cosmology_and_0nubb(boundary, ordering="NO"),
+        from_rg_evolution=True,
+        has_unevolved_type_ii=False,
+    )
+    l_chks, _ = build_leptogenesis_cosmo_bridge_checks(lepto_zero, cosmo_stub)
+    sign_chk = next(c for c in l_chks if c.source_op == "leptogenesis_eta_b_sign_gate")
+    assert sign_chk.exact_symbolic_match is False and sign_chk.discrepancy_norm > 0.0
+
+    # 3. spin10_yukawa_blackboard: anomaly/chiral failure + NaN buffers + color unmask
+    from intertwiner.clifford_bridge_proposer import BridgeMorphism
+
+    fake_bridge = BridgeMorphism(
+        source_hash="a" * 64, target_hash="b" * 64, morphism_kind="UV_TO_IR_SYMMETRY_BREAKING",
+        symbol_dictionary={}, commuting_checks=[],
+    )
+    fake_higgs = SimpleNamespace(
+        bridge=fake_bridge, unbroken_dim=9, u1_center_dim=1,
+        is_anomaly_free=False, is_net_chiral=True,
+    )
+    fake_fit = SimpleNamespace(
+        config=SimpleNamespace(
+            label="nan_cfg", mode="real_symmetric_10_126", ordering="NO", seed=42, weight_pmns_J=0.0, include_type_ii=True
+        ),
+        viability=SimpleNamespace(
+            color_universality_err=3e-12,
+            is_perturbative=False, max_yukawa_abs=float("nan"), max_yukawa_spec=1.0,
+            leptogenesis_ok=False, mr1_gev=float("nan"),
+            sub_gut_mr_ok=False, mr3_gev=float("nan"),
+            type_ii_fraction=0.0, sum_m_nu_ev=0.06,
+        ),
+        observables_summary={"m_betabeta_ev": 0.003, "pmns_delta_deg": 0.0, "ckm_J": 3e-5},
+        chi2_total=5.0, n_free_params=10, n_effective_params=10, dof=1, n_observables=11,
+        M_u=np.eye(3, dtype=np.complex128), M_d=np.eye(3, dtype=np.complex128),
+        M_e=np.eye(3, dtype=np.complex128), M_nu_D=np.eye(3, dtype=np.complex128),
+        M_R=np.eye(3, dtype=np.complex128) * 1e10, M_L=np.zeros((3, 3), dtype=np.complex128),
+        M_nu_light_ev=np.diag([0.001, 0.009, 0.050]).astype(np.complex128),
+    )
+    monkeypatch.setattr(yk_models, "_decompose_scale_separated_vev_matrices", lambda *_a, **_kw: [])
+    monkeypatch.setattr(yk_models, "analyze_higgs_breaking_pattern", lambda *_a, **_kw: fake_higgs)
+    pkg = package_yukawa_fit_as_bridge(
+        SimpleNamespace(basis=None),
+        fake_fit,
+        gates=YukawaAcceptanceGates(),
+        source_hash="a" * 64,
+    )
+    by_op = {c.source_op: c for c in pkg.bridge.commuting_checks}
+    assert by_op["yukawa_unbroken_su3_u1em_gate"].discrepancy_norm >= 2.0
+    assert by_op["yukawa_color_universality_gate"].discrepancy_norm == 3e-12
+    assert by_op["yukawa_perturbativity_gate"].discrepancy_norm >= 1e9
+    assert by_op["yukawa_leptogenesis_mr1_gate"].discrepancy_norm >= 1e9
+    assert by_op["yukawa_sub_gut_mr3_gate"].discrepancy_norm >= 1e9
+
+    # 4. rg_gauge_yukawa_blackboard/verifier.py: max_cont unmasked cleanly
+    rt = verify_gut_boundary_at_mz(boundary, intermediate_chain=None, loop_order=2, points_per_segment=8)
+    max_cont = max((ev.matching_continuity_err for ev in rt.rg_result.thresholds), default=0.0)
+    cont_chk = next(c for c in rt.bridge.commuting_checks if c.source_op == "coupled_rg_rhn_threshold_continuity")
+    assert cont_chk.discrepancy_norm == (max_cont if math.isfinite(max_cont) else 1e12)

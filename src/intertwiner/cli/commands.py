@@ -44,7 +44,7 @@ def _log_migration_warning(diag: Any) -> None:
         logger.warning("PostgreSQL migration warning: %s", diag.message_primary)
 
 
-def _cmd_init_db(dsn: str) -> None:
+def _cmd_init_db(dsn: str, *, strict: bool = False) -> None:
     if not dsn:
         raise ValueError("PostgreSQL DSN is required (--dsn or INTERTWINER_DSN / DATABASE_URL).")
     import inspect
@@ -128,6 +128,29 @@ def _cmd_init_db(dsn: str) -> None:
                         (script.name,),
                     )
                     logger.info("Applied migration %s", script.name)
+                cur.execute(
+                    """
+                    SELECT c.conrelid::regclass::text, c.conname
+                    FROM pg_constraint c
+                    JOIN pg_namespace n ON n.oid = c.connamespace
+                    WHERE NOT c.convalidated
+                      AND n.nspname = current_schema()
+                    ORDER BY c.conrelid::regclass::text, c.conname
+                    """
+                )
+                unvalidated = [(str(r[0]), str(r[1])) for r in cur.fetchall() if len(r) >= 2]
+                if unvalidated:
+                    summary = ", ".join(f"{tbl}.{con}" for tbl, con in unvalidated)
+                    logger.warning(
+                        "%d constraint(s) remain NOT VALID (unvalidated historical rows): %s. "
+                        "Audit legacy rows before running VALIDATE CONSTRAINT.",
+                        len(unvalidated),
+                        summary,
+                    )
+                    if strict:
+                        raise RuntimeError(
+                            f"Strict init-db failed: unvalidated NOT VALID constraint(s): {summary}"
+                        )
             finally:
                 try:
                     cur.execute("SELECT pg_advisory_unlock(hashtext(%s))", (_MIGRATION_ADVISORY_LOCK_KEY,))
@@ -284,7 +307,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("--dsn is required (or set INTERTWINER_DSN / DATABASE_URL)")
     try:
         if args.command == "init-db":
-            _cmd_init_db(args.dsn)
+            _cmd_init_db(args.dsn, strict=bool(getattr(args, "strict", False)))
         elif args.command == "worker":
             _cmd_worker(args)
         elif args.command == "search":

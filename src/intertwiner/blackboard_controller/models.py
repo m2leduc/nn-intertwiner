@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import json
 import math
+import re
 from collections import deque
-from collections.abc import Iterable, Iterator, MutableSet
+from collections.abc import Iterable, Iterator, MutableSet, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeVar
 
 from intertwiner._contracts import CounterexampleRow, ProducerName
+from intertwiner._shared import validate_sha256_hex
 from intertwiner.blackboard_worker import (
     ArtifactKind,
     EpistemicState,
     GateEvaluationResult,
+    validate_declared_anomaly_fields,
 )
 
 ArmName = Literal["coset_chain", "higgs_vev", "rg_sindy", "yukawa_fit"]
@@ -222,6 +226,26 @@ _PASS_STATES: frozenset[EpistemicState] = frozenset({
     "SYMBOLIC_PASS",
     "FORMALLY_PROVEN",
 })
+_SYMBOLIC_PASS_ENGINES: frozenset[str] = frozenset({
+    "SYMPY",
+    "GAP",
+    "GAP_SLA",
+    "GAP_SLA_CHAIN",
+    "CHAIN_COMPLEX",
+})
+_RAW_LATENT_KEYS: frozenset[str] = frozenset({"raw_latent", "hidden_state", "embedding_vector"})
+_RAW_LATENT_RE = re.compile(r'"(raw_latent|hidden_state|embedding_vector)"\s*:')
+
+
+def validate_inmemory_submission(payload: dict[str, Any], parent_hashes: Sequence[str]) -> None:
+    """Enforce SQL content-address and chk_no_raw_latents schema contracts for InMemoryBlackboardStore."""
+    for p_hash in parent_hashes:
+        validate_sha256_hex(p_hash, label="parent_hash")
+    raw_json = json.dumps(payload, allow_nan=False, ensure_ascii=True)
+    if any(k in payload for k in _RAW_LATENT_KEYS) or _RAW_LATENT_RE.search(raw_json):
+        raise ValueError(
+            "chk_no_raw_latents violated: raw_latent, hidden_state, and embedding_vector are illegal."
+        )
 
 
 # Mirror of PostgreSQL epistemic_state_rank() in sql/01_blackboard_schema.sql, so the
@@ -265,6 +289,40 @@ def apply_gate_result(
     monotonic rank-only upgrades on PASS, REFUTED transition on FAIL, and
     contradictory certificates rejected on terminal states (P0002 parity).
     """
+    if gate_res.verdict == "PASS":
+        if gate_res.granted_state not in _PASS_STATES:
+            raise ValueError(
+                f"chk_pass_requires_granted_state violated: PASS requires granted_state in "
+                f"{sorted(_PASS_STATES)}, got {gate_res.granted_state!r}."
+            )
+        if gate_res.counterexample_witness is not None:
+            raise ValueError("chk_pass_forbids_witness violated: PASS cannot carry a counterexample witness.")
+        if gate_res.granted_state == "FORMALLY_PROVEN" and gate_res.verifier_engine != "LEAN4":
+            raise ValueError(
+                f"chk_formally_proven_requires_lean4 violated: engine={gate_res.verifier_engine!r}."
+            )
+        if (
+            gate_res.granted_state == "SYMBOLIC_PASS"
+            and gate_res.verifier_engine not in _SYMBOLIC_PASS_ENGINES
+        ):
+            raise ValueError(
+                f"chk_symbolic_pass_requires_symbolic_engine violated: engine={gate_res.verifier_engine!r}."
+            )
+        if artifact_kind == "ALGEBRAIC_SPEC" and gate_res.granted_state in ("SYMBOLIC_PASS", "FORMALLY_PROVEN"):
+            anom_failures = validate_declared_anomaly_fields(payload)
+            if anom_failures:
+                raise ValueError(
+                    f"chk_algebraic_anomaly_free_on_pass violated: {anom_failures[0]['violation']}."
+                )
+    else:
+        if gate_res.granted_state is not None:
+            raise ValueError(
+                f"chk_nonpass_forbids_granted_state violated: verdict={gate_res.verdict!r}, "
+                f"granted_state={gate_res.granted_state!r}."
+            )
+        if gate_res.verdict == "FAIL" and gate_res.counterexample_witness is None:
+            raise ValueError("chk_fail_requires_witness violated: FAIL requires counterexample_witness.")
+
     cur_state = store.artifacts[c_hash].epistemic_state
     if gate_res.verdict == "PASS" and gate_res.granted_state is not None:
         if cur_state not in ("FORMALLY_PROVEN", "REFUTED") and (

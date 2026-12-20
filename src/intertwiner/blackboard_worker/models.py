@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -65,6 +66,38 @@ def canonical_payload_hash(artifact_kind: ArtifactKind, payload: dict[str, Any])
 
 def _safe_json_sha256(obj: Any) -> str:
     return canonical_sha256(obj)
+
+
+def validate_declared_anomaly_fields(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Validate declared anomaly fields (present, integer rationals, and exact zero)."""
+    failures: list[dict[str, Any]] = []
+    for field_name in ("anomaly_cubic_gauge", "anomaly_mixed_grav"):
+        if field_name not in payload or not isinstance(payload[field_name], Mapping):
+            failures.append({"violation": f"MISSING_{field_name.upper()}"})
+            continue
+        val = payload[field_name]
+        p_val = val.get("p")
+        q_val = val.get("q")
+        if (
+            not isinstance(p_val, int)
+            or isinstance(p_val, bool)
+            or not isinstance(q_val, int)
+            or isinstance(q_val, bool)
+            or q_val == 0
+        ):
+            failures.append({"violation": f"MALFORMED_{field_name.upper()}", "value": dict(val)})
+        elif p_val != 0:
+            failures.append({"violation": f"NONZERO_{field_name.upper()}", "value": dict(val)})
+
+    if "witten_su2_parity" not in payload:
+        failures.append({"violation": "MISSING_WITTEN_SU2_PARITY"})
+    else:
+        w_val = payload["witten_su2_parity"]
+        if not isinstance(w_val, int) or isinstance(w_val, bool):
+            failures.append({"violation": "MALFORMED_WITTEN_SU2_PARITY", "value": w_val})
+        elif w_val != 0:
+            failures.append({"violation": "NONZERO_WITTEN_SU2_PARITY", "value": w_val})
+    return failures
 
 
 def _exception_cause_chain(exc: BaseException) -> list[str]:

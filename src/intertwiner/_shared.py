@@ -149,23 +149,18 @@ def _strict_json_dumps(obj: Any) -> str:
     return json.dumps(obj, allow_nan=False, ensure_ascii=True)
 
 
-def strict_jsonb(obj: Any, *, sanitize: bool = False, jsonb_cls: Any = None) -> Any:
-    """
-    Wrap `obj` for PostgreSQL JSONB with strict `allow_nan=False` validation.
-    When `sanitize=True`, non-finite floats are replaced with `None` before serialization
-    (preventing PostgreSQL `22P02` errors on diagnostic witnesses).
-    """
-    prepared = sanitize_json(obj) if sanitize else obj
-    _strict_json_dumps(prepared)
+def strict_jsonb(obj: Any, *, jsonb_cls: Any = None) -> Any:
+    """Wrap `obj` for PostgreSQL JSONB with strict `allow_nan=False` validation."""
+    _strict_json_dumps(obj)
     wrapper = jsonb_cls
     if wrapper is None:
         from psycopg.types.json import Jsonb as _PgJsonb
 
         wrapper = _PgJsonb
     try:
-        return wrapper(prepared, dumps=_strict_json_dumps)
+        return wrapper(obj, dumps=_strict_json_dumps)
     except TypeError:
-        return wrapper(prepared)
+        return wrapper(obj)
 
 
 def default_worker_id(prefix: str) -> str:
@@ -297,7 +292,7 @@ def run_sandboxed_subprocess(
     env: Mapping[str, str] | None = None,
 ) -> SubprocessExecutionResult:
     """Run `cmd` in an isolated session and kill its entire process group on timeout/abort."""
-    effective_env = sanitize_subprocess_env(None) if env is None else dict(env)
+    effective_env = sanitize_subprocess_env(env)
     proc = subprocess.Popen(
         list(cmd),
         cwd=str(cwd) if cwd is not None else None,

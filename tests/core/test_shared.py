@@ -335,6 +335,22 @@ def test_run_sandboxed_subprocess_strips_sensitive_env(monkeypatch: pytest.Monke
     seen = json.loads(res.stdout.strip())
     assert seen == {"INTERTWINER_DSN": None, "PGPASSWORD": None, "INTERTWINER_TEST_KEEP": "ok"}
 
+    res_explicit = _shared.run_sandboxed_subprocess(
+        [
+            sys.executable,
+            "-c",
+            "import os, json; print(json.dumps({k: os.environ.get(k) for k in ['INTERTWINER_DSN', 'API_SECRET', 'SAFE_EXPLICIT']}))",
+        ],
+        timeout_sec=5.0,
+        env={"INTERTWINER_DSN": "postgresql://explicit:pw@h/db", "API_SECRET": "tok", "SAFE_EXPLICIT": "yes"},
+    )
+    assert res_explicit.returncode == 0
+    assert json.loads(res_explicit.stdout.strip()) == {
+        "INTERTWINER_DSN": None,
+        "API_SECRET": None,
+        "SAFE_EXPLICIT": "yes",
+    }
+
 
 def test_build_pg_options_preserves_existing_dsn_options() -> None:
     from intertwiner._shared_pg import _build_pg_options

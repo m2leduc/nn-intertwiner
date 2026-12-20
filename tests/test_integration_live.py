@@ -785,13 +785,21 @@ def test_live_postgres_grant_upgrade_preserves_history(legacy_null: bool) -> Non
         if legacy_null:
             conn.execute("INSERT INTO verification_certificates VALUES ('PASS', NULL)")
         rows = conn.execute("SELECT * FROM verification_certificates ORDER BY granted_state").fetchall()
+        warnings: list[str] = []
+        conn.add_notice_handler(lambda diag: warnings.append(diag.message_primary))
         for _ in range(2):
+            warnings.clear()
             conn.execute(migration.read_text(encoding="utf-8"))
             assert conn.execute("""
                 SELECT convalidated FROM pg_constraint
                 WHERE conrelid = 'pg_temp.verification_certificates'::regclass
                   AND conname = 'chk_pass_requires_granted_state'
             """).fetchone() == (not legacy_null,)
+            assert [msg.split(".")[0] for msg in warnings] == (
+                ["Historical PASS certificates violate chk_pass_requires_granted_state"]
+                if legacy_null
+                else []
+            )
             with pytest.raises(psycopg.errors.CheckViolation, match="chk_pass_requires_granted_state"):
                 conn.execute("INSERT INTO verification_certificates VALUES ('PASS', NULL)")
             assert conn.execute("SELECT * FROM verification_certificates ORDER BY granted_state").fetchall() == rows
@@ -805,7 +813,18 @@ def test_live_postgres_nan_rejection_and_init_db_idempotence() -> None:
 
     dsn = os.environ["BLACKBOARD_TEST_DSN"]
     _cmd_init_db(dsn)
-    _cmd_init_db(dsn)
+    _cmd_init_db(dsn, strict=True)
+
+    with psycopg.connect(dsn, autocommit=True) as conn_strict:
+        conn_strict.execute(
+            "ALTER TABLE verification_jobs ADD CONSTRAINT chk_tmp_strict_audit CHECK (priority >= -1000) NOT VALID"
+        )
+        try:
+            _cmd_init_db(dsn, strict=False)
+            with pytest.raises(RuntimeError, match="Strict init-db failed.*chk_tmp_strict_audit"):
+                _cmd_init_db(dsn, strict=True)
+        finally:
+            conn_strict.execute("ALTER TABLE verification_jobs DROP CONSTRAINT IF EXISTS chk_tmp_strict_audit")
 
     with psycopg.connect(dsn) as conn:
         with conn.cursor() as cur:

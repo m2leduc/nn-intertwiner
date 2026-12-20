@@ -229,11 +229,16 @@ def build_leptogenesis_cosmo_bridge_checks(
     ratio_fin = math.isfinite(ratio)
     if cfg.enforce_leptogenesis_sign:
         sign_ok = ratio_fin and lepto.has_correct_sign
+        sign_fail_norm = (
+            (max(abs(ratio), 1e-12) if ratio != 0.0 else 1.0)
+            if ratio_fin
+            else 1e12
+        )
         checks.append(
             CommutingCheck(
                 source_op="leptogenesis_eta_b_sign_gate",
                 target_op="eta_B > 0 (matter over antimatter)",
-                discrepancy_norm=0.0 if sign_ok else (abs(ratio) if ratio_fin else 1e12),
+                discrepancy_norm=0.0 if sign_ok else sign_fail_norm,
                 exact_symbolic_match=sign_ok,
             )
         )

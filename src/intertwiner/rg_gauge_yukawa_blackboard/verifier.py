@@ -262,7 +262,7 @@ def verify_gut_boundary_at_mz(
         ord_disc = 1e12
 
     cont_fin = math.isfinite(max_cont)
-    cont_ok = cont_fin and (max_cont < 1e-11)
+    cont_ok = cont_fin and (0.0 <= max_cont < 1e-11)
     lam_fin = math.isfinite(min_lam_st.lam)
     lam_ok = lam_fin and (min_lam_st.lam >= min_higgs_lambda_bound)
     chi2_finite = math.isfinite(chi2_mz)
@@ -276,7 +276,7 @@ def verify_gut_boundary_at_mz(
         CommutingCheck(
             source_op="coupled_rg_rhn_threshold_continuity",
             target_op="max |W_eff(M_Rk^+) - W_eff(M_Rk^-)| < 1e-11",
-            discrepancy_norm=0.0 if cont_ok else (max_cont if cont_fin else 1e12),
+            discrepancy_norm=max_cont if cont_fin else 1e12,
             exact_symbolic_match=cont_ok,
         ),
         CommutingCheck(

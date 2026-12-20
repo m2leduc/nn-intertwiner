@@ -101,6 +101,7 @@ class InvariantBridgeSynthesis:
     matched_scalar_invariant_index: int | None
     pfaffian_4_asts: dict[str, ExprAST]
     invariant_checks: list[CommutingCheck]
+    validity_constraints: tuple[ExprAST, ...] = ()
 
 # =============================================================================
 # 5. Unified Proposer: DynamicalInvariantSpec -> Candidate BridgeMorphism

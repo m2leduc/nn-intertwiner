@@ -65,6 +65,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=default_dsn,
         help="PostgreSQL DSN (defaults to INTERTWINER_DSN or DATABASE_URL)",
     )
+    p_init.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail if any constraint remains unvalidated (NOT VALID) in pg_constraint after migrations",
+    )
 
     p_work = sub.add_parser("worker", help="Run UnifiedAsyncBlackboardWorker daemon")
     p_work.add_argument(

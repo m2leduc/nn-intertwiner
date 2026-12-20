@@ -602,3 +602,54 @@ def test_spinor_checks_keep_true_residual_not_masked_zero(monkeypatch: pytest.Mo
     # masked 0.0 — while the boolean exact_symbolic_match still reflects the pass.
     assert grav_chk.discrepancy_norm == 5e-8 and grav_chk.exact_symbolic_match is True
     assert cubic_chk.discrepancy_norm == 3e-8 and cubic_chk.exact_symbolic_match is True
+
+
+def test_clifford_casimir_rational_proportionality_and_symbolic_pass() -> None:
+    from intertwiner.blackboard_worker import VerificationGateDispatcher
+
+    x, y, z = sp.symbols("x y z")
+    # 2/5 * (x^2 + y^2 + z^2) is proportional (not equal) to monic Cl_Casimir_2
+    scaled_inv = sp.Rational(2, 5) * (x**2 + y**2 + z**2)
+    other_inv = (x**2 + y**2 + z**2) ** 2
+    so3_sc = {
+        "L1,L2->L3": ExactRational(p=1), "L2,L1->L3": ExactRational(p=-1),
+        "L2,L3->L1": ExactRational(p=1), "L3,L2->L1": ExactRational(p=-1),
+        "L3,L1->L2": ExactRational(p=1), "L1,L3->L2": ExactRational(p=-1),
+    }
+    spec = DynamicalInvariantSpec(
+        phase_symbols=[SymbolDecl(name="x"), SymbolDecl(name="y"), SymbolDecl(name="z")],
+        jet_order=1,
+        ambient_dim=3,
+        intrinsic_dim_est=2.0,
+        invariant_count_gap=1,
+        noise_scale_plateau=(0.01, 0.1),
+        conserved_invariants=[
+            CandidateInvariant(expr=sympy_to_ast(x), complexity_nodes=1, max_drift_dh_dt=0.0),
+            CandidateInvariant(expr=sympy_to_ast(y), complexity_nodes=1, max_drift_dh_dt=0.0),
+            CandidateInvariant(expr=sympy_to_ast(z), complexity_nodes=1, max_drift_dh_dt=0.0),
+            CandidateInvariant(expr=sympy_to_ast(other_inv), complexity_nodes=5, max_drift_dh_dt=0.0),
+            CandidateInvariant(expr=sympy_to_ast(scaled_inv), complexity_nodes=5, max_drift_dh_dt=0.0),
+        ],
+        symmetry_generators=[
+            SymmetryGenerator(name="L1", vector_field_ast={"y": sympy_to_ast(z), "z": sympy_to_ast(-y)}, commutator_residual_inf=0.0),
+            SymmetryGenerator(name="L2", vector_field_ast={"z": sympy_to_ast(x), "x": sympy_to_ast(-z)}, commutator_residual_inf=0.0),
+            SymmetryGenerator(name="L3", vector_field_ast={"x": sympy_to_ast(y), "y": sympy_to_ast(-x)}, commutator_residual_inf=0.0),
+        ],
+        structure_constants=so3_sc,
+    )
+    rep = propose_clifford_bridge_morphism(spec, (3, 0, 0), num_restarts=8, seed=42)
+    assert rep.accepted
+    assert rep.invariants.matched_scalar_invariant_index == 4
+    assert len(rep.bridge.validity_constraints) == 2
+    assert all(c.formal_equation is not None for c in rep.bridge.commuting_checks)
+
+    disp = VerificationGateDispatcher(gap_binary="nonexistent_gap_bin_xyz")
+    gate_res = disp.evaluate(
+        canonical_hash="e" * 64,
+        artifact_kind="BRIDGE_MORPHISM",
+        payload=rep.bridge.model_dump(mode="json"),
+    )
+    assert gate_res.verdict == "PASS"
+    assert gate_res.verifier_engine == "SYMPY"
+    assert gate_res.granted_state == "SYMBOLIC_PASS"
+    assert "BRIDGE_VALIDITY_CONSTRAINTS_PROVEN" in gate_res.checked_axioms

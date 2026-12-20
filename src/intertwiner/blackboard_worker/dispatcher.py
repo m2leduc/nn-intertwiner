@@ -27,6 +27,7 @@ from .models import (
     GateEvaluationResult,
     IndexedExpr,
     _safe_json_sha256,
+    validate_declared_anomaly_fields,
 )
 
 logger = logging.getLogger(__name__)
@@ -110,33 +111,7 @@ class VerificationGateDispatcher(_DynamicalInvariantMixin, _BridgeAndComplexGate
     @staticmethod
     def _validate_declared_anomalies_and_invariants(payload: dict[str, Any]) -> list[dict[str, Any]]:
         """Validate declared anomaly fields (present, well-formed, zero) and canonicalize invariant_basis ASTs."""
-        failures: list[dict[str, Any]] = []
-        for field_name in ("anomaly_cubic_gauge", "anomaly_mixed_grav"):
-            if field_name not in payload or not isinstance(payload[field_name], dict):
-                failures.append({"violation": f"MISSING_{field_name.upper()}"})
-                continue
-            val = payload[field_name]
-            p_val = val.get("p")
-            q_val = val.get("q")
-            if (
-                not isinstance(p_val, int)
-                or isinstance(p_val, bool)
-                or not isinstance(q_val, int)
-                or isinstance(q_val, bool)
-                or q_val == 0
-            ):
-                failures.append({"violation": f"MALFORMED_{field_name.upper()}", "value": val})
-            elif p_val != 0:
-                failures.append({"violation": f"NONZERO_{field_name.upper()}", "value": val})
-
-        if "witten_su2_parity" not in payload:
-            failures.append({"violation": "MISSING_WITTEN_SU2_PARITY"})
-        else:
-            w_val = payload["witten_su2_parity"]
-            if not isinstance(w_val, int) or isinstance(w_val, bool):
-                failures.append({"violation": "MALFORMED_WITTEN_SU2_PARITY", "value": w_val})
-            elif w_val != 0:
-                failures.append({"violation": "NONZERO_WITTEN_SU2_PARITY", "value": w_val})
+        failures = validate_declared_anomaly_fields(payload)
 
         inv_basis = payload.get("invariant_basis", [])
         if not isinstance(inv_basis, list):
@@ -304,6 +279,7 @@ class VerificationGateDispatcher(_DynamicalInvariantMixin, _BridgeAndComplexGate
             spec, gap_binary=self.gap_binary, timeout_sec_per_step=self.gap_timeout_sec
         )
         derived_exprs: list[IndexedExpr] = []
+        checked_axioms = list(cert.checked_axioms)
         if cert.verdict == "PASS" and analysis is not None and analysis.stages:
             # Automatically synthesize exact 1-loop/2-loop beta ExprASTs for cross-model matching.
             # Guard secondary RG calculation so it cannot crash valid SYMMETRY_CHAIN cert persistence.
@@ -320,19 +296,21 @@ class VerificationGateDispatcher(_DynamicalInvariantMixin, _BridgeAndComplexGate
                             canonical_ast=rg_sys.beta_asts_2loop[name].model_dump(mode="json"),
                         )
                     )
+                checked_axioms.append("RG_BETA_2LOOP_DERIVED")
             except (ValueError, TypeError, KeyError, ArithmeticError, RuntimeError) as exc:
                 logger.warning(
                     "Secondary RG beta derivation failed for verified SYMMETRY_CHAIN %s: %s",
                     target_hash[:12],
                     exc,
                 )
+                checked_axioms.append("RG_BETA_2LOOP_DERIVATION_SKIPPED")
 
         return GateEvaluationResult(
             target_hash=target_hash,
             verifier_engine="GAP_SLA_CHAIN",
             verdict=cert.verdict,
             granted_state="SYMBOLIC_PASS" if cert.verdict == "PASS" else None,
-            checked_axioms=cert.checked_axioms,
+            checked_axioms=checked_axioms,
             proof_or_log_hash=cert.proof_or_log_hash,
             counterexample_witness=cert.counterexample_witness,
             elapsed_ms=0,

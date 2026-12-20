@@ -9,6 +9,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from intertwiner.blackboard_ast import ExprAST, Op, Rat, Sym, canonicalize_ast
+
 from .algebra import CliffordBivectorAlgebra
 from .models import CliffordEmbeddingResult, CommutingCheck
 
@@ -371,23 +373,57 @@ def _snap_and_verify_bivector_solution(
             if not exact_pair:
                 all_brackets_exact = False
 
+            formal_eq: ExprAST | None = None
+            if exact_pair and W_rat is not None:
+                rhs_terms: list[ExprAST] = []
+                for c in range(d):
+                    fc = tensor_1based.get((a + 1, b + 1, c + 1), Fraction(0))
+                    if fc != 0:
+                        c_sym = Sym(generator_names[c])
+                        rhs_terms.append(
+                            c_sym if fc == 1 else Op("mul", Rat(fc.numerator, fc.denominator), c_sym)
+                        )
+                if rhs_terms:
+                    rhs_raw = (
+                        rhs_terms[0] if len(rhs_terms) == 1 else ExprAST(op="add", args=rhs_terms)
+                    )
+                    formal_eq = Op(
+                        "eq",
+                        alg.bivector_to_ast(lhs_q, make_monic=False),
+                        canonicalize_ast(rhs_raw, make_monic=False),
+                    )
+                else:
+                    sum_w = [w_a + w_b for w_a, w_b in zip(W_rat[a], W_rat[b], strict=True)]
+                    formal_eq = Op(
+                        "eq",
+                        Op("add", Sym(generator_names[a]), Sym(generator_names[b])),
+                        alg.bivector_to_ast(sum_w, make_monic=False),
+                    )
+
             checks.append(
                 CommutingCheck(
                     source_op=f"[{generator_names[a]}, {generator_names[b]}]",
                     target_op=f"[Phi({generator_names[a]}), Phi({generator_names[b]})]_Cl({alg.p},{alg.q})",
                     discrepancy_norm=0.0 if exact_pair else safe_disc,
                     exact_symbolic_match=exact_pair,
+                    formal_equation=formal_eq,
                 )
             )
 
     if d == 1:
         exact_single = (W_rat is not None) and (min_sv > min_sv_floor)
+        single_eq = (
+            Op("eq", Sym(generator_names[0]), alg.bivector_to_ast(W_rat[0], make_monic=False))
+            if exact_single and W_rat is not None
+            else None
+        )
         checks.append(
             CommutingCheck(
                 source_op=f"[{generator_names[0]}, {generator_names[0]}]",
                 target_op=f"injective Phi({generator_names[0]}) in Cl({alg.p},{alg.q})",
                 discrepancy_norm=0.0 if exact_single else (1.0 if min_sv <= min_sv_floor else rat_tol),
                 exact_symbolic_match=exact_single,
+                formal_equation=single_eq,
             )
         )
 
