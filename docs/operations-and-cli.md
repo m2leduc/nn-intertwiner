@@ -6,11 +6,11 @@ This guide covers local installation, Docker Compose deployment (PostgreSQL 16 +
 
 ## 1. Installation & Environment Setup
 
-`intertwiner` targets **Python 3.11+** and uses `hatchling` (`pyproject.toml`) with optional extras:
+`intertwiner` targets **Python 3.12+** and uses `hatchling` (`pyproject.toml`) with optional extras:
 
 | Extra | Packages Included | Purpose |
 | --- | --- | --- |
-| *(core)* | `numpy`, `scipy`, `sympy`, `pydantic`, `torch` | Full offline physics stack, training generators, and CLI. |
+| *(core)* | `numpy`, `scipy`, `sympy`, `pydantic`, `torch`, `jaxtyping`, `beartype` | Full offline physics stack, training generators, and CLI. |
 | `[postgres]` | `psycopg[binary]>=3.2` | Live PostgreSQL 16 blackboard, worker, and counterexample claiming. |
 | `[parquet]` | `pyarrow>=16.0` | ZSTD-compressed columnar Parquet for `JetSpaceSample` blobs. |
 | `[dev]` | `pytest`, `pytest-asyncio`, `ruff`, `mypy` | Testing, linting, and static type checking. |
@@ -24,6 +24,10 @@ pip install -e ".[all]"
 # Or CPU-only (matches CI):
 pip install --extra-index-url https://download.pytorch.org/whl/cpu -e ".[all]"
 ```
+
+### Cadabra proton-decay checks
+
+Use the [isolated audit installation](cadabra-proton-audit.md#running-the-check) to reproduce the mandatory offline CI checks. This separate wheel under `build/` stays outside the project virtual environment and application containers.
 
 ---
 
@@ -255,22 +259,22 @@ intertwiner train yukawa --mode M3_10_126_120_scpv --type-ii --device cuda --jso
 
 | Marker | External Requirement |
 | --- | --- |
-| *(unmarked)* | Offline Python only (covers all core modules, SQL DDLs, training generators, and CLI). |
+| *(unmarked)* | Offline checks. The [Cadabra tests](../tests/tools/test_cadabra_proton_decay.py) run automatically with the isolated wheel installed. |
 | `@pytest.mark.gap` | Live `gap` binary with the `sla` package installed (see [Live Tests](#live-tests---run-live)). |
 | `@pytest.mark.lean4` | Live `lean` (Lean 4) binary on `PATH`. |
 | `@pytest.mark.postgres` | `BLACKBOARD_TEST_DSN` env var + `psycopg` v3. |
 
 ### Running Tests Locally
 ```bash
-# Full offline suite (core stack + training generators + CLI):
-pytest -v
+# Full offline suite with the Cadabra audit required, as in CI
+CADABRA_AUDIT_REQUIRED=1 .venv/bin/pytest -v
 
-# Training generators only:
-pytest -v tests/test_training_generators.py
+# Cadabra matching and pion channels only
+CADABRA_AUDIT_REQUIRED=1 .venv/bin/pytest -q tests/tools/test_cadabra_proton_decay.py
 
-# Static checks (matching CI):
-ruff check src tests
-mypy src/intertwiner
+# Static checks used by CI
+ruff check src tests scripts tools
+mypy src/intertwiner tools
 ```
 
 ### Live Tests (`--run-live`)
@@ -363,7 +367,7 @@ Troubleshooting:
   never a production blackboard.
 
 ### GitHub Actions CI (`.github/workflows/ci.yml`)
-- **Offline Matrix (every PR/push):** Runs `ruff check src tests` and offline `pytest` across Python 3.11 and 3.12 with CPU PyTorch.
+- **Offline checks** run on Python 3.12 with CPU PyTorch. The job installs the pinned Cadabra wheel separately and requires the proton-decay audit during offline pytest.
 - **Live Verification Job (`main`, manual dispatch, or PRs labeled `run-live`):** Spins up a PostgreSQL 16 service container with GAP/SLA and Lean 4 to verify the live end-to-end promotion pipeline.
 
 ---

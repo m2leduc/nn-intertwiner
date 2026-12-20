@@ -35,6 +35,10 @@ SMT uses binary prefix arrays with Int or Real variables, integer constants, ari
 
 Use the [production Takagi contracts](matrix-contracts.md) when adding NumPy or PyTorch callers. Test a low-precision input before any cast and a malformed shape that would otherwise broadcast. Check reconstruction, unitarity and mass ordering independently.
 
+## Checking proton-decay operators
+
+Run the [Cadabra audit](cadabra-proton-audit.md) when changing heavy-vector matching, chiral overlaps or pion widths. It checks signed amplitudes and interference alongside the SymPy tensor identity. The offline CI job requires both checks.
+
 ## Checking nullable gates
 
 Run `.venv/bin/pytest -q tests/tools/test_gate_predicates.py` with the review extra installed. The [Z3 tests](../tests/tools/test_gate_predicates.py) model grant presence, bridge endpoint and check shape, and algebraic anomaly declarations. Each compares the modeled acceptance predicate with the intended rule, checks that both acceptance and rejection are reachable, and requires a counterexample for a weakened guard. A solver timeout or unknown result fails the test. CI runs these tests after installing the optional review dependencies.

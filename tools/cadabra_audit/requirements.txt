@@ -1,0 +1,4 @@
+# CPython 3.12 Linux x86-64 and aarch64. See docs/cadabra-proton-audit.md.
+cadabra2==2.6.1 \
+    --hash=sha256:6a7d9c961196ac1e555078dbbde68b2f0f9901820ffb9e5fc365389998263b6c \
+    --hash=sha256:01e3f34abd188d06ead0699e3f03a3fcb15bf3f2275ef9c4d7d855b16f0b7e4f
