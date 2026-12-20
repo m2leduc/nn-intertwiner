@@ -35,14 +35,18 @@ keywords:
   - "out-of-distribution generalization"
 license: "Apache-2.0"
 version: "0.1.0"
-date-released: "2026-12-15"
+date-released: "2026-12-20"
 
-# Uncomment after your first Zenodo-archived GitHub Release using the
-# Concept DOI ("Cite all versions") so future releases stay accurate.
-# identifiers:
-#   - type: doi
-#     value: "10.5281/zenodo.XXXXXXX"
-#     description: "Concept DOI representing all versions of nn-intertwiner on Zenodo"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25465160"
+    description: "Concept DOI representing all versions of nn-intertwiner software on Zenodo"
+  - type: doi
+    value: "10.5281/zenodo.25465161"
+    description: "Version DOI for nn-intertwiner v0.1.0 software release on Zenodo (Apache-2.0)"
+  - type: doi
+    value: "10.5281/zenodo.25465259"
+    description: "Zenodo Dataset DOI for nn-intertwiner v0.1.0 research evidence, Lean 4 proofs, and checkpoints (CC-BY-4.0)"
 
 # Uncomment once a companion paper or arXiv preprint is published so GitHub
 # points readers to cite the manuscript alongside the code.
