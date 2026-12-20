@@ -105,18 +105,19 @@ CREATE TABLE blackboard_artifacts (
             AND payload::TEXT !~ '"(raw_latent|hidden_state|embedding_vector)"[[:space:]]*:'
         ),
 
-    -- AlgebraicSpec cannot hold SYMBOLIC_PASS / FORMALLY_PROVEN with non-zero or missing anomalies (fail-closed)
+    -- Match the worker's JSON integers. Casting JSONB itself to text keeps
+    -- string quotes and decimal scales. Missing fields must never pass as UNKNOWN.
     CONSTRAINT chk_algebraic_anomaly_free_on_pass
         CHECK (
             artifact_kind <> 'ALGEBRAIC_SPEC'
             OR epistemic_state NOT IN ('SYMBOLIC_PASS', 'FORMALLY_PROVEN')
             OR (
-                COALESCE((payload->'anomaly_cubic_gauge'->>'p')::NUMERIC, 1) = 0
-                AND COALESCE((payload->'anomaly_cubic_gauge'->>'q')::NUMERIC, 0) <> 0
-                AND COALESCE((payload->'anomaly_mixed_grav'->>'p')::NUMERIC, 1) = 0
-                AND COALESCE((payload->'anomaly_mixed_grav'->>'q')::NUMERIC, 0) <> 0
-                AND COALESCE((payload->>'witten_su2_parity')::NUMERIC, 1) = 0
-            )
+                (payload #> '{anomaly_cubic_gauge,p}')::text = '0'
+                AND (payload #> '{anomaly_cubic_gauge,q}')::text ~ '^-?[1-9][0-9]*$' COLLATE "C"
+                AND (payload #> '{anomaly_mixed_grav,p}')::text = '0'
+                AND (payload #> '{anomaly_mixed_grav,q}')::text ~ '^-?[1-9][0-9]*$' COLLATE "C"
+                AND (payload->'witten_su2_parity')::text = '0'
+            ) IS TRUE
         ),
 
     -- Missing keys yield UNKNOWN. Require a definite TRUE, canonical labels

@@ -146,6 +146,7 @@ For an existing Docker volume, keep PostgreSQL running and use the updated CLI a
 - If the original 05 stopped on `chk_bridge_requires_commuting_checks`, rerun `init-db` normally. Leave the migration ledger intact. Revised 05 protects new writes and lets the upgrade continue.
 - Migration 06 enforces explicit grants for `PASS` certificates. See the [certificate audit procedure](blackboard-schema.md#certificate-grants-and-historical-audit) for historical violations.
 - Migration 07 also covers databases that already recorded 05. It checks historical bridges and warns if any fail. Use the [bridge audit queries](blackboard-schema.md#bridge-endpoints-and-historical-audit) to check validation status and identify affected rows. Existing records are preserved.
+- Migration 08 checks integer anomaly declarations on symbolic and formal algebraic promotions. The [anomaly audit queries](blackboard-schema.md#algebraic-anomaly-declarations-and-historical-audit) identify incompatible rows. An unvalidated bridge constraint from 07 does not block 08.
 
 Warnings occur during migration. A later run that skips the recorded scripts will not repeat them.
 
@@ -380,7 +381,8 @@ Troubleshooting:
 │       ├── 04_schema_parity_and_index_alignment.sql
 │       ├── 05_bridge_endpoint_hash_format.sql
 │       ├── 06_pass_requires_granted_state.sql
-│       └── 07_bridge_endpoint_contract.sql
+│       ├── 07_bridge_endpoint_contract.sql
+│       └── 08_exact_anomaly_declarations.sql
 └── tests/
     ├── conftest.py
     ├── test_full_stack_integration.py

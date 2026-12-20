@@ -117,21 +117,22 @@ CREATE TRIGGER t_guard_artifact_immutability
     BEFORE INSERT OR UPDATE OR DELETE ON blackboard_artifacts
     FOR EACH ROW EXECUTE FUNCTION trg_guard_artifact_immutability();
 
--- 5. Enforce q <> 0 in chk_algebraic_anomaly_free_on_pass and deterministic ARRAY_AGG in v_cross_module_invariant_matches
-ALTER TABLE blackboard_artifacts DROP CONSTRAINT IF EXISTS chk_algebraic_anomaly_free_on_pass;
+-- 5. Enforce exact anomaly declarations on new writes. Defer the scan of
+-- append-only history to 08, including sites with this migration already recorded.
 ALTER TABLE blackboard_artifacts
+    DROP CONSTRAINT IF EXISTS chk_algebraic_anomaly_free_on_pass,
     ADD CONSTRAINT chk_algebraic_anomaly_free_on_pass
-    CHECK (
-        artifact_kind <> 'ALGEBRAIC_SPEC'
-        OR epistemic_state NOT IN ('SYMBOLIC_PASS', 'FORMALLY_PROVEN')
-        OR (
-            COALESCE((payload->'anomaly_cubic_gauge'->>'p')::NUMERIC, 1) = 0
-            AND COALESCE((payload->'anomaly_cubic_gauge'->>'q')::NUMERIC, 0) <> 0
-            AND COALESCE((payload->'anomaly_mixed_grav'->>'p')::NUMERIC, 1) = 0
-            AND COALESCE((payload->'anomaly_mixed_grav'->>'q')::NUMERIC, 0) <> 0
-            AND COALESCE((payload->>'witten_su2_parity')::NUMERIC, 1) = 0
-        )
-    );
+        CHECK (
+            artifact_kind <> 'ALGEBRAIC_SPEC'
+            OR epistemic_state NOT IN ('SYMBOLIC_PASS', 'FORMALLY_PROVEN')
+            OR (
+                (payload #> '{anomaly_cubic_gauge,p}')::text = '0'
+                AND (payload #> '{anomaly_cubic_gauge,q}')::text ~ '^-?[1-9][0-9]*$' COLLATE "C"
+                AND (payload #> '{anomaly_mixed_grav,p}')::text = '0'
+                AND (payload #> '{anomaly_mixed_grav,q}')::text ~ '^-?[1-9][0-9]*$' COLLATE "C"
+                AND (payload->'witten_su2_parity')::text = '0'
+            ) IS TRUE
+        ) NOT VALID;
 
 CREATE OR REPLACE VIEW v_cross_module_invariant_matches AS
 SELECT

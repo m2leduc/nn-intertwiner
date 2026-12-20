@@ -216,6 +216,25 @@ def test_sql_ddl_hardening_invariants() -> None:
     blob_sql = (sql_dir / "02_artifact_blobs_migration.sql").read_text(encoding="utf-8")
     mig3_sql = (sql_dir / "03_indexes_and_immutability_migration.sql").read_text(encoding="utf-8")
     mig4_sql = (sql_dir / "04_schema_parity_and_index_alignment.sql").read_text(encoding="utf-8")
+    mig8_sql = (sql_dir / "08_exact_anomaly_declarations.sql").read_text(encoding="utf-8")
+    # Check the complete guard, including both nonzero denominators. JSON text
+    # extraction (#>>) would silently accept quoted numbers again.
+    anomaly_guard = """CONSTRAINT chk_algebraic_anomaly_free_on_pass
+        CHECK (
+            artifact_kind <> 'ALGEBRAIC_SPEC'
+            OR epistemic_state NOT IN ('SYMBOLIC_PASS', 'FORMALLY_PROVEN')
+            OR (
+                (payload #> '{anomaly_cubic_gauge,p}')::text = '0'
+                AND (payload #> '{anomaly_cubic_gauge,q}')::text ~ '^-?[1-9][0-9]*$' COLLATE "C"
+                AND (payload #> '{anomaly_mixed_grav,p}')::text = '0'
+                AND (payload #> '{anomaly_mixed_grav,q}')::text ~ '^-?[1-9][0-9]*$' COLLATE "C"
+                AND (payload->'witten_su2_parity')::text = '0'
+            ) IS TRUE
+        )"""
+    assert anomaly_guard in schema_sql
+    for migration in (mig4_sql, mig8_sql):
+        assert f"ADD {anomaly_guard} NOT VALID;" in migration
+    assert "VALIDATE CONSTRAINT chk_algebraic_anomaly_free_on_pass" in mig8_sql
     assert "idx_artifacts_dynamical_gap" not in schema_sql
     for token in (
         "residual_l2 <> 'NaN'::DOUBLE PRECISION",
@@ -237,7 +256,6 @@ def test_sql_ddl_hardening_invariants() -> None:
         "ORDER BY a.artifact_kind::TEXT",
         "ORDER BY a.producer_module::TEXT",
         "ORDER BY e.artifact_hash",
-        "COALESCE((payload->'anomaly_cubic_gauge'->>'q')::NUMERIC, 0) <> 0",
         "a.invariance_class <> 'GAUGE_FIXED_REP'",
     ):
         assert token in schema_sql, f"Missing {token!r} in 01_blackboard_schema.sql"
@@ -261,7 +279,6 @@ def test_sql_ddl_hardening_invariants() -> None:
         "chk_verification_jobs_requested_gate",
         "t_guard_artifact_immutability",
         "chk_algebraic_anomaly_free_on_pass",
-        "COALESCE((payload->'anomaly_cubic_gauge'->>'q')::NUMERIC, 0) <> 0",
         "ORDER BY a.artifact_kind::TEXT",
     ):
         assert token in mig4_sql, f"Missing {token!r} in 04_schema_parity_and_index_alignment.sql"

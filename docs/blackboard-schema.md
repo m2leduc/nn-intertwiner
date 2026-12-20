@@ -85,6 +85,40 @@ Three database-level guarantees enforce rigor even if a neural producer misbehav
 2. **Cross-Model `ExprAST` Collision Indexing:** Every canonicalized `ExprAST` inside an artifact (Clifford Casimirs, RG 2-loop $\beta$-functions, SINDy conserved invariants, and `BridgeMorphism` dictionaries) is indexed by `expr_hash` in `expr_ast_index`. Cross-domain invariant discovery becomes an indexed SQL self-join via `v_cross_module_invariant_matches`.
 3. **Automatic Counterexample Routing:** Every `verification_certificates` insert with `verdict = 'FAIL'` requires a non-null `counterexample_witness`, automatically populates `counterexample_feedback` for the originating producer's replay buffer, and emits a `pg_notify` event.
 
+### Algebraic anomaly declarations and historical audit
+
+For an `ALGEBRAIC_SPEC` to reach `SYMBOLIC_PASS` or `FORMALLY_PROVEN`, both declared rational anomalies must have integer numerator zero and nonzero integer denominator. Either denominator sign is valid. The Witten parity must be integer zero. Missing keys, JSON nulls, booleans, strings and decimal values fail this test. The rule applies to the **stored JSONB representation** seen by the [Stage 1 worker](../src/intertwiner/blackboard_worker/dispatcher.py). PostgreSQL can normalize the original spelling of a number before storage.
+
+**F11.** The previous SQL check extracted unquoted text and cast it to `NUMERIC`. For example, PostgreSQL accepted `"NaN"`, `"1"`, `1.0` and `0.25` as nonzero denominators. A synthetic certificate could promote such a row even though the worker rejected its fields. The [live regressions](../tests/test_integration_live.py) test both promotion paths in rolled-back transactions. They establish a database defect without establishing that any deployed worker issued such a certificate.
+
+In a separate PostgreSQL 16 rehearsal, the revised predicate and the worker's field check agreed on all 371,293 combinations of five fields drawn from 13 cases each. Each field was absent or held one of `null`, `true`, `false`, `0`, `1`, `-2`, `0.0`, `1.0`, `0.25`, `"0"`, `"1"`, `"NaN"`. Four combinations qualified, with each denominator independently set to 1 or −2 and all three other fields set to integer zero. This finite comparison complements the [Z3 models](math-review-protocol.md#checking-nullable-gates).
+
+[Migration 08](../src/intertwiner/sql/08_exact_anomaly_declarations.sql) preserves JSON quotes and decimal scale when checking the five fields and requires a definite true result. It enforces new promotions, scans existing rows and warns if validation fails. It leaves history and the independent bridge constraint untouched. A valid declaration alone cannot earn a grant. Standalone declarations without independent verification remain `UNDECIDED`.
+
+The first query identifies incompatible historical promotions before or after the upgrade. After 08, check the second query for validation status. A true flag before 08 only describes the older rule.
+
+```sql
+SELECT canonical_hash, epistemic_state, producer_module, model_version
+FROM blackboard_artifacts
+WHERE artifact_kind = 'ALGEBRAIC_SPEC'
+  AND epistemic_state IN ('SYMBOLIC_PASS', 'FORMALLY_PROVEN')
+  AND (
+    (payload #> '{anomaly_cubic_gauge,p}')::text = '0'
+    AND (payload #> '{anomaly_cubic_gauge,q}')::text ~ '^-?[1-9][0-9]*$' COLLATE "C"
+    AND (payload #> '{anomaly_mixed_grav,p}')::text = '0'
+    AND (payload #> '{anomaly_mixed_grav,q}')::text ~ '^-?[1-9][0-9]*$' COLLATE "C"
+    AND (payload->'witten_su2_parity')::text = '0'
+  ) IS NOT TRUE
+ORDER BY canonical_hash;
+
+SELECT convalidated
+FROM pg_constraint
+WHERE conrelid = 'blackboard_artifacts'::regclass
+  AND conname = 'chk_algebraic_anomaly_free_on_pass';
+```
+
+Preserve any affected payloads and certificates for review. Check the underlying verification evidence before relying on those grants. If a result is needed again, submit a corrected artifact and verify it independently.
+
 ### Bridge endpoints and historical audit
 
 Each `BRIDGE_MORPHISM` submission needs a nonempty `commuting_checks` array and two JSON strings, `source_hash` and `target_hash`. Both strings must be nonempty with no surrounding whitespace. The legacy field names cover two kinds of reference.

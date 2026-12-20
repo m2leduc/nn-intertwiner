@@ -52,6 +52,7 @@ def test_cli_init_db_migrations_and_sqlstate_handling(monkeypatch: pytest.Monkey
                 ("05_bridge_endpoint_hash_format.sql",),
                 ("06_pass_requires_granted_state.sql",),
                 ("07_bridge_endpoint_contract.sql",),
+                ("08_exact_anomaly_declarations.sql",),
             ]
 
         def fetchone(self) -> tuple[str | None]:
@@ -98,6 +99,7 @@ def test_cli_init_db_migrations_and_sqlstate_handling(monkeypatch: pytest.Monkey
         "05_bridge_endpoint_hash_format.sql",
         "06_pass_requires_granted_state.sql",
         "07_bridge_endpoint_contract.sql",
+        "08_exact_anomaly_declarations.sql",
     ):
         script = cli_cmds.resources.files("intertwiner.sql").joinpath(name).read_text(encoding="utf-8")
         _install_fake_psycopg(_FakeCur(fail_state="42710", fail_script=script))

@@ -31,6 +31,19 @@ Use up to eight ASCII identifiers beginning with a letter. Expressions accept in
 
 SMT uses binary prefix arrays with Int or Real variables, integer constants, arithmetic `+ - * %`, comparisons `= < <= > >=` and Boolean `and or implies`. Check implication premises for satisfiability separately. The solver has two seconds. Each server call runs in a separate worker with an eight-second timeout, extended to 25 seconds for GAP.
 
+## Checking nullable gates
+
+Run `.venv/bin/pytest -q tests/tools/test_gate_predicates.py` with the review extra installed. The [Z3 tests](../tests/tools/test_gate_predicates.py) model grant presence, bridge endpoint and check shape, and algebraic anomaly declarations. Each compares the modeled acceptance predicate with the intended rule, checks that both acceptance and rejection are reachable, and requires a counterexample for a weakened guard. A solver timeout or unknown result fails the test. CI runs these tests after installing the optional review dependencies.
+
+The models treat decoded field types and digest validity as inputs. They do not parse the DDL, verify a certificate's underlying mathematics or model every trigger. PostgreSQL accepts `UNKNOWN` in a `CHECK`, so test an absent key separately from a present JSON null. Pair the solver tests with the [live database tests](../tests/test_integration_live.py) on a disposable initialized database.
+
+```bash
+.venv/bin/pytest -q --run-live -m postgres tests/test_integration_live.py \
+  -k 'grant or bridge_upgrade or anomaly'
+```
+
+Check the test counts. A skipped optional solver or database suite provides no evidence for that part of the review.
+
 ## Report each finding
 
 - **Location** — File, symbol, line and revision.

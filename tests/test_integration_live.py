@@ -616,6 +616,113 @@ def test_live_postgres_bridge_upgrade_preserves_history(start: int, legacy: str)
 
 
 @pytest.mark.postgres
+@pytest.mark.parametrize(("engine", "grant"), [("SYMPY", "SYMBOLIC_PASS"), ("LEAN4", "FORMALLY_PROVEN")])
+def test_live_postgres_anomaly_gate_matches_worker(engine: str, grant: str) -> None:
+    import psycopg
+    from psycopg.types.json import Jsonb
+
+    from intertwiner.blackboard_worker import VerificationGateDispatcher
+
+    insert = """
+        INSERT INTO blackboard_artifacts (
+            artifact_id, canonical_hash, artifact_kind, producer_module, model_version,
+            precision_mode, ood_regime_tag, invariance_class, payload
+        ) VALUES (gen_random_uuid(), %s, 'ALGEBRAIC_SPEC', 'clifford_gatr', 'gate_test',
+                  'exact', 'pytest', 'STRICT_INVARIANT', %s)
+        RETURNING payload
+    """
+    certify = """
+        INSERT INTO verification_certificates (
+            target_hash, verifier_engine, verdict, granted_state, checked_axioms, proof_or_log_hash
+        ) VALUES (%s, %s, 'PASS', %s, ARRAY['test_axiom'], %s)
+    """
+    # Exercise the real promotion trigger. No test certificates survive this transaction.
+    with psycopg.connect(os.environ["BLACKBOARD_TEST_DSN"]) as conn, conn.transaction(force_rollback=True):
+        for field, key in (
+            ("anomaly_cubic_gauge", "q"), ("anomaly_cubic_gauge", "p"),
+            ("anomaly_mixed_grav", "q"), ("anomaly_mixed_grav", "p"), ("witten_su2_parity", None),
+        ):
+            valid = [1, -3, 10**40] if key == "q" else [0]
+            missing = object()
+            invalid = [
+                str(valid[0]), float(valid[0]), None, missing, True, False, {}, [], "NaN", "Infinity",
+                0.25, 0 if key == "q" else 1,
+            ]
+            for values, allowed in ((invalid, False), (valid, True)):
+                for value in values:
+                    payload = {
+                        "anomaly_cubic_gauge": {"p": 0, "q": 1},
+                        "anomaly_mixed_grav": {"p": 0, "q": 1},
+                        "witten_su2_parity": 0,
+                    }
+                    container = payload if key is None else payload[field]
+                    name = field if key is None else key
+                    if value is missing:
+                        del container[name]
+                    else:
+                        container[name] = value
+                    target = uuid.uuid4().hex + uuid.uuid4().hex
+                    stored = conn.execute(insert, (target, Jsonb(payload))).fetchone()[0]
+                    failures = VerificationGateDispatcher._validate_declared_anomalies_and_invariants(stored)
+                    assert (failures == []) is allowed, (field, key, value, failures)
+                    params = (target, engine, grant, "0" * 64)
+                    if allowed:
+                        conn.execute(certify, params)
+                    else:
+                        with pytest.raises(psycopg.errors.CheckViolation, match="chk_algebraic_anomaly_free_on_pass"):
+                            with conn.transaction():
+                                conn.execute(certify, params)
+                    assert conn.execute("""
+                        SELECT epistemic_state, (SELECT count(*) FROM verification_certificates WHERE target_hash = %s)
+                        FROM blackboard_artifacts WHERE canonical_hash = %s
+                    """, (target, target)).fetchone() == ((grant, 1) if allowed else ("CONJECTURED", 0))
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("legacy", [False, True])
+def test_live_postgres_anomaly_upgrade_preserves_history(legacy: bool) -> None:
+    import psycopg
+    from psycopg.types.json import Jsonb
+
+    migration = Path(__file__).resolve().parents[1] / "src/intertwiner/sql/08_exact_anomaly_declarations.sql"
+    good = {"anomaly_cubic_gauge": {"p": 0, "q": 1}, "anomaly_mixed_grav": {"p": 0, "q": -2},
+            "witten_su2_parity": 0}
+    bad = dict(good, anomaly_cubic_gauge={"p": 0, "q": "NaN"})
+    insert = "INSERT INTO blackboard_artifacts VALUES (%s, %s, %s)"
+    with psycopg.connect(os.environ["BLACKBOARD_TEST_DSN"], autocommit=True) as conn:
+        conn.execute("SET search_path TO pg_temp")
+        conn.execute("""
+            CREATE TEMP TABLE blackboard_artifacts (
+                artifact_kind TEXT NOT NULL, epistemic_state TEXT NOT NULL, payload JSONB NOT NULL,
+                CONSTRAINT chk_algebraic_anomaly_free_on_pass CHECK (
+                    COALESCE((payload->'anomaly_cubic_gauge'->>'q')::NUMERIC, 0) <> 0
+                )
+            )
+        """)
+        original = ("ALGEBRAIC_SPEC", "SYMBOLIC_PASS", bad if legacy else good)
+        conn.execute(insert, (*original[:2], Jsonb(original[2])))
+        warnings: list[str] = []
+        conn.add_notice_handler(lambda diag: warnings.append(diag.message_primary))
+        for _ in range(2):
+            warnings.clear()
+            conn.execute(migration.read_text(encoding="utf-8"))
+            assert conn.execute("""
+                SELECT convalidated FROM pg_constraint
+                WHERE conrelid = 'pg_temp.blackboard_artifacts'::regclass
+                  AND conname = 'chk_algebraic_anomaly_free_on_pass'
+            """).fetchone() == (not legacy,)
+            assert [msg.split(".")[0] for msg in warnings] == (
+                ["Historical algebraic promotions violate chk_algebraic_anomaly_free_on_pass"] if legacy else []
+            )
+            with pytest.raises(psycopg.errors.CheckViolation, match="chk_algebraic_anomaly_free_on_pass"):
+                conn.execute(insert, ("ALGEBRAIC_SPEC", "FORMALLY_PROVEN", Jsonb(bad)))
+            assert conn.execute("SELECT * FROM blackboard_artifacts").fetchall() == [original]
+        conn.execute(insert, ("ALGEBRAIC_SPEC", "SYMBOLIC_PASS", Jsonb(good)))
+        conn.execute(insert, ("ALGEBRAIC_SPEC", "CONJECTURED", Jsonb(bad)))
+        conn.execute(insert, ("DYNAMICAL_INVARIANT", "FORMALLY_PROVEN", Jsonb({})))
+
+
+@pytest.mark.postgres
 def test_live_postgres_pass_requires_granted_state() -> None:
     import psycopg
 
