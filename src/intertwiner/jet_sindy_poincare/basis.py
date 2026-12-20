@@ -46,7 +46,12 @@ def build_basis_terms(
     include_inverse: bool = False,
     x_data: np.ndarray | None = None,
 ) -> list[BasisTerm]:
-    """Generate graded-lex ordered polynomial terms + optional safe inverse terms x_i^{-1}."""
+    """Generate graded-lex ordered polynomial terms + optional single-variable inverse terms x_i^{-1}.
+
+    Note: ``include_inverse=True`` generates only single-variable Laurent terms
+    ``x_i^{-1}`` (when ``min(|x_i|) > 1e-8``), not mixed rational monomials such
+    as ``x_i^{-1} x_j`` or higher negative powers ``x_i^{-k}`` (``k >= 2``).
+    """
     terms: list[BasisTerm] = []
     start_deg = 0 if include_constant else 1
 
@@ -154,7 +159,7 @@ def float_to_rational_safe(
     return ExactRational.quantize(val, tol=strict_tol, max_denominator=max_denom, zero_tol=zero_tol)
 
 
-def _snap_coeffs_to_rationals(
+def _snap_coeffs_to_rationals_with_residual(
     coeffs: Sequence[float],
     *,
     terms: Sequence[BasisTerm] | None = None,
@@ -163,8 +168,8 @@ def _snap_coeffs_to_rationals(
     rat_tol: float = 1e-6,
     max_denom: int = 10**4,
     active_mask: Sequence[bool] | None = None,
-) -> tuple[list[ExactRational], np.ndarray]:
-    """Snap a coefficient vector to ExactRationals and return both rationals and float values."""
+) -> tuple[list[ExactRational], np.ndarray, float]:
+    """Snap coefficients to ExactRationals and return (rationals, floats, max_rel_snapping_residual)."""
     if not math.isfinite(coeff_tol) or coeff_tol < 0:
         raise ValueError("coeff_tol must be finite and non-negative.")
     if not all(math.isfinite(c) for c in coeffs):
@@ -182,11 +187,12 @@ def _snap_coeffs_to_rationals(
     if not nz_indices:
         # Validate quantization parameters even when the entire row was dropped.
         float_to_rational_safe(0.0, strict_tol=rat_tol, max_denom=max_denom)
-        return rats, snapped
+        return rats, snapped, 0.0
 
     # Monic normalization of a pure constant would destroy its magnitude.
     normalize = make_monic and (terms is None or any(any(terms[i].exponents) for i in nz_indices))
     scale = float(coeffs[nz_indices[0]]) if normalize else 1.0
+    max_rel_err = 0.0
     for i in nz_indices:
         c_scaled = float(coeffs[i]) / scale
         if not math.isfinite(c_scaled) or c_scaled == 0:
@@ -195,7 +201,32 @@ def _snap_coeffs_to_rationals(
             c_scaled, strict_tol=rat_tol, max_denom=max_denom, zero_tol=0.0
         )
         rats[i] = rat
-        snapped[i] = float(rat.to_fraction())
+        val_snapped = float(rat.to_fraction())
+        snapped[i] = val_snapped
+        max_rel_err = max(max_rel_err, abs(val_snapped - c_scaled) / abs(c_scaled))
+    return rats, snapped, max_rel_err
+
+
+def _snap_coeffs_to_rationals(
+    coeffs: Sequence[float],
+    *,
+    terms: Sequence[BasisTerm] | None = None,
+    make_monic: bool = True,
+    coeff_tol: float = 1e-8,
+    rat_tol: float = 1e-6,
+    max_denom: int = 10**4,
+    active_mask: Sequence[bool] | None = None,
+) -> tuple[list[ExactRational], np.ndarray]:
+    """Snap a coefficient vector to ExactRationals and return both rationals and float values."""
+    rats, snapped, _ = _snap_coeffs_to_rationals_with_residual(
+        coeffs,
+        terms=terms,
+        make_monic=make_monic,
+        coeff_tol=coeff_tol,
+        rat_tol=rat_tol,
+        max_denom=max_denom,
+        active_mask=active_mask,
+    )
     return rats, snapped
 
 def linear_combo_to_ast(
@@ -223,14 +254,22 @@ def linear_combo_to_ast(
     return canon, _count_ast_nodes(canon)
 
 
+def _vector_field_component_with_residual(
+    coeffs: np.ndarray, terms: Sequence[BasisTerm], names: Sequence[str], active_mask: np.ndarray
+) -> tuple[ExprAST, np.ndarray, float]:
+    """Build numeric, symbolic, and max snapping residual from the same rational coefficients."""
+    rats, snapped, max_rel_err = _snap_coeffs_to_rationals_with_residual(
+        coeffs.tolist(), terms=terms, make_monic=False, coeff_tol=0.0, active_mask=active_mask.tolist()
+    )
+    return _rational_combo_to_ast(rats, terms, names, make_monic=False), snapped, max_rel_err
+
+
 def _vector_field_component(
     coeffs: np.ndarray, terms: Sequence[BasisTerm], names: Sequence[str], active_mask: np.ndarray
 ) -> tuple[ExprAST, np.ndarray]:
     """Build numeric and symbolic outputs from the very same rational coefficients."""
-    rats, snapped = _snap_coeffs_to_rationals(
-        coeffs.tolist(), terms=terms, make_monic=False, coeff_tol=0.0, active_mask=active_mask.tolist()
-    )
-    return _rational_combo_to_ast(rats, terms, names, make_monic=False), snapped
+    ast, snapped, _ = _vector_field_component_with_residual(coeffs, terms, names, active_mask)
+    return ast, snapped
 
 
 def _rational_combo_to_ast(

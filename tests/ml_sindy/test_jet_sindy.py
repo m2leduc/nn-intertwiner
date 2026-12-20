@@ -863,3 +863,181 @@ def test_betti_empty_point_cloud_and_monic_pure_constant_preserved() -> None:
     # A genuinely symbolic combination is still monic-normalized (2 + 4x -> x + 1/2).
     ast_p, _ = linear_combo_to_ast([2.0, 4.0], terms, ["x"], make_monic=True)
     assert ast_p.op == "add"
+
+
+def test_cp4_stationary_holdout_betti_symmetries_lyapunov_and_resolvers(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import logging
+
+    import torch
+
+    import intertwiner.jet_sindy_poincare.diagnostics as diag_mod
+    import intertwiner.jet_sindy_poincare.symmetries as sym_mod
+    from intertwiner.blackboard_ast import Op, Sym
+    from intertwiner.jet_sindy_poincare import (
+        analyze_jet_trajectories,
+        discover_symmetries_and_structure_constants,
+        estimate_betti_diagnostics,
+        estimate_lyapunov_spectrum,
+        fit_jet_sindy,
+    )
+    from intertwiner.sindy_training_generator.counterexample_resolver import (
+        extract_blob_counterexample_features,
+    )
+    from intertwiner.sindy_training_generator.generator import SINDyTrajectoryGenerator
+    from intertwiner.sindy_training_generator.models import HELD_OUT_FAMILIES
+    from intertwiner.sindy_training_generator.models_nn import (
+        AmortizedAIPoincareEstimator,
+        SINDyPrunerNet,
+    )
+    from intertwiner.sindy_training_generator.trainer import _evaluate_sindy_validation
+
+    # 1. MJ-7: stationary dataset refused; single-monomial invariant preserved on evolving flow
+    t = np.linspace(0.0, 4.0, 60)
+    X_stat = np.column_stack([np.cos(t), np.sin(t)])
+    ds_stat = JetDataset(("x0", "x1"), 1, (t,), (X_stat,), (np.zeros_like(X_stat),), X_stat, np.zeros_like(X_stat))
+    assert discover_unnamed_invariants(ds_stat, max_poly_degree=2, include_inverse_couplings=False) == []
+
+    X_mono = np.column_stack([np.cos(t), np.full_like(t, 2.0)])
+    Xd_mono = np.column_stack([-np.sin(t), np.zeros_like(t)])
+    ds_mono = JetDataset(("x0", "x1"), 1, (t,), (X_mono,), (Xd_mono,), X_mono, Xd_mono)
+    invs_mono = discover_unnamed_invariants(ds_mono, max_poly_degree=2, include_inverse_couplings=False)
+    assert any(c.expr == Sym("x1") for c in invs_mono)
+
+    # 2. MJ-8: analyze_jet_trajectories splits >= 2 trajectories and leaves 1-traj held_out None
+    monkeypatch.setattr(
+        diag_mod,
+        "estimate_intrinsic_dimension_ai_poincare",
+        lambda X, **_kw: diag_mod.AIPoincareResult(
+            ambient_dim=X.shape[1],
+            intrinsic_dim_est=1.0,
+            invariant_count_gap=1,
+            noise_scale_plateau=(0.01, 0.1),
+            sweep_L=[0.01, 0.1],
+            sweep_dim_soft=[1.0, 1.0],
+            sweep_dim_hard=[1, 1],
+        ),
+    )
+    t_ho = np.linspace(0.0, 2.0 * math.pi, 40)
+    traj_a = [
+        JetSpaceSample(scale_log_mu=float(ti), jet_order=1, jets={"x0": [math.cos(ti), -math.sin(ti)], "x1": [math.sin(ti), math.cos(ti)]})
+        for ti in t_ho
+    ]
+    traj_b = [
+        JetSpaceSample(scale_log_mu=float(ti), jet_order=1, jets={"x0": [2.0 * math.cos(ti), -2.0 * math.sin(ti)], "x1": [2.0 * math.sin(ti), 2.0 * math.cos(ti)]})
+        for ti in t_ho
+    ]
+    art_1 = analyze_jet_trajectories([traj_a], symbol_order=["x0", "x1"], sindy_poly_degree=1)
+    assert art_1.sindy_field.held_out_residual_l2 is None
+    art_2 = analyze_jet_trajectories([traj_a, traj_b], symbol_order=["x0", "x1"], sindy_poly_degree=1)
+    assert art_2.sindy_field.held_out_residual_l2 is not None
+    assert math.isfinite(art_2.sindy_field.held_out_residual_l2)
+    assert art_2.sindy_field.held_out_residual_l2 < 1e-6
+
+    # 3. MJ-9: backend="auto" forces numpy (ignoring ripser), validates radius, and yields T^2 = [1, 2, 1]
+    def _ripser_boom(_z: np.ndarray, maxdim: int = 1) -> dict[str, list[np.ndarray]]:
+        raise AssertionError(f"ripser should not be called by backend='auto' (maxdim={maxdim})")
+
+    monkeypatch.setattr(diag_mod, "_ripser_fn", _ripser_boom)
+    u = np.linspace(0.0, 2.0 * math.pi, 8, endpoint=False)
+    uu, vv = np.meshgrid(u, u, indexing="ij")
+    t2_pts = np.column_stack([np.cos(uu).ravel(), np.sin(uu).ravel(), np.cos(vv).ravel(), np.sin(vv).ravel()])
+    diag_t2 = estimate_betti_diagnostics(
+        t2_pts, max_points=64, max_dim=2, backend="auto", radius=1.65, radii=(1.2, 1.65)
+    )
+    assert diag_t2.backend_used == "numpy"
+    assert diag_t2.radius_used == pytest.approx(1.65, rel=0.0, abs=1e-12)
+    assert diag_t2.betti_numbers == [1, 2, 1]
+    # At r=1.2, only axis edges exist (C_8 x C_8: V=64, E=128, no triangles -> beta_1 = 65).
+    assert diag_t2.sweep == ((1.2, [1, 65, 0]), (1.65, [1, 2, 1]))
+    with pytest.raises(ValueError, match="finite and > 0"):
+        estimate_betti_numbers(t2_pts, radius=0.0)
+    with pytest.raises(ValueError, match="only supported by the Vietoris-Rips 'numpy' backend"):
+        estimate_betti_numbers(t2_pts, backend="ripser", radius=1.5)
+
+    # 4. RFR-2.3 & MJ-10: empty symmetry basis raises; zero-symmetry returns ({}); strict Lie snapping
+    ds_sym = pack_jet_trajectories([traj_a], symbol_order=["x0", "x1"])
+    sf_sym = fit_jet_sindy(ds_sym, poly_degree=1)
+    with pytest.raises(ValueError, match="Empty symmetry monomial basis"):
+        discover_symmetries_and_structure_constants(
+            ds_sym, sf_sym, max_sym_degree=0, include_constant_translations=False
+        )
+    rng = np.random.default_rng(19)
+    X_ns = rng.normal(size=(80, 2))
+    F_ns = np.column_stack([X_ns[:, 0] ** 2 + X_ns[:, 1] + 1.0, X_ns[:, 1] ** 3 - X_ns[:, 0] + X_ns[:, 0] * X_ns[:, 1]])
+    ds_ns = JetDataset(("x0", "x1"), 1, (np.linspace(0.0, 1.0, 80),), (X_ns,), (F_ns,), X_ns, F_ns)
+    sf_ns = fit_jet_sindy(ds_ns, poly_degree=3)
+    gens_ns, sc_ns = discover_symmetries_and_structure_constants(ds_ns, sf_ns, max_sym_degree=1)
+    assert gens_ns == [] and sc_ns == {}
+
+    # Non-abelian F=0 linear algebra routes structure constants through strict ExactRational.from_float
+    # (quantize=False) and marks closure failed (sc is None) when strict snapping raises ValueError.
+    from intertwiner.blackboard_ast import ExactRational
+
+    with pytest.raises(ValueError, match="failed exact rational snapping"):
+        ExactRational.from_float(math.sqrt(2.0), tol=1e-9, max_denominator=10**4, zero_tol=1e-15)
+
+    X_sc = rng.normal(size=(120, 3))
+    F_sc = np.zeros_like(X_sc)
+    ds_sc = JetDataset(("x0", "x1", "x2"), 1, (np.linspace(0.0, 1.0, 120),), (X_sc,), (F_sc,), X_sc, F_sc)
+    sf_sc = fit_jet_sindy(ds_sc, poly_degree=1)
+    seen_vals: list[float] = []
+
+    def _spy_from_float(
+        val: float, *, tol: float = 1e-9, max_denominator: int = 10**6, zero_tol: float = 1e-15
+    ) -> ExactRational:
+        seen_vals.append(val)
+        raise ValueError(f"strict snap rejected {val} (tol={tol}, max_denominator={max_denominator}, zero_tol={zero_tol})")
+
+    monkeypatch.setattr(sym_mod.ExactRational, "from_float", _spy_from_float)
+    gens_ir, sc_ir = discover_symmetries_and_structure_constants(ds_sc, sf_sc, max_sym_degree=1)
+    assert gens_ir != [] and sc_ir is None and seen_vals != []
+
+    # 5. MN-A2: degenerate Lyapunov inputs return [] (never fabricated [0.0]*N)
+    assert estimate_lyapunov_spectrum(np.array([0.0, 1.0]), np.zeros((2, 2)), sf_sym) == []
+    assert estimate_lyapunov_spectrum(np.array([0.0, 0.0, 0.0]), np.zeros((3, 2)), sf_sym) == []
+
+    # 6. MN-A5: empty unseen_fams omits unseen_* keys instead of mirroring val_*
+    gen_all = SINDyTrajectoryGenerator(families=HELD_OUT_FAMILIES, n_points=24, seed=11)
+    p_net = AmortizedAIPoincareEstimator()
+    s_net = SINDyPrunerNet()
+    val_m = _evaluate_sindy_validation(gen_all, p_net, s_net, torch.device("cpu"), [], [], val_draws=1)
+    for k in ("unseen_family_dim_mae", "unseen_dim_mae", "unseen_family_inv_acc", "unseen_family_term_acc"):
+        assert k not in val_m
+
+    # 7. MN-A6: non-finite invariant_scorer warns and fails safe (no pruning)
+    with caplog.at_level(logging.WARNING, logger="intertwiner.jet_sindy_poincare.sindy"):
+        invs_nan = discover_unnamed_invariants(
+            ds_mono,
+            max_poly_degree=2,
+            include_inverse_couplings=False,
+            invariant_scorer=lambda *_a: float("nan"),
+            pruner_min_prob=0.99,
+        )
+    assert invs_nan != []
+    assert any("Non-finite invariant_scorer" in r.message for r in caplog.records)
+
+    # 8. MN-A7: pack_jet_trajectories clamps jet_order > 1 with warning
+    ho_j2 = [
+        JetSpaceSample(scale_log_mu=float(ti), jet_order=2, jets={"x0": [math.cos(ti), -math.sin(ti), -math.cos(ti)], "x1": [math.sin(ti), math.cos(ti), -math.sin(ti)]})
+        for ti in t_ho
+    ]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="intertwiner.jet_sindy_poincare.models"):
+        ds_j2 = pack_jet_trajectories([ho_j2], symbol_order=["x0", "x1"])
+    assert ds_j2.jet_order == 1
+    assert any("clamping jet_order from 2 to 1" in r.message for r in caplog.records)
+
+    # 9. MN-A9: counterexample_resolver rejects NC/unbound ASTs before sp.diff & logs fallback
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="intertwiner.sindy_training_generator.counterexample_resolver"):
+        extract_blob_counterexample_features(
+            [traj_a], {"failed_invariant_ast": Op("commutator", Sym("x0"), Sym("x1")).model_dump(mode="json")}
+        )
+        extract_blob_counterexample_features(
+            [traj_a], {"failed_invariant_ast": Op("add", Sym("x0"), Sym("z_unbound")).model_dump(mode="json")}
+        )
+    assert any("Non-commutative symbols" in r.message for r in caplog.records)
+    assert any("Unbound symbols" in r.message for r in caplog.records)

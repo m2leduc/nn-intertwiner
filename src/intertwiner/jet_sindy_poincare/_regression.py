@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import math
 
 import numpy as np
 
 from .models import JetDataset
+
+logger = logging.getLogger(__name__)
 
 
 def _solve_ridge_lstsq(a: np.ndarray, b: np.ndarray, ridge_alpha: float) -> np.ndarray:
@@ -47,15 +50,30 @@ def fit_stlsq(
         target = dataset.xdot_all[:, i] / speed
         weights = _solve_ridge_lstsq(design, target, ridge_alpha)
         active = np.ones(phi.shape[1], dtype=bool)
+        converged = False
         for _ in range(max_iter):
             keep = np.abs(weights) >= threshold
             if np.array_equal(keep, active):
+                converged = True
                 break
             weights.fill(0.0)
             if not np.any(keep):
+                converged = True
+                logger.warning(
+                    "STLSQ zeroed all active weights for coordinate %d (%s).",
+                    i,
+                    dataset.symbol_names[i],
+                )
                 break
             active = keep
             weights[active] = _solve_ridge_lstsq(design[:, active], target, ridge_alpha)
+        if not converged:
+            logger.warning(
+                "STLSQ reached max_iter=%d without converging for coordinate %d (%s).",
+                max_iter,
+                i,
+                dataset.symbol_names[i],
+            )
 
         # Combine exponents before rescaling. Either intermediate product or
         # quotient alone can overflow even when the physical coefficient fits.
@@ -63,6 +81,8 @@ def fit_stlsq(
         scale, power = np.frexp(speed)
         columns, offsets = np.frexp(norms)
         coeffs[i] = np.ldexp(mantissa * scale / columns, exponent + power - offsets)
+        if not np.isfinite(coeffs[i]).all():
+            raise ValueError(f"Non-finite rescaled SINDy coefficient for coordinate {dataset.symbol_names[i]}.")
         if np.any((weights != 0) & (coeffs[i] == 0)):
             raise ValueError("Underflow in active SINDy coefficient.")
     return coeffs

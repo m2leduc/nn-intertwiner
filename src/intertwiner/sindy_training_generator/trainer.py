@@ -310,10 +310,15 @@ def _evaluate_sindy_validation(
     val_dim_mae = float(np.mean(val_dim_errs)) if val_dim_errs else (float(np.mean(dim_mae_hist[-10:])) if dim_mae_hist else 0.0)
     val_inv_acc = float(np.mean(val_inv_correct)) if val_inv_correct else 0.0
     val_term_acc = float(np.mean(val_term_correct)) if val_term_correct else 0.0
-    unseen_family_dim_mae = float(np.mean(unseen_dim_errs)) if unseen_dim_errs else val_dim_mae
-    unseen_dim_mae = float(np.mean(unseen_ambient_dim_errs)) if unseen_ambient_dim_errs else unseen_family_dim_mae
-    unseen_family_inv_acc = float(np.mean(unseen_inv_correct)) if unseen_inv_correct else val_inv_acc
-    unseen_family_term_acc = float(np.mean(unseen_term_correct)) if unseen_term_correct else val_term_acc
+    unseen_metrics: dict[str, float] = {}
+    if unseen_dim_errs:
+        unseen_metrics["unseen_family_dim_mae"] = float(np.mean(unseen_dim_errs))
+    if unseen_ambient_dim_errs:
+        unseen_metrics["unseen_dim_mae"] = float(np.mean(unseen_ambient_dim_errs))
+    if unseen_inv_correct:
+        unseen_metrics["unseen_family_inv_acc"] = float(np.mean(unseen_inv_correct))
+    if unseen_term_correct:
+        unseen_metrics["unseen_family_term_acc"] = float(np.mean(unseen_term_correct))
 
     final_dim_mae = val_dim_mae
     final_denoise_loss = float(np.mean(val_denoise_losses)) if val_denoise_losses else (
@@ -343,10 +348,7 @@ def _evaluate_sindy_validation(
         "val_inv_acc": val_inv_acc,
         "val_inv_acc_ci95": inv_acc_ci95,
         "val_term_acc": val_term_acc,
-        "unseen_family_dim_mae": unseen_family_dim_mae,
-        "unseen_dim_mae": unseen_dim_mae,
-        "unseen_family_inv_acc": unseen_family_inv_acc,
-        "unseen_family_term_acc": unseen_family_term_acc,
+        **unseen_metrics,
         "final_dim_mae": final_dim_mae,
         "final_denoise_loss": final_denoise_loss,
         "final_inv_acc": final_inv_acc,
@@ -446,9 +448,8 @@ def train_sindy_and_amortized_poincare(
             metrics={
                 "final_dim_mae": val_metrics["final_dim_mae"],
                 "val_dim_mae_ci95": val_metrics["val_dim_mae_ci95"],
-                "unseen_family_dim_mae": val_metrics["unseen_family_dim_mae"],
-                "unseen_dim_mae": val_metrics["unseen_dim_mae"],
                 "final_denoise_loss": val_metrics["final_denoise_loss"],
+                **{k: val_metrics[k] for k in ("unseen_family_dim_mae", "unseen_dim_mae") if k in val_metrics},
             },
             curriculum=generator.curriculum,
             arch_config={
@@ -473,8 +474,7 @@ def train_sindy_and_amortized_poincare(
                 "term_recall": val_metrics["term_recall"],
                 "cegar_2loop_fp_rate": val_metrics["cegar_2loop_fp_rate"],
                 "high_noise_cegar_2loop_fp_rate": val_metrics["high_noise_cegar_2loop_fp_rate"],
-                "unseen_family_inv_acc": val_metrics["unseen_family_inv_acc"],
-                "unseen_family_term_acc": val_metrics["unseen_family_term_acc"],
+                **{k: val_metrics[k] for k in ("unseen_family_inv_acc", "unseen_family_term_acc") if k in val_metrics},
             },
             curriculum=generator.curriculum,
             arch_config={

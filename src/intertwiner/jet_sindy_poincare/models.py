@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -14,6 +15,8 @@ from intertwiner.blackboard_ast import (
     ExprAST,
 )
 from intertwiner.rg_beta_generator import JetSpaceSample
+
+logger = logging.getLogger(__name__)
 
 # =============================================================================
 # 1. Blackboard DynamicalInvariantSpec Schema (Matches Shared Blackboard)
@@ -94,9 +97,18 @@ def pack_jet_trajectories(
 
     first = trajectories[0][0]
     names = tuple(symbol_order) if symbol_order is not None else tuple(sorted(first.jets.keys()))
-    jet_order = min(s.jet_order for traj in trajectories for s in traj)
-    if jet_order < 1:
+    raw_jet_order = min(s.jet_order for traj in trajectories for s in traj)
+    if raw_jet_order < 1:
         raise ValueError("JetSpaceSample trajectories require jet_order >= 1 (x and dx/dt).")
+    if raw_jet_order > 1:
+        logger.warning(
+            "pack_jet_trajectories packs only order-1 jets (x, dx/dt); "
+            "clamping jet_order from %d to 1.",
+            raw_jet_order,
+        )
+        jet_order = 1
+    else:
+        jet_order = raw_jet_order
 
     t_list: list[np.ndarray] = []
     x_list: list[np.ndarray] = []

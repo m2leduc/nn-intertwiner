@@ -12,7 +12,6 @@ from .basis import (
     _vector_field_component,
     build_basis_terms,
     eval_basis_and_jacobian,
-    float_to_rational_safe,
     rref_sparsify,
 )
 from .models import JetDataset, SymmetryGenerator
@@ -66,7 +65,10 @@ def discover_symmetries_and_structure_constants(
     )
     P = len(monoms)
     if P == 0:
-        return [], None
+        raise ValueError(
+            "Empty symmetry monomial basis (P == 0); check max_sym_degree and "
+            "include_constant_translations."
+        )
 
     # Collocate [L, F] = 0 on full-dimensional ambient probe points around the dataset bounding box
     # (never restricted solely to an invariant level set M, where P|_M = 0 would fabricate fake
@@ -125,7 +127,7 @@ def discover_symmetries_and_structure_constants(
     s_ref = max(float(svals_full[0]), 1e-15) if K_basis > 0 else 1e-15
     null_mask = svals_full < (sym_sv_tol * s_ref)
     if not np.any(null_mask):
-        return [], None
+        return [], {}
 
     # Sparsify via RREF in normalized space BEFORE unscaling
     sparse_gens_norm = rref_sparsify(Vt[null_mask], tol=1e-7)
@@ -233,12 +235,22 @@ def discover_symmetries_and_structure_constants(
 
             f_snapped = np.zeros(n_gens, dtype=np.float64)
             pair_rats: list[tuple[int, ExactRational]] = []
+            snap_failed = False
             for c in range(n_gens):
                 if abs(f_vec[c]) > 1e-6:
-                    rat_c = float_to_rational_safe(float(f_vec[c]), strict_tol=1e-5)
+                    try:
+                        rat_c = ExactRational.from_float(
+                            float(f_vec[c]), tol=1e-5, max_denominator=10**4, zero_tol=1e-15
+                        )
+                    except ValueError:
+                        snap_failed = True
+                        break
                     if not rat_c.is_zero():
                         pair_rats.append((c, rat_c))
                         f_snapped[c] = float(rat_c.to_fraction())
+            if snap_failed:
+                is_closed = False
+                continue
 
             # Re-verify Lie closure residual strictly AFTER rational snapping
             snapped_resid = float(np.linalg.norm(basis_flat @ f_snapped - br_ab))

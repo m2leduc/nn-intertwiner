@@ -1,6 +1,7 @@
 """Real blackboard JET_TRAJECTORY_ENSEMBLE counterexample resolution for SINDy CEGAR training."""
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from typing import Any
 
@@ -12,6 +13,8 @@ from intertwiner.blackboard_ast import ExprAST, ast_to_sympy
 from intertwiner.off_blackboard_store import LocalArtifactStore
 
 from .features import _estimate_fd_derivatives, extract_invariant_pruner_features
+
+logger = logging.getLogger(__name__)
 
 
 def resolve_jet_blob_hash(
@@ -88,6 +91,13 @@ def extract_blob_counterexample_features(
             node = ExprAST.model_validate(raw_ast)
             h_expr = ast_to_sympy(node)
             sp_syms = [sp.Symbol(s) for s in syms]
+            free_syms = h_expr.free_symbols
+            nc_syms = sorted(str(fs) for fs in free_syms if not fs.is_commutative)
+            if nc_syms:
+                raise ValueError(f"Non-commutative symbols in failed_invariant_ast: {nc_syms}")
+            unbound = sorted(str(fs) for fs in (free_syms - set(sp_syms)))
+            if unbound:
+                raise ValueError(f"Unbound symbols in failed_invariant_ast: {unbound}")
             partials = [sp.diff(h_expr, sv) for sv in sp_syms]
             h_fn = sp.lambdify(sp_syms, h_expr, modules="numpy")
             g_fn = sp.lambdify(sp_syms, partials, modules="numpy")
@@ -113,8 +123,11 @@ def extract_blob_counterexample_features(
                 )
                 if np.all(np.isfinite(feats)):
                     return feats
-        except (ValueError, TypeError, ZeroDivisionError, FloatingPointError, OverflowError):
-            pass
+                logger.warning("Path A produced non-finite invariant features; falling back to Path B.")
+            else:
+                logger.warning("Path A AST evaluation produced non-finite values; falling back to Path B.")
+        except (ValueError, TypeError, ZeroDivisionError, FloatingPointError, OverflowError) as exc:
+            logger.warning("Path A failed_invariant_ast evaluation skipped (%s); falling back to Path B.", exc)
 
     # Path B: construct the minimum-drift degree-2 candidate on the real stored trajectory
     T_len, D_amb = X.shape

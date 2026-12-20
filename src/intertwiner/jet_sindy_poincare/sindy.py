@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -18,7 +19,7 @@ from .basis import (
     BasisTerm,
     _count_ast_nodes,
     _eval_ast_and_grad,
-    _vector_field_component,
+    _vector_field_component_with_residual,
     build_basis_terms,
     eval_basis_and_jacobian,
     linear_combo_to_ast,
@@ -26,6 +27,8 @@ from .basis import (
 )
 from .models import CandidateInvariant, JetDataset
 from .symmetries import discover_symmetries_and_structure_constants
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "InvariantScorerFn",
@@ -57,6 +60,8 @@ class SINDyVectorField:
     vector_field_asts: dict[str, ExprAST]
     vector_field_hashes: dict[str, str]
     residual_l2_by_coordinate: tuple[float, ...] = ()  # In symbol_names order.
+    held_out_residual_l2: float | None = None
+    max_snapping_residual: float = 0.0
 
     def eval_F_and_J(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Evaluate F(X) of shape (M, N) and exact Jacobian J_F(X) of shape (M, N, N)."""
@@ -87,6 +92,10 @@ def _pysindy_coefficients(
             exponents = tuple(int(e) for e in power)
             if exponents in index:
                 coeffs[:, index[exponents]] = weights[:, j]
+            elif np.any(weights[:, j] != 0.0):
+                raise ValueError(
+                    f"Unmapped PySINDy basis power {exponents!r} carries nonzero weight."
+                )
         return coeffs
 
     pred = model.predict(X)
@@ -95,7 +104,6 @@ def _pysindy_coefficients(
     coeffs = np.asarray(np.linalg.lstsq(Phi, pred, rcond=None)[0].T, dtype=np.float64)
     if not np.isfinite(coeffs).all():
         raise ValueError("Non-finite PySINDy projection.")
-    coeffs[np.abs(coeffs) < threshold] = 0.0
     return coeffs
 
 
@@ -122,6 +130,7 @@ def fit_jet_sindy(
     ridge_alpha: float = 0.0,
     max_iter: int = 20,
     backend: Literal["numpy_stlsq", "pysindy"] = "numpy_stlsq",
+    holdout_eval_data: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> SINDyVectorField:
     """
     Recover sparse polynomial ODE dx/dt = F(x) directly from exact JetSpaceSample
@@ -154,11 +163,25 @@ def fit_jet_sindy(
     asts: dict[str, ExprAST] = {}
     hashes: dict[str, str] = {}
     snapped = np.zeros_like(coeffs)
+    max_snap_res = 0.0
     for i, name in enumerate(dataset.symbol_names):
-        ast, snapped[i] = _vector_field_component(coeffs[i], terms, dataset.symbol_names, coeffs[i] != 0.0)
+        ast, snapped[i], snap_res = _vector_field_component_with_residual(
+            coeffs[i], terms, dataset.symbol_names, coeffs[i] != 0.0
+        )
+        max_snap_res = max(max_snap_res, snap_res)
         asts[name], hashes[name] = hash_expr_ast(ast, make_monic=False)
     try:
         residual, per_coordinate = _fit_residuals(Phi, snapped, Xdot)
+        held_out_res: float | None = None
+        if holdout_eval_data is not None:
+            X_ho, Xdot_ho = holdout_eval_data
+            if not np.isfinite(X_ho).all() or not np.isfinite(Xdot_ho).all():
+                raise ValueError("Holdout SINDy evaluation requires finite states and derivatives.")
+            with np.errstate(over="raise", invalid="raise", divide="raise"):
+                Phi_ho, _ = eval_basis_and_jacobian(X_ho, terms)
+                if not np.isfinite(Phi_ho).all():
+                    raise ValueError("Non-finite holdout SINDy library.")
+            held_out_res, _ = _fit_residuals(Phi_ho, snapped, Xdot_ho)
     except FloatingPointError as exc:
         raise ValueError("Unrepresentable SINDy fit residual.") from exc
     return SINDyVectorField(
@@ -169,6 +192,8 @@ def fit_jet_sindy(
         vector_field_asts=asts,
         vector_field_hashes=hashes,
         residual_l2_by_coordinate=per_coordinate,
+        held_out_residual_l2=held_out_res,
+        max_snapping_residual=max_snap_res,
     )
 
 
@@ -204,10 +229,19 @@ def _score_and_rank_invariants(
         dh_traj = np.sum(grad_traj * xdot_score, axis=-1)
         g_norms = np.linalg.norm(grad_traj, axis=-1)
         prob = float(invariant_scorer(cand, h_traj, dh_traj, g_norms, vf_norms, t_score))
-        prob_eff = prob if math.isfinite(prob) else 0.5
-        # Never prune exact algebraic invariants (rel_drift <= 1e-10)
-        if pruner_min_prob is not None and rel_drift > 1e-10 and prob_eff < pruner_min_prob:
-            continue
+        if not math.isfinite(prob):
+            logger.warning(
+                "Non-finite invariant_scorer output (%r) for candidate complexity=%d; "
+                "failing safe without pruning.",
+                prob,
+                cand.complexity_nodes,
+            )
+            prob_eff = 0.5
+        else:
+            prob_eff = prob
+            # Never prune exact algebraic invariants (rel_drift <= 1e-10)
+            if pruner_min_prob is not None and rel_drift > 1e-10 and prob_eff < pruner_min_prob:
+                continue
         scored.append((prob_eff, cand))
 
     scored.sort(key=lambda item: (-item[0], item[1].complexity_nodes, item[1].max_drift_dh_dt))
@@ -236,12 +270,24 @@ def discover_unnamed_invariants(
       2. Extract right nullspace via FP64 SVD and run RREF BEFORE unscaling.
       3. Filter out functionally dependent duplicates via gradient Jacobian rank.
       4. Evaluate max_drift_dh_dt directly on the emitted monic canonical ExprAST.
+
+    Note: ``include_inverse_couplings=True`` only adds single-variable Laurent
+    terms ``x_i^{-1}`` (not mixed rational monomials such as ``x_i^{-1} x_j`` or
+    higher negative powers ``x_i^{-2}``).
     """
     if max_invariants is not None and max_invariants <= 0:
         return []
 
     X, Xdot = dataset.x_all, dataset.xdot_all
     N = dataset.ambient_dim
+    x_rms = np.sqrt(np.mean(X ** 2, axis=0))
+    coord_vel_rms = np.sqrt(np.mean(Xdot ** 2, axis=0))
+    max_vel_raw = float(np.max(coord_vel_rms)) if coord_vel_rms.size else 0.0
+    max_x_rms = float(np.max(x_rms)) if x_rms.size else 0.0
+    # Refuse identically stationary datasets (zero/roundoff velocities everywhere)
+    # without gating single-monomial invariants on genuinely evolving flows.
+    if max_vel_raw == 0.0 or (max_x_rms > 0.0 and max_vel_raw <= 1e-15 * max_x_rms):
+        return []
 
     terms = build_basis_terms(
         N,
@@ -268,8 +314,7 @@ def discover_unnamed_invariants(
 
     terms_eff = [t for t, keep in zip(terms, nonconst_mask, strict=True) if keep]
     dPhi_eff = dPhi[:, nonconst_mask, :]
-    coord_vel_rms = np.sqrt(np.mean(Xdot ** 2, axis=0))
-    max_vel = max(float(np.max(coord_vel_rms)) if coord_vel_rms.size else 1.0, 1e-30)
+    max_vel = max(max_vel_raw if coord_vel_rms.size else 1.0, 1e-30)
     # Only substitute fallback velocity on identically stationary coordinates (== 0.0) so
     # small-amplitude active coordinates retain their true scale and never drop into nullspace.
     eff_vel_rms = np.where(coord_vel_rms > 0.0, coord_vel_rms, max_vel)

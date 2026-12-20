@@ -139,3 +139,58 @@ def test_optional_backend_validates_weights_and_fallback_predictions(monkeypatch
     model.predict.return_value = np.full_like(ds.xdot_all, math.inf)
     with pytest.raises(ValueError, match="Non-finite PySINDy prediction"):
         fit_jet_sindy(ds, poly_degree=1, backend="pysindy")
+
+
+def test_pysindy_unmapped_power_rejected_and_fallback_keeps_tiny_coupling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = Mock()
+    model = backend.SINDy.return_value
+    monkeypatch.setattr("intertwiner.jet_sindy_poincare.sindy.ps", backend)
+    ds = _trajectory(1e20)
+
+    # Unmapped power with nonzero weight must raise ValueError (MN-A10)
+    model.feature_library.powers_ = np.array([[0, 0], [5, 0]])
+    model.coefficients.return_value = np.array([[0.0, 1.0], [0.0, 0.0]])
+    with pytest.raises(ValueError, match="Unmapped PySINDy basis power"):
+        fit_jet_sindy(ds, poly_degree=1, backend="pysindy")
+
+    # Zero weight on unmapped power is harmless
+    model.coefficients.return_value = np.array([[0.0, 0.0], [0.0, 0.0]])
+    field_zero = fit_jet_sindy(ds, poly_degree=1, backend="pysindy")
+    np.testing.assert_array_equal(field_zero.coefficients, np.zeros((2, 3)))
+
+    # Fallback lstsq projection must NOT re-threshold tiny active coupling (1e-20) in raw space
+    model.feature_library.powers_ = None
+    model.predict.return_value = ds.xdot_all
+    field_fb = fit_jet_sindy(ds, poly_degree=1, threshold=1e-3, backend="pysindy")
+    assert field_fb.coefficients[0, 2] == pytest.approx(1e-20, rel=1e-12, abs=0.0)
+
+
+def test_snapping_residual_and_stlsq_warnings(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import logging
+
+    # Exact integer/dyadic couplings yield machine-epsilon snapping residual; irrational yields > 0 (MJ-10)
+    exact_ds = _trajectory(1.0)
+    exact_field = fit_jet_sindy(exact_ds, poly_degree=1)
+    assert 0.0 <= exact_field.max_snapping_residual <= 1e-14
+
+    t = np.linspace(0.0, 1.0, 32)
+    x = np.column_stack([t, np.ones_like(t)])
+    dx = np.column_stack([math.pi * t, np.zeros_like(t)])
+    irr_ds = JetDataset(("x", "y"), 1, (t,), (x,), (dx,), x, dx)
+    irr_field = fit_jet_sindy(irr_ds, poly_degree=1)
+    assert 1e-12 < irr_field.max_snapping_residual <= 1e-6
+
+    # STLSQ logs warnings when zeroing all weights or exhausting max_iter (MN-A3)
+    with caplog.at_level(logging.WARNING, logger="intertwiner.jet_sindy_poincare._regression"):
+        fit_jet_sindy(exact_ds, poly_degree=1, threshold=10.0, max_iter=1)
+    assert any("zeroed all active weights" in r.message for r in caplog.records)
+
+    # Non-finite rescaled coefficient after ldexp is rejected locally (MN-A3)
+    monkeypatch.setattr(np, "ldexp", lambda x, _e: np.full_like(x, math.inf, dtype=np.float64))
+    with pytest.raises(ValueError, match="Non-finite rescaled SINDy coefficient"):
+        fit_jet_sindy(exact_ds, poly_degree=1)

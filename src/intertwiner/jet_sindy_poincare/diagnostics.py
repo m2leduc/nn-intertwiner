@@ -10,9 +10,10 @@ import torch
 
 from intertwiner.rg_beta_generator import JetSpaceSample
 
+from ._betti import BettiDiagnostics, compute_betti_diagnostics
 from ._spectral_helpers import MAX_STEP_NORM, filter_resdmd_eigenmodes, propagate_stiff_schur_qr
 from .basis import build_basis_terms, eval_basis_and_jacobian
-from .models import DynamicalInvariantSpec, SymbolDecl, hash_dynamical_spec, pack_jet_trajectories
+from .models import DynamicalInvariantSpec, JetDataset, SymbolDecl, hash_dynamical_spec, pack_jet_trajectories
 from .poincare import (
     AIPoincareResult,
     estimate_intrinsic_dimension_ai_poincare,
@@ -54,7 +55,7 @@ def estimate_lyapunov_spectrum(
     """Benettin QR tangent-space Lyapunov spectrum in FP64 along one monotonic trajectory."""
     T, N = x_arr.shape
     if T < 3:
-        return [0.0] * N
+        return []
 
     dts = np.diff(t_arr)
     if not (np.all(dts >= 0.0) or np.all(dts <= 0.0)):
@@ -104,11 +105,13 @@ def estimate_lyapunov_spectrum(
             total_time += abs(dt)
 
     if total_time < 1e-12 or not np.all(np.isfinite(log_sum)):
-        return [0.0] * N
+        return []
     # Sign follows flow direction (t_end - t_start)
     direction = 1.0 if (t_arr[-1] >= t_arr[0]) else -1.0
     spec = sorted((direction * log_sum / total_time).tolist(), reverse=True)
-    return [float(v) if math.isfinite(v) else 0.0 for v in spec]
+    if not all(math.isfinite(v) for v in spec):
+        return []
+    return [float(v) for v in spec]
 
 def estimate_koopman_eigenvalues_edmd(
     t_arr: np.ndarray,
@@ -184,148 +187,57 @@ def estimate_koopman_eigenvalues_edmd(
         resdmd_max_residual=resdmd_max_residual,
     )
 
+def estimate_betti_diagnostics(
+    X_manifold: np.ndarray,
+    *,
+    max_points: int = 160,
+    max_dim: int = 1,
+    backend: Literal["auto", "numpy", "ripser"] = "auto",
+    radius: float | None = None,
+    radii: Sequence[float] | None = None,
+) -> BettiDiagnostics:
+    """
+    Compute Betti numbers ``[beta_0, ..., beta_{max_dim}]`` along with the backend
+    and Vietoris-Rips radius used (plus optional multi-radius sweep via ``radii``).
+    ``backend="auto"`` deterministically selects ``"numpy"`` (``"ripser"`` is opt-in only).
+    """
+    return compute_betti_diagnostics(
+        X_manifold,
+        max_points=max_points,
+        max_dim=max_dim,
+        backend=backend,
+        radius=radius,
+        radii=radii,
+        ripser_fn=_ripser_fn,
+    )
+
+
 def estimate_betti_numbers(
     X_manifold: np.ndarray,
     *,
     max_points: int = 160,
     max_dim: int = 1,
     backend: Literal["auto", "numpy", "ripser"] = "auto",
+    radius: float | None = None,
 ) -> list[int]:
     """
     Compute Betti numbers ``[beta_0, ..., beta_{max_dim}]`` (default ``[beta_0, beta_1]``,
     length 2 across all backends for deterministic content hashing) on standardized
-    manifold points. ``backend="numpy"`` is canonical for content-hashed artifacts.
+    manifold points. ``backend="auto"`` deterministically selects ``"numpy"``;
+    ``"ripser"`` is opt-in only.
+
+    Note: The pure-NumPy Vietoris-Rips complex depends on the filtration ``radius``
+    (default: ``2.2 * p90(1-NN distance)``). For manifolds whose cycle scale differs
+    from the default heuristic (e.g. a 2-torus ``T^2``), pass an explicit ``radius``
+    or use :func:`estimate_betti_diagnostics` with ``radii=...`` to inspect stability.
     """
-    if max_dim < 0:
-        raise ValueError(f"max_dim must be >= 0, got {max_dim}.")
-    out_len = max_dim + 1
-    M = X_manifold.shape[0]
-    if M == 0:
-        # Empty point cloud has NO connected components: beta_0 = 0, not 1.
-        return [0] * out_len
-    if M == 1:
-        return [1] + [0] * max_dim
-    idx = np.linspace(0, M - 1, min(max_points, M), dtype=int)
-    pts = X_manifold[idx]
-    std = np.std(pts, axis=0)
-    active = std > 1e-10
-    if not np.any(active):
-        return [1] + [0] * max_dim
-    Z = (pts[:, active] - np.mean(pts[:, active], axis=0)) / std[active]
-
-    use_ripser = (backend == "ripser") or (backend == "auto" and _ripser_fn is not None)
-    if use_ripser:
-        if _ripser_fn is None:
-            raise ImportError("ripser is not installed; use backend='numpy' or 'auto'.")
-        res = _ripser_fn(Z, maxdim=max_dim)
-        dgms = res["dgms"]
-        bettis: list[int] = []
-        for dim_k in range(out_len):
-            dgm = dgms[dim_k] if dim_k < len(dgms) else np.empty((0, 2), dtype=np.float64)
-            if dgm.size == 0:
-                bettis.append(0)
-                continue
-            finite = dgm[np.isfinite(dgm[:, 1])]
-            inf_count = int(np.sum(~np.isfinite(dgm[:, 1])))
-            lifetimes = finite[:, 1] - finite[:, 0] if finite.size else np.array([], dtype=np.float64)
-            if dim_k == 0:
-                # Median/IQR persistence threshold (robust even when >5% of H_0 bars are inter-cluster)
-                if lifetimes.size == 0:
-                    bettis.append(inf_count)
-                else:
-                    q25, q50, q75 = (float(v) for v in np.percentile(lifetimes, [25, 50, 75]))
-                    iqr = q75 - q25
-                    thresh = max(2.5 * q50, q75 + 3.0 * iqr, 1e-6)
-                    bettis.append(inf_count + int(np.sum(lifetimes > thresh)))
-            else:
-                if lifetimes.size == 0:
-                    bettis.append(0)
-                else:
-                    scale_ref = float(np.max(lifetimes))
-                    bettis.append(int(np.sum(lifetimes > 0.35 * scale_ref)) if scale_ref > 0.2 else 0)
-        return bettis
-
-    # Pure-NumPy Vietoris-Rips fallback for beta_0 (connected components) & exact F_2 beta_1
-    dists = np.linalg.norm(Z[:, None, :] - Z[None, :, :], axis=-1)
-    np.fill_diagonal(dists, np.inf)
-    nn_radius = float(np.percentile(np.min(dists, axis=1), 90)) * 2.2
-    adj = dists <= nn_radius
-
-    visited = np.zeros(Z.shape[0], dtype=bool)
-    beta_0 = 0
-    for i in range(Z.shape[0]):
-        if not visited[i]:
-            beta_0 += 1
-            stack = [i]
-            visited[i] = True
-            while stack:
-                u = stack.pop()
-                for v in np.flatnonzero(adj[u]):
-                    if not visited[v]:
-                        visited[v] = True
-                        stack.append(int(v))
-
-    if max_dim == 0:
-        return [beta_0]
-
-    # Exact F_2 boundary-rank computation for beta_1 = dim(ker d_1) - rank_{F_2}(d_2)
-    V = Z.shape[0]
-    edge_idx: dict[tuple[int, int], int] = {}
-    for u in range(V):
-        for v_arr in np.flatnonzero(adj[u, u + 1 :]) + (u + 1):
-            edge_idx[(u, int(v_arr))] = len(edge_idx)
-    E = len(edge_idx)
-
-    if max_dim > 2:
-        raise NotImplementedError(
-            f"NumPy Vietoris-Rips Betti backend supports max_dim <= 2 (got {max_dim}); "
-            "install `ripser` for higher homology dimensions."
-        )
-
-    def _xor_insert_f2(basis: dict[int, int], row_mask: int) -> None:
-        while row_mask:
-            piv = row_mask.bit_length() - 1
-            existing = basis.get(piv)
-            if existing is not None:
-                row_mask ^= existing
-            else:
-                basis[piv] = row_mask
-                return
-
-    # Vectorized common-neighbor triangle discovery + incremental XOR F_2 Gaussian elimination
-    d2_basis: dict[int, int] = {}
-    tri_idx: dict[tuple[int, int, int], int] = {}
-    for u in range(V):
-        nbrs_u = np.flatnonzero(adj[u, u + 1 :]) + (u + 1)
-        for v_np in nbrs_u:
-            v_i = int(v_np)
-            e_uv = edge_idx[(u, v_i)]
-            common = np.flatnonzero(adj[u, v_i + 1 :] & adj[v_i, v_i + 1 :]) + (v_i + 1)
-            for w_np in common:
-                w_i = int(w_np)
-                if max_dim == 2:
-                    tri_idx[(u, v_i, w_i)] = len(tri_idx)
-                _xor_insert_f2(d2_basis, (1 << e_uv) | (1 << edge_idx[(u, w_i)]) | (1 << edge_idx[(v_i, w_i)]))
-
-    rank_d2 = len(d2_basis)
-    beta_1_exact = max(0, (E - V + beta_0) - rank_d2)
-    if max_dim == 1:
-        return [beta_0, beta_1_exact]
-
-    # Exact F_2 boundary-rank computation for beta_2 = dim(ker d_2) - rank_{F_2}(d_3)
-    d3_basis: dict[int, int] = {}
-    for (u, v_i, w_i), t_uvw in tri_idx.items():
-        common3 = np.flatnonzero(adj[u, w_i + 1 :] & adj[v_i, w_i + 1 :] & adj[w_i, w_i + 1 :]) + (w_i + 1)
-        for z_np in common3:
-            z_i = int(z_np)
-            _xor_insert_f2(
-                d3_basis,
-                (1 << t_uvw)
-                | (1 << tri_idx[(u, v_i, z_i)])
-                | (1 << tri_idx[(u, w_i, z_i)])
-                | (1 << tri_idx[(v_i, w_i, z_i)]),
-            )
-    return [beta_0, beta_1_exact, max(0, (len(tri_idx) - rank_d2) - len(d3_basis))]
+    return estimate_betti_diagnostics(
+        X_manifold,
+        max_points=max_points,
+        max_dim=max_dim,
+        backend=backend,
+        radius=radius,
+    ).betti_numbers
 
 # =============================================================================
 # 8. Unified Orchestrator: JetSpaceSample -> DynamicalInvariantSpec
@@ -392,26 +304,53 @@ def analyze_jet_trajectories(
         estimator_fn=estimate_intrinsic_dimension_ai_poincare,
     )
 
+    traj_idx = manifold_traj_index if manifold_traj_index is not None else 0
+    if len(dataset.x_list) >= 2:
+        holdout_idx = len(dataset.x_list) - 1 if traj_idx != len(dataset.x_list) - 1 else 0
+        train_indices = [i for i in range(len(dataset.x_list)) if i != holdout_idx]
+        train_t = tuple(dataset.t_list[i] for i in train_indices)
+        train_x = tuple(dataset.x_list[i] for i in train_indices)
+        train_xdot = tuple(dataset.xdot_list[i] for i in train_indices)
+        train_dataset = JetDataset(
+            symbol_names=dataset.symbol_names,
+            jet_order=dataset.jet_order,
+            t_list=train_t,
+            x_list=train_x,
+            xdot_list=train_xdot,
+            x_all=np.vstack(train_x),
+            xdot_all=np.vstack(train_xdot),
+        )
+        eval_pair: tuple[np.ndarray, np.ndarray] | None = (
+            dataset.x_list[holdout_idx],
+            dataset.xdot_list[holdout_idx],
+        )
+        score_traj_idx = train_indices.index(traj_idx) if traj_idx in train_indices else 0
+    else:
+        train_dataset = dataset
+        eval_pair = None
+        score_traj_idx = traj_idx
+
     sindy_field = fit_jet_sindy(
-        dataset,
+        train_dataset,
         poly_degree=sindy_poly_degree,
         threshold=sindy_threshold,
         backend=sindy_backend,
+        holdout_eval_data=eval_pair,
     )
 
-    traj_idx = manifold_traj_index if manifold_traj_index is not None else 0
     amortized_gap = (
         max(0, dataset.ambient_dim - int(round(clamped_hint))) if clamped_hint is not None else 0
     )
     inv_budget = max(min_invariants, poincare.invariant_count_gap, amortized_gap)
     invariants = discover_unnamed_invariants(
-        dataset,
+        train_dataset,
         max_poly_degree=invariant_poly_degree,
         include_inverse_couplings=include_inverse_invariants,
         max_invariants=inv_budget,
+        eval_trajectories_xdot=eval_pair,
         invariant_scorer=invariant_scorer,
         pruner_min_prob=pruner_min_prob,
-        score_traj_idx=traj_idx,
+        score_traj_idx=score_traj_idx,
     )
 
     sym_gens, struct_consts = discover_symmetries_and_structure_constants(

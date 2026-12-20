@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ._betti import BettiDiagnostics
 from .basis import (
     BasisTerm,
     build_basis_terms,
@@ -11,6 +12,7 @@ from .basis import (
 from .diagnostics import (
     JetDiscoveryArtifacts,
     analyze_jet_trajectories,
+    estimate_betti_diagnostics,
     estimate_betti_numbers,
     estimate_koopman_eigenvalues_edmd,
     estimate_lyapunov_spectrum,
@@ -38,4 +40,4 @@ from .sindy import (
     fit_jet_sindy,
 )
 
-__all__ = ['AIPoincareResult', 'BasisTerm', 'CandidateInvariant', 'DynamicalInvariantSpec', 'InvariantScorerFn', 'JetDataset', 'JetDiscoveryArtifacts', 'NoiseConditionedDenoiser', 'SINDyVectorField', 'SymbolDecl', 'SymmetryGenerator', 'analyze_jet_trajectories', 'build_basis_terms', 'discover_symmetries_and_structure_constants', 'discover_unnamed_invariants', 'estimate_betti_numbers', 'estimate_intrinsic_dimension_ai_poincare', 'estimate_intrinsic_dimension_with_warm_start', 'estimate_koopman_eigenvalues_edmd', 'estimate_lyapunov_spectrum', 'eval_basis_and_jacobian', 'fit_jet_sindy', 'float_to_rational_safe', 'hash_dynamical_spec', 'linear_combo_to_ast', 'pack_jet_trajectories', 'rref_sparsify']
+__all__ = ['AIPoincareResult', 'BasisTerm', 'BettiDiagnostics', 'CandidateInvariant', 'DynamicalInvariantSpec', 'InvariantScorerFn', 'JetDataset', 'JetDiscoveryArtifacts', 'NoiseConditionedDenoiser', 'SINDyVectorField', 'SymbolDecl', 'SymmetryGenerator', 'analyze_jet_trajectories', 'build_basis_terms', 'discover_symmetries_and_structure_constants', 'discover_unnamed_invariants', 'estimate_betti_diagnostics', 'estimate_betti_numbers', 'estimate_intrinsic_dimension_ai_poincare', 'estimate_intrinsic_dimension_with_warm_start', 'estimate_koopman_eigenvalues_edmd', 'estimate_lyapunov_spectrum', 'eval_basis_and_jacobian', 'fit_jet_sindy', 'float_to_rational_safe', 'hash_dynamical_spec', 'linear_combo_to_ast', 'pack_jet_trajectories', 'rref_sparsify']
