@@ -397,7 +397,6 @@ class ProposalEngine(_RgAndSindyProposalMixin):
             yukawa_vev_matrices=yuk_mats,
             adjoint_45_vevs=adj_vevs,
             source_hash=src_hash,
-            source_label="uv_spin10_cl10_0" if src_hash is None else None,
             mass_report=mass_rep,
             seed=self.rng.randint(1, 10_000),
         )
@@ -408,4 +407,4 @@ class ProposalEngine(_RgAndSindyProposalMixin):
             higgs_rep.is_net_chiral,
         )
         parent_hashes = [src_hash] if src_hash is not None else []
-        return higgs_rep.bridge.model_dump(mode="json"), parent_hashes, f"higgs_{stage_name}", niche
+        return higgs_rep.blackboard_payload(), parent_hashes, f"higgs_{stage_name}", niche

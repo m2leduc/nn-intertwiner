@@ -85,6 +85,60 @@ Three database-level guarantees enforce rigor even if a neural producer misbehav
 2. **Cross-Model `ExprAST` Collision Indexing:** Every canonicalized `ExprAST` inside an artifact (Clifford Casimirs, RG 2-loop $\beta$-functions, SINDy conserved invariants, and `BridgeMorphism` dictionaries) is indexed by `expr_hash` in `expr_ast_index`. Cross-domain invariant discovery becomes an indexed SQL self-join via `v_cross_module_invariant_matches`.
 3. **Automatic Counterexample Routing:** Every `verification_certificates` insert with `verdict = 'FAIL'` requires a non-null `counterexample_witness`, automatically populates `counterexample_feedback` for the originating producer's replay buffer, and emits a `pg_notify` event.
 
+### Bridge endpoints and historical audit
+
+Each `BRIDGE_MORPHISM` submission needs a nonempty `commuting_checks` array and two JSON strings, `source_hash` and `target_hash`. Both strings must be nonempty with no surrounding whitespace. The legacy field names cover two kinds of reference.
+
+| Submitted value | Meaning | Verification |
+| --- | --- | --- |
+| Exactly 64 lowercase hexadecimal characters | Artifact reference | The worker looks up the digest alongside explicit provenance parents. A resolved `REFUTED` parent blocks verification. |
+| Any other string of length 64 | Malformed digest | Rejected, even if the payload also supplies a label. |
+| Valid string of another length | Descriptive label | No artifact lookup or implicit provenance edge. |
+
+The [Higgs report](../src/intertwiner/clifford_yukawa_higgs/higgs_breaking.py) keeps absent hashes as `None`. Its `blackboard_payload()` method encodes a new submission using the label where a reference is absent. A fallback label of exactly 64 characters gets a `label:` prefix in the reference field. Original label metadata and the report hash stay unchanged. The [proposal engine](../src/intertwiner/blackboard_controller/proposal.py) preserves a real source digest and records it as a parent when available. The blackboard computes the artifact hash over the submitted content.
+
+The [verification gate](../src/intertwiner/blackboard_worker/bridge_gates.py) never repairs a stored payload using label metadata. The database checks the array shape and endpoint syntax. It cannot establish the mathematical validity of a check or the existence of a referenced artifact. A missing lookup alone does not refute a bridge. Use explicit provenance edges for relationships that require referential integrity.
+
+#### Why migrations 05 and 07 both change
+
+The original 05 stopped on historical JSON null endpoints. It also allowed some missing keys because PostgreSQL accepts an `UNKNOWN` check result. [Migration 05](../src/intertwiner/sql/05_bridge_endpoint_hash_format.sql) now installs the strict constraint with `NOT VALID` so databases blocked at 04 can proceed through 06. [Migration 07](../src/intertwiner/sql/07_bridge_endpoint_contract.sql) installs the same rule even when the original 05 is already recorded, then validates existing rows. Both enforce new writes immediately. Only a historical check violation defers validation and produces a warning.
+
+The December 20, 2026 UTC [original 05 audit](../tools/audit_bridge_05.sql) on one database found 361 affected bridges out of 2,355. All 361 came from `bridge_opt` / `spin10_yukawa_v1` and had two JSON null references, two labels, nonempty checks and `NUMERICAL_PASS` status. The snapshot showed no explicit parents, symbolic or formal grants, or recorded downstream dependencies for those bridges. These observations cannot establish that the original checks were sound. The audit tool reproduces the **original** 05 classification. Its accepted counts do not certify compliance with 07.
+
+After the upgrade, inspect validation status and locate incompatible rows with these read-only queries. The whitespace list mirrors Python `str.strip()` even in the PostgreSQL C locale.
+
+```sql
+SELECT convalidated, pg_get_constraintdef(oid)
+FROM pg_constraint
+WHERE conrelid = 'blackboard_artifacts'::regclass
+  AND conname = 'chk_bridge_requires_commuting_checks';
+
+SELECT canonical_hash, epistemic_state, producer_module, model_version,
+       ARRAY(SELECT job_id FROM verification_jobs
+             WHERE target_hash = a.canonical_hash AND status IN ('PENDING', 'RUNNING')
+             ORDER BY job_id) AS active_job_ids
+FROM blackboard_artifacts AS a
+WHERE artifact_kind = 'BRIDGE_MORPHISM'
+  AND (
+    CASE WHEN jsonb_typeof(payload->'commuting_checks') = 'array'
+         THEN jsonb_array_length(payload->'commuting_checks') = 0
+         ELSE TRUE END
+    OR EXISTS (
+      SELECT 1
+      FROM (VALUES (payload->'source_hash'), (payload->'target_hash')) AS e(v)
+      CROSS JOIN LATERAL (SELECT v #>> '{}' AS ref) AS t
+      WHERE jsonb_typeof(v) IS DISTINCT FROM 'string'
+         OR ref = ''
+         OR ref <> btrim(ref,
+            U&'\0009\000A\000B\000C\000D\001C\001D\001E\001F\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000')
+         OR (char_length(ref) = 64 AND ref !~ '^[0-9a-f]{64}$' COLLATE "C")
+    )
+  )
+ORDER BY canonical_hash;
+```
+
+If validation fails, `convalidated` stays false. Historical payloads, hashes, provenance, certificates and states remain in place. **Updates to an incompatible row also fail the check**, including a certificate trigger that tries to change its state. Review any `active_job_ids` before resuming workers. Retrying the same state change will fail again. If a result is needed again, regenerate a new submission from the original inputs and verify it independently. Never transfer the historical grant to the new artifact.
+
 ### Certificate grants and historical audit
 
 The [certificate constraint](../src/intertwiner/sql/01_blackboard_schema.sql) requires an explicit `NUMERICAL_PASS`, `SYMBOLIC_PASS`, or `FORMALLY_PROVEN` grant on every `PASS`. Separate checks restrict the engine for symbolic and formal grants. All other verdicts require a null grant.

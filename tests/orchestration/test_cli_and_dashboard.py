@@ -51,6 +51,7 @@ def test_cli_init_db_migrations_and_sqlstate_handling(monkeypatch: pytest.Monkey
                 ("04_schema_parity_and_index_alignment.sql",),
                 ("05_bridge_endpoint_hash_format.sql",),
                 ("06_pass_requires_granted_state.sql",),
+                ("07_bridge_endpoint_contract.sql",),
             ]
 
         def fetchone(self) -> tuple[str | None]:
@@ -93,9 +94,15 @@ def test_cli_init_db_migrations_and_sqlstate_handling(monkeypatch: pytest.Monkey
         cli_cmds.main(["init-db", "--dsn", "postgresql://fake"])
 
     # A pre-existing table cannot attest to the contents of a replacement CHECK.
-    _install_fake_psycopg(_FakeCur(fail_state="42710", fail_script="VALIDATE CONSTRAINT chk_pass_requires_granted_state"))
-    with pytest.raises(RuntimeError, match="06_pass_requires_granted_state.sql.*failing closed"):
-        cli_cmds.main(["init-db", "--dsn", "postgresql://fake"])
+    for name in (
+        "05_bridge_endpoint_hash_format.sql",
+        "06_pass_requires_granted_state.sql",
+        "07_bridge_endpoint_contract.sql",
+    ):
+        script = cli_cmds.resources.files("intertwiner.sql").joinpath(name).read_text(encoding="utf-8")
+        _install_fake_psycopg(_FakeCur(fail_state="42710", fail_script=script))
+        with pytest.raises(RuntimeError, match=rf"{name}.*failing closed"):
+            cli_cmds.main(["init-db", "--dsn", "postgresql://fake"])
 
     _install_fake_psycopg(_FakeCur(fail_state="42000"))
     with pytest.raises(_FakePgError, match="42000"):

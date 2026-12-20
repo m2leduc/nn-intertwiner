@@ -223,6 +223,31 @@ def test_async_worker_load_job_parents_deduplicates_bridge_endpoints(monkeypatch
     ]
 
 
+def test_bridge_parent_lookups_and_refutation(monkeypatch: pytest.MonkeyPatch) -> None:
+    executed, script, _, worker, _ = _install_fake_worker_psycopg(monkeypatch)
+    digest = "a" * 64
+    parent = {"canonical_hash": digest, "epistemic_state": "REFUTED"}
+    script.extend([[], [parent]])
+    payload = {
+        "source_hash": "UV", "target_hash": digest, "morphism_kind": "DUALITY_INTERTWINER",
+        "symbol_dictionary": {}, "commuting_checks": [
+            {"source_op": "X", "target_op": "Y", "exact_symbolic_match": False, "discrepancy_norm": 0.0}
+        ],
+    }
+    artifact = {"artifact_kind": "BRIDGE_MORPHISM", "payload": payload}
+    parents = asyncio.run(worker._load_job_parents(_FakeCursor(script, executed), "b" * 64, artifact))
+    assert [params for _, params in executed] == [("b" * 64,), ([digest],)]
+    assert parents == [parent]
+    gate = VerificationGateDispatcher(enable_spinor_screen=False)
+    result = gate._verify_bridge_morphism("b" * 64, payload, parents=parents)
+    assert result.verdict == "FAIL"
+    assert result.counterexample_witness["violation"] == "REFUTED_ENDPOINT_DEPENDENCY"
+    executed.clear()
+    payload["target_hash"] = digest + " "
+    assert asyncio.run(worker._load_job_parents(_FakeCursor(script, executed), "b" * 64, artifact)) == []
+    assert [params for _, params in executed] == [("b" * 64,)]
+
+
 def test_async_worker_process_one_job_pass_and_retry_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
     executed, script, dispatcher, worker, conn = _install_fake_worker_psycopg(monkeypatch)
     art_row = {
@@ -1392,6 +1417,19 @@ def test_bridge_gate_rejects_null_and_malformed_endpoint_hashes() -> None:
     assert res_null.verdict == "FAIL"
     assert res_null.counterexample_witness is not None
     assert res_null.counterexample_witness["violation"] == "INVALID_BRIDGE_ENDPOINT_HASH"
+
+    for field in ("source_hash", "target_hash"):
+        for invalid in (None, "", "  ", "\t", "\u00a0", " IR", "a" * 64 + "\n", "A" * 64):
+            payload = _bridge_payload("UV", "IR")
+            payload[field.replace("_hash", "_label")] = "legacy"
+            if invalid is None:
+                del payload[field]
+            else:
+                payload[field] = invalid
+            result = dispatcher._verify_bridge_morphism("d" * 64, payload)
+            assert result.verdict == "FAIL"
+            assert result.counterexample_witness["violation"] == "INVALID_BRIDGE_ENDPOINT_HASH"
+            assert result.counterexample_witness["failures"][0]["field"] == field
 
     # 3. Valid 64-char hex endpoints still PASS; a non-64-char label endpoint is allowed
     #    (labels are references, not content hashes).

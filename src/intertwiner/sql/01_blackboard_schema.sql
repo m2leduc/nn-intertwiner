@@ -119,26 +119,33 @@ CREATE TABLE blackboard_artifacts (
             )
         ),
 
-    -- BridgeMorphism must always carry explicit commuting_checks and non-null string
-    -- endpoint references; any 64-char (hash-shaped) endpoint must be a valid lowercase
-    -- SHA-256 hex digest (fail closed: JSON null / malformed hashes are rejected).
+    -- Missing keys yield UNKNOWN. Require a definite TRUE, canonical labels
+    -- or lowercase SHA-256 references, and a nonempty array of checks.
     CONSTRAINT chk_bridge_requires_commuting_checks
         CHECK (
             artifact_kind <> 'BRIDGE_MORPHISM'
             OR (
-                jsonb_typeof(payload->'commuting_checks') = 'array'
-                AND jsonb_array_length(payload->'commuting_checks') > 0
+                CASE WHEN jsonb_typeof(payload->'commuting_checks') = 'array'
+                     THEN jsonb_array_length(payload->'commuting_checks') > 0
+                     ELSE FALSE END
+                -- Match Python str.strip() independent of the database locale.
                 AND jsonb_typeof(payload->'source_hash') = 'string'
-                AND jsonb_typeof(payload->'target_hash') = 'string'
+                AND payload->>'source_hash' <> ''
+                AND payload->>'source_hash' = btrim(payload->>'source_hash',
+                    U&'\0009\000A\000B\000C\000D\001C\001D\001E\001F\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000')
                 AND (
                     char_length(payload->>'source_hash') <> 64
-                    OR payload->>'source_hash' ~ '^[0-9a-f]{64}$'
+                    OR payload->>'source_hash' ~ '^[0-9a-f]{64}$' COLLATE "C"
                 )
+                AND jsonb_typeof(payload->'target_hash') = 'string'
+                AND payload->>'target_hash' <> ''
+                AND payload->>'target_hash' = btrim(payload->>'target_hash',
+                    U&'\0009\000A\000B\000C\000D\001C\001D\001E\001F\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000')
                 AND (
                     char_length(payload->>'target_hash') <> 64
-                    OR payload->>'target_hash' ~ '^[0-9a-f]{64}$'
+                    OR payload->>'target_hash' ~ '^[0-9a-f]{64}$' COLLATE "C"
                 )
-            )
+            ) IS TRUE
         )
 );
 

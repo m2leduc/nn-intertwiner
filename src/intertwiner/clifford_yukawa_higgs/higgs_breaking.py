@@ -4,6 +4,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
+from typing import Any
 
 import numpy as np
 import torch
@@ -15,6 +16,7 @@ from intertwiner.blackboard_ast import (
 from intertwiner.clifford_bridge_proposer import (
     BridgeMorphism,
     CommutingCheck,
+    bridge_endpoint_hash,
     hash_bridge_morphism,
 )
 from intertwiner.clifford_spinor_bridge import (
@@ -52,6 +54,21 @@ class HiggsBreakingReport:
     witten_su2_parity: int = 0
     schur_completeness_ok: bool = True
 
+    def blackboard_payload(self) -> dict[str, Any]:
+        """Encode a newly proposed bridge without changing the report or its hash."""
+        payload = self.bridge.model_dump(mode="json")
+        for side in ("source", "target"):
+            field = f"{side}_hash"
+            if payload[field] is None:
+                label = payload[f"{side}_label"]
+                if not isinstance(label, str) or label != label.strip():
+                    raise ValueError(f"Invalid fallback label for {field}.")
+                # Reserve the 64-character wire format for actual artifact digests.
+                payload[field] = f"label:{label}" if len(label) == 64 else label
+            bridge_endpoint_hash(payload[field], field=field)
+        return payload
+
+
 def analyze_higgs_breaking_pattern(
     basis: Spin10YukawaBasis,
     *,
@@ -76,6 +93,9 @@ def analyze_higgs_breaking_pattern(
          global anomaly checks to clifford_spinor_bridge.decompose_and_analyze_spinor_rep, and
          emits a hashed UV_TO_IR_SYMMETRY_BREAKING BridgeMorphism.
     """
+    if source_hash is None and source_label is None:
+        source_label = "uv_spin10_cl10_0"
+
     alg = basis.alg
     rep = basis.rep
     sig_plus = rep.sector_sigmas(basis.sector).cpu().numpy()  # (45, 16, 16)
@@ -248,11 +268,13 @@ def analyze_higgs_breaking_pattern(
             )
         )
 
+    if target_label is None:
+        target_label = f"higgs_broken_{stage_name}_dim{d_unb}"
     bridge = BridgeMorphism(
         source_hash=source_hash,
         target_hash=target_hash,
-        source_label=source_label or ("uv_spin10_cl10_0" if source_hash is None else None),
-        target_label=target_label or f"higgs_broken_{stage_name}_dim{d_unb}",
+        source_label=source_label,
+        target_label=target_label,
         morphism_kind="UV_TO_IR_SYMMETRY_BREAKING",
         symbol_dictionary=sym_dict,
         commuting_checks=checks,

@@ -9,6 +9,8 @@ from .models import (
     CliffordEmbeddingResult,
     CommutingCheck,
     InvariantBridgeSynthesis,
+    bridge_endpoint_hash,
+    bridge_parent_hashes,
     hash_bridge_morphism,
 )
 
@@ -49,6 +51,8 @@ __all__ = [
     "CommutingCheck",
     "InvariantBridgeSynthesis",
     "SpinEquivariantBivectorLayer",
+    "bridge_endpoint_hash",
+    "bridge_parent_hashes",
     "find_clifford_bivector_embedding",
     "hash_bridge_morphism",
     "propose_clifford_bridge_morphism",

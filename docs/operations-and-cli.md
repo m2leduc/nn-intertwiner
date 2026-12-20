@@ -141,7 +141,13 @@ Applies the bundled SQL scripts in filename order and records completed scripts 
 intertwiner init-db --dsn "postgresql://localhost/physics_blackboard"
 ```
 
-Migration 06 enforces explicit grants for `PASS` certificates. Schedule the upgrade when a table lock and validation scan of `verification_certificates` are acceptable. If the CLI warns about historical certificates, follow the [certificate audit procedure](blackboard-schema.md#certificate-grants-and-historical-audit). The warning is emitted during migration and may be absent on subsequent runs.
+For an existing Docker volume, keep PostgreSQL running and use the updated CLI against the same database. Take a verified backup and schedule a quiet window for table locks and validation scans. Pause producers and workers during the upgrade. Check for active jobs on historical violations before resuming with the updated code. No container restart or volume replacement is needed.
+
+- If the original 05 stopped on `chk_bridge_requires_commuting_checks`, rerun `init-db` normally. Leave the migration ledger intact. Revised 05 protects new writes and lets the upgrade continue.
+- Migration 06 enforces explicit grants for `PASS` certificates. See the [certificate audit procedure](blackboard-schema.md#certificate-grants-and-historical-audit) for historical violations.
+- Migration 07 also covers databases that already recorded 05. It checks historical bridges and warns if any fail. Use the [bridge audit queries](blackboard-schema.md#bridge-endpoints-and-historical-audit) to check validation status and identify affected rows. Existing records are preserved.
+
+Warnings occur during migration. A later run that skips the recorded scripts will not repeat them.
 
 ### `intertwiner worker`
 Runs `UnifiedAsyncBlackboardWorker` (SymPy + GAP/SLA + Spinor/Yukawa + auto-queued Lean 4 formalization).
@@ -300,7 +306,7 @@ sudo -u postgres createuser -s "$USER"   # superuser role matching your login na
 
 createdb intertwiner_test
 .venv/bin/python -c "import psycopg; print(psycopg.__version__)"   # psycopg v3 required
-.venv/bin/intertwiner init-db --dsn "postgresql:///intertwiner_test"   # applies both SQL migrations
+.venv/bin/intertwiner init-db --dsn "postgresql:///intertwiner_test"   # applies pending migrations
 
 export BLACKBOARD_TEST_DSN="postgresql:///intertwiner_test"
 .venv/bin/pytest -v --run-live
@@ -373,7 +379,8 @@ Troubleshooting:
 │       ├── 03_indexes_and_immutability_migration.sql
 │       ├── 04_schema_parity_and_index_alignment.sql
 │       ├── 05_bridge_endpoint_hash_format.sql
-│       └── 06_pass_requires_granted_state.sql
+│       ├── 06_pass_requires_granted_state.sql
+│       └── 07_bridge_endpoint_contract.sql
 └── tests/
     ├── conftest.py
     ├── test_full_stack_integration.py

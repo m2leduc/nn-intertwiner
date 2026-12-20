@@ -558,6 +558,64 @@ def test_live_lean4_hardening_warnings_auditor_and_pp_all_unmasking(tmp_path: Pa
 
 
 @pytest.mark.postgres
+@pytest.mark.parametrize("start, legacy", [(4, "null"), (5, "missing"), (6, "blank"), (4, "clean")])
+def test_live_postgres_bridge_upgrade_preserves_history(start: int, legacy: str) -> None:
+    import psycopg
+    from psycopg.types.json import Jsonb
+
+    sql_dir = Path(__file__).resolve().parents[1] / "src/intertwiner/sql"
+    valid = {"source_hash": "UV label", "target_hash": "b" * 64, "commuting_checks": [{}]}
+    cases = {
+        "null": dict(valid, source_hash=None, target_hash=None, source_label="UV", target_label="IR"),
+        "missing": {k: v for k, v in valid.items() if k != "source_hash"},
+        "blank": dict(valid, target_hash=" "),
+        "clean": valid,
+    }
+    insert = "INSERT INTO blackboard_artifacts VALUES ('BRIDGE_MORPHISM', %s)"
+    constraint = "chk_bridge_requires_commuting_checks"
+    with psycopg.connect(os.environ["BLACKBOARD_TEST_DSN"], autocommit=True) as conn:
+        conn.execute("SET search_path TO pg_temp")
+        conn.execute("""
+            CREATE TEMP TABLE blackboard_artifacts (
+                artifact_kind TEXT NOT NULL, payload JSONB NOT NULL,
+                CONSTRAINT chk_bridge_requires_commuting_checks CHECK (payload ? 'commuting_checks')
+            )
+        """)
+        conn.execute(insert, (Jsonb(cases[legacy]),))
+        warnings: list[str] = []
+        conn.add_notice_handler(lambda diag: warnings.append(diag.message_primary))
+        if start < 5:
+            conn.execute((sql_dir / "05_bridge_endpoint_hash_format.sql").read_text(encoding="utf-8"))
+            with pytest.raises(psycopg.errors.CheckViolation, match=constraint):
+                conn.execute(insert, (Jsonb(cases["null"]),))
+        migration = (sql_dir / "07_bridge_endpoint_contract.sql").read_text(encoding="utf-8")
+        for _ in range(2):
+            warnings.clear()
+            conn.execute(migration)
+            assert conn.execute("""
+                SELECT convalidated FROM pg_constraint
+                WHERE conrelid = 'pg_temp.blackboard_artifacts'::regclass AND conname = %s
+            """, (constraint,)).fetchone() == (legacy == "clean",)
+            assert [msg.split(".")[0] for msg in warnings] == (
+                [] if legacy == "clean" else [f"Historical bridges violate {constraint}"]
+            )
+            assert conn.execute("SELECT payload FROM blackboard_artifacts").fetchall() == [(cases[legacy],)]
+
+        invalid = [None, "", "  ", "\t", "\u00a0", "\u3000IR", "IR ", "a" * 64 + "\n", "Z" * 64, 1, {}, []]
+        for field in valid:
+            missing = {k: v for k, v in valid.items() if k != field}
+            for payload in [missing, *({**valid, field: v} for v in invalid)]:
+                with pytest.raises(psycopg.errors.CheckViolation, match=constraint):
+                    conn.execute(insert, (Jsonb(payload),))
+        if legacy != "clean":
+            with pytest.raises(psycopg.errors.CheckViolation, match=constraint):
+                conn.execute("UPDATE blackboard_artifacts SET payload = payload")
+        conn.execute(insert, (Jsonb(valid),))
+        conn.execute(insert, (Jsonb(dict(valid, source_hash="a" * 64, target_hash="IR")),))
+        conn.execute("INSERT INTO blackboard_artifacts VALUES ('DYNAMICAL_INVARIANT', '{}')")
+
+
+@pytest.mark.postgres
 def test_live_postgres_pass_requires_granted_state() -> None:
     import psycopg
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,37 @@ from intertwiner.blackboard_controller import (
     RepairTicket,
     SearchMemory,
 )
+
+
+def test_higgs_proposal_distinguishes_labels_and_provenance() -> None:
+    store = InMemoryBlackboardStore()
+    proposer = OuterSearchController(store, seed=17).proposer
+    payload, parents, _, _ = proposer.build_higgs_vev_proposal(SearchMemory(), [])
+    assert parents == []
+    assert payload["source_hash"] == payload["source_label"] == "uv_spin10_cl10_0"
+    assert payload["target_hash"] == payload["target_label"]
+    assert payload["target_hash"].startswith("higgs_broken_")
+
+    digest = "a" * 64
+    parent = BlackboardArtifactRow(
+        canonical_hash=digest, artifact_kind="ALGEBRAIC_SPEC", producer_module="clifford_gatr",
+        epistemic_state="SYMBOLIC_PASS", ood_regime_tag="D5", payload={"cartan_type": "D5"},
+    )
+    payload, parents, tag, _ = proposer.build_higgs_vev_proposal(SearchMemory(), [parent])
+    assert parents == [digest]
+    assert payload["source_hash"] == digest
+    assert payload["target_hash"] == payload["target_label"]
+
+    # A refutation after proposal must still be found through the endpoint
+    # when the submitting client omits the explicit provenance edge.
+    store.artifacts[digest] = replace(parent, epistemic_state="REFUTED")
+    child = asyncio.run(store.submit(
+        artifact_kind="BRIDGE_MORPHISM", producer_module="bridge_opt", payload=payload,
+        model_version="spin10_yukawa_v1", precision_mode="fp64", ood_regime_tag=tag,
+        invariance_class="STRICT_INVARIANT",
+    ))
+    assert store.artifacts[child].epistemic_state == "REFUTED"
+    assert store.feedback_rows[0][0].violation_code == "REFUTED_ENDPOINT_DEPENDENCY"
 
 
 def test_proposal_engine_anomaly_repair_ticket() -> None:

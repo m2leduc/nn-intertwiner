@@ -10,6 +10,7 @@ import torch
 
 import intertwiner.clifford_yukawa_higgs.higgs_breaking as higgs_mod
 from intertwiner.blackboard_controller import CounterexampleRow
+from intertwiner.clifford_bridge_proposer import hash_bridge_morphism
 from intertwiner.clifford_spinor_bridge import build_spin10_u5_or_sm_bivectors
 from intertwiner.clifford_yukawa_generator import (
     CliffordRealFormGenerator,
@@ -82,6 +83,32 @@ def test_spin10_sm_neutral_vevs_126_and_120_hypercharge() -> None:
     assert {-0.5, 0.5}.issubset(y_eigs_seen)
 
 
+def test_higgs_bridge_endpoint_precedence() -> None:
+    basis = Spin10YukawaBasis(device=torch.device("cpu"))
+    report = analyze_higgs_breaking_pattern(
+        basis, stage_name="explicit", source_hash="a" * 64, source_label="UV", target_label="IR",
+    )
+    payload = report.blackboard_payload()
+    assert (payload["source_hash"], payload["source_label"]) == ("a" * 64, "UV")
+    assert (payload["target_hash"], payload["target_label"]) == ("IR", "IR")
+    assert report.bridge.target_hash is None
+    assert report.bridge_hash == hash_bridge_morphism(report.bridge)
+
+    def encode(**changes: str | None) -> dict[str, Any]:
+        return replace(report, bridge=report.bridge.model_copy(update=changes)).blackboard_payload()
+
+    payload = encode(source_hash=None, source_label="a" * 64, target_hash="b" * 64)
+    assert (payload["source_hash"], payload["source_label"]) == ("label:" + "a" * 64, "a" * 64)
+    assert (payload["target_hash"], payload["target_label"]) == ("b" * 64, "IR")
+    with pytest.raises(ValueError, match="source_hash"):
+        encode(source_hash="")
+    with pytest.raises(ValueError, match="target_hash"):
+        encode(target_hash="Z" * 64)
+    for invalid in (None, "", " ", "a" * 63 + " "):
+        with pytest.raises(ValueError, match="target_hash"):
+            encode(target_label=invalid)
+
+
 def test_spin10_higgs_breaking_unbroken_dims_and_hermiticity() -> None:
     basis = Spin10YukawaBasis(device=torch.device("cpu"))
     analyzer = Spin10SMMassAnalyzer(basis)
@@ -94,6 +121,9 @@ def test_spin10_higgs_breaking_unbroken_dims_and_hermiticity() -> None:
 
     rep_so10 = analyze_higgs_breaking_pattern(basis, stage_name="unbroken", yukawa_vev_matrices=[])
     assert rep_so10.unbroken_dim == 45 and rep_so10.witten_su2_parity == 0
+    payload = rep_so10.blackboard_payload()
+    assert payload["source_hash"] == payload["source_label"] == "uv_spin10_cl10_0"
+    assert payload["target_hash"] == payload["target_label"] == "higgs_broken_unbroken_dim45"
     assert (
         analyze_higgs_breaking_pattern(
             basis,

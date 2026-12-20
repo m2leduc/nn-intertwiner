@@ -17,6 +17,7 @@ from intertwiner.blackboard_worker import (
     canonical_payload_hash,
     extract_indexed_exprs,
 )
+from intertwiner.clifford_bridge_proposer import bridge_parent_hashes
 
 from .models import BlackboardArtifactRow, CrossModelMatchRow, apply_gate_result
 
@@ -437,10 +438,9 @@ class InMemoryBlackboardStore:
         ]
         if artifact_kind == "BRIDGE_MORPHISM" and isinstance(payload, dict):
             seen_p = {p["canonical_hash"] for p in parent_dicts}
-            for ep_key in ("source_hash", "target_hash"):
-                ep_h = payload.get(ep_key)
-                if isinstance(ep_h, str) and ep_h.strip() in self.artifacts and ep_h.strip() not in seen_p:
-                    ep_row = self.artifacts[ep_h.strip()]
+            for ep_h in bridge_parent_hashes(payload):
+                if ep_h in self.artifacts and ep_h not in seen_p:
+                    ep_row = self.artifacts[ep_h]
                     parent_dicts.append({
                         "canonical_hash": ep_row.canonical_hash,
                         "artifact_kind": ep_row.artifact_kind,

@@ -34,7 +34,6 @@ _MIGRATION_SENTINELS: dict[str, tuple[str, ...]] = {
         "idx_certs_formal_created",
         "verification_jobs",
     ),
-    "05_bridge_endpoint_hash_format.sql": ("blackboard_artifacts",),
 }
 
 _MIGRATION_ADVISORY_LOCK_KEY = "intertwiner_schema_migrations"

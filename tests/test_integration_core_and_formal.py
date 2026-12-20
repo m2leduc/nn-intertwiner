@@ -306,6 +306,12 @@ def test_sql_ddl_files_present_and_complete() -> None:
     ]:
         assert required in mig5_sql, f"Missing {required!r} in 05_bridge_endpoint_hash_format.sql"
 
+    mig7_sql = (sql_dir / "07_bridge_endpoint_contract.sql").read_text(encoding="utf-8")
+    bridge_key = "CONSTRAINT chk_bridge_requires_commuting_checks"
+    predicate = schema_sql.split(bridge_key, 1)[1].split("\n);", 1)[0]
+    for migration in (mig5_sql, mig7_sql):
+        assert f"ADD {bridge_key}{predicate} NOT VALID;" in migration
+
     # Bootstrap and upgrade must enforce the same complete predicate. A bare
     # IN check yields UNKNOWN for NULL, which PostgreSQL accepts in CHECK.
     grant_check = (

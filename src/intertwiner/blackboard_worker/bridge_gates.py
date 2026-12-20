@@ -9,9 +9,8 @@ from typing import Any
 import sympy as sp
 from pydantic import ValidationError
 
-from intertwiner._shared import validate_sha256_hex
 from intertwiner.blackboard_ast import ExactRational, ast_to_sympy, canonicalize_ast
-from intertwiner.clifford_bridge_proposer import BridgeMorphism
+from intertwiner.clifford_bridge_proposer import BridgeMorphism, bridge_endpoint_hash
 from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis
 from intertwiner.equivariant_simplicial_gnn import (
     DiscreteComplexSpec,
@@ -197,27 +196,16 @@ class _BridgeAndComplexGateMixin:
         if not bridge.commuting_checks:
             failures.append({"violation": "MISSING_COMMUTING_CHECKS"})
 
-        # 2b. Bridge endpoint references must be non-null strings, and any 64-char
-        #     (hash-shaped) endpoint must be a valid lowercase SHA-256 hex digest.
-        #     Fail closed (mirrors SQL chk_bridge_requires_commuting_checks): a JSON null
-        #     or malformed hash endpoint would otherwise silently skip parent loading.
-        for ep_field in ("source_hash", "target_hash"):
-            ep_val = getattr(bridge, ep_field)
-            if not isinstance(ep_val, str) or not ep_val:
+        # Never substitute label metadata when verifying an existing artifact.
+        for field in ("source_hash", "target_hash"):
+            try:
+                bridge_endpoint_hash(getattr(bridge, field), field=field)
+            except ValueError as exc:
                 failures.append({
                     "violation": "INVALID_BRIDGE_ENDPOINT_HASH",
-                    "field": ep_field,
-                    "error": "Endpoint must be a non-empty string (content hash or label).",
+                    "field": field,
+                    "error": str(exc),
                 })
-            elif len(ep_val) == 64:
-                try:
-                    validate_sha256_hex(ep_val, label=ep_field)
-                except ValueError as exc:
-                    failures.append({
-                        "violation": "INVALID_BRIDGE_ENDPOINT_HASH",
-                        "field": ep_field,
-                        "error": str(exc),
-                    })
 
         # 3. Canonicalize and validate all symbol_dictionary & validity_constraints ASTs
         rational_vals: dict[str, float] = {}
