@@ -8,9 +8,30 @@ import sympy as sp
 from intertwiner.blackboard_ast import ExprAST, Op, Rat, Sym, ast_to_sympy, rat_ast_bounded
 from intertwiner.clifford_bridge_proposer import BridgeMorphism, CommutingCheck
 
-from .models import build_intermediate_beta_system
+from .models import M_PLANCK_RED_GEV, M_Z_GEV, build_intermediate_beta_system
 from .proton_decay import ProtonDecayReport
 from .unification import TwoStageUnificationResult
+
+
+def _hierarchy_hinge_distance(unif: TwoStageUnificationResult) -> float:
+    """Return 0.0 when hierarchy is physical, 1e12 on non-finite, or positive hinge violation."""
+    if unif.is_hierarchy_physical:
+        return 0.0
+    if not (
+        math.isfinite(unif.log10_m_i_gev)
+        and math.isfinite(unif.log10_m_gut_gev)
+        and math.isfinite(unif.alpha_gut_inv)
+    ):
+        return 1e12
+    log10_mz = math.log10(M_Z_GEV)
+    log10_mpl = math.log10(M_PLANCK_RED_GEV)
+    hinge = (
+        max(0.0, log10_mz - unif.log10_m_i_gev)
+        + max(0.0, unif.log10_m_i_gev - unif.log10_m_gut_gev)
+        + max(0.0, unif.log10_m_gut_gev - log10_mpl)
+        + max(0.0, 1.0 - unif.alpha_gut_inv)
+    )
+    return hinge if hinge > 0.0 else 1e-12
 
 
 def build_unification_proton_bridge_checks(
@@ -42,7 +63,7 @@ def build_unification_proton_bridge_checks(
         CommutingCheck(
             source_op="unification_sub_planck_hierarchy",
             target_op="M_Z < M_I < M_GUT < M_Pl_red & alpha_GUT^-1 > 1",
-            discrepancy_norm=0.0 if unif.is_hierarchy_physical else 1.0,
+            discrepancy_norm=_hierarchy_hinge_distance(unif),
             exact_symbolic_match=unif.is_hierarchy_physical,
         ),
         CommutingCheck(

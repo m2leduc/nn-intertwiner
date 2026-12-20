@@ -49,7 +49,15 @@ def checked_takagi(
     matrix: NumpyMatrix,
     *,
     deg_tol: float = 1e-10,
+    sym_tol: float = 1e-8,
 ) -> tuple[NumpyBasis, NumpyMasses]:
     """Allow the active heavy-neutrino dimension to change across thresholds."""
     ensure_contracts_enabled()
+    if matrix.size > 0:
+        scale = max(float(np.max(np.abs(matrix))), 1.0)
+        asym = float(np.max(np.abs(matrix - matrix.T)))
+        if asym > sym_tol * scale:
+            raise ValueError(
+                f"checked_takagi requires symmetric matrix (max|M - M^T| = {asym:.3e} > {sym_tol * scale:.3e})."
+            )
     return takagi_factorization(matrix, deg_tol=deg_tol)

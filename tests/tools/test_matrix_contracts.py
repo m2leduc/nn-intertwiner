@@ -63,3 +63,17 @@ def test_production_contracts_cannot_be_silently_disabled(monkeypatch: pytest.Mo
         contracts.checked_takagi(np.eye(3))
     with pytest.raises(RuntimeError, match="require runtime checks enabled"):
         contracts.checked_neutrino_takagi(torch.eye(3, dtype=torch.float64), "NO")
+
+
+def test_checked_takagi_rejects_asymmetric_inputs() -> None:
+    asym_np = np.array([[1.0, 2.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 4.0]], dtype=np.complex128)
+    with pytest.raises(ValueError, match="requires symmetric matrix"):
+        contracts.checked_takagi(asym_np)
+
+    asym_t = torch.tensor(asym_np, dtype=torch.complex128)
+    with pytest.raises(ValueError, match="requires symmetric matrix"):
+        contracts.checked_neutrino_takagi(asym_t, "NO")
+
+    if torch.cuda.is_available():
+        with pytest.raises(ValueError, match="requires symmetric matrix"):
+            contracts.checked_neutrino_takagi(asym_t.cuda(), "NO", check_symmetry_on_cuda=True)

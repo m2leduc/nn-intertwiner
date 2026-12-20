@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import logging
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -18,6 +19,8 @@ from .models import (
     build_intermediate_beta_system,
     build_sm_gauge_beta_system,
 )
+
+logger = logging.getLogger(__name__)
 
 # =============================================================================
 # 2. Exact 2-Loop Two-Stage Unification Solver (MS-bar Matching + 3x3 Newton)
@@ -172,7 +175,8 @@ def _solve_1loop_analytic_seed(
         d_I, d_U, aU_inv = float(sol[0]), float(sol[1]), float(sol[2])
         log10_mz = math.log10(M_Z_GEV)
         return np.array([log10_mz + d_I, log10_mz + d_I + d_U, aU_inv], dtype=np.float64)
-    except np.linalg.LinAlgError:
+    except np.linalg.LinAlgError as exc:
+        logger.debug("1-loop analytic unification seed failed (%s); using fallback seed.", exc)
         return np.array([11.0, 16.0, 44.0], dtype=np.float64)
 
 @functools.lru_cache(maxsize=1)

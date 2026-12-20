@@ -1836,3 +1836,56 @@ def test_nufit60_forwards_all_field_overrides_and_rejects_unknown_keys() -> None
 
     with pytest.raises(ValueError, match="Unsupported neutrino ordering"):
         GUTTargetBenchmarks.nufit60("BAD")  # type: ignore[arg-type]
+
+
+def test_cp8_clifford_youla_and_sign_sector_guards() -> None:
+    """Verify MN-C1, MN-C5, MN-C6, and MN-C8 invariants and negative controls."""
+    from types import SimpleNamespace
+
+    from intertwiner.clifford_yukawa_higgs import Spin10YukawaBasis
+    from intertwiner.spin10_yukawa_blackboard.shooting_helpers import extract_fit_sign_sector
+    from intertwiner.spin10_yukawa_observables import compute_gut_chi2_loss
+
+    basis = Spin10YukawaBasis(device=torch.device("cpu"))
+    # MN-C1: reject complex or non-finite theta
+    with pytest.raises(ValueError, match="real, finite"):
+        basis.vector_rotation_matrix(torch.zeros(45, dtype=torch.complex128))
+    bad_theta = torch.zeros(45, dtype=torch.float64)
+    bad_theta[0] = float("nan")
+    with pytest.raises(ValueError, match="real, finite"):
+        basis.vector_rotation_matrix(bad_theta)
+
+    # MN-C6: reject non-finite sign tensors instead of silently defaulting to +1
+    nan_fit = SimpleNamespace(
+        config=SimpleNamespace(include_type_ii=True),
+        state_dict={
+            "y126_diag_signs": torch.tensor([1.0, float("nan"), -1.0], dtype=torch.float64),
+            "vL_sign": torch.tensor([1.0], dtype=torch.float64),
+        },
+    )
+    with pytest.raises(ValueError, match="Non-finite y126_diag_signs"):
+        extract_fit_sign_sector(nan_fit)  # type: ignore[arg-type]
+
+    # MN-C8: Y120 Youla norm rejects non-antisymmetric or non-3x3 matrices, accepts antisymmetric
+    tgt = GUTTargetBenchmarks.nufit60("NO")
+    ex = DifferentiableSpin10MassExtractor(basis)
+    batched = BatchedSpin10YukawaTexture(ex, batch_size=2, mode="M1_10_126", ordering="NO", seed=5)
+    masses, _ = batched.forward_with_yukawas()
+    obs = compute_flavor_observables(masses, ordering="NO")
+    y120_bad = torch.eye(3, dtype=torch.complex128).unsqueeze(0).expand(2, 3, 3).clone()
+    with pytest.raises(ValueError, match="antisymmetric"):
+        compute_gut_chi2_loss(obs, tgt, yukawas={"Y120": y120_bad})
+
+    y120_wrong_shape = torch.zeros((2, 4, 4), dtype=torch.complex128)
+    with pytest.raises(ValueError, match=r"\(\.\.\., 3, 3\)"):
+        compute_gut_chi2_loss(obs, tgt, yukawas={"Y120": y120_wrong_shape})
+
+    # MN-C5: _clip_grad_per_candidate returns per-candidate nonfinite_grad_mask
+    loss_vec, _ = compute_gut_chi2_loss(obs, tgt)
+    loss_vec.sum().backward()
+    for p in batched.parameters():
+        if p.requires_grad and p.grad is not None:
+            p.grad[0].fill_(float("nan"))
+            break
+    nf_mask = _clip_grad_per_candidate(batched, max_norm=1.0)
+    assert nf_mask.tolist() == [True, False]

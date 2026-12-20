@@ -10,6 +10,7 @@ from typing import Literal
 import numpy as np
 
 from intertwiner._contracts import GUTYukawaBoundaryExport
+from intertwiner._shared import attach_ivp_event_attrs
 from intertwiner.rg_gauge_yukawa import INV_16PI2, CoupledRGState
 from intertwiner.rg_gauge_yukawa.takagi_contract import symmetric_majorana_matrix
 
@@ -421,6 +422,54 @@ def integrate_stage1_rg(
     if _is_blowup(cur):
         return states, state_0, True
 
+    n_a = int(cur[0].size)
+
+    def _pack_flat(tup: Sequence[np.ndarray]) -> np.ndarray:
+        return np.concatenate(
+            [np.asarray(tup[0], dtype=np.float64).reshape(-1)]
+            + [np.ascontiguousarray(m, dtype=np.complex128).view(np.float64).reshape(-1) for m in tup[1:]]
+        )
+
+    def _unpack_flat(y_flat: np.ndarray) -> Stage1BetaTuple:
+        mats = [
+            np.ascontiguousarray(y_flat[n_a + 18 * k : n_a + 18 * (k + 1)]).view(np.complex128).reshape(3, 3).copy()
+            for k in range(7)
+        ]
+        return (y_flat[:n_a].copy(), mats[0], mats[1], mats[2], mats[3], mats[4], mats[5], mats[6])
+
+    def _blowup_event(_t: float, y_flat: np.ndarray) -> float:
+        tup = _unpack_flat(y_flat)
+        if not all(np.all(np.isfinite(m)) for m in tup[:7]) or float(np.min(tup[0])) <= 0.0:
+            return -1.0
+        max_g = float(np.max(np.sqrt((4.0 * math.pi) / tup[0])))
+        max_c = max(float(np.max(np.abs(m))) for m in tup[1:7])
+        return min(float(np.min(tup[0])), blowup_cap - max(max_g, max_c))
+
+    attach_ivp_event_attrs(_blowup_event, terminal=True, direction=-1)
+
+    try:
+        from scipy.integrate import solve_ivp
+
+        sol = solve_ivp(
+            lambda _t, y_flat: _pack_flat(_rhs(*_unpack_flat(y_flat))),
+            (t0, t_mi), _pack_flat(cur), method="DOP853", t_eval=t_grid,
+            events=_blowup_event, rtol=1e-9, atol=1e-11,
+        )
+        for idx in range(1, len(sol.t)):
+            tup_i = _unpack_flat(sol.y[:, idx])
+            if _is_blowup(tup_i):
+                return states, _pack(float(sol.t[idx - 1]), _unpack_flat(sol.y[:, idx - 1])), True
+            states.append(match_stage1_to_sm_state(
+                _pack(float(sol.t[idx]), tup_i), include_msbar_matching=include_msbar_matching, lam_sm=lam_sm,
+            ))
+        if sol.status == 1 and sol.t_events and len(sol.t_events[0]) > 0:
+            return states, _pack(float(sol.t_events[0][0]), _unpack_flat(sol.y_events[0][0])), True
+        if sol.success and len(sol.t) == len(t_grid):
+            return states, _pack(float(sol.t[-1]), _unpack_flat(sol.y[:, -1])), False
+    except (ImportError, ValueError, RuntimeError) as exc:
+        logger.debug("DOP853 Stage-1 integration fallback to RK4: %s", exc)
+
+    states = [states[0]]
     sub = 6
     for idx in range(len(t_grid) - 1):
         ta, tb = float(t_grid[idx]), float(t_grid[idx + 1])

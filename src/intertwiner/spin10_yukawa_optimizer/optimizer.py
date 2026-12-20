@@ -259,7 +259,14 @@ def optimize_spin10_yukawa_texture(
 
             safe_loss = torch.where(torch.isfinite(loss_vec), loss_vec, torch.zeros_like(loss_vec))
             safe_loss.sum().backward()
-            _clip_grad_per_candidate(batched, config.max_grad_norm, scales=opt.scales)
+            nonfinite_grad_mask = _clip_grad_per_candidate(
+                batched, config.max_grad_norm, scales=opt.scales
+            )
+            last_loss_vec = torch.where(
+                nonfinite_grad_mask,
+                torch.full_like(last_loss_vec, float("nan")),
+                last_loss_vec,
+            )
             lr_t = eta_min + 0.5 * (config.adam_lr - eta_min) * (
                 1.0 + math.cos(math.pi * (step - 1) / max(1, config.adam_steps))
             )

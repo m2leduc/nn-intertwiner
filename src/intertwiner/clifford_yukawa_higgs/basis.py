@@ -167,12 +167,17 @@ class Spin10YukawaBasis:
 
     def vector_rotation_matrix(self, theta: torch.Tensor) -> torch.Tensor:
         """Exact SO(10) vector representation O(R) satisfying R^{-1} Gamma_i R = sum_j O_{ij} Gamma_j."""
+        if theta.is_complex() or not bool(torch.isfinite(theta).all().item()):
+            raise ValueError("theta must be a real, finite tensor.")
         R = self.rep.spin_rotor(theta, sector="Dirac")
         R_inv = R.conj().T
         gam = self.rep.gammas_t  # (10, 32, 32)
         rot_gam = torch.einsum("ab,ibc,cd->iad", R_inv, gam, R)
         # O_{ij} = (1/32) Tr(Gamma_j^H (R^{-1} Gamma_i R)) = (1/32) sum_{a,b} (Gamma_j)_{ab}^* (rot_gam_i)_{ab}
         O_c = torch.einsum("jab,iab->ij", gam.conj(), rot_gam) / 32.0
+        max_imag = float(torch.max(torch.abs(O_c.imag)).item())
+        if max_imag >= 1e-12:
+            raise RuntimeError(f"Non-real vector rotation matrix: max |Im O| = {max_imag:.3e}.")
         return O_c.real
 
     def verify_orthonormality_and_symmetry(self) -> dict[str, float]:

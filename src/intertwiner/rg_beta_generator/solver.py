@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import itertools
+import logging
 import math
 import warnings
 from collections.abc import Callable, Sequence
@@ -20,6 +21,12 @@ from intertwiner.gap_sla_chain import (
 
 from .kinetic_mixing import simulate_rg_trajectories_kinetic_mixing
 from .models import FixedPointCandidate, JetSpaceSample, RGFlowSample, RGSystemSpec
+
+logger = logging.getLogger(__name__)
+
+
+class SingularMatrixError(ValueError):
+    """Raised when an exact rational beta submatrix is singular / degenerate."""
 
 # =============================================================================
 # 4. Exact Rational 2-Loop Fixed-Point Solver (Banks-Zaks / IR Attractors)
@@ -127,7 +134,13 @@ def find_exact_2loop_fixed_points(
             neg_b = [-rg.one_loop_b[i] for i in subset]
             try:
                 inv_B = invert_rational_matrix(sub_B)
-            except ValueError:
+            except (SingularMatrixError, ValueError) as exc:
+                logger.debug(
+                    "Degenerate 2-loop beta submatrix for stage '%s' subset %s: %s",
+                    rg.stage_name,
+                    subset,
+                    exc,
+                )
                 continue
             sol = matvec_q(inv_B, neg_b)
             a_star_map = {n: ExactRational(p=0, q=1) for n in names}

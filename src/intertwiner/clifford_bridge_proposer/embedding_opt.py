@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from fractions import Fraction
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -13,6 +14,22 @@ from intertwiner.blackboard_ast import ExprAST, Op, Rat, Sym, canonicalize_ast
 
 from .algebra import CliffordBivectorAlgebra
 from .models import CliffordEmbeddingResult, CommutingCheck
+
+logger = logging.getLogger(__name__)
+
+
+def _step_lbfgs_safe(
+    opt: torch.optim.Optimizer,
+    closure: Callable[[], torch.Tensor],
+    stage: str,
+) -> None:
+    """Run an L-BFGS step, re-raising OOM errors and logging non-fatal numerical failures."""
+    try:
+        opt.step(cast(Callable[[], float], closure))
+    except RuntimeError as exc:
+        if "out of memory" in str(exc).lower():
+            raise
+        logger.debug("L-BFGS (%s) aborted with RuntimeError: %s", stage, exc)
 
 
 def _run_bivector_adam_lbfgs(
@@ -71,10 +88,7 @@ def _run_bivector_adam_lbfgs(
         tot.backward()
         return tot
 
-    try:
-        lbfgs.step(_lbfgs_closure)
-    except RuntimeError:
-        pass
+    _step_lbfgs_safe(lbfgs, _lbfgs_closure, "phase2a")
 
     # Phase 2b: Unbiased L-BFGS polish once full-rank basin is established, removing
     # any residual rank-penalty bias on ill-conditioned but valid generator bases.
@@ -106,10 +120,7 @@ def _run_bivector_adam_lbfgs(
             hom_l.backward()
             return hom_l
 
-        try:
-            lbfgs_pure.step(_pure_lbfgs_closure)
-        except RuntimeError:
-            pass
+        _step_lbfgs_safe(lbfgs_pure, _pure_lbfgs_closure, "phase2b_unbiased")
         with torch.no_grad():
             if torch.isfinite(W_unbiased).all():
                 post_hom = float(torch.sqrt(torch.sum(hom_residual_fn(W_unbiased) ** 2)).item())
@@ -193,10 +204,7 @@ def _align_rotor_for_rational_sparsity(
             loss_r.backward()
             return loss_r
 
-        try:
-            lbfgs_r.step(_rotor_closure)
-        except RuntimeError:
-            pass
+        _step_lbfgs_safe(lbfgs_r, _rotor_closure, "rotor_align")
 
         # Smooth boost-only Frobenius balancing to eliminate continuous Cartan/boost scale drift
         # (e.g. E -> lambda E, F -> lambda^{-1} F in sl(2,R) -> Cl(2,1) where boost_reg pulls lambda != 1).
@@ -230,10 +238,7 @@ def _align_rotor_for_rational_sparsity(
                 loss_b.backward()
                 return loss_b
 
-            try:
-                lbfgs_bal.step(_boost_balance_closure)
-            except RuntimeError:
-                pass
+            _step_lbfgs_safe(lbfgs_bal, _boost_balance_closure, "boost_balance")
             with torch.no_grad():
                 W_bal_cand = (
                     W_sparse @ alg.spin_adjoint_matrix(theta_b * alg.boost_mask_t).T
@@ -270,10 +275,7 @@ def _align_rotor_for_rational_sparsity(
                     loss_c.backward()
                     return loss_c
 
-                try:
-                    lbfgs_c.step(_compact_closure)
-                except RuntimeError:
-                    pass
+                _step_lbfgs_safe(lbfgs_c, _compact_closure, "compact_align")
                 with torch.no_grad():
                     W_c_cand = (W_sparse @ alg.spin_adjoint_matrix(theta_c * compact_mask).T).detach()
                     if torch.isfinite(W_c_cand).all():

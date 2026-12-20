@@ -169,10 +169,12 @@ class _YukawaBlobIngestionMixin:
                 ref_d = torch.tensor(b.Y_d * b.v_ew_gev, dtype=torch.complex128, device=self.device)
                 ref_e = torch.tensor(b.Y_e * b.v_ew_gev, dtype=torch.complex128, device=self.device)
                 ref_mr = torch.tensor(b.M_R_gev, dtype=torch.complex128, device=self.device)
+                md_scale = max(float(torch.linalg.norm(ref_d).item()), 1e-12)
+                me_scale = max(float(torch.linalg.norm(ref_e).item()), 1e-12)
                 mr_scale = max(float(torch.linalg.norm(ref_mr).item()), 1.0)
                 err = (
-                    torch.sum(torch.abs(m_probe.M_d - ref_d.unsqueeze(0)), dim=(-2, -1))
-                    + torch.sum(torch.abs(m_probe.M_e - ref_e.unsqueeze(0)), dim=(-2, -1))
+                    torch.sum(torch.abs(m_probe.M_d - ref_d.unsqueeze(0)), dim=(-2, -1)) / md_scale
+                    + torch.sum(torch.abs(m_probe.M_e - ref_e.unsqueeze(0)), dim=(-2, -1)) / me_scale
                     + torch.sum(torch.abs(m_probe.M_R - ref_mr.unsqueeze(0)), dim=(-2, -1)) / mr_scale
                 )
                 if self.include_type_ii:

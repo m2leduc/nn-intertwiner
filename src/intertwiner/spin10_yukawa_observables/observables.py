@@ -262,6 +262,20 @@ def compute_gut_chi2_loss(
                 # Note ||E_R||_F = 1 conversion: Y10^{lit} = Y10/sqrt(8), Y126^{bidoublet} = Y126/sqrt(24),
                 # while Y126 = f_R directly in M_R = Y126 * v_R.
                 if k == "Y120":
+                    if Y.shape[-2:] != (3, 3):
+                        raise ValueError(
+                            f"Y120 must have shape (..., 3, 3) for Youla identity, got {tuple(Y.shape)}."
+                        )
+                    # Youla canonical form for a 3x3 complex antisymmetric matrix (Y = -Y^T)
+                    # guarantees singular values (sigma, sigma, 0), so ||Y||_F^2 = 2*sigma^2
+                    # and ||Y||_2 = sigma = sqrt(0.5 * ||Y||_F^2).
+                    if Y.device.type == "cpu":
+                        asym_norm = torch.linalg.matrix_norm(Y + Y.transpose(-1, -2), ord="fro")
+                        y_norm = torch.linalg.matrix_norm(Y, ord="fro")
+                        if bool(torch.any(asym_norm > 1e-8 * torch.clamp(y_norm, min=1.0)).item()):
+                            raise ValueError(
+                                "Y120 must be antisymmetric (||Y + Y^T||_F <= 1e-8 * max(||Y||_F, 1))."
+                            )
                     spec_norm = torch.sqrt(
                         0.5 * torch.sum(Y.real * Y.real + Y.imag * Y.imag, dim=(-2, -1)) + 1e-30
                     )

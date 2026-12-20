@@ -1111,3 +1111,27 @@ def test_cp6_discrepancy_norm_unmasking_and_zero_on_fail_guards(monkeypatch: pyt
     max_cont = max((ev.matching_continuity_err for ev in rt.rg_result.thresholds), default=0.0)
     cont_chk = next(c for c in rt.bridge.commuting_checks if c.source_op == "coupled_rg_rhn_threshold_continuity")
     assert cont_chk.discrepancy_norm == (max_cont if math.isfinite(max_cont) else 1e12)
+
+
+def test_cp8_unification_hinge_and_singular_matrix_error() -> None:
+    """Verify RFR-2.2 hierarchy hinge distance and RFR-1.4 SingularMatrixError subclassing."""
+    from intertwiner.rg_beta_generator.solver import SingularMatrixError
+    from intertwiner.spin10_unification_proton.bridge_checks import _hierarchy_hinge_distance
+    from intertwiner.spin10_unification_proton.unification import solve_two_stage_unification
+
+    assert issubclass(SingularMatrixError, ValueError)
+    unif_ok = solve_two_stage_unification("PS_422", loop_order=2)
+    assert unif_ok.is_hierarchy_physical is True
+    assert _hierarchy_hinge_distance(unif_ok) == 0.0
+
+    unif_bad = dataclasses.replace(
+        unif_ok,
+        is_hierarchy_physical=False,
+        alpha_gut_inv=-0.5,
+        log10_m_gut_gev=20.0,
+    )
+    hinge = _hierarchy_hinge_distance(unif_bad)
+    assert math.isfinite(hinge) and hinge > 1.5
+
+    unif_nan = dataclasses.replace(unif_ok, is_hierarchy_physical=False, alpha_gut_inv=float("nan"))
+    assert _hierarchy_hinge_distance(unif_nan) == 1e12

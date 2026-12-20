@@ -95,18 +95,21 @@ def _clip_grad_per_candidate(
     model: BatchedSpin10YukawaTexture,
     max_norm: float,
     scales: dict[str, torch.Tensor] | None = None,
-) -> None:
-    """Sanitize NaNs and clip L2 grad norm independently for each batch candidate."""
+) -> torch.Tensor:
+    """Sanitize NaNs, return per-candidate non-finite grad mask, and clip L2 grad norm."""
     B = model.batch_size
     active_params = [(n, p) for n, p in model.named_parameters() if p.requires_grad and p.grad is not None]
     if not active_params:
-        return
+        return torch.zeros(B, dtype=torch.bool, device=model.extractor.device)
 
     dev = active_params[0][1].device
+    nonfinite_grad_mask = torch.zeros(B, dtype=torch.bool, device=dev)
     norm_sq = torch.zeros(B, dtype=torch.float64, device=dev)
     for name, p in active_params:
         grad = p.grad
         assert grad is not None
+        grad_finite = torch.isfinite(grad).reshape(B, -1).all(dim=-1)
+        nonfinite_grad_mask = nonfinite_grad_mask | (~grad_finite)
         grad.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
         eff = grad * scales[name] if scales is not None and name in scales else grad
         flat = eff.reshape(B, -1)
@@ -119,6 +122,7 @@ def _clip_grad_per_candidate(
         assert grad is not None
         view_shape = (B,) + (1,) * (grad.ndim - 1)
         grad.mul_(clip_scales.view(view_shape))
+    return nonfinite_grad_mask
 
 def _reseed_stalled_candidates(
     model: BatchedSpin10YukawaTexture,
@@ -423,8 +427,8 @@ def _polish_lbfgs(
                 jac=True,
                 options={"maxiter": n_it, "maxfun": max(4 * n_it, 60), "maxcor": 30, "ftol": 1e-13, "gtol": 1e-9},
             )
-        except ValueError:
-            pass
+        except ValueError as exc:
+            logger.debug("L-BFGS-B aborted with ValueError: %s", exc)
         except RuntimeError as exc:
             if "out of memory" in str(exc).lower():
                 raise

@@ -305,12 +305,16 @@ def extract_fit_sign_sector(fit: YukawaFitResult) -> tuple[int, int, int, int]:
     vl_raw = sd.get("vL_sign")
     if isinstance(ys_raw, torch.Tensor) and ys_raw.numel() >= 3:
         vals = [float(x) for x in ys_raw.detach().cpu().reshape(-1).tolist()[:3]]
-        ys_flat = [1 if (not math.isfinite(x) or x >= 0.0) else -1 for x in vals]
+        if not all(math.isfinite(x) for x in vals):
+            raise ValueError(f"Non-finite y126_diag_signs entries in state_dict: {vals!r}.")
+        ys_flat = [1 if x >= 0.0 else -1 for x in vals]
     else:
         ys_flat = [1, 1, 1]
     if fit.config.include_type_ii and isinstance(vl_raw, torch.Tensor) and vl_raw.numel() >= 1:
         vl_f = float(vl_raw.detach().cpu().reshape(-1)[0].item())
-        vl_i = 1 if (not math.isfinite(vl_f) or vl_f >= 0.0) else -1
+        if not math.isfinite(vl_f):
+            raise ValueError(f"Non-finite vL_sign entry in state_dict: {vl_f!r}.")
+        vl_i = 1 if vl_f >= 0.0 else -1
     else:
         vl_i = 1
     return (ys_flat[0], ys_flat[1], ys_flat[2], vl_i)

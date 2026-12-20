@@ -190,7 +190,12 @@ class Spin10SMMassAnalyzer:
         # Eigenvalues of H = 100 * Y_op + C_2(SO(6)) are strictly non-degenerate: (-50, -42, +50, +58)
         H_joint = 100.0 * Y4 + C4
         H_joint = 0.5 * (H_joint + H_joint.conj().T)
-        _, U = np.linalg.eigh(H_joint)
+        evals, U = np.linalg.eigh(H_joint)
+        expected_evals = np.array([-50.0, -42.0, 50.0, 58.0], dtype=np.float64)
+        if not np.allclose(evals, expected_evals, atol=1e-8):
+            raise RuntimeError(
+                f"Unexpected 120_A joint operator eigenvalues: expected {expected_evals.tolist()}, got {evals.tolist()}."
+            )
         # H_joint[j, k] = <V4_j, Op V4_k> (vdot inner product), so eigenvectors in V4
         # coefficient space are the COLUMNS of U and the eigenbasis rows are U.T @ V4.
         # (The .conj() SVD-nullspace convention applies at Vh[rank:].conj() above, not here.)
@@ -250,6 +255,7 @@ class Spin10SMMassAnalyzer:
         rho_unb = self.rep.lift_bivectors(W_unb, sector="S+").cpu().numpy()  # (9, 16, 16)
         rho_Y = self.rep.lift_bivectors([sm_W[idx_map["U1_Y"]]], sector="S+").cpu().numpy()[0]
 
+        expected_shapes = {"10_S": (2, 10), "120_A": (4, 120), "126bar_S": (4, 126)}
         results: dict[str, np.ndarray] = {}
         for label, E_t in [
             ("10_S", self.basis.E10_t),
@@ -270,7 +276,12 @@ class Spin10SMMassAnalyzer:
             rank = int(np.sum(svals > 1e-9 * s_ref))
             # Complex SVD A = U S V^H => ker(A) is spanned by columns of V = (Vh^H), i.e., Vh[rank:].conj()
             null_vecs = Vh[rank:].conj()
-            if label == "120_A" and null_vecs.shape == (4, 120):
+            expected_shape = expected_shapes[label]
+            if null_vecs.shape != expected_shape:
+                raise RuntimeError(
+                    f"Expected {label} neutral singlet nullspace shape {expected_shape}, got {null_vecs.shape}."
+                )
+            if label == "120_A":
                 null_vecs = self._canonicalize_120_neutral_basis(null_vecs, rho_Y)
             results[label] = null_vecs  # (n_singlets, dim_R)
         return results
