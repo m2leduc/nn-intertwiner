@@ -5,8 +5,6 @@ import math
 from collections.abc import Sequence
 from typing import Any, Literal
 
-import numpy as np
-
 from intertwiner._contracts import GUTYukawaBoundaryExport
 from intertwiner.blackboard_ast import (
     ExprAST,
@@ -42,7 +40,6 @@ def extract_ordered_observables(
     *,
     ordering: NeutrinoOrdering = "NO",
     v_ew_gev: float = 174.104,
-    M_L_gev: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """
     Canonical thin wrapper around ``rg_gauge_yukawa.extract_low_energy_observables``
@@ -51,7 +48,6 @@ def extract_ordered_observables(
     obs = extract_low_energy_observables(
         state,
         v_ew_gev=v_ew_gev,
-        M_L_gev=M_L_gev,
         ordering=ordering,
     )
     mnu = obs["m_nu_ev"]
@@ -211,17 +207,22 @@ def verify_gut_boundary_at_mz(
             ordering=ordering,
         )
 
-    # Type-II M_L was already matched into W_nu(M_GUT) = -M_L/v^2 and RG-evolved;
-    # pass M_L_gev=None to avoid double-counting or adding un-evolved M_L at M_Z.
-    obs_ir = extract_ordered_observables(
-        rg_res.final_state,
-        ordering=ordering,
-        v_ew_gev=boundary.v_ew_gev,
-        M_L_gev=None,
-    )
-    rg_res = dataclasses.replace(rg_res, final_observables=obs_ir)
-
-    chi2_mz, brk = score_mz_observables(obs_ir, tgt)
+    # Type-II M_L is matched into W_nu(M_GUT) = -M_L/v^2 and RG-evolved.
+    # Never score or export fabricated IR observables when RG aborted on a Landau pole or
+    # unphysical hierarchy.
+    if rg_res.hit_landau_pole:
+        obs_ir: dict[str, Any] = {}
+        rg_res = dataclasses.replace(rg_res, final_observables={})
+        chi2_mz = float("nan")
+        brk: dict[str, float] = {}
+    else:
+        obs_ir = extract_ordered_observables(
+            rg_res.final_state,
+            ordering=ordering,
+            v_ew_gev=boundary.v_ew_gev,
+        )
+        rg_res = dataclasses.replace(rg_res, final_observables=obs_ir)
+        chi2_mz, brk = score_mz_observables(obs_ir, tgt)
     sm_max_mu = unif_res.m_i_gev if unif_res is not None else None
     sm_lam_states = (
         [s for s in rg_res.states if s.mu_gev <= sm_max_mu * (1.0 + 1e-12)]
@@ -244,8 +245,8 @@ def verify_gut_boundary_at_mz(
     # Given ascending neutrino masses s0 <= s1 <= s2, genuine NO has the small
     # solar gap at the bottom (s1^2 - s0^2 < s2^2 - s1^2), whereas genuine IO
     # has the small solar gap at the top (s2^2 - s1^2 < s1^2 - s0^2).
-    m_raw = [float(x) for x in obs_ir["m_nu_ev"]]
-    m_fin = all(math.isfinite(x) for x in m_raw)
+    m_raw = [float(x) for x in obs_ir["m_nu_ev"]] if "m_nu_ev" in obs_ir else []
+    m_fin = len(m_raw) == 3 and all(math.isfinite(x) for x in m_raw)
     if m_fin:
         m_asc = sorted(m_raw)
         gap_low = m_asc[1] ** 2 - m_asc[0] ** 2
@@ -309,20 +310,24 @@ def verify_gut_boundary_at_mz(
         "RG_Neutrino_Ordering": Rat(1 if ordering == "NO" else -1),
         "RG_RHN_Thresholds_Decoupled": Rat(len(rg_res.thresholds)),
     }
-    rg_nonfinite = 0
-    for k_rg, v_rg, den in (
+    ir_entries: tuple[tuple[str, float, int], ...] = (
         ("RG_MZ_Chi2_Total", chi2_mz, 1000),
         ("RG_Min_Higgs_Lambda", min_lam_st.lam, 10000),
-        ("RG_IR_m_t_GeV", obs_ir["m_u_gev"][2], 1000),
-        ("RG_IR_m_b_GeV", obs_ir["m_d_gev"][2], 1000),
-        ("RG_IR_m_tau_GeV", obs_ir["m_e_gev"][2], 1000),
-        ("RG_IR_dm3l_sq_x1e3", 1e3 * obs_ir["dm3l_sq_ev2"], 10000),
-        ("RG_IR_CKM_J_x1e5", 1e5 * obs_ir["ckm_J"], 1000),
-        ("RG_IR_PMNS_Sin2_12", obs_ir["pmns_sin2_12"], 10000),
-        ("RG_IR_PMNS_Sin2_23", obs_ir["pmns_sin2_23"], 10000),
-        ("RG_IR_PMNS_Sin2_13", obs_ir["pmns_sin2_13"], 10000),
-        ("RG_IR_M_BetaBeta_meV", 1e3 * obs_ir["m_betabeta_ev"], 1000),
-    ):
+    )
+    if not rg_res.hit_landau_pole and obs_ir:
+        ir_entries = ir_entries + (
+            ("RG_IR_m_t_GeV", obs_ir["m_u_gev"][2], 1000),
+            ("RG_IR_m_b_GeV", obs_ir["m_d_gev"][2], 1000),
+            ("RG_IR_m_tau_GeV", obs_ir["m_e_gev"][2], 1000),
+            ("RG_IR_dm3l_sq_x1e3", 1e3 * obs_ir["dm3l_sq_ev2"], 10000),
+            ("RG_IR_CKM_J_x1e5", 1e5 * obs_ir["ckm_J"], 1000),
+            ("RG_IR_PMNS_Sin2_12", obs_ir["pmns_sin2_12"], 10000),
+            ("RG_IR_PMNS_Sin2_23", obs_ir["pmns_sin2_23"], 10000),
+            ("RG_IR_PMNS_Sin2_13", obs_ir["pmns_sin2_13"], 10000),
+            ("RG_IR_M_BetaBeta_meV", 1e3 * obs_ir["m_betabeta_ev"], 1000),
+        )
+    rg_nonfinite = 0
+    for k_rg, v_rg, den in ir_entries:
         fv = float(v_rg)
         if math.isfinite(fv):
             sym_dict[k_rg] = rat_ast_bounded(fv, max_denom=den)

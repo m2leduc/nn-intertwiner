@@ -849,3 +849,161 @@ def test_safe_alpha_inv_preserves_sign_across_landau_pole() -> None:
     assert out[1] == 1e-6
     assert out[2] == 40.0
     assert out[3] == -1e-6
+
+
+def test_cp3_fail_closed_landau_cosmo_provenance_and_n2_ode_diagnostic(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import inspect
+    from fractions import Fraction
+
+    from intertwiner.blackboard_dashboard.offline_collector import collect_offline_blob_snapshot
+    from intertwiner.off_blackboard_store import LocalArtifactStore
+    from intertwiner.rg_gauge_yukawa import extract_low_energy_observables
+    from intertwiner.rg_gauge_yukawa.models import CoupledRGResult, CoupledRGState
+    from intertwiner.rg_gauge_yukawa_blackboard import (
+        extract_ordered_observables,
+        verify_gut_boundary_at_mz,
+    )
+    from intertwiner.spin10_leptogenesis_cosmo.cp_asymmetry import extract_rg_cp_report
+    from intertwiner.spin10_unification_proton import (
+        build_ps422_1loop_unification_bridge,
+        run_two_stage_coupled_gut_to_ir_rg,
+        solve_two_stage_unification,
+    )
+    from intertwiner.spin10_unification_proton.models import ProductMultiplet, su_irrep
+    from intertwiner.spin10_unification_proton.stage1_rge import match_gut_boundary_to_stage1
+    from intertwiner.spin10_unification_proton.thresholds import _multiplet_db1
+
+    # RFR-1.3: un-evolved M_L_gev parameter removed from low-energy observable extractors
+    assert "M_L_gev" not in inspect.signature(extract_low_energy_observables).parameters
+    assert "M_L_gev" not in inspect.signature(extract_ordered_observables).parameters
+
+    # MN-R1: solve_two_stage_unification validates tol and uses tol (not hardcoded 1e-6)
+    with pytest.raises(ValueError, match="tolerance must be finite and positive"):
+        solve_two_stage_unification("PS_422", tol=0.0)
+    unif_zero_iters = solve_two_stage_unification("PS_422", max_newton_iters=0, tol=1e-11)
+    assert unif_zero_iters.residual_norm > 1e-11
+    assert unif_zero_iters.converged is False
+    assert unif_zero_iters.is_hierarchy_physical is False
+
+    # MN-R3: _multiplet_db1 assigns exact 2/3 for weyl_fermion and rejects unknown kinds
+    m_weyl = ProductMultiplet("Q_L", "weyl_fermion", (su_irrep(3, "fund"), su_irrep(2, "fund")), 1)
+    db_weyl = _multiplet_db1(m_weyl)
+    assert db_weyl == (Fraction(2, 3), Fraction(1, 1))
+    m_bad = ProductMultiplet("bad", "vector_boson", (su_irrep(3, "fund"),), 1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unsupported ProductMultiplet.field_kind"):
+        _multiplet_db1(m_bad)
+
+    # MN-R4: ps422 1-loop bridge checks verify exact symbolic substitution
+    br_ps = build_ps422_1loop_unification_bridge("a" * 64, target_hash="b" * 64)
+    assert all(c.exact_symbolic_match and c.discrepancy_norm == 0.0 for c in br_ps.commuting_checks)
+
+    # Setup realistic boundary with distinct Y_u != Y_nu and Type-II M_L
+    Y_e = np.diag([2.9e-6, 6.0e-4, 1.03e-2]).astype(np.complex128)
+    Y_u = np.diag([1e-5, 5e-3, 0.55]).astype(np.complex128)
+    Y_d = np.diag([2e-5, 4e-4, 1.2e-2]).astype(np.complex128)
+    Y_nu = np.array(
+        [
+            [0.002 * np.exp(0.7j), 0.015 * np.exp(-0.5j), 0.04],
+            [0.006 * np.exp(-1.1j), 0.030 * np.exp(0.9j), 0.18],
+            [0.011 * np.exp(0.4j), 0.045 * np.exp(-0.3j), 0.42],
+        ],
+        dtype=np.complex128,
+    )
+    M_R = np.diag([2.0e8, 5.0e10, 5.0e13]).astype(np.complex128)
+    M_L = np.diag([1e-12, 5e-12, 2e-11]).astype(np.complex128)
+    boundary = GUTYukawaBoundaryExport(
+        bridge_hash="c" * 64,
+        config_label="M3|NO|TypeI+II",
+        v_ew_gev=174.104,
+        Y_u=Y_u,
+        Y_d=Y_d,
+        Y_e=Y_e,
+        Y_nu=Y_nu,
+        M_R_gev=M_R,
+        M_L_gev=M_L,
+        M_nu_light_ev=np.diag([0.001, 0.009, 0.050]).astype(np.complex128),
+    )
+
+    # MN-R5: Stage-1 matching without Sigma(15,2,2) records & warns on nonzero projection residual
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        st1_no_sig, _, _ = match_gut_boundary_to_stage1(
+            boundary, "PS_422", alpha_inv_int_gut=np.full(3, 40.0), t_gut=36.0,
+            v_R_gev=1e14, complex_bidoublet=True, include_sigma_15_2_2=False,
+        )
+    assert st1_no_sig.gut_projection_residual > 0.1
+    assert "projected away tree-level Yukawa splitting" in caplog.text
+    st1_with_sig, _, _ = match_gut_boundary_to_stage1(
+        boundary, "PS_422", alpha_inv_int_gut=np.full(3, 40.0), t_gut=36.0,
+        v_R_gev=1e14, complex_bidoublet=True, include_sigma_15_2_2=True,
+    )
+    assert st1_with_sig.gut_projection_residual == pytest.approx(0.0, abs=1e-12)
+
+    # MJ-2: N_2 ODE diagnostic populated under boltzmann_ode; analytic_bdp fails certification gate
+    lepto_ode = evaluate_flavored_leptogenesis(boundary, solver_mode="boltzmann_ode")
+    assert lepto_ode.eta_B_n2_ode_diagnostic is not None
+    assert math.isfinite(lepto_ode.eta_B_n2_ode_diagnostic)
+    lepto_bdp = evaluate_flavored_leptogenesis(boundary, solver_mode="analytic_bdp")
+    assert lepto_bdp.eta_B_n2_ode_diagnostic is None
+
+    cosmo_uv_t2 = evaluate_cosmology_and_0nubb(boundary, ordering="NO")
+    assert cosmo_uv_t2.from_rg_evolution is False
+    assert cosmo_uv_t2.has_unevolved_type_ii is True
+    chks_bdp, _ = build_leptogenesis_cosmo_bridge_checks(lepto_bdp, cosmo_uv_t2)
+    failed_bdp = {c.source_op for c in chks_bdp if not c.exact_symbolic_match}
+    assert "leptogenesis_boltzmann_ode_solver_gate" in failed_bdp
+    assert "cosmo_type_ii_rg_evolution_gate" in failed_bdp
+
+    # MJ-3 & MJ-4: Landau-pole RG trajectory refused across leptogenesis, cp_asymmetry, cosmo, offline_collector
+    st_uv = CoupledRGState(
+        scale_log_mu=math.log(1e15), g1=0.5, g2=0.5, g3=0.5, lam=0.1,
+        Y_u=Y_u, Y_d=Y_d, Y_e=Y_e, Y_nu=Y_nu, M_R=M_R, W_nu=-M_L / (174.104**2),
+    )
+    rg_landau = CoupledRGResult(
+        loop_order=2, t_grid=np.array([math.log(1e15)]), states=(st_uv,),
+        thresholds=(), final_state=st_uv, final_observables={}, hit_landau_pole=True,
+    )
+    with pytest.raises(ValueError, match="Landau pole"):
+        evaluate_flavored_leptogenesis(boundary, rg_result=rg_landau)
+    with pytest.raises(ValueError, match="Landau pole"):
+        extract_rg_cp_report(boundary, rg_landau, m_nu_ev_ref=None, m_delta_l_gev=None)
+    with pytest.raises(ValueError, match="Landau pole"):
+        evaluate_cosmology_and_0nubb(boundary, rg_result=rg_landau)
+
+    # MJ-4: incomplete rg_result (missing m_nu_ev) refuses silent UV fallback
+    rg_incomplete = dataclasses.replace(rg_landau, hit_landau_pole=False, final_observables={})
+    with pytest.raises(ValueError, match="missing required IR neutrino observables"):
+        evaluate_cosmology_and_0nubb(boundary, rg_result=rg_incomplete)
+
+    # MJ-3 in offline_collector: Landau RG blob does not crash or fabricate IR metrics
+    blob_dir = tmp_path / "blobs"
+    store = LocalArtifactStore(blob_dir)
+    store.put_coupled_rg_result(rg_landau)
+    snap = collect_offline_blob_snapshot(blob_dir)
+    assert len(snap.no_fits) == 1
+    assert snap.no_fits[0].epistemic_state == "OFFLINE_RG_LANDAU"
+    assert snap.no_fits[0].chi2_mz is None
+    assert snap.no_fits[0].eta_b_x1e10 is None
+
+    # MJ-5: Aborted two-stage RG emits empty final_observables and verifier omits RG_IR_* symbols
+    res_np = run_two_stage_coupled_gut_to_ir_rg(
+        boundary, chain="PS_422", loop_order=2, points_per_segment=8
+    )
+    assert res_np.coupled_rg.hit_landau_pole is True
+    assert res_np.coupled_rg.final_observables == {}
+    rt_np = verify_gut_boundary_at_mz(
+        boundary,
+        intermediate_chain="PS_422",
+        loop_order=2,
+        points_per_segment=8,
+    )
+    assert rt_np.rg_result.hit_landau_pole is True
+    assert math.isnan(rt_np.chi2_mz_total)
+    assert rt_np.accepted is False
+    assert not any(k.startswith("RG_IR_") for k in rt_np.bridge.symbol_dictionary)
+    assert any(
+        c.source_op == "coupled_rg_no_landau_pole" and not c.exact_symbolic_match
+        for c in rt_np.bridge.commuting_checks
+    )

@@ -17,7 +17,7 @@ The [NumPy solver](../src/intertwiner/rg_gauge_yukawa/takagi.py) handles a chang
 ## Where checks run
 
 - Flavor extraction checks that light neutrinos and charged leptons share the same batch and matrix shapes before forming the PMNS matrix. The differentiable path keeps its autograd connection. Exact evaluation checks each NumPy slice.
-- RG matching checks the original Majorana matrices before a cast or symmetrization can conceal a bad input. The left-handed matrix has three generations. In the SM evolution the right-handed matrix matches the number of active neutrino Yukawa columns, including the empty sector. Stage 1 of the two-stage evolution starts with all three. The low-energy calculation checks the Weinberg operator and any explicit left-handed mass before addition.
+- RG matching checks the original Majorana matrices before a cast or symmetrization can conceal a bad input. The left-handed matrix has three generations. In the SM evolution the right-handed matrix matches the number of active neutrino Yukawa columns, including the empty sector. Stage 1 of the two-stage evolution starts with all three. The low-energy calculation checks the evolved Weinberg operator and active right-handed Majorana matrix before diagonalization (un-evolved left-handed mass addition is disallowed).
 - Leptogenesis and the M1 texture inversion check the Majorana inputs they factorize. A cast performed by an upstream producer can still conceal earlier rounding.
 - Normal Python execution with runtime checks enabled is required. Optimized Python (`-O`) disables beartype, and `JAXTYPING_DISABLE=1` bypasses the decorator. Both settings cause checked calls to raise `RuntimeError`. The checks inspect shapes and dtypes without copying CUDA matrices to the host.
 

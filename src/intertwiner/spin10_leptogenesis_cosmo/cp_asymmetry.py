@@ -278,6 +278,11 @@ def extract_rg_cp_report(
     are all evaluated at the physical leptogenesis scale without falling back to 2e16 GeV.
     Returns ``(eval_mu_gev, cp_report, c_scattering_dl1)``.
     """
+    if rg_result.hit_landau_pole:
+        raise ValueError(
+            "Refusing to extract leptogenesis CP asymmetries from an RG trajectory "
+            "that hit a Landau pole or unphysical hierarchy."
+        )
     states_by_n: dict[int, list[CoupledRGState]] = {1: [], 2: [], 3: []}
     for s in rg_result.states:
         if s.n_active_rhn in states_by_n:

@@ -1,6 +1,7 @@
 """Exact 1-loop Stage-1 (M_GUT -> M_I) bidoublet + Majorana Yukawa RGEs and 2-loop gauge Yukawa feedback."""
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -14,6 +15,8 @@ from intertwiner.rg_gauge_yukawa.takagi_contract import symmetric_majorana_matri
 
 from .models import IntermediateChain, _safe_alpha_inv
 from .unification import _match_intermediate_to_sm
+
+logger = logging.getLogger(__name__)
 
 PERTURBATIVE_FR_MAX: float = math.sqrt(4.0 * math.pi)
 INV_32PI3: float = 1.0 / (32.0 * (math.pi ** 3))
@@ -48,6 +51,7 @@ class Stage1IntermediateState:
     v_R_gev: float
     complex_bidoublet: bool
     include_sigma_15_2_2: bool
+    gut_projection_residual: float = 0.0
 
 
 def compute_lr_stage1_betas(
@@ -274,10 +278,45 @@ def match_gut_boundary_to_stage1(
         Yq, Yl = 0.5 * (Yu + Yd) / SQRT2, 0.5 * (Ynu + Ye) / SQRT2
         Y_1, Y_2, Y_3, Y_4 = Yq.copy(), Yq.copy(), Yl.copy(), Yl.copy()
 
+    scale_bi = 1.0 if complex_bidoublet else SQRT2
+    if chain in ("PS_422", "PS_422D"):
+        Y1_eff, Y2_eff = scale_bi * Y_1, scale_bi * Y_2
+        if include_sigma_15_2_2:
+            Yu_p, Ynu_p = Y1_eff + Y_3 / SQRT24, Y1_eff - 3.0 * Y_3 / SQRT24
+            Yd_p, Ye_p = Y2_eff + Y_4 / SQRT24, Y2_eff - 3.0 * Y_4 / SQRT24
+        else:
+            Yu_p, Ynu_p, Yd_p, Ye_p = Y1_eff, Y1_eff, Y2_eff, Y2_eff
+    else:
+        Yu_p, Yd_p, Ynu_p, Ye_p = scale_bi * Y_1, scale_bi * Y_2, scale_bi * Y_3, scale_bi * Y_4
+
+    diff_sq = float(
+        np.sum(np.abs(Yu - Yu_p) ** 2)
+        + np.sum(np.abs(Yd - Yd_p) ** 2)
+        + np.sum(np.abs(Ye - Ye_p) ** 2)
+        + np.sum(np.abs(Ynu - Ynu_p) ** 2)
+    )
+    ref_sq = float(
+        np.sum(np.abs(Yu) ** 2)
+        + np.sum(np.abs(Yd) ** 2)
+        + np.sum(np.abs(Ye) ** 2)
+        + np.sum(np.abs(Ynu) ** 2)
+    )
+    gut_proj_res = math.sqrt(diff_sq) / max(math.sqrt(ref_sq), 1e-30) if diff_sq > 0.0 else 0.0
+    if gut_proj_res > 1e-12:
+        logger.warning(
+            "Stage-1 GUT->%s matching (complex_bidoublet=%s, include_sigma_15_2_2=%s) "
+            "projected away tree-level Yukawa splitting with relative Frobenius residual %.3e.",
+            chain,
+            complex_bidoublet,
+            include_sigma_15_2_2,
+            gut_proj_res,
+        )
+
     st1 = Stage1IntermediateState(
         chain=chain, scale_log_mu=t_gut, alpha_inv_int=alpha_inv_int_gut.astype(np.float64).copy(),
         Y_1=Y_1, Y_2=Y_2, Y_3=Y_3, Y_4=Y_4, f_R=f_R, f_L=f_L, W_nu_ii=W_nu_ii,
         v_R_gev=v_R_gev, complex_bidoublet=complex_bidoublet, include_sigma_15_2_2=include_sigma_15_2_2,
+        gut_projection_residual=gut_proj_res,
     )
     return st1, f_R_norm, is_fR_pert
 
@@ -371,6 +410,7 @@ def integrate_stage1_rg(
             f_R=0.5 * (tup[5] + tup[5].T), f_L=0.5 * (tup[6] + tup[6].T),
             W_nu_ii=0.5 * (tup[7] + tup[7].T), v_R_gev=state_0.v_R_gev,
             complex_bidoublet=state_0.complex_bidoublet, include_sigma_15_2_2=state_0.include_sigma_15_2_2,
+            gut_projection_residual=state_0.gut_projection_residual,
         )
 
     cur: tuple[np.ndarray, ...] = (

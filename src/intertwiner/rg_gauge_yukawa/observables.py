@@ -23,7 +23,6 @@ def extract_low_energy_observables(
     state: CoupledRGState,
     *,
     v_ew_gev: float = 174.104,
-    M_L_gev: np.ndarray | None = None,
     ordering: Literal["NO", "IO"] = "NO",
 ) -> dict[str, Any]:
     """
@@ -34,9 +33,8 @@ def extract_low_energy_observables(
       - Uses exact Autonne-Takagi factorization on M_nu_ev (preserving Majorana phases).
       - ``ordering`` selects Normal Ordering ("NO": m1 <= m2 <= m3, dm3l = dm31 > 0)
         or Inverted Ordering ("IO": m3 <= m1 <= m2, dm3l = dm32 < 0).
-      - When Type-II M_L was already initialized into W_nu(M_GUT) = -M_L / v_ew^2 and
-        RG-evolved (as done by ``run_coupled_gut_to_ir_rg``), pass ``M_L_gev=None`` to
-        avoid double-counting.
+      - Type-II seesaw M_L must be initialized into ``W_nu(M_GUT) = -M_L / v_ew^2`` and
+        RG-evolved (never added un-evolved at M_Z).
     """
     if ordering not in ("NO", "IO"):
         raise ValueError(f"ordering must be 'NO' or 'IO', got {ordering!r}.")
@@ -72,9 +70,6 @@ def extract_low_energy_observables(
     require_majorana_matrix(state.M_R, "M_R", size=state.n_active_rhn)
     W_eff = state.effective_weinberg_gev_inv()
     M_nu_gev = -(v_ew_gev ** 2) * W_eff
-    if M_L_gev is not None:
-        require_majorana_matrix(M_L_gev, "M_L_gev")
-        M_nu_gev = M_L_gev + M_nu_gev
     M_nu_ev = 1e9 * 0.5 * (M_nu_gev + M_nu_gev.T)
 
     Uu, mu = _svd_asc(M_u)
@@ -249,8 +244,12 @@ def run_coupled_gut_to_ir_rg(
             break
 
     t_grid = np.array([s.scale_log_mu for s in all_states], dtype=np.float64)
-    final_obs = extract_low_energy_observables(
-        cur_state, v_ew_gev=boundary.v_ew_gev, M_L_gev=None, ordering=ordering
+    final_obs = (
+        {}
+        if hit_landau
+        else extract_low_energy_observables(
+            cur_state, v_ew_gev=boundary.v_ew_gev, ordering=ordering
+        )
     )
     return CoupledRGResult(
         loop_order=loop_order,

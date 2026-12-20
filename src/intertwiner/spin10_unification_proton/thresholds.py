@@ -63,9 +63,18 @@ class HeavyThresholdSpec:
         return self.max_abs_eta_used() <= self.eta_budget + tol
 
 
+_FIELD_KIND_KAPPA: dict[str, Fraction] = {
+    "weyl_fermion": Fraction(2, 3),
+    "complex_scalar": Fraction(1, 3),
+    "real_scalar": Fraction(1, 6),
+}
+
+
 def _multiplet_db1(m: ProductMultiplet) -> tuple[Fraction, ...]:
     """Return exact 1-loop beta-function contribution Delta b_a = kappa_S * T_a^tot(S)."""
-    kappa = Fraction(1, 3) if m.field_kind == "complex_scalar" else Fraction(1, 6)
+    kappa = _FIELD_KIND_KAPPA.get(m.field_kind)
+    if kappa is None:
+        raise ValueError(f"Unsupported ProductMultiplet.field_kind: {m.field_kind!r}.")
     tot_dim = 1
     for r in m.reps:
         tot_dim *= r.dim

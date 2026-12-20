@@ -3,7 +3,9 @@ from __future__ import annotations
 import math
 from fractions import Fraction
 
-from intertwiner.blackboard_ast import ExprAST, Op, Rat, Sym, rat_ast_bounded
+import sympy as sp
+
+from intertwiner.blackboard_ast import ExprAST, Op, Rat, Sym, ast_to_sympy, rat_ast_bounded
 from intertwiner.clifford_bridge_proposer import BridgeMorphism, CommutingCheck
 
 from .models import build_intermediate_beta_system
@@ -33,7 +35,7 @@ def build_unification_proton_bridge_checks(
     checks = [
         CommutingCheck(
             source_op="unification_two_stage_convergence",
-            target_op=f"2-loop {unif.chain} gauge unification residual < 1e-6",
+            target_op=f"2-loop {unif.chain} gauge unification converged within solver tolerance",
             discrepancy_norm=0.0 if unif.converged else (unif.residual_norm if res_fin else 1e12),
             exact_symbolic_match=unif.converged,
         ),
@@ -179,19 +181,32 @@ def build_ps422_1loop_unification_bridge(
         Rat(0),
     )
 
+    def _verify_symbolic_eq(eq_ast: ExprAST, coeffs: tuple[Fraction, ...]) -> bool:
+        if any(c == 0 for c in coeffs):
+            return False
+        subs_map = {sp.Symbol(k): ast_to_sympy(v) for k, v in sym_dict.items()}
+        lhs_s = ast_to_sympy(eq_ast.args[0]).subs(subs_map)
+        rhs_s = ast_to_sympy(eq_ast.args[1]).subs(subs_map)
+        return bool(sp.simplify(sp.expand(lhs_s - rhs_s)) == 0)
+
+    ps422_coeffs = (b_2l - b_2r, b_2r - b_4c, b_4c - b_2l)
+    sm_coeffs = (b_2l - b_1y_eff, b_1y_eff - b_4c, b_4c - b_2l)
+    ps422_ok = _verify_symbolic_eq(eq_ps422, ps422_coeffs)
+    sm_ok = _verify_symbolic_eq(eq_sm_match, sm_coeffs)
+
     checks = [
         CommutingCheck(
             source_op="ps422_1loop_rg_unification_invariant",
             target_op="(b_2L - b_2R) a_4C^-1 + (b_2R - b_4C) a_2L^-1 + (b_4C - b_2L) a_2R^-1 = 0",
-            discrepancy_norm=0.0,
-            exact_symbolic_match=True,
+            discrepancy_norm=0.0 if ps422_ok else 1.0,
+            exact_symbolic_match=ps422_ok,
             formal_equation=eq_ps422,
         ),
         CommutingCheck(
             source_op="ps422_1loop_sm_hypercharge_unification_invariant",
             target_op="(b_2L - b_1Y) a_4C^-1 + (b_1Y - b_4C) a_2L^-1 + (b_4C - b_2L) a_1Y^-1 = 0",
-            discrepancy_norm=0.0,
-            exact_symbolic_match=True,
+            discrepancy_norm=0.0 if sm_ok else 1.0,
+            exact_symbolic_match=sm_ok,
             formal_equation=eq_sm_match,
         ),
     ]

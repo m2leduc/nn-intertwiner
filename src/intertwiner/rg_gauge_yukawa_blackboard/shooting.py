@@ -33,12 +33,11 @@ def refine_gut_targets_from_ir(
         else LowEnergyMZBenchmarks.nufit60(ordering)
     )
     obs_ir = round_trip.rg_result.final_observables
-    # states[0].W_nu already contains -M_L/v^2; pass M_L_gev=None
+    # states[0].W_nu already contains -M_L/v^2
     obs_uv = extract_low_energy_observables(
         round_trip.rg_result.states[0],
         ordering=ordering,
         v_ew_gev=boundary.v_ew_gev,
-        M_L_gev=None,
     )
 
     def _damped_scale(

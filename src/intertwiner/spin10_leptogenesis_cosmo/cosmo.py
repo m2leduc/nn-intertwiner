@@ -10,6 +10,7 @@ from intertwiner.blackboard_ast import ExprAST, Rat, rat_ast_bounded
 from intertwiner.clifford_bridge_proposer import CommutingCheck
 from intertwiner.rg_gauge_yukawa import CoupledRGResult
 from intertwiner.rg_gauge_yukawa.models import _safe_mr_solve
+from intertwiner.rg_gauge_yukawa.takagi_contract import require_majorana_matrix
 from intertwiner.spin10_yukawa_observables import NeutrinoOrdering
 
 from .constants import (
@@ -55,6 +56,8 @@ class CosmologyAnd0NuBBReport:
     passes_legend_200_conservative: bool
     testable_by_legend_1000: bool
     zero_nubb_status: ZeroNuBBStatus
+    from_rg_evolution: bool = False
+    has_unevolved_type_ii: bool = False
 
 def evaluate_cosmology_and_0nubb(
     boundary: GUTYukawaBoundaryExport,
@@ -64,10 +67,20 @@ def evaluate_cosmology_and_0nubb(
 ) -> CosmologyAnd0NuBBReport:
     """
     Evaluate DESI DR2 / Planck sum(m_nu) bounds and KamLAND-Zen 800 / LEGEND-200 /
-    LEGEND-1000 m_bb gates from IR `rg_result` (preferred) or `boundary`.
+    LEGEND-1000 m_bb gates from IR `rg_result` (preferred) or UV tree-level `boundary`.
     """
-    if rg_result is not None and "m_nu_ev" in rg_result.final_observables:
+    if rg_result is not None:
+        if rg_result.hit_landau_pole:
+            raise ValueError(
+                "Refusing to evaluate cosmology/0nu2beta gates from an RG trajectory "
+                "that hit a Landau pole."
+            )
         obs = rg_result.final_observables
+        if "m_nu_ev" not in obs or "m_betabeta_ev" not in obs:
+            raise ValueError(
+                "CoupledRGResult is missing required IR neutrino observables "
+                "('m_nu_ev', 'm_betabeta_ev'); refusing silent fallback to UV boundary."
+            )
         m_nu_raw = [float(x) for x in obs["m_nu_ev"]]
         obs_ord = obs.get("ordering")
         if obs_ord == ordering:
@@ -77,8 +90,13 @@ def evaluate_cosmology_and_0nubb(
             m_asc = sorted(m_nu_raw)
             m_nu = m_asc if ordering == "NO" else [m_asc[1], m_asc[2], m_asc[0]]
         m_bb_mev = 1e3 * float(obs["m_betabeta_ev"])
+        from_rg = True
+        has_unevolved_t2 = False
     else:
-        # Reconstruct from boundary directly
+        # Reconstruct UV tree-level estimate from boundary directly
+        require_majorana_matrix(boundary.M_nu_light_ev, "M_nu_light_ev")
+        require_majorana_matrix(boundary.M_L_gev, "M_L_gev")
+        require_majorana_matrix(boundary.M_R_gev, "M_R_gev")
         M_nu_ev = boundary.M_nu_light_ev
         if float(np.max(np.abs(M_nu_ev))) < 1e-25 and float(np.linalg.norm(boundary.M_R_gev)) > 0:
             M_nu_D = boundary.v_ew_gev * boundary.Y_nu
@@ -92,6 +110,8 @@ def evaluate_cosmology_and_0nubb(
         s_asc = np.linalg.svd(M_nu_ev, compute_uv=False)[::-1]
         m_nu = [float(x) for x in (s_asc if ordering == "NO" else s_asc[[1, 2, 0]])]
         m_bb_mev = 1e3 * float(np.abs((Ue.conj().T @ M_nu_ev @ Ue.conj())[0, 0]))
+        from_rg = False
+        has_unevolved_t2 = bool(float(np.max(np.abs(boundary.M_L_gev))) > 0.0)
 
     sum_mnu = float(sum(m_nu))
     m_lightest = float(min(m_nu))
@@ -154,6 +174,8 @@ def evaluate_cosmology_and_0nubb(
         passes_legend_200_conservative=p_l200_cons,
         testable_by_legend_1000=l1000_test,
         zero_nubb_status=bb_status,
+        from_rg_evolution=from_rg,
+        has_unevolved_type_ii=has_unevolved_t2,
     )
 
 # =============================================================================
@@ -181,6 +203,26 @@ def build_leptogenesis_cosmo_bridge_checks(
     """
     cfg = gate_cfg or LeptogenesisCosmoGateConfig()
     checks: list[CommutingCheck] = []
+
+    # 0. Certification provenance gates: require boltzmann_ode solver and RG-evolved Type-II M_L
+    if lepto.solver_mode != "boltzmann_ode":
+        checks.append(
+            CommutingCheck(
+                source_op="leptogenesis_boltzmann_ode_solver_gate",
+                target_op="solver_mode == 'boltzmann_ode' (analytic_bdp disallowed for certification)",
+                discrepancy_norm=1.0,
+                exact_symbolic_match=False,
+            )
+        )
+    if (not cosmo.from_rg_evolution) and cosmo.has_unevolved_type_ii:
+        checks.append(
+            CommutingCheck(
+                source_op="cosmo_type_ii_rg_evolution_gate",
+                target_op="Type-II M_L must be RG-evolved via W_nu(M_GUT) = -M_L/v^2",
+                discrepancy_norm=1.0,
+                exact_symbolic_match=False,
+            )
+        )
 
     # 1. Leptogenesis baryon-asymmetry sign gate (eta_B > 0)
     ratio = lepto.eta_B_ratio

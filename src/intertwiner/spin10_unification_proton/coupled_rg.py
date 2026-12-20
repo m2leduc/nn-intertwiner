@@ -52,6 +52,7 @@ class TwoStageCoupledRGResult:
     stage1_final_state: Stage1IntermediateState | None = None
     threshold_eta_budget: float = 0.0
     threshold_eta_max_used: float = 0.0
+    stage1_gut_projection_residual: float = 0.0
 
 
 def _decouple_rhns_above_scale(
@@ -333,7 +334,7 @@ def run_two_stage_coupled_gut_to_ir_rg(
         if (not unif.is_hierarchy_physical) or (t_mi >= t_gut) or (t_mz >= t_mi):
             M_L_sym = symmetric_majorana_matrix(boundary.M_L_gev, "M_L_gev")
             fallback = CoupledRGState(
-                scale_log_mu=t_gut if math.isfinite(t_gut) else 0.0,
+                scale_log_mu=t_gut if math.isfinite(t_gut) else float("nan"),
                 g1=unif.g_gut,
                 g2=unif.g_gut,
                 g3=unif.g_gut,
@@ -396,8 +397,13 @@ def run_two_stage_coupled_gut_to_ir_rg(
         unif, boundary=boundary, super_k_bound_yr=super_k_bound_yr
     )
     t_grid = np.array([s.scale_log_mu for s in all_states], dtype=np.float64)
-    final_obs = extract_low_energy_observables(
-        cur_state, v_ew_gev=boundary.v_ew_gev, M_L_gev=None, ordering=ordering
+    # Fail closed: never compute IR M_Z observables from an aborted or unphysical trajectory.
+    final_obs = (
+        {}
+        if hit_landau
+        else extract_low_energy_observables(
+            cur_state, v_ew_gev=boundary.v_ew_gev, ordering=ordering
+        )
     )
     coupled_rg = CoupledRGResult(
         loop_order=loop_order,
@@ -419,4 +425,7 @@ def run_two_stage_coupled_gut_to_ir_rg(
         stage1_final_state=st1_final,
         threshold_eta_budget=float(threshold_eta_budget),
         threshold_eta_max_used=float(eta_max_used),
+        stage1_gut_projection_residual=(
+            float(st1_final.gut_projection_residual) if st1_final is not None else 0.0
+        ),
     )

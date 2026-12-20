@@ -211,6 +211,8 @@ def _solve_two_stage_unification_impl(
     max_newton_iters: int,
     tol: float,
 ) -> TwoStageUnificationResult:
+    if (not math.isfinite(tol)) or tol <= 0.0:
+        raise ValueError(f"Unification tolerance must be finite and positive, got {tol!r}.")
     sm_sys = _cached_sm_beta_system()
     int_sys = _cached_intermediate_beta_system(
         chain,
@@ -321,14 +323,14 @@ def _solve_two_stage_unification_impl(
         and np.all(np.isfinite(a_sm_mz))
         and np.all(a_sm_mz > 0.0)
     )
+    converged = math.isfinite(res_norm) and (res_norm < tol)
     is_phys = (
         math.isfinite(m_i)
         and math.isfinite(m_gut)
         and M_Z_GEV < m_i < m_gut < M_PLANCK_RED_GEV
         and alpha_gut_inv > 1.0
         and couplings_pos
-        and math.isfinite(res_norm)
-        and res_norm < 1e-6
+        and converged
     )
 
     return TwoStageUnificationResult(
@@ -336,7 +338,7 @@ def _solve_two_stage_unification_impl(
         complex_bidoublet=complex_bidoublet,
         loop_order=loop_order,
         include_msbar_matching=include_msbar_matching,
-        converged=(res_norm < 1e-6),
+        converged=converged,
         residual_norm=res_norm,
         log10_m_i_gev=log10_mi,
         log10_m_gut_gev=log10_mgut,

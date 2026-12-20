@@ -97,42 +97,22 @@ def _regime_projection(
     return labels, eps_v, K_v, C_mat
 
 
-def _compute_n2_surviving_eta_b(
+def _project_and_attenuate_n2(
     cp: FlavoredCPAsymmetryReport,
+    reg_2: FlavorRegime,
     regime: FlavorRegime,
     C_mat: np.ndarray,
+    N2_raw: np.ndarray,
+    xi_ph: float,
     *,
     sep_factor: float,
-    initial_abundance: InitialAbundance,
-    include_higgs_asymmetry: bool,
 ) -> float:
-    """
-    N_2-dominated leptogenesis (Antusch-Di Bari-King-Sfakianakis 2011) with phantom
-    terms Delta P_{2 alpha} on decoherence transitions and exact matrix-exponential
-    N_1 washout attenuation ``expm(-sep * (3*pi/8) * diag(K_1) @ C_mat)``.
-    """
-    reg_2 = select_flavor_regime(cp.m_R_gev[1])
-    lbl2, eps2_v, K2_v, C2_mat = _regime_projection(
-        reg_2, cp.eps_2_by_flavor, cp.K_2_by_flavor, include_higgs_asymmetry=include_higgs_asymmetry
-    )
-    _, _, K1_reg2_v, _ = _regime_projection(
-        reg_2, cp.eps_1_by_flavor, cp.K_1_by_flavor, include_higgs_asymmetry=include_higgs_asymmetry
-    )
-    K2_eff_v = K2_v + (1.0 - sep_factor) * K1_reg2_v
-    N2_raw = np.array(
-        [
-            -eps2_v[a] * _bdp_efficiency_analytic(abs(C2_mat[a, a]) * K2_eff_v[a], initial_abundance=initial_abundance)
-            for a in range(len(lbl2))
-        ],
-        dtype=np.float64,
-    )
-
+    """Apply decoherence phantom terms and exact matrix-exponential N_1 washout to N_2 asymmetries."""
     K2_e, K2_mu, K2_tau = cp.K_2_by_flavor["e"], cp.K_2_by_flavor["mu"], cp.K_2_by_flavor["tau"]
     e2_e, e2_mu, e2_tau = cp.eps_2_by_flavor["e"], cp.eps_2_by_flavor["mu"], cp.eps_2_by_flavor["tau"]
     if reg_2 == "1_flavor":
         k2_sum = max(cp.K_2_total, 1e-30)
         p_e, p_mu, p_tau = K2_e / k2_sum, K2_mu / k2_sum, K2_tau / k2_sum
-        xi_ph = _bdp_efficiency_analytic(0.5 * abs(C2_mat[0, 0]) * float(K2_eff_v[0]), initial_abundance=initial_abundance)
         ph_on = 1.0 if regime != "1_flavor" else 0.0
         n2_flav = {
             "e": float(N2_raw[0]) * p_e - ph_on * (e2_e - p_e * cp.eps_2_total) * xi_ph,
@@ -143,7 +123,6 @@ def _compute_n2_surviving_eta_b(
         k2_emu = max(K2_e + K2_mu, 1e-30)
         p_e, p_mu = K2_e / k2_emu, K2_mu / k2_emu
         eps2_emu = e2_e + e2_mu
-        xi_ph = _bdp_efficiency_analytic(0.5 * abs(C2_mat[0, 0]) * float(K2_eff_v[0]), initial_abundance=initial_abundance)
         ph_on = 1.0 if regime == "3_flavor" else 0.0
         n2_flav = {
             "e": float(N2_raw[0]) * p_e - ph_on * (e2_e - p_e * eps2_emu) * xi_ph,
@@ -182,6 +161,97 @@ def _compute_n2_surviving_eta_b(
     return float(ETA_B_CONVERSION * float(np.sum(A3 @ n2_3)))
 
 
+def _compute_n2_surviving_eta_b(
+    cp: FlavoredCPAsymmetryReport,
+    regime: FlavorRegime,
+    C_mat: np.ndarray,
+    *,
+    sep_factor: float,
+    initial_abundance: InitialAbundance,
+    include_higgs_asymmetry: bool,
+) -> float:
+    """
+    N_2-dominated leptogenesis (Antusch-Di Bari-King-Sfakianakis 2011) using diagonal
+    analytic BDP production, phantom terms Delta P_{2 alpha} on decoherence transitions,
+    and exact matrix-exponential N_1 washout attenuation.
+    """
+    reg_2 = select_flavor_regime(cp.m_R_gev[1])
+    lbl2, eps2_v, K2_v, C2_mat = _regime_projection(
+        reg_2, cp.eps_2_by_flavor, cp.K_2_by_flavor, include_higgs_asymmetry=include_higgs_asymmetry
+    )
+    _, _, K1_reg2_v, _ = _regime_projection(
+        reg_2, cp.eps_1_by_flavor, cp.K_1_by_flavor, include_higgs_asymmetry=include_higgs_asymmetry
+    )
+    K2_eff_v = K2_v + (1.0 - sep_factor) * K1_reg2_v
+    N2_raw = np.array(
+        [
+            -eps2_v[a] * _bdp_efficiency_analytic(abs(C2_mat[a, a]) * K2_eff_v[a], initial_abundance=initial_abundance)
+            for a in range(len(lbl2))
+        ],
+        dtype=np.float64,
+    )
+    xi_ph = (
+        _bdp_efficiency_analytic(0.5 * abs(C2_mat[0, 0]) * float(K2_eff_v[0]), initial_abundance=initial_abundance)
+        if reg_2 in ("1_flavor", "2_flavor")
+        else 0.0
+    )
+    return _project_and_attenuate_n2(cp, reg_2, regime, C_mat, N2_raw, xi_ph, sep_factor=sep_factor)
+
+
+def _compute_n2_surviving_eta_b_ode(
+    cp: FlavoredCPAsymmetryReport,
+    regime: FlavorRegime,
+    C_mat: np.ndarray,
+    *,
+    sep_factor: float,
+    initial_abundance: InitialAbundance,
+    include_higgs_asymmetry: bool,
+    m_nu_ev_ref: list[float] | None,
+    v_ew_gev: float,
+    include_scatterings: bool,
+    c_scattering_dl1: float,
+) -> float:
+    """
+    Coupled flavored Boltzmann ODE diagnostic for N_2-dominated leptogenesis (full C_ab
+    spectator matrix, Delta L = 1 scatterings, and Delta L = 2 washout at M_2), followed
+    by identical decoherence phantom projection and matrix-exponential N_1 attenuation.
+    """
+    reg_2 = select_flavor_regime(cp.m_R_gev[1])
+    _, eps2_v, K2_v, C2_mat = _regime_projection(
+        reg_2, cp.eps_2_by_flavor, cp.K_2_by_flavor, include_higgs_asymmetry=include_higgs_asymmetry
+    )
+    _, _, K1_reg2_v, _ = _regime_projection(
+        reg_2, cp.eps_1_by_flavor, cp.K_1_by_flavor, include_higgs_asymmetry=include_higgs_asymmetry
+    )
+    K2_eff_v = K2_v + (1.0 - sep_factor) * K1_reg2_v
+    N2_raw, _ = _solve_flavored_boltzmann_ode(
+        eps2_v,
+        K2_eff_v,
+        C2_mat,
+        initial_abundance=initial_abundance,
+        M_1_gev=cp.m_R_gev[1],
+        m_nu_light_ev=m_nu_ev_ref,
+        v_ew_gev=v_ew_gev,
+        include_scatterings=include_scatterings,
+        c_scattering_dl1=c_scattering_dl1,
+    )
+    xi_ph = 0.0
+    if reg_2 in ("1_flavor", "2_flavor") and float(K2_eff_v[0]) > 0.0:
+        n_ph, _ = _solve_flavored_boltzmann_ode(
+            np.array([-1.0], dtype=np.float64),
+            np.array([0.5 * float(K2_eff_v[0])], dtype=np.float64),
+            np.array([[abs(float(C2_mat[0, 0]))]], dtype=np.float64),
+            initial_abundance=initial_abundance,
+            M_1_gev=cp.m_R_gev[1],
+            m_nu_light_ev=m_nu_ev_ref,
+            v_ew_gev=v_ew_gev,
+            include_scatterings=include_scatterings,
+            c_scattering_dl1=c_scattering_dl1,
+        )
+        xi_ph = float(n_ph[0])
+    return _project_and_attenuate_n2(cp, reg_2, regime, C_mat, N2_raw, xi_ph, sep_factor=sep_factor)
+
+
 @dataclass(frozen=True)
 class LeptogenesisReport:
     evaluation_scale_gev: float
@@ -201,6 +271,7 @@ class LeptogenesisReport:
     has_correct_sign: bool
     passes_magnitude_window: bool
     passes_full_leptogenesis: bool
+    eta_B_n2_ode_diagnostic: float | None = None
 
 
 def evaluate_flavored_leptogenesis(
@@ -221,6 +292,10 @@ def evaluate_flavored_leptogenesis(
     Compute flavored thermal leptogenesis eta_B from GUTYukawaBoundaryExport
     (evaluating at mu = M_1^+ inside ``rg_result`` when available).
     """
+    if rg_result is not None and rg_result.hit_landau_pole:
+        raise ValueError(
+            "Refusing to evaluate leptogenesis from an RG trajectory that hit a Landau pole."
+        )
     m_nu_ev_ref: list[float] | None = None
     if rg_result is not None:
         m_nu_ev_ref = [float(x) for x in rg_result.final_observables.get("m_nu_ev", [])] or None
@@ -296,6 +371,7 @@ def evaluate_flavored_leptogenesis(
     }
 
     eta_B_n2 = 0.0
+    eta_B_n2_ode_diag: float | None = 0.0 if (solver_mode == "boltzmann_ode" and include_n2_contribution) else None
     if include_n2_contribution and cp.K_2_total > 1e-14:
         eta_B_n2 = _compute_n2_surviving_eta_b(
             cp,
@@ -305,6 +381,19 @@ def evaluate_flavored_leptogenesis(
             initial_abundance=initial_abundance,
             include_higgs_asymmetry=include_higgs_asymmetry,
         )
+        if solver_mode == "boltzmann_ode":
+            eta_B_n2_ode_diag = _compute_n2_surviving_eta_b_ode(
+                cp,
+                regime,
+                C_mat,
+                sep_factor=sep_factor,
+                initial_abundance=initial_abundance,
+                include_higgs_asymmetry=include_higgs_asymmetry,
+                m_nu_ev_ref=m_nu_ev_ref,
+                v_ew_gev=boundary.v_ew_gev,
+                include_scatterings=include_scatterings,
+                c_scattering_dl1=c_scatt,
+            )
 
     eta_B_tot = eta_B_n1 + (eta_B_n2 if include_n2_contribution else 0.0)
     ratio = eta_B_tot / ETA_B_PLANCK_OBS
@@ -329,4 +418,5 @@ def evaluate_flavored_leptogenesis(
         has_correct_sign=sign_ok,
         passes_magnitude_window=mag_ok,
         passes_full_leptogenesis=(sign_ok and mag_ok),
+        eta_B_n2_ode_diagnostic=eta_B_n2_ode_diag,
     )

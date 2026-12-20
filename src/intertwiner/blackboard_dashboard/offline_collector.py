@@ -89,7 +89,7 @@ def _score_gut_boundary_offline(
         M_R=np.zeros((0, 0), dtype=np.complex128),
         W_nu=W_nu,
     )
-    obs = extract_low_energy_observables(st, v_ew_gev=v_ew, M_L_gev=None, ordering=ordering)
+    obs = extract_low_energy_observables(st, v_ew_gev=v_ew, ordering=ordering)
     mR = np.linalg.svd(b.M_R_gev.astype(np.complex128), compute_uv=False)[::-1]
 
     dm21_sq = float(obs["dm21_sq_ev2"])
@@ -249,29 +249,32 @@ def collect_offline_blob_snapshot(
                 ordering_rg: NeutrinoOrdering = "IO" if obs.get("ordering") == "IO" else "NO"
                 if "dm3l_sq_ev2" not in obs and "dm31_sq_ev2" in obs:
                     obs = {**obs, "ordering": ordering_rg, "dm3l_sq_ev2": obs["dm31_sq_ev2"]}
-                chi2_mz, _ = score_mz_observables(obs, LowEnergyMZBenchmarks.nufit60(ordering_rg))
+                chi2_mz_rg: float | None = None
+                if not rg.hit_landau_pole and obs:
+                    chi2_mz_val, _ = score_mz_observables(obs, LowEnergyMZBenchmarks.nufit60(ordering_rg))
+                    chi2_mz_rg = chi2_mz_val
                 if any(not math.isfinite(s.lam) for s in rg.states):
                     min_lam: float | None = None
                 else:
                     min_lam = min((s.lam for s in rg.states if math.isfinite(s.lam)), default=None)
 
-                m_nu_raw = obs.get("m_nu_ev")
+                m_nu_raw = obs.get("m_nu_ev") if not rg.hit_landau_pole else None
                 sum_mnu_mev_rg: float | None = (
                     1e3 * sum(float(x) for x in m_nu_raw) if m_nu_raw else None
                 )
-                m_bb_raw = obs.get("m_betabeta_ev")
+                m_bb_raw = obs.get("m_betabeta_ev") if not rg.hit_landau_pole else None
                 m_bb_mev_rg: float | None = (
                     1e3 * float(m_bb_raw) if m_bb_raw is not None else None
                 )
-                delta_cp_raw = obs.get("pmns_delta_deg")
+                delta_cp_raw = obs.get("pmns_delta_deg") if not rg.hit_landau_pole else None
                 delta_cp_rg: float | None = (
                     float(delta_cp_raw) if delta_cp_raw is not None else None
                 )
 
-                # Evaluate flavored leptogenesis from the lowest 3-RHN RG state if present
+                # Evaluate flavored leptogenesis from the lowest 3-RHN RG state if present & valid
                 eta_b_10_rg: float | None = None
                 lepto_reg_rg: int | None = None
-                three_rhn = [s for s in rg.states if s.n_active_rhn == 3]
+                three_rhn = [s for s in rg.states if s.n_active_rhn == 3] if not rg.hit_landau_pole else []
                 if three_rhn:
                     st3 = three_rhn[-1]
                     synth_b = GUTYukawaBoundaryExport(
@@ -286,17 +289,21 @@ def collect_offline_blob_snapshot(
 
                 # Do not mix unrelated default_chain M_I / tau_p with a standalone RG blob's M_GUT
                 log10_mgut_rg: float | None = (
-                    math.log10(max(rg.states[0].mu_gev, 1.0)) if rg.states else None
+                    math.log10(max(rg.states[0].mu_gev, 1.0)) if rg.states and math.isfinite(rg.states[0].mu_gev) else None
                 )
 
                 row = YukawaFitRow(
                     artifact_hash=h,
                     ordering=ordering_rg,
-                    epistemic_state="OFFLINE_RG2" if rg.loop_order == 2 else "OFFLINE_RG1",
+                    epistemic_state=(
+                        "OFFLINE_RG_LANDAU"
+                        if rg.hit_landau_pole
+                        else ("OFFLINE_RG2" if rg.loop_order == 2 else "OFFLINE_RG1")
+                    ),
                     model_version=f"coupled_rg_{rg.loop_order}L",
                     ood_regime_tag=f"rhn={len(rg.thresholds)}|{ordering_rg}",
                     chi2_gut=None,
-                    chi2_mz=chi2_mz,
+                    chi2_mz=chi2_mz_rg,
                     max_abs_y=None,
                     type_ii_frac=None,
                     log10_mr1=None,
@@ -322,7 +329,11 @@ def collect_offline_blob_snapshot(
                     "ood_regime_tag": f"{ordering_rg}|loop={rg.loop_order}|rhn={len(rg.thresholds)}",
                     "engine": "OFFLINE_SCRUB" if verify_blobs else "LOCAL_STORE",
                     "verdict": "FAIL" if rg.hit_landau_pole else "PASS",
-                    "granted_state": f"chi2_MZ={chi2_mz:.1f}",
+                    "granted_state": (
+                        "LANDAU_POLE"
+                        if chi2_mz_rg is None
+                        else f"chi2_MZ={chi2_mz_rg:.1f}"
+                    ),
                     "axiom_count": len(rg.thresholds),
                     "elapsed_ms": None,
                 })
