@@ -202,6 +202,7 @@ def test_live_lean4_formal_proof_upgrades_and_rejection() -> None:
     assert r_false_alg.counterexample_witness["violation"] == "UNTRUSTED_AXIOM_DETECTED"
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("ensure_live_postgres_schema")
 def test_live_postgres_two_stage_worker_and_blob_registration(tmp_path: Path) -> None:
     import psycopg
 
@@ -558,6 +559,7 @@ def test_live_lean4_hardening_warnings_auditor_and_pp_all_unmasking(tmp_path: Pa
 
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("ensure_live_postgres_schema")
 @pytest.mark.parametrize("start, legacy", [(4, "null"), (5, "missing"), (6, "blank"), (4, "clean")])
 def test_live_postgres_bridge_upgrade_preserves_history(start: int, legacy: str) -> None:
     import psycopg
@@ -616,6 +618,7 @@ def test_live_postgres_bridge_upgrade_preserves_history(start: int, legacy: str)
 
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("ensure_live_postgres_schema")
 @pytest.mark.parametrize(("engine", "grant"), [("SYMPY", "SYMBOLIC_PASS"), ("LEAN4", "FORMALLY_PROVEN")])
 def test_live_postgres_anomaly_gate_matches_worker(engine: str, grant: str) -> None:
     import psycopg
@@ -679,6 +682,7 @@ def test_live_postgres_anomaly_gate_matches_worker(engine: str, grant: str) -> N
 
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("ensure_live_postgres_schema")
 @pytest.mark.parametrize("legacy", [False, True])
 def test_live_postgres_anomaly_upgrade_preserves_history(legacy: bool) -> None:
     import psycopg
@@ -723,6 +727,7 @@ def test_live_postgres_anomaly_upgrade_preserves_history(legacy: bool) -> None:
 
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("ensure_live_postgres_schema")
 def test_live_postgres_pass_requires_granted_state() -> None:
     import psycopg
 
@@ -762,6 +767,7 @@ def test_live_postgres_pass_requires_granted_state() -> None:
 
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("ensure_live_postgres_schema")
 @pytest.mark.parametrize("legacy_null", [False, True])
 def test_live_postgres_grant_upgrade_preserves_history(legacy_null: bool) -> None:
     import psycopg
@@ -806,6 +812,7 @@ def test_live_postgres_grant_upgrade_preserves_history(legacy_null: bool) -> Non
 
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("ensure_live_postgres_schema")
 def test_live_postgres_nan_rejection_and_init_db_idempotence() -> None:
     import psycopg
 
@@ -847,6 +854,7 @@ def test_live_postgres_nan_rejection_and_init_db_idempotence() -> None:
 
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("ensure_live_postgres_schema")
 def test_live_postgres_claim_feedback_for_training() -> None:
     import psycopg
 
@@ -1162,6 +1170,7 @@ def test_live_lean4_dynkin_label_sm_ps_su5_anomalies_and_negative_controls() -> 
 
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("ensure_live_postgres_schema")
 def test_live_postgres_negative_immutability_dag_and_constraints() -> None:
     import psycopg
 

@@ -60,3 +60,12 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             elif not (has_pg_dsn and has_psycopg):
                 item.add_marker(skip_no_pg)
 
+
+@pytest.fixture(scope="session")
+def ensure_live_postgres_schema() -> None:
+    """Apply bundled SQL migrations once before the first live PostgreSQL test."""
+    from intertwiner.cli import _cmd_init_db
+
+    _cmd_init_db(os.environ["BLACKBOARD_TEST_DSN"])
+
+
