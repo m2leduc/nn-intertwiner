@@ -429,7 +429,7 @@ def test_gap_lie_global_u1_scaling_and_injection_guards() -> None:
         validate_simple_cartan("Z", 3)
 
 
-def test_gap_lie_numeric_keys_and_cartan_guards() -> None:
+def test_gap_lie_numeric_keys_and_cartan_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     from intertwiner.gap_lie_verifier import (
         canonicalize_cartan_spec,
         normalize_structure_constants,
@@ -444,6 +444,61 @@ def test_gap_lie_numeric_keys_and_cartan_guards() -> None:
         {"10,11->12": ExactRational(p=1), "11,12->10": ExactRational(p=1), "12,10->11": ExactRational(p=1)}
     )
     assert w_off is None and names_off == ["10", "11", "12"]
+
+    # CR-3: sparse keys {0, 2, 4} must NOT fabricate phantom central U(1) generators 1 and 3
+    names_sparse, tensor_sparse, w_sparse = normalize_structure_constants(
+        {"0,2->4": ExactRational(p=1), "2,4->0": ExactRational(p=1), "4,0->2": ExactRational(p=1)}
+    )
+    assert w_sparse is None and names_sparse == ["0", "2", "4"]
+    assert len(tensor_sparse) == 6
+
+    # Contiguous keys {0, 1, 2} still infer exactly 3 generators
+    names_contig, _, w_contig = normalize_structure_constants(
+        {"0,1->2": ExactRational(p=1), "1,2->0": ExactRational(p=1), "2,0->1": ExactRational(p=1)}
+    )
+    assert w_contig is None and names_contig == ["0", "1", "2"]
+
+    # Sparse so(3) on {0, 2, 4} passes dim=3 (NOT phantom dim=5) into GAP and fails 'A1 + U1^2'
+    import intertwiner.gap_lie_verifier.verifier as gap_ver_mod
+    from intertwiner.gap_lie_verifier import (
+        AlgebraicSpecRef,
+        DynamicalSpecRef,
+        GapLieAnalysis,
+        verify_structure_constants_against_algebraic_spec,
+    )
+
+    sparse_sc = {"0,2->4": ExactRational(p=1), "2,4->0": ExactRational(p=1), "4,0->2": ExactRational(p=1)}
+    seen_dims: list[int] = []
+
+    def _mock_gap_analysis(dim: int, tensor: dict[tuple[int, int, int], Fraction], **_kw: object) -> GapLieAnalysis:
+        seen_dims.append(dim)
+        return GapLieAnalysis(
+            dim=dim,
+            jacobi_ok=True,
+            jacobi_counterexample=None,
+            killing_matrix=[],
+            killing_signature=(0, 3, 0),
+            radical_dim=0,
+            center_dim=0,
+            is_abelian=False,
+            is_solvable=False,
+            is_reductive=True,
+            semisimple_dim=3,
+            semisimple_type_raw="A1",
+            canonical_simple_factors=("A1",),
+            raw_json="{}",
+            gap_script="",
+        )
+
+    monkeypatch.setattr(gap_ver_mod, "run_gap_lie_analysis", _mock_gap_analysis)
+    cert_phantom, _ = verify_structure_constants_against_algebraic_spec(
+        DynamicalSpecRef(canonical_hash="sparse_so3", generator_names=None, structure_constants=sparse_sc),
+        AlgebraicSpecRef(canonical_hash="phantom_a1_u1_2", cartan_type="A1 + U1^2"),
+    )
+    assert seen_dims == [3]
+    assert cert_phantom.verdict == "FAIL"
+    assert cert_phantom.counterexample_witness is not None
+    assert cert_phantom.counterexample_witness["failures"][0]["violation"] == "CARTAN_TYPE_MISMATCH"
 
     with pytest.raises(ValueError, match="Cartan factor exponent"):
         canonicalize_cartan_spec("A1^5000")

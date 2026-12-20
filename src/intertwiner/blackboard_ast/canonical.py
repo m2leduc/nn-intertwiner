@@ -17,7 +17,7 @@ from .models import (
     Rat,
     Sym,
 )
-from .sympy_bridge import ast_to_sympy
+from .sympy_bridge import _RESERVED_SYMPY_CONSTANTS, _collect_nc_symbols, ast_to_sympy
 
 # =============================================================================
 # 2. Monic Graded-Lex Canonicalizer & SHA-256 Content Hashing
@@ -62,9 +62,60 @@ def _pull_scalar(node: ExprAST) -> tuple[Fraction, ExprAST]:
         first = node.args[0]
         if first.op == "rat" and isinstance(first.value, ExactRational):
             rest = node.args[1:]
+            if not rest:
+                return first.value.to_fraction(), Rat(1)
             core = rest[0] if len(rest) == 1 else ExprAST(op="mul", args=rest)
             return first.value.to_fraction(), core
     return Fraction(1, 1), node
+
+
+def _is_nc_factor(node: ExprAST, nc_symbols: frozenset[str]) -> bool:
+    """Return True iff node is non-commutative in the AST context (matching sympy_bridge)."""
+    op = node.op
+    if op == "rat":
+        return False
+    if op == "sym":
+        return isinstance(node.value, str) and node.value in nc_symbols
+    if op == "ncmul":
+        return any(
+            not (a.op == "rat" or (a.op == "sym" and a.value in _RESERVED_SYMPY_CONSTANTS))
+            for a in node.args
+        )
+    if op in {"pow", "diff"}:
+        return _is_nc_factor(node.args[0], nc_symbols)
+    if op in {"add", "mul"}:
+        return any(_is_nc_factor(a, nc_symbols) for a in node.args)
+    return False
+
+
+def _normalize_residual_monic(
+    norm_residual: ExprAST,
+    *,
+    positive_only: bool,
+    nc_symbols: frozenset[str],
+) -> ExprAST:
+    """Scale a non-constant relational zero-residual (eq/le/lt) by its leading scalar."""
+    if norm_residual.op == "rat":
+        return norm_residual
+    if norm_residual.op == "add" and norm_residual.args:
+        c, _ = _pull_scalar(norm_residual.args[0])
+        denom = abs(c) if positive_only else c
+        if denom != 0 and denom != 1:
+            inv_c = Fraction(1, 1) / denom
+            return _canonicalize_ast_inner(
+                ExprAST(
+                    op="add",
+                    args=[_scale_ast(inv_c, term) for term in norm_residual.args],
+                ),
+                make_monic=False,
+                nc_symbols=nc_symbols,
+            )
+        return norm_residual
+    c, _ = _pull_scalar(norm_residual)
+    denom = abs(c) if positive_only else c
+    if denom != 0 and denom != 1:
+        return _scale_ast(Fraction(1, 1) / denom, norm_residual)
+    return norm_residual
 
 def _scale_ast(coeff: Fraction, node: ExprAST) -> ExprAST:
     if coeff == 0 or (node.op == "rat" and isinstance(node.value, ExactRational) and node.value.is_zero()):
@@ -134,11 +185,22 @@ def _canonicalize_polynomial(node: ExprAST, *, make_monic: bool) -> ExprAST:
 def canonicalize_ast(node: ExprAST, *, make_monic: bool = True) -> ExprAST:
     """
     Canonicalize an ExprAST:
-      - Commutative polynomials over Q -> exact monic graded-lex normal form.
-      - Equations eq(lhs, rhs) -> eq(monic_canonical(lhs - rhs), 0).
-      - Non-commutative / operator ASTs -> flattened, scalar-pulled,
-        antisymmetry-reduced, and lexicographically sorted.
+      - Commutative polynomials over Q -> exact graded-lex normal form (monic if make_monic=True).
+      - Equations eq(lhs, rhs) -> eq(canonical(lhs - rhs), 0) (monic residual if make_monic=True).
+      - Inequalities le/lt(lhs, rhs) -> zero-residual form (positive-scaled if make_monic=True).
+      - Non-commutative / operator ASTs -> flattened, scalar-pulled, antisymmetry-reduced,
+        and lexicographically sorted while ALWAYS preserving exact rational scalars and signs.
     """
+    nc_symbols = frozenset(_collect_nc_symbols(node))
+    return _canonicalize_ast_inner(node, make_monic=make_monic, nc_symbols=nc_symbols)
+
+
+def _canonicalize_ast_inner(
+    node: ExprAST,
+    *,
+    make_monic: bool,
+    nc_symbols: frozenset[str],
+) -> ExprAST:
     # Fast path for exact commutative polynomials
     if _is_commutative_polynomial(node):
         return _canonicalize_polynomial(node, make_monic=make_monic)
@@ -146,33 +208,28 @@ def canonicalize_ast(node: ExprAST, *, make_monic: bool = True) -> ExprAST:
     # Normalize equations to canonical zero-residual form: eq(lhs - rhs, 0)
     if node.op == "eq":
         diff_expr = Op("add", node.args[0], Op("mul", Rat(-1), node.args[1]))
-        norm_residual = canonicalize_ast(diff_expr, make_monic=make_monic)
+        if _is_commutative_polynomial(diff_expr):
+            norm_residual = _canonicalize_polynomial(diff_expr, make_monic=make_monic)
+        else:
+            norm_residual = _canonicalize_ast_inner(diff_expr, make_monic=False, nc_symbols=nc_symbols)
+            if make_monic:
+                norm_residual = _normalize_residual_monic(
+                    norm_residual, positive_only=False, nc_symbols=nc_symbols
+                )
         return Op("eq", norm_residual, Rat(0))
 
     if node.op in {"le", "lt"}:
         # Preserve inequality direction: only divide by positive leading scalar
         diff_expr = Op("add", node.args[0], Op("mul", Rat(-1), node.args[1]))
-        norm_residual = canonicalize_ast(diff_expr, make_monic=False)
-        if make_monic and norm_residual.op != "rat":
-            if norm_residual.op == "add" and norm_residual.args:
-                c, _ = _pull_scalar(norm_residual.args[0])
-                if c != 0 and abs(c) != 1:
-                    inv_c = Fraction(1, 1) / abs(c)
-                    norm_residual = canonicalize_ast(
-                        ExprAST(
-                            op="add",
-                            args=[_scale_ast(inv_c, term) for term in norm_residual.args],
-                        ),
-                        make_monic=False,
-                    )
-            else:
-                c, _ = _pull_scalar(norm_residual)
-                if c != 0 and abs(c) != 1:
-                    norm_residual = _scale_ast(Fraction(1, 1) / abs(c), norm_residual)
+        norm_residual = _canonicalize_ast_inner(diff_expr, make_monic=False, nc_symbols=nc_symbols)
+        if make_monic:
+            norm_residual = _normalize_residual_monic(
+                norm_residual, positive_only=True, nc_symbols=nc_symbols
+            )
         return Op(node.op, norm_residual, Rat(0))
 
     # Recursively canonicalize children WITHOUT top-level monic rescaling
-    args = [canonicalize_ast(a, make_monic=False) for a in node.args]
+    args = [_canonicalize_ast_inner(a, make_monic=False, nc_symbols=nc_symbols) for a in node.args]
 
     if node.op in {"sym", "rat"}:
         return node
@@ -202,6 +259,12 @@ def canonicalize_ast(node: ExprAST, *, make_monic: bool = True) -> ExprAST:
                     coeff *= item.value.to_fraction()
                 else:
                     flat.append(item)
+        nc_factors = [item for item in flat if _is_nc_factor(item, nc_symbols)]
+        if len(nc_factors) >= 2:
+            raise ValueError(
+                "Commutative 'mul' cannot combine multiple non-commutative operands; "
+                "use 'ncmul' explicitly."
+            )
         if coeff == 0:
             return Rat(0)
         if not flat:
@@ -236,16 +299,12 @@ def canonicalize_ast(node: ExprAST, *, make_monic: bool = True) -> ExprAST:
         for base, total_exp in pow_bucket.values():
             folded.append(base if total_exp == 1 else Op("pow", base, Rat(total_exp)))
         folded.sort(key=_sort_key)
-        if len(folded) == 1:
-            if make_monic:
-                return canonicalize_ast(folded[0], make_monic=True)
-            return _scale_ast(coeff, folded[0])
-        if make_monic:
-            coeff = Fraction(1, 1)
-        return _scale_ast(coeff, ExprAST(op="mul", args=folded))
+        # Option A: never drop nonzero rational scalars on non-polynomial products
+        core = folded[0] if len(folded) == 1 else ExprAST(op="mul", args=folded)
+        return _scale_ast(coeff, core)
 
     if node.op == "ncmul":
-        # Non-commutative associative product: pull rational scalars out, preserve factor order
+        # Non-commutative associative product: pull rational scalars out, preserve factor order & scale
         nc_flat: list[ExprAST] = []
         coeff = Fraction(1, 1)
         for a in args:
@@ -263,13 +322,11 @@ def canonicalize_ast(node: ExprAST, *, make_monic: bool = True) -> ExprAST:
             return Rat(0)
         if not nc_flat:
             return ExprAST(op="rat", value=ExactRational.from_fraction(coeff))
-        if make_monic:
-            coeff = Fraction(1, 1)
         core = nc_flat[0] if len(nc_flat) == 1 else ExprAST(op="ncmul", args=nc_flat)
         return _scale_ast(coeff, core)
 
     if node.op == "add":
-        # Flatten and combine like symbolic terms by exact canonical key
+        # Flatten and combine like symbolic terms by exact canonical key (preserving exact scalars)
         bucket: dict[str, tuple[Fraction, ExprAST]] = {}
         const_sum = Fraction(0, 1)
         for a in args:
@@ -296,20 +353,16 @@ def canonicalize_ast(node: ExprAST, *, make_monic: bool = True) -> ExprAST:
         if not terms:
             return Rat(0)
 
-        scale = Fraction(1, 1)
-        if make_monic and not (len(terms) == 1 and terms[0][0] == "~const"):
-            scale = Fraction(1, 1) / terms[0][1]
-
         out_terms = [
-            ExprAST(op="rat", value=ExactRational.from_fraction(c * scale))
+            ExprAST(op="rat", value=ExactRational.from_fraction(c))
             if k == "~const"
-            else _scale_ast(c * scale, core)
+            else _scale_ast(c, core)
             for k, c, core in terms
         ]
         return out_terms[0] if len(out_terms) == 1 else ExprAST(op="add", args=out_terms)
 
     if node.op in MULTILINEAR_OPS:
-        # Pull rational scalars out of linear/bilinear physics operators
+        # Pull rational scalars out of linear/bilinear physics operators (preserving exact scalars & sign)
         total_coeff = Fraction(1, 1)
         stripped: list[ExprAST] = []
         for a in args:
@@ -329,8 +382,6 @@ def canonicalize_ast(node: ExprAST, *, make_monic: bool = True) -> ExprAST:
         elif node.op in COMMUTATIVE_OPS:
             stripped.sort(key=_sort_key)
 
-        if make_monic:
-            total_coeff = Fraction(1, 1)
         return _scale_ast(total_coeff, ExprAST(op=node.op, args=stripped))
 
     if node.op == "diff":
@@ -338,8 +389,6 @@ def canonicalize_ast(node: ExprAST, *, make_monic: bool = True) -> ExprAST:
         c, core = _pull_scalar(expr)
         if c == 0 or core.op == "rat":
             return Rat(0)
-        if make_monic:
-            c = Fraction(1, 1)
         return _scale_ast(c, Op("diff", core, var))
 
     return ExprAST(op=node.op, value=node.value, args=args)

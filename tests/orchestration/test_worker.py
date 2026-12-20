@@ -960,6 +960,18 @@ def test_worker_sql_lock_fencing_and_sandboxed_lake_export(
     assert executed[-1] == (worker_sql.SQL_CLOSE_TERMINAL_ARTIFACT_JOB, (77, "w-fence-1"))
 
     # 3. export_formally_proven_to_lake uses run_sandboxed_subprocess and atomic writes
+    from intertwiner.equivariant_simplicial_gnn import DiscreteComplexSpec, TorusCellComplex2D
+
+    cplx = TorusCellComplex2D(2)
+    sample_hash = "a" * 64
+    sample_payload = DiscreteComplexSpec(
+        complex_type="CELL_GAUGE_COMPLEX",
+        canonical_graph_hash=cplx.canonical_graph_hash,
+        max_dim=2,
+        boundary_ops={1: cplx.d1_z, 2: cplx.d2_z},
+    ).model_dump(mode="json")
+    expected_thm = f"IntertwinerProof_{sample_hash[:16]}.boundary_sq_zero_d1_d2"
+
     class _ExportCur:
         async def __aenter__(self) -> _ExportCur:
             return self
@@ -971,7 +983,9 @@ def test_worker_sql_lock_fencing_and_sandboxed_lake_export(
             return None
 
         async def fetchall(self) -> list[Any]:
-            return []
+            return [
+                (sample_hash, "DISCRETE_COMPLEX", "equivariant_gnn", "torus_L2", sample_payload)
+            ]
 
     class _ExportConn:
         async def __aenter__(self) -> _ExportConn:
@@ -1000,6 +1014,13 @@ def test_worker_sql_lock_fencing_and_sandboxed_lake_export(
                     '"checked_declarations": 10, "checked_theorems": 5, '
                     '"axioms_used": ["propext"], "forbidden_axioms": {}, "junk_value_findings": []}\n'
                 ),
+                stderr="",
+                timed_out=False,
+            )
+        if len(cmd) >= 3 and cmd[1] == "env" and cmd[2] == "lean":
+            return SubprocessExecutionResult(
+                returncode=0,
+                stdout=f"'{expected_thm}' depends on axioms: [propext]\n",
                 stderr="",
                 timed_out=False,
             )

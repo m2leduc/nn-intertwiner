@@ -83,20 +83,11 @@ def normalize_structure_constants(
         if missing:
             raise ValueError(f"Structure constants reference undeclared generators: {missing}")
     else:
-        # Sort numerically only for canonical non-negative integers (no leading zeros)
-        # with compact index span (avoid fabricating phantom central U(1)s on sparse IDs).
+        # Sort numerically only for canonical non-negative integers (no leading zeros);
+        # never fabricate phantom central U(1) generators on missing/sparse indices.
         if seen_tokens and all(re.fullmatch(r"0|[1-9]\d*", t) for t in seen_tokens):
             int_tokens = sorted({int(t) for t in seen_tokens})
-            # Only fill contiguous indices when the numbering actually starts at 0 or 1
-            if int_tokens[0] in (0, 1):
-                start = int_tokens[0]
-                span = int_tokens[-1] - start + 1
-                if span <= max(32, 2 * len(int_tokens)):
-                    names = [str(i) for i in range(start, int_tokens[-1] + 1)]
-                else:
-                    names = [str(i) for i in int_tokens]
-            else:
-                names = [str(i) for i in int_tokens]
+            names = [str(i) for i in int_tokens]
         else:
             names = sorted(seen_tokens)
 

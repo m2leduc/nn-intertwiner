@@ -37,10 +37,12 @@ def test_blackboard_ast_dedup_and_cas_roundtrips() -> None:
     _, h_b = hash_expr_ast(ast_b, make_monic=True)
     assert h_a == h_b
 
-    # Antisymmetry & collapse
-    _, h_br1 = hash_expr_ast(Op("commutator", Op("mul", Rat(2), Sym("T2")), Sym("T1")), make_monic=True)
-    _, h_br2 = hash_expr_ast(Op("commutator", Sym("T1"), Sym("T2")), make_monic=True)
-    assert h_br1 == h_br2
+    # Antisymmetry & collapse (Option A: preserve exact rational scalars & antisymmetric sign)
+    c_br1, h_br1 = hash_expr_ast(Op("commutator", Op("mul", Rat(2), Sym("T2")), Sym("T1")), make_monic=True)
+    c_br2, h_br2 = hash_expr_ast(Op("commutator", Sym("T1"), Sym("T2")), make_monic=True)
+    assert c_br1 == Op("mul", Rat(-2), Op("commutator", Sym("T1"), Sym("T2")))
+    assert c_br2 == Op("commutator", Sym("T1"), Sym("T2"))
+    assert h_br1 != h_br2
     assert canonicalize_ast(Op("commutator", Sym("T1"), Sym("T1"))) == Rat(0)
     assert canonicalize_ast(Op("wedge", Sym("F"), Sym("F"))) == Op("wedge", Sym("F"), Sym("F"))
 

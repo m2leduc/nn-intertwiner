@@ -238,3 +238,82 @@ def test_sympy_bridge_nc_diff_and_no_silent_mul_to_ncmul_coercion() -> None:
     bad_mixed = Op("add", Op("ncmul", Sym("A"), Sym("B")), Op("mul", Sym("A"), Sym("B")))
     with pytest.raises(ValueError, match="multiple non-commutative operands"):
         ast_to_sympy(bad_mixed)
+
+
+def test_cp2_option_a_monic_preserves_operator_scalars_and_signs() -> None:
+    # CR-2 Option A: non-polynomial operators preserve exact rational scalars & antisymmetry
+    c_tr5, h_tr5 = hash_expr_ast(Op("mul", Rat(5), Op("trace", Sym("F"))), make_monic=True)
+    c_tr1, h_tr1 = hash_expr_ast(Op("trace", Sym("F")), make_monic=True)
+    assert c_tr5 == Op("mul", Rat(5), Op("trace", Sym("F")))
+    assert h_tr5 != h_tr1
+
+    c_tr_rat5, h_tr_rat5 = hash_expr_ast(Op("trace", Rat(5)), make_monic=True)
+    _, h_tr_rat1 = hash_expr_ast(Op("trace", Rat(1)), make_monic=True)
+    assert c_tr_rat5 == Op("mul", Rat(5), Op("trace", Rat(1)))
+    assert h_tr_rat5 != h_tr_rat1
+
+    c_nc7, h_nc7 = hash_expr_ast(Op("ncmul", Rat(7), Sym("A"), Sym("B")), make_monic=True)
+    _, h_nc1 = hash_expr_ast(Op("ncmul", Sym("A"), Sym("B")), make_monic=True)
+    assert c_nc7 == Op("mul", Rat(7), Op("ncmul", Sym("A"), Sym("B")))
+    assert h_nc7 != h_nc1
+
+    c_diff3, h_diff3 = hash_expr_ast(Op("diff", Op("mul", Rat(3), Sym("x")), Sym("t")), make_monic=True)
+    _, h_diff1 = hash_expr_ast(Op("diff", Sym("x"), Sym("t")), make_monic=True)
+    assert c_diff3 == Op("mul", Rat(3), Op("diff", Sym("x"), Sym("t")))
+    assert h_diff3 != h_diff1
+
+    c_w2, h_w2 = hash_expr_ast(Op("wedge", Op("mul", Rat(2), Sym("F")), Sym("G")), make_monic=True)
+    _, h_w1 = hash_expr_ast(Op("wedge", Sym("F"), Sym("G")), make_monic=True)
+    assert c_w2 == Op("mul", Rat(2), Op("wedge", Sym("F"), Sym("G")))
+    assert h_w2 != h_w1
+
+    # Non-polynomial add preserves relative and overall scale
+    sum_36 = Op("add", Op("mul", Rat(3), Op("trace", Sym("A"))), Op("mul", Rat(6), Op("trace", Sym("B"))))
+    sum_12 = Op("add", Op("trace", Sym("A")), Op("mul", Rat(2), Op("trace", Sym("B"))))
+    assert canonicalize_ast(sum_36, make_monic=True) == sum_36
+    assert hash_expr_ast(sum_36, make_monic=True)[1] != hash_expr_ast(sum_12, make_monic=True)[1]
+
+    # Antisymmetric commutator preserves minus sign under make_monic=True
+    c_ba, h_ba = hash_expr_ast(Op("commutator", Sym("T2"), Sym("T1")), make_monic=True)
+    c_ab, h_ab = hash_expr_ast(Op("commutator", Sym("T1"), Sym("T2")), make_monic=True)
+    assert c_ba == Op("mul", Rat(-1), Op("commutator", Sym("T1"), Sym("T2")))
+    assert c_ab == Op("commutator", Sym("T1"), Sym("T2"))
+    assert h_ba != h_ab
+
+    # Preservation: pure constants, commutative polynomials, eq/le/lt zero-residuals
+    assert canonicalize_ast(Rat(5), make_monic=True) == Rat(5)
+    assert canonicalize_ast(Op("eq", Op("mul", Rat(5), Sym("x")), Op("mul", Rat(10), Sym("x"))), make_monic=True) == Op(
+        "eq", Sym("x"), Rat(0)
+    )
+    assert canonicalize_ast(
+        Op("le", Op("mul", Rat(-2), Sym("x")), Op("mul", Rat(4), Sym("y"))), make_monic=True
+    ) == Op("le", Op("add", Op("mul", Rat(-1), Sym("x")), Op("mul", Rat(-2), Sym("y"))), Rat(0))
+    assert canonicalize_ast(Op("eq", Op("mul", Rat(5), Op("trace", Sym("F"))), Rat(0)), make_monic=True) == Op(
+        "eq", Op("trace", Sym("F")), Rat(0)
+    )
+    assert canonicalize_ast(Op("eq", sum_36, Rat(0)), make_monic=True) == Op("eq", sum_12, Rat(0))
+    assert canonicalize_ast(Op("eq", Rat(5), Rat(0)), make_monic=True) == Op("eq", Rat(5), Rat(0))
+
+    # MN-A4: schema-valid unary mul(Rat(5)) does not raise ValidationError in _pull_scalar
+    from intertwiner.blackboard_ast.canonical import _pull_scalar
+
+    assert _pull_scalar(ExprAST(op="mul", args=[Rat(5)])) == (Fraction(5, 1), Rat(1))
+
+
+def test_cp2_mul_rejects_multiple_nc_operands_at_canonical_and_hash_layer() -> None:
+    # MJ-6: swapped NC products under commutative `mul` must fail closed before hashing
+    swapped_1 = Op("mul", Op("ncmul", Sym("A"), Sym("B")), Op("ncmul", Sym("C"), Sym("D")))
+    swapped_2 = Op("mul", Op("ncmul", Sym("C"), Sym("D")), Op("ncmul", Sym("A"), Sym("B")))
+    with pytest.raises(ValueError, match="multiple non-commutative operands"):
+        hash_expr_ast(swapped_1)
+    with pytest.raises(ValueError, match="multiple non-commutative operands"):
+        canonicalize_ast(swapped_2, make_monic=False)
+
+    # Single-arg ncmul unwrapped during child canonicalization still stays NC
+    with pytest.raises(ValueError, match="multiple non-commutative operands"):
+        canonicalize_ast(Op("mul", Op("ncmul", Sym("A")), Op("ncmul", Sym("B"))))
+
+    # Valid scalar * single NC factor still works
+    valid_nc = Op("mul", Sym("c"), Op("ncmul", Sym("A"), Sym("B")))
+    assert canonicalize_ast(valid_nc, make_monic=True) == valid_nc
+
