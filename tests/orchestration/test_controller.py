@@ -1022,6 +1022,7 @@ def test_postgres_blackboard_store_mocked(monkeypatch: pytest.MonkeyPatch) -> No
     import contextlib
 
     import intertwiner.blackboard_controller.stores as stores_mod
+    import intertwiner.blackboard_worker.gateway as gateway_mod
     from intertwiner._contracts import CounterexampleRow
     from intertwiner.blackboard_controller.models import BlackboardArtifactRow, CrossModelMatchRow
     from intertwiner.blackboard_controller.stores import PostgresBlackboardStore
@@ -1031,6 +1032,10 @@ def test_postgres_blackboard_store_mocked(monkeypatch: pytest.MonkeyPatch) -> No
     with pytest.raises(ImportError, match="Install psycopg v3"):
         PostgresBlackboardStore("postgresql://fake")
     monkeypatch.setattr(stores_mod, "psycopg", orig_pg if orig_pg is not None else object())
+    # PostgresBlackboardStore.__init__ also constructs a BlackboardGateway, which
+    # fail-closed checks its own module-level psycopg global: stub it so this mocked
+    # test stays hermetic on hosts without the optional psycopg driver installed.
+    monkeypatch.setattr(gateway_mod, "psycopg", object())
 
     executed: list[tuple[str, Any]] = []
     rows_queue: list[list[dict[str, Any]]] = []

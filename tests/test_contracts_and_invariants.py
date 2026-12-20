@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 import torch.nn as nn
 
@@ -27,6 +28,7 @@ from intertwiner.rg_beta_generator import JetSpaceSample
 from intertwiner.training_generators_base import ContentAddressedCheckpointStore
 
 
+@pytest.mark.gap  # live external-tool test: exercises the real GAP Lie verifier end-to-end
 def test_real_verifier_to_counterexample_to_generator_and_allow_nan_false() -> None:
     alg_a1 = AlgebraicSpecRef(canonical_hash="b" * 64, cartan_type="A1")
     # sl(2, R) non-compact structure constants ([e0, e1]=e1, [e0, e2]=-e2, [e1, e2]=e0)

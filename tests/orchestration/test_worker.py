@@ -909,6 +909,9 @@ def test_worker_sql_lock_fencing_and_sandboxed_lake_export(
         def cursor(self, **_kw: Any) -> _FakeCursor:
             return _FakeCursor(self._rows)
 
+    # Stub the optional driver global so the constructor's fail-closed psycopg check
+    # passes on hosts without psycopg installed (all connections here are faked).
+    monkeypatch.setattr(worker_mod, "psycopg", object())
     worker = AsyncBlackboardWorker("postgresql://dummy/db", worker_id="w-fence-1")
     job_row = {
         "job_id": 77,
@@ -984,6 +987,7 @@ def test_worker_sql_lock_fencing_and_sandboxed_lake_export(
             )
         return SubprocessExecutionResult(returncode=0, stdout="", stderr="", timed_out=False)
 
+    monkeypatch.setattr(lean_disp, "psycopg", object())
     monkeypatch.setattr(lean_disp, "open_async_pg_connection", _fake_open)
     monkeypatch.setattr(lake_verify_mod, "run_sandboxed_subprocess", _fake_sandbox)
     monkeypatch.setattr(lake_verify_mod.shutil, "which", lambda name: f"/usr/bin/{name}")

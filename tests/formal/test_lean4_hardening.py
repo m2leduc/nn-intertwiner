@@ -286,21 +286,9 @@ def _create_minimal_lake_dir(root: Path, *, include_proof_import: bool = True, i
 def test_umbrella_sync_and_verify_lake_project_offline_gates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Missing umbrella import detected in Gate 1
-    bad_umb = _create_minimal_lake_dir(tmp_path / "missing_umb", include_proof_import=False)
-    assert verify_umbrella_imports(bad_umb) == ["IntertwinerProofs.Proof_sample"]
-    r_umb = verify_lake_project(bad_umb, paranoid=True)
-    assert r_umb["ok"] is False
-    assert r_umb["gates"]["gate1_static"]["missing_umbrella_imports"] == ["IntertwinerProofs.Proof_sample"]
-
-    # Gate 1 static scan failure short-circuits before Lake
-    bad_src = _create_minimal_lake_dir(tmp_path / "bad_src", inject_sorry=True)
-    r_src = verify_lake_project(bad_src, paranoid=True)
-    assert r_src["ok"] is False
-    assert r_src["gates"]["gate1_static"]["static_violations"][0]["token"] == "sorry"
-
-    # Mocked 4-gate pipeline: bwrap blocked -> UNDECIDED_SANDBOX_UNAVAILABLE; allow_no_sandbox -> PASS
-    good_dir = _create_minimal_lake_dir(tmp_path / "good_proj")
+    # Hermetic offline gates: mock the sandboxed subprocess runner (including the strict
+    # `lean --version` toolchain detection that runs before Gate 1) so this test does not
+    # depend on a local Lean 4 toolchain being installed on the host.
     monkeypatch.setattr(lake_verify_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
 
     def _mock_subproc(cmd: list[str], **_kw: Any) -> SubprocessExecutionResult:
@@ -337,6 +325,22 @@ def test_umbrella_sync_and_verify_lake_project_offline_gates(
         return SubprocessExecutionResult(0, "", "", False)
 
     monkeypatch.setattr(lake_verify_mod, "run_sandboxed_subprocess", _mock_subproc)
+
+    # Missing umbrella import detected in Gate 1
+    bad_umb = _create_minimal_lake_dir(tmp_path / "missing_umb", include_proof_import=False)
+    assert verify_umbrella_imports(bad_umb) == ["IntertwinerProofs.Proof_sample"]
+    r_umb = verify_lake_project(bad_umb, paranoid=True)
+    assert r_umb["ok"] is False
+    assert r_umb["gates"]["gate1_static"]["missing_umbrella_imports"] == ["IntertwinerProofs.Proof_sample"]
+
+    # Gate 1 static scan failure short-circuits before Lake
+    bad_src = _create_minimal_lake_dir(tmp_path / "bad_src", inject_sorry=True)
+    r_src = verify_lake_project(bad_src, paranoid=True)
+    assert r_src["ok"] is False
+    assert r_src["gates"]["gate1_static"]["static_violations"][0]["token"] == "sorry"
+
+    # Mocked 4-gate pipeline: bwrap blocked -> UNDECIDED_SANDBOX_UNAVAILABLE; allow_no_sandbox -> PASS
+    good_dir = _create_minimal_lake_dir(tmp_path / "good_proj")
 
     r_blocked = verify_lake_project(good_dir, paranoid=True, allow_no_sandbox=False)
     assert r_blocked["ok"] is False
