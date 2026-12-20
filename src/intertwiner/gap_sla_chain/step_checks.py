@@ -294,21 +294,29 @@ def _verify_step_branching_and_anomalies(
     # 6. Evaluate exact 5-channel anomalies at this stage
     stage_anom: AnomalyReport | None = None
     if spec.chiral_spectrum:
-        grams = [fundamental_weight_gram_matrix(b) for b in active_bilinear_mats]
-        stage_terms: list[BranchingTerm] = []
-        for mult_spec in spec.chiral_spectrum:
-            for t in current_branchings[tuple(mult_spec.parent_irrep)]:
-                stage_terms.append(
-                    BranchingTerm(
-                        factor_weights=t.factor_weights,
-                        factor_dims=t.factor_dims,
-                        u1_charges=t.u1_charges,
-                        multiplicity=t.multiplicity * mult_spec.multiplicity,
+        try:
+            grams = [fundamental_weight_gram_matrix(b) for b in active_bilinear_mats]
+            stage_terms: list[BranchingTerm] = []
+            for mult_spec in spec.chiral_spectrum:
+                for t in current_branchings[tuple(mult_spec.parent_irrep)]:
+                    stage_terms.append(
+                        BranchingTerm(
+                            factor_weights=t.factor_weights,
+                            factor_dims=t.factor_dims,
+                            u1_charges=t.u1_charges,
+                            multiplicity=t.multiplicity * mult_spec.multiplicity,
+                        )
                     )
-                )
-        stage_anom = compute_reductive_anomalies(
-            active_factors, grams, len(u1_labels), stage_terms
-        )
+            stage_anom = compute_reductive_anomalies(
+                active_factors, grams, len(u1_labels), stage_terms
+            )
+        except (ValueError, ZeroDivisionError) as exc:
+            failures.append({
+                "step": step.step_name,
+                "violation": "STAGE_ANOMALY_EVALUATION_ERROR",
+                "error": str(exc),
+            })
+            return False
         if step.require_anomaly_free and not (
             stage_anom.all_local_vanish and stage_anom.all_global_vanish
         ):

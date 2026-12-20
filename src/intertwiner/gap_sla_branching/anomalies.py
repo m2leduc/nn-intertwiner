@@ -207,7 +207,30 @@ def compute_reductive_anomalies(
             for u3 in range(u2, n_u1):
                 cubic_u1[f"U1_{u1}*U1_{u2}*U1_{u3}"] = Fraction(0)
 
+    if n_u1 < 0:
+        raise ValueError(f"n_u1 must be non-negative, got {n_u1}.")
+    n_factors = len(simple_factors)
+    if len(factor_weight_grams) != n_factors:
+        raise ValueError(
+            f"factor_weight_grams length ({len(factor_weight_grams)}) must match "
+            f"simple_factors length ({n_factors})."
+        )
+
     for term in spectrum_terms:
+        if len(term.factor_weights) != n_factors or len(term.factor_dims) != n_factors:
+            raise ValueError(
+                f"BranchingTerm factor count mismatch: expected {n_factors} simple factors, "
+                f"got {len(term.factor_weights)} weights and {len(term.factor_dims)} dims."
+            )
+        if len(term.u1_charges) != n_u1:
+            raise ValueError(
+                f"BranchingTerm U(1) charge length mismatch: expected {n_u1}, "
+                f"got {len(term.u1_charges)}."
+            )
+        if any(d <= 0 for d in term.factor_dims):
+            raise ValueError(
+                f"BranchingTerm factor_dims must all be positive, got {term.factor_dims}."
+            )
         mult = term.multiplicity
         tot_dim = term.total_dim
 
@@ -215,7 +238,12 @@ def compute_reductive_anomalies(
             lbl = factor_labels[a]
             w_a = term.factor_weights[a]
             dim_a = term.factor_dims[a]
-            other_dim = tot_dim // dim_a
+            other_dim, rem = divmod(tot_dim, dim_a)
+            if rem != 0:
+                raise ValueError(
+                    f"BranchingTerm total_dim={tot_dim} is not evenly divisible by "
+                    f"factor_dims[{a}]={dim_a}."
+                )
 
             # 1. Pure non-abelian cubic [G_a]^3 (A_{n>=2} and D_3 = A_3)
             if fam == "A" and rk >= 2:

@@ -192,8 +192,8 @@ def compare_branching_rules_global(
     actual_by_parent_hw: dict[tuple[int, ...], list[BranchingTerm]],
     *,
     u1_matching: Literal[
-        "exact", "up_to_nonzero_scale", "up_to_diagonal_scale", "up_to_gl_basis", "ignore_u1"
-    ] = "up_to_nonzero_scale",
+        "exact", "up_to_diagonal_scale", "up_to_nonzero_scale", "up_to_gl_basis", "ignore_u1"
+    ] = "up_to_diagonal_scale",
     simple_factors: Sequence[tuple[str, int]] = (),
     allow_d_spinor_automorphism: bool = True,
 ) -> list[dict[str, Any]]:
@@ -255,6 +255,7 @@ def compare_branching_rules_global(
     )
 
     best_failures: list[dict[str, Any]] | None = None
+    budget_exhausted_err: dict[str, Any] | None = None
     for perm_choice in aut_choices:
         rule_pairs: list[
             tuple[
@@ -298,11 +299,13 @@ def compare_branching_rules_global(
                                 for k, v in (act_c - exp_c).items()
                             },
                         })
-            elif u1_matching in {"up_to_nonzero_scale", "up_to_gl_basis"} and n_u1 >= 2:
+            elif u1_matching == "up_to_gl_basis" and n_u1 >= 2:
                 gl_mat, gl_err = _solve_global_u1_gl(rule_pairs, n_u1)
                 if gl_mat is not None:
                     cand_failures = []
                 else:
+                    if gl_err is not None and gl_err.get("violation") == "U1_GL_SEARCH_BUDGET_EXHAUSTED":
+                        budget_exhausted_err = gl_err
                     cand_failures = [gl_err] if gl_err is not None else []
             else:
                 cand_failures = [scale_err] if scale_err is not None else []
@@ -331,4 +334,6 @@ def compare_branching_rules_global(
         if best_failures is None or len(cand_failures) < len(best_failures):
             best_failures = cand_failures
 
+    if budget_exhausted_err is not None:
+        return [budget_exhausted_err]
     return best_failures or []

@@ -39,6 +39,16 @@ from .worker_sql import (
 
 logger = logging.getLogger(__name__)
 
+# Transient UNDECIDED violation codes eligible for worker retry with backoff.
+# Deterministic script/package/spec failures are excluded so they terminate cleanly.
+RETRYABLE_UNDECIDED_VIOLATIONS: frozenset[str] = frozenset({
+    "NOT_AT_SYMBOLIC_PASS",
+    "GAP_BINARY_NOT_FOUND",
+    "GAP_EXECUTION_OR_PARSE_ERROR",
+    "GAP_SLA_EXECUTION_ERROR",
+    "GAP_SLA_STEP_EXECUTION_ERROR",
+})
+
 # Optional PostgreSQL driver (allows offline dry-run self-test without psycopg installed)
 psycopg: Any = None
 dict_row: Any = None
@@ -209,7 +219,7 @@ class AsyncBlackboardWorker:
         """Persist immutable certificate and expr_ast_index entries inside a guarded DB transaction."""
         is_failed_terminal = gate_res.verdict == "TIMEOUT" or (
             gate_res.verdict == "UNDECIDED"
-            and violation_code in {"NOT_AT_SYMBOLIC_PASS", "GAP_BINARY_NOT_FOUND"}
+            and violation_code in RETRYABLE_UNDECIDED_VIOLATIONS
         )
         final_job_status = "FAILED" if is_failed_terminal else "DONE"
         final_err_text = (violation_code or "VERIFICATION_TIMEOUT") if final_job_status == "FAILED" else None
@@ -340,7 +350,7 @@ class AsyncBlackboardWorker:
             if isinstance(gate_res.counterexample_witness, dict)
             else ""
         )
-        transient_undecided = violation_code in {"NOT_AT_SYMBOLIC_PASS", "GAP_BINARY_NOT_FOUND"}
+        transient_undecided = violation_code in RETRYABLE_UNDECIDED_VIOLATIONS
         if (
             (gate_res.verdict == "TIMEOUT" or (gate_res.verdict == "UNDECIDED" and transient_undecided))
             and int(job["attempts"]) < int(job["max_attempts"])

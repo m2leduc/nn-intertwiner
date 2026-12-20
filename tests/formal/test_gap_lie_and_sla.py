@@ -820,12 +820,18 @@ def test_gap_u1_gl_basis_change_solver() -> None:
         )
         == []
     )
-    assert (
-        compare_branching_rules_global(
-            expected_rules, actual_by_hw, u1_matching="up_to_nonzero_scale", simple_factors=(("A", 1),)
-        )
-        == []
+    # MJ-11: up_to_nonzero_scale is strictly diagonal (no silent GL(t, Q) fallback)
+    nz_fails = compare_branching_rules_global(
+        expected_rules, actual_by_hw, u1_matching="up_to_nonzero_scale", simple_factors=(("A", 1),)
     )
+    assert len(nz_fails) == 1
+    assert nz_fails[0]["violation"] == "BRANCHING_GLOBAL_U1_SCALE_MISMATCH"
+    # Default matching mode matches gap_sla_chain ("up_to_diagonal_scale")
+    def_fails = compare_branching_rules_global(
+        expected_rules, actual_by_hw, simple_factors=(("A", 1),)
+    )
+    assert len(def_fails) == 1
+    assert def_fails[0]["violation"] == "BRANCHING_GLOBAL_U1_SCALE_MISMATCH"
 
     # Contradictory second rule (inconsistent with M) must fail under GL(2, Q)
     bad_expected = [
@@ -842,3 +848,344 @@ def test_gap_u1_gl_basis_change_solver() -> None:
     )
     assert len(gl_fails) == 1
     assert gl_fails[0]["violation"] == "BRANCHING_GLOBAL_U1_GL_MISMATCH"
+
+
+def test_cp5_budget_exhaustion_error_boundaries_and_anomaly_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inspect
+    import subprocess
+    from collections import Counter
+    from fractions import Fraction
+
+    import intertwiner.blackboard_worker.structure_gate as sg_mod
+    import intertwiner.gap_lie_verifier.runner as gap_lie_runner
+    import intertwiner.gap_lie_verifier.verifier as gap_lie_ver
+    import intertwiner.gap_sla_branching.runner as sla_runner
+    import intertwiner.gap_sla_branching.u1_gl_solver as gl_mod
+    import intertwiner.gap_sla_branching.u1_solver as u1_mod
+    import intertwiner.gap_sla_branching.verifier as sla_ver
+    from intertwiner.blackboard_ast import ExactRational
+    from intertwiner.blackboard_worker.worker import RETRYABLE_UNDECIDED_VIOLATIONS
+    from intertwiner.gap_lie_verifier import (
+        AlgebraicSpecRef,
+        DynamicalSpecRef,
+        GapLieAnalysis,
+        verify_structure_constants_against_algebraic_spec,
+    )
+    from intertwiner.gap_sla_branching import (
+        BranchingTerm,
+        CosetAlgebraicSpec,
+        CosetEmbeddingSpec,
+        ReductiveBranchingRule,
+        ReductiveIrrep,
+        SlaBranchingAnalysis,
+        compute_reductive_anomalies,
+        fundamental_weight_gram_matrix,
+        verify_coset_branching_and_anomalies,
+    )
+    from intertwiner.gap_sla_branching.models import StepGapResult
+    from intertwiner.gap_sla_chain import (
+        ChainStepSpec,
+        SymmetryBreakingChainSpec,
+        verify_symmetry_breaking_chain,
+    )
+    from intertwiner.jet_sindy_poincare import DynamicalInvariantSpec, SymbolDecl
+
+    # 1. MJ-11: verify_coset_branching_and_anomalies defaults to up_to_diagonal_scale
+    assert (
+        inspect.signature(verify_coset_branching_and_anomalies).parameters["u1_matching"].default
+        == "up_to_diagonal_scale"
+    )
+
+    # 2. MN-G5: max_trials exhaustion yields U1_GL_SEARCH_BUDGET_EXHAUSTED -> UNDECIDED
+    expected_rules = [
+        ReductiveBranchingRule(
+            parent_irrep=[1, 0],
+            children=[
+                (ReductiveIrrep(dynkin_labels=[1], u1_charges=[ExactRational(p=2, q=3), ExactRational(p=1, q=3)]), 1),
+                (ReductiveIrrep(dynkin_labels=[0], u1_charges=[ExactRational(p=0, q=1), ExactRational(p=-1, q=1)]), 1),
+            ],
+        ),
+        ReductiveBranchingRule(
+            parent_irrep=[0, 1],
+            children=[
+                (ReductiveIrrep(dynkin_labels=[1], u1_charges=[ExactRational(p=1, q=3), ExactRational(p=-1, q=3)]), 1),
+            ],
+        ),
+    ]
+    # Provide 2 distinct candidate targets on the same Dynkin irrep so trial 1 fails and branch 2 hits max_trials=1
+    gl_res, gl_err = gl_mod._solve_global_u1_gl(
+        [
+            (
+                expected_rules[0],
+                Counter({
+                    ((1,), (Fraction(1), Fraction(0))): 1,
+                    ((1,), (Fraction(0), Fraction(1))): 1,
+                }),
+                [
+                    ((1,), (Fraction(1), Fraction(0)), 1),
+                    ((1,), (Fraction(0), Fraction(1)), 1),
+                ],
+            ),
+            (
+                ReductiveBranchingRule(
+                    parent_irrep=[0, 1],
+                    children=[
+                        (ReductiveIrrep(dynkin_labels=[1], u1_charges=[ExactRational(p=5, q=1), ExactRational(p=1, q=1)]), 1),
+                    ],
+                ),
+                Counter({((1,), (Fraction(5, 1), Fraction(1, 1))): 1}),
+                [((1,), (Fraction(0), Fraction(1, 3)), 1)],
+            ),
+        ],
+        2,
+        max_trials=1,
+    )
+    assert gl_res is None and gl_err is not None
+    assert gl_err["violation"] == "U1_GL_SEARCH_BUDGET_EXHAUSTED"
+
+    # Outer-automorphism loop (D4 S_3 triality) preserves U1_GL_SEARCH_BUDGET_EXHAUSTED -> UNDECIDED in SLA & chain
+    monkeypatch.setattr(
+        u1_mod,
+        "_solve_global_u1_gl",
+        lambda *_a, **_kw: (None, {"violation": "U1_GL_SEARCH_BUDGET_EXHAUSTED", "max_trials": 1}),
+    )
+    actual_by_hw_d4 = {
+        (1, 0): [
+            BranchingTerm(((1, 0, 0, 0),), (8,), (Fraction(1, 2), Fraction(1, 6)), 1),
+            BranchingTerm(((0, 0, 0, 0),), (1,), (Fraction(-1, 2), Fraction(1, 2)), 1),
+        ],
+        (0, 1): [
+            BranchingTerm(((1, 0, 0, 0),), (8,), (Fraction(0), Fraction(1, 3)), 1),
+        ],
+    }
+    expected_rules_d4 = [
+        ReductiveBranchingRule(
+            parent_irrep=[1, 0],
+            children=[
+                (ReductiveIrrep(dynkin_labels=[1, 0, 0, 0], u1_charges=[ExactRational(p=2, q=3), ExactRational(p=1, q=3)]), 1),
+                (ReductiveIrrep(dynkin_labels=[0, 0, 0, 0], u1_charges=[ExactRational(p=0, q=1), ExactRational(p=-1, q=1)]), 1),
+            ],
+        ),
+        ReductiveBranchingRule(
+            parent_irrep=[0, 1],
+            children=[
+                (ReductiveIrrep(dynkin_labels=[1, 0, 0, 0], u1_charges=[ExactRational(p=1, q=3), ExactRational(p=-1, q=3)]), 1),
+            ],
+        ),
+    ]
+    spec_gl = CosetAlgebraicSpec(
+        canonical_hash="a" * 64,
+        cartan_type="A2",
+        subgroup_cartan="D4 + U1^2",
+        embedding=CosetEmbeddingSpec(mode="regular_levi", omit_simple_root_indices=[1]),
+        branching_rules=expected_rules_d4,
+    )
+    d4_b = [[Fraction(2 if i == j else (-1 if (i, j) in {(0, 1), (1, 0), (1, 2), (2, 1), (1, 3), (3, 1)} else 0)) for j in range(4)] for i in range(4)]
+    analysis_gl = SlaBranchingAnalysis(
+        parent_type="A2",
+        subgroup_semisimple_type_raw="D4",
+        simple_factors=(("D", 4),),
+        u1_dim=2,
+        dynkin_embedding_indices=(Fraction(1),),
+        projection_matrix_bourbaki=[],
+        factor_bilinear_mats=(d4_b,),
+        branching_by_parent_hw=actual_by_hw_d4,
+        raw_json="{}",
+        gap_script="s",
+    )
+    cert_gl, _, _ = sla_ver._evaluate_coset_cartan_branching_and_anomalies(
+        spec_gl,
+        analysis_gl,
+        u1_matching="up_to_gl_basis",
+        require_anomaly_free=True,
+        checked_axioms=["X"],
+        log_hash="b" * 64,
+    )
+    assert cert_gl.verdict == "UNDECIDED"
+    assert cert_gl.counterexample_witness is not None
+    assert cert_gl.counterexample_witness["violation"] == "U1_GL_SEARCH_BUDGET_EXHAUSTED"
+
+    chain_spec = SymmetryBreakingChainSpec(
+        canonical_hash="c" * 64,
+        uv_cartan_type="A2",
+        orthogonalize_multi_u1=False,
+        steps=[
+            ChainStepSpec(
+                step_name="s1",
+                target_factor_index=0,
+                target_subgroup_cartan="D4 + U1^2",
+                embedding=CosetEmbeddingSpec(mode="sla_database", subalgebra_index=1),
+                expected_branching_rules=expected_rules_d4,
+            )
+        ],
+    )
+    step_gl = StepGapResult(
+        parent_type="A2",
+        parent_bilinear_mat=[[Fraction(2), Fraction(-1)], [Fraction(-1), Fraction(2)]],
+        parent_dims_by_hw={(1, 0): 9, (0, 1): 8},
+        subgroup_semisimple_type_raw="D4",
+        child_simple_factors=(("D", 4),),
+        child_u1_dim=2,
+        dynkin_embedding_indices=(Fraction(1),),
+        local_projection_matrix=[
+            [Fraction(0), Fraction(0)],
+            [Fraction(0), Fraction(0)],
+            [Fraction(0), Fraction(0)],
+            [Fraction(0), Fraction(0)],
+            [Fraction(1), Fraction(0)],
+            [Fraction(0), Fraction(1)],
+        ],
+        child_bilinear_mats=(d4_b,),
+        branching_by_parent_hw=actual_by_hw_d4,
+        raw_json="{}",
+        gap_script="s",
+    )
+    cert_ch, _ = verify_symmetry_breaking_chain(
+        chain_spec, u1_matching="up_to_gl_basis", step_results_override=[step_gl]
+    )
+    assert cert_ch.verdict == "UNDECIDED"
+    assert cert_ch.counterexample_witness is not None
+    assert cert_ch.counterexample_witness["violation"] == "U1_GL_SEARCH_BUDGET_EXHAUSTED"
+
+    # 3. MN-G1 & MN-G2: malformed JSON -> RuntimeError (not ValueError), FileNotFoundError -> GAP_BINARY_NOT_FOUND
+    monkeypatch.setattr(
+        sla_runner,
+        "run_gap_json_script",
+        lambda *_a, **_kw: ("script", "{}", {"ok": True, "parent_bilinear_mat": "bad"}),
+    )
+    with pytest.raises(RuntimeError, match="Malformed GAP SLA JSON output"):
+        sla_runner.run_gap_sla_step(
+            "A", 2, "A1 + U1", CosetEmbeddingSpec(mode="regular_levi", omit_simple_root_indices=[1]), [[1, 0]]
+        )
+
+    monkeypatch.setattr(
+        sla_runner,
+        "run_gap_json_script",
+        lambda *_a, **_kw: ("script", "{}", {"ok": False, "error": "CUSTOM_BAD_ARG"}),
+    )
+    with pytest.raises(RuntimeError, match="GAP_SLA_SCRIPT_ERROR: CUSTOM_BAD_ARG"):
+        sla_runner.run_gap_sla_step(
+            "A", 2, "A1 + U1", CosetEmbeddingSpec(mode="regular_levi", omit_simple_root_indices=[1]), [[1, 0]]
+        )
+    cert_scr, _, _ = verify_coset_branching_and_anomalies(
+        CosetAlgebraicSpec(
+            canonical_hash="d" * 64,
+            cartan_type="A2",
+            subgroup_cartan="A1 + U1",
+            embedding=CosetEmbeddingSpec(mode="regular_levi", omit_simple_root_indices=[1]),
+        )
+    )
+    assert cert_scr.verdict == "UNDECIDED"
+    assert cert_scr.counterexample_witness is not None
+    assert cert_scr.counterexample_witness["violation"] == "GAP_SLA_SCRIPT_ERROR"
+    assert "GAP_SLA_SCRIPT_ERROR" not in RETRYABLE_UNDECIDED_VIOLATIONS
+    assert "GAP_BINARY_NOT_FOUND" in RETRYABLE_UNDECIDED_VIOLATIONS
+
+    monkeypatch.setattr(
+        sla_runner,
+        "run_gap_json_script",
+        lambda *_a, **_kw: (_ for _ in ()).throw(FileNotFoundError("no gap")),
+    )
+    cert_nof, _, _ = verify_coset_branching_and_anomalies(
+        CosetAlgebraicSpec(
+            canonical_hash="d" * 64,
+            cartan_type="A2",
+            subgroup_cartan="A1 + U1",
+            embedding=CosetEmbeddingSpec(mode="regular_levi", omit_simple_root_indices=[1]),
+        )
+    )
+    assert cert_nof.verdict == "UNDECIDED"
+    assert cert_nof.counterexample_witness is not None
+    assert cert_nof.counterexample_witness["violation"] == "GAP_BINARY_NOT_FOUND"
+
+    monkeypatch.setattr(
+        gap_lie_runner,
+        "run_gap_json_script",
+        lambda *_a, **_kw: ("script", "{}", {"jacobi_ok": True, "killing_matrix": [[1, 0]]}),
+    )
+    with pytest.raises(RuntimeError, match="Malformed GAP JSON output"):
+        gap_lie_runner.run_gap_lie_analysis(1, {})
+
+    # Out-of-bounds jacobi_counterexample yields UNDECIDED instead of AssertionError/IndexError
+    dyn_3 = DynamicalSpecRef(
+        canonical_hash="e" * 64,
+        generator_names=["x", "y", "z"],
+        structure_constants={"x,y->z": ExactRational(p=1, q=1)},
+    )
+    alg_a1 = AlgebraicSpecRef(canonical_hash="f" * 64, cartan_type="A1")
+    monkeypatch.setattr(
+        gap_lie_ver,
+        "run_gap_lie_analysis",
+        lambda *_a, **_kw: GapLieAnalysis(
+            dim=3,
+            jacobi_ok=False,
+            jacobi_counterexample=(1, 2, 9),
+            killing_matrix=[],
+            killing_signature=(0, 0, 3),
+            radical_dim=0,
+            center_dim=0,
+            is_abelian=False,
+            is_solvable=False,
+            is_reductive=False,
+            semisimple_dim=0,
+            semisimple_type_raw="",
+            canonical_simple_factors=(),
+            raw_json="{}",
+            gap_script="s",
+        ),
+    )
+    cert_jbad, _ = verify_structure_constants_against_algebraic_spec(dyn_3, alg_a1)
+    assert cert_jbad.verdict == "UNDECIDED"
+    assert cert_jbad.counterexample_witness is not None
+    assert cert_jbad.counterexample_witness["violation"] == "GAP_INVALID_JACOBI_COUNTEREXAMPLE"
+
+    # structure_gate catches TimeoutExpired / FileNotFoundError / RuntimeError
+    class _DummyGate(sg_mod._StructureConstantGateMixin):
+        gap_binary = "gap"
+        gap_timeout_sec = 1.0
+        _has_gap = True
+
+    gate = _DummyGate()
+    dyn_spec = DynamicalInvariantSpec(
+        phase_symbols=[SymbolDecl(name="x")],
+        jet_order=1,
+        ambient_dim=1,
+        intrinsic_dim_est=1.0,
+        invariant_count_gap=0,
+        noise_scale_plateau=(0.01, 0.1),
+        structure_constants={"L1,L2->L3": ExactRational(p=1, q=1)},
+    )
+    for exc, exp_verdict, exp_viol in [
+        (subprocess.TimeoutExpired("gap", 1.0), "TIMEOUT", "GAP_TIMEOUT"),
+        (FileNotFoundError("no gap"), "UNDECIDED", "GAP_BINARY_NOT_FOUND"),
+        (RuntimeError("boom"), "UNDECIDED", "GAP_EXECUTION_OR_PARSE_ERROR"),
+    ]:
+        monkeypatch.setattr(sg_mod, "run_gap_lie_analysis", lambda *_a, _e=exc, **_kw: (_ for _ in ()).throw(_e))
+        res = gate._verify_structure_constants_subgate("0" * 64, dyn_spec, [], [])[0]
+        assert res is not None
+        assert res.verdict == exp_verdict
+        assert res.counterexample_witness is not None
+        assert res.counterexample_witness["violation"] == exp_viol
+
+    # 4. MN-G4: compute_reductive_anomalies validates factor counts, dims, U(1) len, and exact divmod
+    a1_gram = fundamental_weight_gram_matrix([[Fraction(2)]])
+    with pytest.raises(ValueError, match="factor count mismatch"):
+        compute_reductive_anomalies(
+            [("A", 1)], [a1_gram], 0, [BranchingTerm(((1,), (0,)), (2, 1), (), 1)]
+        )
+    with pytest.raises(ValueError, match="U\\(1\\) charge length mismatch"):
+        compute_reductive_anomalies(
+            [("A", 1)], [a1_gram], 1, [BranchingTerm(((1,),), (2,), (), 1)]
+        )
+    with pytest.raises(ValueError, match="must all be positive"):
+        compute_reductive_anomalies(
+            [("A", 1)], [a1_gram], 0, [BranchingTerm(((1,),), (0,), (), 1)]
+        )
+    with pytest.raises(ValueError, match="factor_weight_grams length"):
+        compute_reductive_anomalies([("A", 1)], [], 0, [])
+    with pytest.raises(ValueError, match="not evenly divisible"):
+        bad_dc = BranchingTerm(((1,),), (2,), (), 1)
+        monkeypatch.setattr(BranchingTerm, "total_dim", property(lambda _self: 3))
+        compute_reductive_anomalies([("A", 1)], [a1_gram], 0, [bad_dc])

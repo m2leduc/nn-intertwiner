@@ -37,7 +37,6 @@ class VerificationCertificate(BaseModel):
         "PYTORCH_SPINOR",
         "STIM_OOD",
         "LEAN4",
-        "SAGEMATH",
     ] = "GAP"
     verdict: Literal["PASS", "FAIL", "TIMEOUT", "UNDECIDED"]
     checked_axioms: list[str]

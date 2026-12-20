@@ -31,7 +31,9 @@ def _evaluate_coset_cartan_branching_and_anomalies(
     spec: CosetAlgebraicSpec,
     analysis: SlaBranchingAnalysis,
     *,
-    u1_matching: Literal["exact", "up_to_nonzero_scale", "ignore_u1"],
+    u1_matching: Literal[
+        "exact", "up_to_diagonal_scale", "up_to_nonzero_scale", "up_to_gl_basis", "ignore_u1"
+    ],
     require_anomaly_free: bool,
     checked_axioms: list[str],
     log_hash: str,
@@ -98,9 +100,17 @@ def _evaluate_coset_cartan_branching_and_anomalies(
     # 4. Evaluate exact 5-channel anomalies on the branched chiral fermion spectrum
     anomaly_report: AnomalyReport | None = None
     if spec.chiral_spectrum:
-        grams = [
-            fundamental_weight_gram_matrix(b_mat) for b_mat in analysis.factor_bilinear_mats
-        ]
+        try:
+            grams = [
+                fundamental_weight_gram_matrix(b_mat) for b_mat in analysis.factor_bilinear_mats
+            ]
+        except (ValueError, ZeroDivisionError) as exc:
+            failures.append({
+                "violation": "ANOMALY_EVALUATION_ERROR",
+                "stage": "weight_gram",
+                "error": str(exc),
+            })
+            grams = []
         branched_spectrum: list[BranchingTerm] = []
         # A chiral-spectrum parent irrep with no computed branching is the same failure
         # mode as the branching-rule path (MISSING_PARENT_IRREP_BRANCHING); guard the lookup
@@ -122,11 +132,25 @@ def _evaluate_coset_cartan_branching_and_anomalies(
                     )
                 )
 
-        if not missing_hw:
-            anomaly_report = compute_reductive_anomalies(
-                analysis.simple_factors, grams, analysis.u1_dim, branched_spectrum
-            )
-            if require_anomaly_free and not (
+        if missing_hw:
+            failures.append({
+                "violation": "MISSING_PARENT_IRREP_BRANCHING",
+                "parent_irrep": [list(h) for h in missing_hw],
+                "context": "chiral_spectrum",
+            })
+        elif len(grams) == len(analysis.simple_factors):
+            try:
+                anomaly_report = compute_reductive_anomalies(
+                    analysis.simple_factors, grams, analysis.u1_dim, branched_spectrum
+                )
+            except (ValueError, ZeroDivisionError) as exc:
+                failures.append({
+                    "violation": "ANOMALY_EVALUATION_ERROR",
+                    "stage": "compute_reductive_anomalies",
+                    "error": str(exc),
+                })
+                anomaly_report = None
+            if anomaly_report is not None and require_anomaly_free and not (
                 anomaly_report.all_local_vanish and anomaly_report.all_global_vanish
             ):
                 failures.append({
@@ -134,63 +158,58 @@ def _evaluate_coset_cartan_branching_and_anomalies(
                     "nonzero_anomalies": anomaly_report.to_witness_dict(),
                 })
 
-            # Cross-check declared scalar anomaly fields on CosetAlgebraicSpec.
-            # For a pure non-abelian spectrum (u1_dim == 0) with a single cubic-anomalous
-            # simple factor, the Okubo cubic anomaly is scale-invariant so we check exact
-            # rational equality. For multi-channel or U(1)-dependent spectra (where raw
-            # GAP U(1) basis scale is arbitrary), only zero-vs-nonzero consistency is checked.
-            declared_cubic = spec.anomaly_cubic_gauge.to_fraction()
-            if analysis.u1_dim == 0 and len(anomaly_report.cubic_nonabelian) == 1:
-                exact_cubic = next(iter(anomaly_report.cubic_nonabelian.values()))
-                if declared_cubic != exact_cubic:
-                    failures.append({
-                        "violation": "DECLARED_CUBIC_ANOMALY_MISMATCH",
-                        "declared_anomaly_cubic_gauge": str(declared_cubic),
-                        "discovered_anomaly_cubic_gauge": str(exact_cubic),
-                        "nonzero_anomalies": anomaly_report.to_witness_dict(),
-                    })
-            else:
-                local_gauge_nonzero = (
-                    any(v != 0 for v in anomaly_report.cubic_nonabelian.values())
-                    or any(v != 0 for v in anomaly_report.mixed_gauge_u1.values())
-                    or any(v != 0 for v in anomaly_report.cubic_u1.values())
-                )
-                if (declared_cubic == 0 and local_gauge_nonzero) or (
-                    declared_cubic != 0 and not local_gauge_nonzero
+            if anomaly_report is not None:
+                # Cross-check declared scalar anomaly fields on CosetAlgebraicSpec.
+                # For a pure non-abelian spectrum (u1_dim == 0) with a single cubic-anomalous
+                # simple factor, the Okubo cubic anomaly is scale-invariant so we check exact
+                # rational equality. For multi-channel or U(1)-dependent spectra (where raw
+                # GAP U(1) basis scale is arbitrary), only zero-vs-nonzero consistency is checked.
+                declared_cubic = spec.anomaly_cubic_gauge.to_fraction()
+                if analysis.u1_dim == 0 and len(anomaly_report.cubic_nonabelian) == 1:
+                    exact_cubic = next(iter(anomaly_report.cubic_nonabelian.values()))
+                    if declared_cubic != exact_cubic:
+                        failures.append({
+                            "violation": "DECLARED_CUBIC_ANOMALY_MISMATCH",
+                            "declared_anomaly_cubic_gauge": str(declared_cubic),
+                            "discovered_anomaly_cubic_gauge": str(exact_cubic),
+                            "nonzero_anomalies": anomaly_report.to_witness_dict(),
+                        })
+                else:
+                    local_gauge_nonzero = (
+                        any(v != 0 for v in anomaly_report.cubic_nonabelian.values())
+                        or any(v != 0 for v in anomaly_report.mixed_gauge_u1.values())
+                        or any(v != 0 for v in anomaly_report.cubic_u1.values())
+                    )
+                    if (declared_cubic == 0 and local_gauge_nonzero) or (
+                        declared_cubic != 0 and not local_gauge_nonzero
+                    ):
+                        failures.append({
+                            "violation": "DECLARED_CUBIC_ANOMALY_MISMATCH",
+                            "declared_anomaly_cubic_gauge": str(declared_cubic),
+                            "nonzero_anomalies": anomaly_report.to_witness_dict(),
+                        })
+
+                declared_grav = spec.anomaly_mixed_grav.to_fraction()
+                grav_nonzero = any(v != 0 for v in anomaly_report.mixed_grav_u1.values())
+                if (declared_grav == 0 and grav_nonzero) or (
+                    declared_grav != 0 and not grav_nonzero
                 ):
                     failures.append({
-                        "violation": "DECLARED_CUBIC_ANOMALY_MISMATCH",
-                        "declared_anomaly_cubic_gauge": str(declared_cubic),
+                        "violation": "DECLARED_GRAV_ANOMALY_MISMATCH",
+                        "declared_anomaly_mixed_grav": str(declared_grav),
                         "nonzero_anomalies": anomaly_report.to_witness_dict(),
                     })
 
-            declared_grav = spec.anomaly_mixed_grav.to_fraction()
-            grav_nonzero = any(v != 0 for v in anomaly_report.mixed_grav_u1.values())
-            if (declared_grav == 0 and grav_nonzero) or (
-                declared_grav != 0 and not grav_nonzero
-            ):
-                failures.append({
-                    "violation": "DECLARED_GRAV_ANOMALY_MISMATCH",
-                    "declared_anomaly_mixed_grav": str(declared_grav),
-                    "nonzero_anomalies": anomaly_report.to_witness_dict(),
-                })
-
-            discovered_witten = (
-                1 if any(v != 0 for v in anomaly_report.witten_z2_by_factor.values()) else 0
-            )
-            if discovered_witten != spec.witten_su2_parity:
-                failures.append({
-                    "violation": "DECLARED_WITTEN_PARITY_MISMATCH",
-                    "declared_witten_su2_parity": spec.witten_su2_parity,
-                    "discovered_witten_su2_parity": discovered_witten,
-                    "witten_z2_by_factor": dict(anomaly_report.witten_z2_by_factor),
-                })
-        else:
-            failures.append({
-                "violation": "MISSING_PARENT_IRREP_BRANCHING",
-                "parent_irrep": [list(h) for h in missing_hw],
-                "context": "chiral_spectrum",
-            })
+                discovered_witten = (
+                    1 if any(v != 0 for v in anomaly_report.witten_z2_by_factor.values()) else 0
+                )
+                if discovered_witten != spec.witten_su2_parity:
+                    failures.append({
+                        "violation": "DECLARED_WITTEN_PARITY_MISMATCH",
+                        "declared_witten_su2_parity": spec.witten_su2_parity,
+                        "discovered_witten_su2_parity": discovered_witten,
+                        "witten_z2_by_factor": dict(anomaly_report.witten_z2_by_factor),
+                    })
     elif require_anomaly_free:
         if (
             spec.anomaly_cubic_gauge.p != 0
@@ -205,14 +224,23 @@ def _evaluate_coset_cartan_branching_and_anomalies(
             })
 
     if failures:
+        only_budget = all(
+            f.get("violation") == "U1_GL_SEARCH_BUDGET_EXHAUSTED" for f in failures
+        )
+        verdict: Literal["FAIL", "UNDECIDED"] = "UNDECIDED" if only_budget else "FAIL"
+        witness_out: dict[str, Any] = (
+            {"violation": "U1_GL_SEARCH_BUDGET_EXHAUSTED", "failures": failures}
+            if only_budget
+            else {"failures": failures}
+        )
         return (
             VerificationCertificate(
                 target_hash=spec.canonical_hash,
                 verifier_engine="GAP_SLA",
-                verdict="FAIL",
+                verdict=verdict,
                 checked_axioms=checked_axioms,
                 proof_or_log_hash=log_hash,
-                counterexample_witness={"failures": failures},
+                counterexample_witness=witness_out,
             ),
             analysis,
             anomaly_report,
@@ -234,7 +262,9 @@ def _evaluate_coset_cartan_branching_and_anomalies(
 def verify_coset_branching_and_anomalies(
     spec: CosetAlgebraicSpec,
     *,
-    u1_matching: Literal["exact", "up_to_nonzero_scale", "ignore_u1"] = "up_to_nonzero_scale",
+    u1_matching: Literal[
+        "exact", "up_to_diagonal_scale", "up_to_nonzero_scale", "up_to_gl_basis", "ignore_u1"
+    ] = "up_to_diagonal_scale",
     require_anomaly_free: bool = True,
     gap_binary: str = "gap",
     timeout_sec: float = 60.0,
@@ -321,13 +351,33 @@ def verify_coset_branching_and_anomalies(
             None,
             None,
         )
-    except (FileNotFoundError, RuntimeError, json.JSONDecodeError) as exc:
-        err_msg = str(exc)
-        violation = (
-            "GAP_SLA_PACKAGE_MISSING"
-            if "SLA package" in err_msg
-            else "GAP_SLA_EXECUTION_ERROR"
+    except FileNotFoundError as exc:
+        return (
+            VerificationCertificate(
+                target_hash=spec.canonical_hash,
+                verifier_engine="GAP_SLA",
+                verdict="UNDECIDED",
+                checked_axioms=[],
+                proof_or_log_hash=hashlib.sha256(
+                    f"sla_missing_bin:{spec.canonical_hash}:{gap_binary}".encode()
+                ).hexdigest(),
+                counterexample_witness={
+                    "violation": "GAP_BINARY_NOT_FOUND",
+                    "error_type": type(exc).__name__,
+                    "detail": str(exc),
+                },
+            ),
+            None,
+            None,
         )
+    except (RuntimeError, json.JSONDecodeError) as exc:
+        err_msg = str(exc)
+        if "SLA package" in err_msg:
+            violation = "GAP_SLA_PACKAGE_MISSING"
+        elif err_msg.startswith("GAP_SLA_SCRIPT_ERROR:"):
+            violation = "GAP_SLA_SCRIPT_ERROR"
+        else:
+            violation = "GAP_SLA_EXECUTION_ERROR"
         return (
             VerificationCertificate(
                 target_hash=spec.canonical_hash,

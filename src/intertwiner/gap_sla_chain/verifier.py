@@ -193,7 +193,15 @@ def verify_symmetry_breaking_chain(
             })
             break
         if s_idx == 1:
-            st.uv_coroot_metric = coroot_metric_matrix(step_res.parent_bilinear_mat)
+            try:
+                st.uv_coroot_metric = coroot_metric_matrix(step_res.parent_bilinear_mat)
+            except (ValueError, ZeroDivisionError) as exc:
+                st.failures.append({
+                    "step": step.step_name,
+                    "violation": "INVALID_UV_COROOT_METRIC",
+                    "error": str(exc),
+                })
+                break
             st.active_bilinear_mats = [step_res.parent_bilinear_mat]
             st.uv_parent_dims = dict(step_res.parent_dims_by_hw)
         elif step_res.parent_bilinear_mat != st.active_bilinear_mats[a]:
@@ -250,14 +258,23 @@ def verify_symmetry_breaking_chain(
     )
 
     if failures:
+        only_budget = all(
+            f.get("violation") == "U1_GL_SEARCH_BUDGET_EXHAUSTED" for f in failures
+        )
+        verdict: Literal["FAIL", "UNDECIDED"] = "UNDECIDED" if only_budget else "FAIL"
+        witness_out: dict[str, Any] = (
+            {"violation": "U1_GL_SEARCH_BUDGET_EXHAUSTED", "failures": failures}
+            if only_budget
+            else {"failures": failures}
+        )
         return (
             VerificationCertificate(
                 target_hash=spec.canonical_hash,
                 verifier_engine="GAP_SLA_CHAIN",
-                verdict="FAIL",
+                verdict=verdict,
                 checked_axioms=checked_axioms,
                 proof_or_log_hash=combined_hash,
-                counterexample_witness={"failures": failures},
+                counterexample_witness=witness_out,
             ),
             analysis,
         )

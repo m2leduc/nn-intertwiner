@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import subprocess
 from collections.abc import Sequence
 from fractions import Fraction
 from typing import Any, Literal
@@ -190,9 +192,60 @@ class _StructureConstantGateMixin:
                 ))
 
             if self._has_gap:
-                gap_an = run_gap_lie_analysis(
-                    dim, tensor, gap_binary=self.gap_binary, timeout_sec=self.gap_timeout_sec
-                )
+                try:
+                    gap_an = run_gap_lie_analysis(
+                        dim, tensor, gap_binary=self.gap_binary, timeout_sec=self.gap_timeout_sec
+                    )
+                except subprocess.TimeoutExpired:
+                    return _err(GateEvaluationResult(
+                        target_hash=target_hash,
+                        verifier_engine="GAP",
+                        verdict="TIMEOUT",
+                        granted_state=None,
+                        checked_axioms=axioms + ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"],
+                        proof_or_log_hash=hashlib.sha256(
+                            f"gap_timeout:{target_hash}:{self.gap_timeout_sec}".encode()
+                        ).hexdigest(),
+                        counterexample_witness={
+                            "violation": "GAP_TIMEOUT",
+                            "timeout_sec": self.gap_timeout_sec,
+                        },
+                        elapsed_ms=0,
+                    ))
+                except FileNotFoundError as exc:
+                    return _err(GateEvaluationResult(
+                        target_hash=target_hash,
+                        verifier_engine="GAP",
+                        verdict="UNDECIDED",
+                        granted_state=None,
+                        checked_axioms=axioms + ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"],
+                        proof_or_log_hash=hashlib.sha256(
+                            f"gap_missing:{target_hash}:{self.gap_binary}".encode()
+                        ).hexdigest(),
+                        counterexample_witness={
+                            "violation": "GAP_BINARY_NOT_FOUND",
+                            "error_type": type(exc).__name__,
+                            "detail": str(exc),
+                        },
+                        elapsed_ms=0,
+                    ))
+                except (RuntimeError, json.JSONDecodeError) as exc:
+                    return _err(GateEvaluationResult(
+                        target_hash=target_hash,
+                        verifier_engine="GAP",
+                        verdict="UNDECIDED",
+                        granted_state=None,
+                        checked_axioms=axioms + ["LIE_ANTISYMMETRY", "JACOBI_IDENTITY"],
+                        proof_or_log_hash=hashlib.sha256(
+                            f"gap_error:{target_hash}:{exc}".encode()
+                        ).hexdigest(),
+                        counterexample_witness={
+                            "violation": "GAP_EXECUTION_OR_PARSE_ERROR",
+                            "error_type": type(exc).__name__,
+                            "detail": str(exc),
+                        },
+                        elapsed_ms=0,
+                    ))
                 log_hash = hashlib.sha256(gap_an.raw_json.encode("utf-8")).hexdigest()
                 if not gap_an.jacobi_ok:
                     gap_jac_witness: dict[str, Any] = {

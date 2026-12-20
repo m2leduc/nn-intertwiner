@@ -71,56 +71,59 @@ def run_gap_sla_step(
             "SUBALGEBRA_DYNKIN_INDEX_NOT_FOUND_IN_SLA_DB",
         }:
             raise GapSlaDefinitiveRejectionError(err_code, detail=data)
-        raise RuntimeError(f"GAP SLA script reported error: {err_code}")
+        raise RuntimeError(f"GAP_SLA_SCRIPT_ERROR: {err_code}")
 
-    parent_b_mat = [[_pair_to_frac(c) for c in row] for row in data["parent_bilinear_mat"]]
-    child_factors = tuple((str(f[0]), int(f[1])) for f in data["simple_factors"])
-    dynkin_indices = tuple(_pair_to_frac(p) for p in data["dynkin_indices"])
-    proj_mat = [[_pair_to_frac(c) for c in row] for row in data["projection_matrix"]]
-    child_b_mats = tuple(
-        [[_pair_to_frac(c) for c in row] for row in mat]
-        for mat in data["factor_bilinear_mats"]
-    )
+    try:
+        parent_b_mat = [[_pair_to_frac(c) for c in row] for row in data["parent_bilinear_mat"]]
+        child_factors = tuple((str(f[0]), int(f[1])) for f in data["simple_factors"])
+        dynkin_indices = tuple(_pair_to_frac(p) for p in data["dynkin_indices"])
+        proj_mat = [[_pair_to_frac(c) for c in row] for row in data["projection_matrix"]]
+        child_b_mats = tuple(
+            [[_pair_to_frac(c) for c in row] for row in mat]
+            for mat in data["factor_bilinear_mats"]
+        )
 
-    branching_map: dict[tuple[int, ...], list[BranchingTerm]] = {}
-    parent_dims: dict[tuple[int, ...], int] = {}
-    for entry in data["branchings"]:
-        p_hw = tuple(int(x) for x in entry["parent_hw"])
-        parent_dims[p_hw] = int(entry["parent_dim"])
-        branching_map[p_hw] = [
-            BranchingTerm(
-                factor_weights=tuple(tuple(int(x) for x in fw) for fw in t["factor_weights"]),
-                factor_dims=tuple(int(d) for d in t["factor_dims"]),
-                u1_charges=tuple(_pair_to_frac(q) for q in t["u1_charges"]),
-                multiplicity=int(t["mult"]),
-            )
-            for t in entry["terms"]
-        ]
+        branching_map: dict[tuple[int, ...], list[BranchingTerm]] = {}
+        parent_dims: dict[tuple[int, ...], int] = {}
+        for entry in data["branchings"]:
+            p_hw = tuple(int(x) for x in entry["parent_hw"])
+            parent_dims[p_hw] = int(entry["parent_dim"])
+            branching_map[p_hw] = [
+                BranchingTerm(
+                    factor_weights=tuple(tuple(int(x) for x in fw) for fw in t["factor_weights"]),
+                    factor_dims=tuple(int(d) for d in t["factor_dims"]),
+                    u1_charges=tuple(_pair_to_frac(q) for q in t["u1_charges"]),
+                    multiplicity=int(t["mult"]),
+                )
+                for t in entry["terms"]
+            ]
 
-    (
-        child_factors,
-        dynkin_indices,
-        proj_mat,
-        child_b_mats,
-        branching_map,
-    ) = _canonicalize_step_factor_order(
-        child_factors, dynkin_indices, proj_mat, child_b_mats, branching_map
-    )
+        (
+            child_factors,
+            dynkin_indices,
+            proj_mat,
+            child_b_mats,
+            branching_map,
+        ) = _canonicalize_step_factor_order(
+            child_factors, dynkin_indices, proj_mat, child_b_mats, branching_map
+        )
 
-    return StepGapResult(
-        parent_type=str(data["parent_type"]),
-        parent_bilinear_mat=parent_b_mat,
-        parent_dims_by_hw=parent_dims,
-        subgroup_semisimple_type_raw=str(data["subgroup_semisimple_type"]),
-        child_simple_factors=child_factors,
-        child_u1_dim=int(data["u1_dim"]),
-        dynkin_embedding_indices=dynkin_indices,
-        local_projection_matrix=proj_mat,
-        child_bilinear_mats=child_b_mats,
-        branching_by_parent_hw=branching_map,
-        raw_json=raw_json,
-        gap_script=script_text,
-    )
+        return StepGapResult(
+            parent_type=str(data["parent_type"]),
+            parent_bilinear_mat=parent_b_mat,
+            parent_dims_by_hw=parent_dims,
+            subgroup_semisimple_type_raw=str(data["subgroup_semisimple_type"]),
+            child_simple_factors=child_factors,
+            child_u1_dim=int(data["u1_dim"]),
+            dynkin_embedding_indices=dynkin_indices,
+            local_projection_matrix=proj_mat,
+            child_bilinear_mats=child_b_mats,
+            branching_by_parent_hw=branching_map,
+            raw_json=raw_json,
+            gap_script=script_text,
+        )
+    except (KeyError, TypeError, IndexError, ValueError, ZeroDivisionError) as exc:
+        raise RuntimeError(f"Malformed GAP SLA JSON output: {exc}") from exc
 
 def run_gap_sla_branching(
     parent_cartan_type: str,

@@ -140,60 +140,63 @@ def run_gap_lie_analysis(
         not_found_hint="Install GAP (e.g., `sudo apt install gap` or `conda install -c conda-forge gap`).",
     )
 
-    if not data["jacobi_ok"]:
-        t = data["jacobi_triple"]
+    try:
+        if not data["jacobi_ok"]:
+            t = data["jacobi_triple"]
+            return GapLieAnalysis(
+                dim=dim,
+                jacobi_ok=False,
+                jacobi_counterexample=(int(t[0]), int(t[1]), int(t[2])),
+                killing_matrix=[],
+                killing_signature=(0, 0, dim),
+                radical_dim=0,
+                center_dim=0,
+                is_abelian=False,
+                is_solvable=False,
+                is_reductive=False,
+                semisimple_dim=0,
+                semisimple_type_raw="",
+                canonical_simple_factors=(),
+                raw_json=raw_json,
+                gap_script=script_text,
+                semisimple_type_failed=False,
+            )
+
+        killing_mat = [
+            [Fraction(int(num), int(den)) for num, den in row]
+            for row in data["killing_matrix"]
+        ]
+        signature = exact_symmetric_inertia(killing_mat)
+        ss_dim = int(data["semisimple_dim"])
+        ss_raw = str(data["semisimple_type"]).strip()
+        ss_failed = bool(data.get("semisimple_type_failed", False)) or (
+            ss_raw.lower() == "fail"
+        ) or (ss_dim > 0 and not ss_raw)
+
+        if ss_failed:
+            simple_factors: tuple[str, ...] = ()
+        elif ss_raw:
+            simple_factors, _ = canonicalize_cartan_spec(ss_raw)
+        else:
+            simple_factors = ()
+
         return GapLieAnalysis(
-            dim=dim,
-            jacobi_ok=False,
-            jacobi_counterexample=(int(t[0]), int(t[1]), int(t[2])),
-            killing_matrix=[],
-            killing_signature=(0, 0, dim),
-            radical_dim=0,
-            center_dim=0,
-            is_abelian=False,
-            is_solvable=False,
-            is_reductive=False,
-            semisimple_dim=0,
-            semisimple_type_raw="",
-            canonical_simple_factors=(),
+            dim=int(data["dim"]),
+            jacobi_ok=True,
+            jacobi_counterexample=None,
+            killing_matrix=killing_mat,
+            killing_signature=signature,
+            radical_dim=int(data["radical_dim"]),
+            center_dim=int(data["center_dim"]),
+            is_abelian=bool(data["is_abelian"]),
+            is_solvable=bool(data["is_solvable"]),
+            is_reductive=bool(data["is_reductive"]),
+            semisimple_dim=ss_dim,
+            semisimple_type_raw=ss_raw,
+            canonical_simple_factors=simple_factors,
             raw_json=raw_json,
             gap_script=script_text,
-            semisimple_type_failed=False,
+            semisimple_type_failed=ss_failed,
         )
-
-    killing_mat = [
-        [Fraction(int(num), int(den)) for num, den in row]
-        for row in data["killing_matrix"]
-    ]
-    signature = exact_symmetric_inertia(killing_mat)
-    ss_dim = int(data["semisimple_dim"])
-    ss_raw = str(data["semisimple_type"]).strip()
-    ss_failed = bool(data.get("semisimple_type_failed", False)) or (
-        ss_raw.lower() == "fail"
-    ) or (ss_dim > 0 and not ss_raw)
-
-    if ss_failed:
-        simple_factors: tuple[str, ...] = ()
-    elif ss_raw:
-        simple_factors, _ = canonicalize_cartan_spec(ss_raw)
-    else:
-        simple_factors = ()
-
-    return GapLieAnalysis(
-        dim=int(data["dim"]),
-        jacobi_ok=True,
-        jacobi_counterexample=None,
-        killing_matrix=killing_mat,
-        killing_signature=signature,
-        radical_dim=int(data["radical_dim"]),
-        center_dim=int(data["center_dim"]),
-        is_abelian=bool(data["is_abelian"]),
-        is_solvable=bool(data["is_solvable"]),
-        is_reductive=bool(data["is_reductive"]),
-        semisimple_dim=ss_dim,
-        semisimple_type_raw=ss_raw,
-        canonical_simple_factors=simple_factors,
-        raw_json=raw_json,
-        gap_script=script_text,
-        semisimple_type_failed=ss_failed,
-    )
+    except (KeyError, TypeError, IndexError, ValueError, ZeroDivisionError) as exc:
+        raise RuntimeError(f"Malformed GAP JSON output: {exc}") from exc

@@ -402,3 +402,30 @@ def test_physics_lint_rules_clean() -> None:
         "physics-lint failures (run `python -m tools.physics_lint` for details): "
         f"violations={report.violations}, stale={report.stale_entries}, invalid={report.invalid_entries}"
     )
+
+
+def test_verifier_engine_enum_parity() -> None:
+    """Enforce exact parity across VerificationCertificate, VerifierEngine, and SQL enum (RFR-3.1)."""
+    import re
+    from typing import get_args
+
+    from intertwiner.blackboard_worker.models import VerifierEngine
+    from intertwiner.gap_lie_verifier.models import VerificationCertificate
+
+    cert_engines = set(get_args(VerificationCertificate.model_fields["verifier_engine"].annotation))
+    worker_engines = set(get_args(VerifierEngine))
+
+    sql_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "intertwiner"
+        / "sql"
+        / "01_blackboard_schema.sql"
+    )
+    sql_text = sql_path.read_text(encoding="utf-8")
+    m = re.search(r"CREATE TYPE verifier_engine_enum AS ENUM \((.*?)\);", sql_text, re.DOTALL)
+    assert m is not None, "verifier_engine_enum not found in 01_blackboard_schema.sql"
+    sql_engines = set(re.findall(r"'([^']+)'", m.group(1)))
+
+    assert "SAGEMATH" not in cert_engines
+    assert cert_engines == worker_engines == sql_engines

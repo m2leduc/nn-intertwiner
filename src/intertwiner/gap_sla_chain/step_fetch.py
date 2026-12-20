@@ -90,13 +90,31 @@ def _fetch_chain_step(
             **exc.detail,
         })
         return None, None, True
-    except (FileNotFoundError, RuntimeError, json.JSONDecodeError) as exc:
-        err_msg = str(exc)
-        violation = (
-            "GAP_SLA_PACKAGE_MISSING"
-            if "SLA package" in err_msg
-            else "GAP_SLA_STEP_EXECUTION_ERROR"
+    except FileNotFoundError as exc:
+        cert = VerificationCertificate(
+            target_hash=spec.canonical_hash,
+            verifier_engine="GAP_SLA_CHAIN",
+            verdict="UNDECIDED",
+            checked_axioms=[],
+            proof_or_log_hash=hashlib.sha256(
+                f"chain_missing_bin:{spec.canonical_hash}:{s_idx}:{gap_binary}".encode()
+            ).hexdigest(),
+            counterexample_witness={
+                "violation": "GAP_BINARY_NOT_FOUND",
+                "step": step.step_name,
+                "error_type": type(exc).__name__,
+                "detail": str(exc),
+            },
         )
+        return None, cert, True
+    except (RuntimeError, json.JSONDecodeError) as exc:
+        err_msg = str(exc)
+        if "SLA package" in err_msg:
+            violation = "GAP_SLA_PACKAGE_MISSING"
+        elif err_msg.startswith("GAP_SLA_SCRIPT_ERROR:"):
+            violation = "GAP_SLA_STEP_SCRIPT_ERROR"
+        else:
+            violation = "GAP_SLA_STEP_EXECUTION_ERROR"
         cert = VerificationCertificate(
             target_hash=spec.canonical_hash,
             verifier_engine="GAP_SLA_CHAIN",

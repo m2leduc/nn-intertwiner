@@ -148,6 +148,7 @@ def _solve_global_u1_gl(
     v_inv = invert_rational_matrix(v_mat)
 
     trials = 0
+    budget_exhausted = False
 
     def _verify_matrix(mat: list[list[Fraction]]) -> bool:
         for _rule, exp_c, act_items in rule_pairs:
@@ -159,8 +160,9 @@ def _solve_global_u1_gl(
         return True
 
     def _search(depth: int, chosen_w: list[tuple[Fraction, ...]]) -> list[list[Fraction]] | None:
-        nonlocal trials
+        nonlocal trials, budget_exhausted
         if trials >= max_trials:
+            budget_exhausted = True
             return None
         if depth == r_act:
             trials += 1
@@ -180,11 +182,23 @@ def _solve_global_u1_gl(
                 res = _search(depth + 1, [*chosen_w, w_cand])
                 if res is not None:
                     return res
+                if budget_exhausted:
+                    return None
         return None
 
     solved_mat = _search(0, [])
     if solved_mat is not None:
         return solved_mat, None
+    if budget_exhausted:
+        return None, {
+            "violation": "U1_GL_SEARCH_BUDGET_EXHAUSTED",
+            "max_trials": max_trials,
+            "trials": trials,
+            "detail": (
+                f"GL({n_u1}, Q) U(1) basis search exhausted max_trials={max_trials} "
+                "before ruling out all candidate basis transformations."
+            ),
+        }
     return None, {
         "violation": "BRANCHING_GLOBAL_U1_GL_MISMATCH",
         "detail": (

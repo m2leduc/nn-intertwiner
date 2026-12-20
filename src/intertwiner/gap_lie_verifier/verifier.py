@@ -310,7 +310,21 @@ def verify_structure_constants_against_algebraic_spec(
             ).hexdigest(),
             counterexample_witness={"violation": "GAP_TIMEOUT", "timeout_sec": timeout_sec},
         ), None
-    except (FileNotFoundError, RuntimeError, json.JSONDecodeError) as exc:
+    except FileNotFoundError as exc:
+        return VerificationCertificate(
+            target_hash=dynamical_spec.canonical_hash,
+            verdict="UNDECIDED",
+            checked_axioms=["LIE_ANTISYMMETRY"],
+            proof_or_log_hash=hashlib.sha256(
+                f"gap_missing_bin:{dynamical_spec.canonical_hash}:{gap_binary}".encode()
+            ).hexdigest(),
+            counterexample_witness={
+                "violation": "GAP_BINARY_NOT_FOUND",
+                "error_type": type(exc).__name__,
+                "detail": str(exc),
+            },
+        ), None
+    except (RuntimeError, json.JSONDecodeError) as exc:
         err_witness: dict[str, Any] = {
             "violation": "GAP_EXECUTION_OR_PARSE_ERROR",
             "error_type": type(exc).__name__,
@@ -332,8 +346,20 @@ def verify_structure_constants_against_algebraic_spec(
 
     # Step 3: Gate on Jacobi identity
     if not analysis.jacobi_ok:
-        assert analysis.jacobi_counterexample is not None
-        i, j, k = analysis.jacobi_counterexample
+        cex = analysis.jacobi_counterexample
+        if cex is None or not all(1 <= idx <= dim for idx in cex):
+            return VerificationCertificate(
+                target_hash=dynamical_spec.canonical_hash,
+                verdict="UNDECIDED",
+                checked_axioms=["LIE_ANTISYMMETRY"],
+                proof_or_log_hash=log_hash,
+                counterexample_witness={
+                    "violation": "GAP_INVALID_JACOBI_COUNTEREXAMPLE",
+                    "jacobi_counterexample": list(cex) if cex is not None else None,
+                    "dim": dim,
+                },
+            ), analysis
+        i, j, k = cex
         jac_vec = compute_jacobiator(tensor, dim, i, j, k)
         jac_witness: dict[str, Any] = {
             "violation": "JACOBI_IDENTITY_FAILED",
