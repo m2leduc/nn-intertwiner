@@ -18,6 +18,7 @@ from .algebraic_compiler import (
     has_dynkin_label_spectrum,
 )
 from .pexpr import (
+    _collect_ast_symbols,
     _is_poly_expr_ast,
     _is_trivial_identity,
     _sanitize_lean_ident,
@@ -130,6 +131,12 @@ def compile_algebraic_spec_obligations(payload: dict[str, Any]) -> LeanObligatio
     inv_basis = payload.get("invariant_basis", [])
     if not isinstance(inv_basis, list):
         raise ValueError("ALGEBRAIC_SPEC 'invariant_basis' must be a list.")
+    raw_symbols = payload.get("symbols", [])
+    declared_syms: set[str] = set()
+    if isinstance(raw_symbols, list):
+        for s_item in raw_symbols:
+            if isinstance(s_item, dict) and isinstance(s_item.get("name"), str) and s_item["name"]:
+                declared_syms.add(s_item["name"])
     n_substantive = 0
     for idx, poly in enumerate(inv_basis):
         if not isinstance(poly, dict) or "expr" not in poly:
@@ -147,8 +154,21 @@ def compile_algebraic_spec_obligations(payload: dict[str, Any]) -> LeanObligatio
             raise ValueError(
                 f"ALGEBRAIC_SPEC invariant_basis[{idx}] contains non-polynomial eq operands; refusing partial FORMALLY_PROVEN."
             )
+        eq_syms: set[str] = set()
+        _collect_ast_symbols(lhs_ast, eq_syms)
+        _collect_ast_symbols(rhs_ast, eq_syms)
+        if not eq_syms:
+            raise ValueError(
+                f"ALGEBRAIC_SPEC invariant_basis[{idx}] is a closed-numeral identity with no symbolic "
+                "variables; refusing vacuous FORMALLY_PROVEN."
+            )
+        if declared_syms and not (eq_syms & declared_syms):
+            raise ValueError(
+                f"ALGEBRAIC_SPEC invariant_basis[{idx}] references no symbols declared in "
+                "payload['symbols']; refusing decoupled FORMALLY_PROVEN."
+            )
         if _is_trivial_identity(lhs_ast, rhs_ast):
-            continue  # Syntactic or 0/1-wrapper reflexivity is tautological
+            continue  # Syntactic, 0/1-wrapper, or constant-folding reflexivity is tautological
         thm_name = f"algebraic_inv_eq_{idx}"
         blocks.append(emit_lean_expr_identity_obligation(thm_name, lhs_ast, rhs_ast))
         theorems.append(thm_name)

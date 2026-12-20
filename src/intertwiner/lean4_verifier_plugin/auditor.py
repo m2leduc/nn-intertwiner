@@ -292,7 +292,9 @@ def runAudit (cfg : AuditConfig) : IO UInt32 := do
   let metaCtx : Core.Context := { fileName := "<publication_audit>", fileMap := default }
   let metaState : Core.State := { env := env }
 
-  for (name, cinfo) in env.constants.map₁.toList do
+  let allConstants : List (Name × ConstantInfo) :=
+    env.constants.fold (init := []) fun acc name cinfo => (name, cinfo) :: acc
+  for (name, cinfo) in allConstants do
     if !isSelectedDecl env cfg name || isInternalDecl name then
       continue
     let isThm := match cinfo with | .thmInfo _ => true | _ => false

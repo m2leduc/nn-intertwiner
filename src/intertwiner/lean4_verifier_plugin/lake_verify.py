@@ -10,15 +10,12 @@ from typing import Any
 
 from intertwiner._shared import run_sandboxed_subprocess
 
-from .auditor import LEAN4_PUBLICATION_AUDITOR_SOURCE
+from .lake_gate1 import _run_gate1_static
 from .lake_reporting import _parse_paranoid_checkers, timed_report, timeout_details
 from .plugin import parse_lean_axioms_and_diagnostics
 from .security import (
     LEAN_TOOLCHAIN,
     STRICT_LEAN_CLI_FLAGS,
-    render_lakefile_toml,
-    scan_lean_source_static,
-    verify_umbrella_imports,
 )
 
 logger = logging.getLogger(__name__)
@@ -26,7 +23,12 @@ logger = logging.getLogger(__name__)
 _LEAN_VER_RE = re.compile(r"version\s+(\d+\.\d+\.\d+(?:-[^\s,)]+)?)")
 
 
-def _detect_lean_toolchain(lean_binary: str = "lean", *, strict: bool = False) -> str:
+def _detect_lean_toolchain(
+    lean_binary: str = "lean",
+    *,
+    strict: bool = False,
+    cwd: Path | None = None,
+) -> str:
     """
     Detect the local Lean 4 toolchain version, falling back to pinned `LEAN_TOOLCHAIN`.
     Warns (or raises ValueError under `strict=True`) if the detected binary mismatches the pin.
@@ -34,7 +36,7 @@ def _detect_lean_toolchain(lean_binary: str = "lean", *, strict: bool = False) -
     lean_exe = shutil.which(lean_binary) or lean_binary
     detected: str | None = None
     try:
-        res = run_sandboxed_subprocess([lean_exe, "--version"], timeout_sec=10.0)
+        res = run_sandboxed_subprocess([lean_exe, "--version"], cwd=cwd, timeout_sec=10.0)
         if not res.timed_out and res.returncode == 0 and (m := _LEAN_VER_RE.search(res.stdout)):
             detected = f"leanprover/lean4:v{m.group(1)}"
     except OSError:
@@ -59,46 +61,6 @@ def _detect_lean_toolchain(lean_binary: str = "lean", *, strict: bool = False) -
             LEAN_TOOLCHAIN,
         )
     return detected
-
-
-@timed_report
-def _run_gate1_static(lake_dir: Path, *, lib_name: str = "IntertwinerProofs") -> dict[str, Any]:
-    """Gate 1: comment-stripped static scan + umbrella root import sync."""
-    lib_dir = lake_dir / lib_name
-    root_file = lake_dir / f"{lib_name}.lean"
-    targets: list[Path] = []
-    if root_file.is_file():
-        targets.append(root_file)
-    if lib_dir.is_dir():
-        targets.extend(sorted(lib_dir.rglob("*.lean")))
-
-    violations: list[dict[str, Any]] = []
-    for path in targets:
-        rel = path.relative_to(lake_dir).as_posix()
-        src = path.read_text(encoding="utf-8")
-        violations.extend(scan_lean_source_static(src, allow_approved_limits=True, file_label=rel))
-
-    missing_imports = verify_umbrella_imports(lake_dir, lib_name=lib_name)
-    template_violations: list[str] = []
-    lakefile_path = lake_dir / "lakefile.toml"
-    expected_toml = render_lakefile_toml(lib_name=lib_name, include_auditor=True)
-    if not lakefile_path.is_file():
-        template_violations.append("lakefile.toml missing")
-    elif lakefile_path.read_text(encoding="utf-8") != expected_toml:
-        template_violations.append("lakefile.toml differs from canonical strict template")
-
-    auditor_path = lake_dir / "Audit" / "PublicationAudit.lean"
-    if auditor_path.is_file() and auditor_path.read_text(encoding="utf-8") != LEAN4_PUBLICATION_AUDITOR_SOURCE:
-        template_violations.append("Audit/PublicationAudit.lean differs from canonical auditor template")
-
-    ok = bool(targets) and not violations and not missing_imports and not template_violations
-    return {
-        "ok": ok,
-        "scanned_files": len(targets),
-        "static_violations": violations,
-        "missing_umbrella_imports": missing_imports,
-        "template_violations": template_violations,
-    }
 
 
 @timed_report
@@ -242,6 +204,7 @@ def _run_gate3_audit(
             has_diag_fail = any(d.get("severity") in {"error", "warning"} for d in diags)
             crosscheck_ok = (
                 ax_proc.returncode == 0
+                and len(found_ax) > 0
                 and not forbidden
                 and not missing
                 and not has_diag_fail
@@ -373,13 +336,18 @@ def verify_lake_project(
     tc_file = out_path / "lean-toolchain"
     project_tc = tc_file.read_text(encoding="utf-8").strip() if tc_file.is_file() else ""
     if strict_toolchain:
-        detected_tc = _detect_lean_toolchain(lean_binary, strict=True)
-        if project_tc and project_tc != LEAN_TOOLCHAIN:
+        if project_tc != LEAN_TOOLCHAIN:
+            if not project_tc:
+                raise ValueError(
+                    f"Missing or empty lean-toolchain in {out_path}; "
+                    f"expected pinned {LEAN_TOOLCHAIN!r}."
+                )
             raise ValueError(
                 f"Project lean-toolchain {project_tc!r} does not match pinned {LEAN_TOOLCHAIN!r}."
             )
+        detected_tc = _detect_lean_toolchain(lean_binary, strict=True, cwd=out_path)
     else:
-        detected_tc = _detect_lean_toolchain(lean_binary, strict=False)
+        detected_tc = _detect_lean_toolchain(lean_binary, strict=False, cwd=out_path)
 
     report: dict[str, Any] = {
         "lake_dir": str(out_path),

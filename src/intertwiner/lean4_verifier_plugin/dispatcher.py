@@ -23,6 +23,7 @@ from .lake_verify import _detect_lean_toolchain, verify_lake_project
 from .plugin import Lean4VerifierPlugin
 from .prelude import LEAN4_CORE_PRELUDE
 from .security import (
+    LEAN_TOOLCHAIN,
     render_lakefile_toml,
     validate_artifact_kind,
     validate_canonical_hash,
@@ -251,6 +252,11 @@ async def export_formally_proven_to_lake(
     resolved_tc = validate_lean_toolchain(
         toolchain if toolchain is not None else _detect_lean_toolchain(lean_binary, strict=strict_toolchain)
     )
+    if strict_toolchain and resolved_tc != LEAN_TOOLCHAIN:
+        raise ValueError(
+            f"Explicit Lean 4 toolchain {resolved_tc!r} does not match pinned {LEAN_TOOLCHAIN!r} "
+            "(pass strict_toolchain=False / --no-strict-toolchain to override)."
+        )
     for c_hash, kind, prod, ood_tag, _payload in rows:
         validate_canonical_hash(c_hash)
         validate_artifact_kind(str(kind))

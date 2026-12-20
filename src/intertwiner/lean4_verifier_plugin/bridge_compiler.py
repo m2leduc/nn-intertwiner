@@ -84,6 +84,14 @@ def compile_bridge_morphism_bundle(payload: dict[str, Any]) -> LeanObligationBun
             raise ValueError(
                 f"BridgeMorphism commuting_checks[{c_idx}].formal_equation is non-polynomial after symbol binding."
             )
+        sub_syms: set[str] = set()
+        _collect_ast_symbols(lhs_sub, sub_syms)
+        _collect_ast_symbols(rhs_sub, sub_syms)
+        if not sub_syms:
+            raise ValueError(
+                f"BridgeMorphism commuting_checks[{c_idx}].formal_equation reduces to a closed-numeral "
+                "identity with no symbolic variables after substitution; refusing vacuous FORMALLY_PROVEN."
+            )
         if _is_trivial_identity(eq_ast.args[0], eq_ast.args[1]) or _is_trivial_identity(lhs_sub, rhs_sub):
             raise ValueError(
                 f"BridgeMorphism commuting_checks[{c_idx}].formal_equation is syntactically trivial; "
@@ -114,6 +122,14 @@ def compile_bridge_morphism_bundle(payload: dict[str, Any]) -> LeanObligationBun
             raise ValueError(
                 f"BridgeMorphism validity_constraints[{idx}] is not a polynomial equality; "
                 "refusing partial FORMALLY_PROVEN."
+            )
+        vc_sub_syms: set[str] = set()
+        _collect_ast_symbols(lhs_sub, vc_sub_syms)
+        _collect_ast_symbols(rhs_sub, vc_sub_syms)
+        if not vc_sub_syms:
+            raise ValueError(
+                f"BridgeMorphism validity_constraints[{idx}] reduces to a closed-numeral "
+                "identity with no symbolic variables after substitution; refusing vacuous FORMALLY_PROVEN."
             )
         if _is_trivial_identity(c_ast.args[0], c_ast.args[1]) or _is_trivial_identity(lhs_sub, rhs_sub):
             raise ValueError(

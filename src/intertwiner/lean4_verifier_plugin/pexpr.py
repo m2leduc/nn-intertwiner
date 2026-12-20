@@ -4,6 +4,7 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 
 from intertwiner.blackboard_ast import (
     ExactRational,
@@ -148,21 +149,31 @@ def _check_pexpr_budget(tree: _LeanPExprTree, budget: list[int], denom: int = 1)
 def _simplify_trivial_poly_ast(node: ExprAST) -> ExprAST:
     """
     Strip trivial syntactic wrappers (x + 0, 1 * x, 0 * x, x^1, x^0, nested add/mul)
-    without performing algebraic expansion or commutation, so trivial non-reflexive
-    identities like `x + 0 = x` or `1 * x = x` are detected as tautological.
+    and fold constant rational subexpressions (e.g. `2 + 2 -> 4`, `2 * 3 -> 6`, `2^3 -> 8`)
+    without performing algebraic expansion or variable commutation, so trivial
+    non-reflexive identities like `x + 0 = x`, `1 * x = x`, or `x + (2 + 2) = x + 4`
+    are detected as tautological.
     """
     if node.op in {"sym", "rat"}:
         return node
     if node.op == "add":
         flat: list[ExprAST] = []
+        const_acc = Fraction(0, 1)
         for a in node.args:
             sa = _simplify_trivial_poly_ast(a)
-            if sa.op == "rat" and isinstance(sa.value, ExactRational) and sa.value.p == 0:
+            if sa.op == "rat" and isinstance(sa.value, ExactRational):
+                const_acc += sa.value.to_fraction()
                 continue
             if sa.op == "add":
-                flat.extend(sa.args)
+                for sub in sa.args:
+                    if sub.op == "rat" and isinstance(sub.value, ExactRational):
+                        const_acc += sub.value.to_fraction()
+                    else:
+                        flat.append(sub)
             else:
                 flat.append(sa)
+        if const_acc != 0:
+            flat.append(ExprAST(op="rat", value=ExactRational.from_fraction(const_acc)))
         if not flat:
             return ExprAST(op="rat", value=ExactRational(p=0, q=1))
         if len(flat) == 1:
@@ -170,19 +181,30 @@ def _simplify_trivial_poly_ast(node: ExprAST) -> ExprAST:
         return ExprAST(op="add", args=flat)
     if node.op == "mul":
         flat_m: list[ExprAST] = []
+        const_acc = Fraction(1, 1)
         for a in node.args:
             sa = _simplify_trivial_poly_ast(a)
             if sa.op == "rat" and isinstance(sa.value, ExactRational):
                 if sa.value.p == 0:
                     return ExprAST(op="rat", value=ExactRational(p=0, q=1))
-                if sa.value.p == 1 and sa.value.q == 1:
-                    continue
+                const_acc *= sa.value.to_fraction()
+                continue
             if sa.op == "mul":
-                flat_m.extend(sa.args)
+                for sub in sa.args:
+                    if sub.op == "rat" and isinstance(sub.value, ExactRational):
+                        if sub.value.p == 0:
+                            return ExprAST(op="rat", value=ExactRational(p=0, q=1))
+                        const_acc *= sub.value.to_fraction()
+                    else:
+                        flat_m.append(sub)
             else:
                 flat_m.append(sa)
+        if const_acc == 0:
+            return ExprAST(op="rat", value=ExactRational(p=0, q=1))
         if not flat_m:
-            return ExprAST(op="rat", value=ExactRational(p=1, q=1))
+            return ExprAST(op="rat", value=ExactRational.from_fraction(const_acc))
+        if const_acc != 1:
+            flat_m.insert(0, ExprAST(op="rat", value=ExactRational.from_fraction(const_acc)))
         if len(flat_m) == 1:
             return flat_m[0]
         return ExprAST(op="mul", args=flat_m)
@@ -190,10 +212,19 @@ def _simplify_trivial_poly_ast(node: ExprAST) -> ExprAST:
         base_s = _simplify_trivial_poly_ast(node.args[0])
         exp_s = _simplify_trivial_poly_ast(node.args[1])
         if exp_s.op == "rat" and isinstance(exp_s.value, ExactRational) and exp_s.value.q == 1:
-            if exp_s.value.p == 0:
+            k = exp_s.value.p
+            if k == 0:
                 return ExprAST(op="rat", value=ExactRational(p=1, q=1))
-            if exp_s.value.p == 1:
+            if k == 1:
                 return base_s
+            if (
+                base_s.op == "rat"
+                and isinstance(base_s.value, ExactRational)
+                and 0 < k <= MAX_PEXPR_EXPONENT
+                and k * max(1, abs(base_s.value.p).bit_length(), base_s.value.q.bit_length()) <= MAX_INT_BITS
+            ):
+                folded = base_s.value.to_fraction() ** k
+                return ExprAST(op="rat", value=ExactRational.from_fraction(folded))
         return ExprAST(op="pow", args=[base_s, exp_s])
     return node
 
@@ -309,6 +340,10 @@ def emit_lean_expr_identity_obligation(
     _collect_ast_symbols(lhs_ast, syms)
     _collect_ast_symbols(rhs_ast, syms)
     ordered_syms = sorted(syms)
+    if not ordered_syms:
+        raise ValueError(
+            f"Theorem {safe_thm} has no symbolic variables; refusing closed-numeral tautology."
+        )
     var_index = _build_unique_lean_var_index(ordered_syms)
 
     lhs_tree, d_l = _compile_ast_structural(lhs_ast, var_index)
@@ -335,23 +370,16 @@ def emit_lean_expr_identity_obligation(
         f"def {safe_thm}_rhs : PExpr := {rhs_tree.pexpr_src}",
     ]
 
-    if ordered_syms:
-        binders = " ".join(f"({var_index[s][1]} : α)" for s in ordered_syms)
-        intros = " ".join(var_index[s][1] for s in ordered_syms)
-        arms = " ".join(f"| {var_index[s][0]} => {var_index[s][1]}" for s in ordered_syms)
-        env_fn = f"(fun idx => match idx with {arms} | _ => CommRingLaw.zero)"
-        lines.extend([
-            f"theorem {safe_thm} {{α : Type}} [CommRingLaw α] : ∀ {binders},",
-            f"    {safe_thm}_lhs.evalRing {env_fn} = {safe_thm}_rhs.evalRing {env_fn} := by",
-            f"  intro {intros}",
-            f"  exact peq_of_norm_ring {safe_thm}_lhs {safe_thm}_rhs (by decide) {env_fn}",
-        ])
-    else:
-        lines.extend([
-            f"theorem {safe_thm} {{α : Type}} [CommRingLaw α] :",
-            f"    {safe_thm}_lhs.evalRing (fun _ => CommRingLaw.zero) = {safe_thm}_rhs.evalRing (fun _ => CommRingLaw.zero) := by",
-            f"  exact peq_of_norm_ring {safe_thm}_lhs {safe_thm}_rhs (by decide) (fun _ => CommRingLaw.zero)",
-        ])
+    binders = " ".join(f"({var_index[s][1]} : α)" for s in ordered_syms)
+    intros = " ".join(var_index[s][1] for s in ordered_syms)
+    arms = " ".join(f"| {var_index[s][0]} => {var_index[s][1]}" for s in ordered_syms)
+    env_fn = f"(fun idx => match idx with {arms} | _ => CommRingLaw.zero)"
+    lines.extend([
+        f"theorem {safe_thm} {{α : Type}} [CommRingLaw α] : ∀ {binders},",
+        f"    {safe_thm}_lhs.evalRing {env_fn} = {safe_thm}_rhs.evalRing {env_fn} := by",
+        f"  intro {intros}",
+        f"  exact peq_of_norm_ring {safe_thm}_lhs {safe_thm}_rhs (by decide) {env_fn}",
+    ])
 
     lines.append(f"#print axioms {safe_thm}")
     return "\n".join(lines)

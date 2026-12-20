@@ -176,6 +176,26 @@ def test_render_lakefile_toml_strict_options_and_auditor() -> None:
         ("set_option relaxedAutoImplicit true", "set_option relaxedAutoImplicit true"),
         ("set_option linter.unusedVariables false", "set_option linter.unusedVariables false"),
         ("set_option warningAsError false", "set_option warningAsError false"),
+        ("set_option debug.skipKernelTC true in\ntheorem t : False := by decide", "set_option debug.skipKernelTC true"),
+        ("set_option debug.byAsSorry true in\ntheorem t : False := by decide", "set_option debug.byAsSorry true"),
+        ("set_option warn.sorry false", "set_option warn.sorry false"),
+        ("set_option pp.all true", "set_option pp.all true"),
+        ("theorem t : (0 : BitVec 8) ^^^ 0 = 0 := by bv_decide", "bv_decide"),
+        ("@[csimp] theorem bad : f = g := rfl", "csimp"),
+        ("run_cmd IO.println \"hi\"", "run_cmd"),
+        ("elab \"bad\" : tactic => pure ()", "elab"),
+        ("macro \"bad\" : tactic => `(tactic| sorry)", "macro"),
+        ("syntax \"bad\" : tactic", "syntax"),
+        ("import Lean\nimport Lean.Elab", "import Lean"),
+        ('def s := f!"{sorry}"', "sorry"),
+        ('def s := m!"{by native_decide}"', "native_decide"),
+        ('def s := s! "{sorry}"', "sorry"),
+        ('def s := s!"{""} {sorry}"', "sorry"),
+        ('def s := s! -- comment\n  "{sorry}"', "sorry"),
+        ('theorem «a"» : False := by sorry', "sorry"),
+        ('theorem «a--» : False := by sorry', "sorry"),
+        ('theorem «a/-» : False := by sorry', "sorry"),
+        ("theorem «plain» : True := trivial", "guillemet"),
     ],
 )
 def test_gate1_static_scanner_rejects_forbidden_tokens(snippet: str, expected_token: str) -> None:
@@ -650,3 +670,244 @@ def test_sindy_symmetry_linear_independence_and_polymorphic_pexpr() -> None:
     thm_poly = emit_lean_expr_identity_obligation("thm_comm_ring", sympy_to_ast((x + y) ** 2), sympy_to_ast(x**2 + 2 * x * y + y**2))
     assert "theorem thm_comm_ring {α : Type} [CommRingLaw α]" in thm_poly
     assert "peq_of_norm_ring" in thm_poly
+
+
+def test_cp1_closed_numeral_vacuity_and_constant_folding_rejected() -> None:
+    from intertwiner.lean4_verifier_plugin import (
+        compile_bridge_morphism_bundle,
+        emit_lean_expr_identity_obligation,
+    )
+
+    # 1. Direct emit_lean_expr_identity_obligation rejects 0-symbol closed numerals
+    with pytest.raises(ValueError, match="no symbolic variables"):
+        emit_lean_expr_identity_obligation("thm_num", Op("add", Rat(2), Rat(2)), Rat(4))
+
+    # 2. BRIDGE_MORPHISM: x := 2 + 2 with x = 4 reduces to closed numeral after substitution -> rejected
+    bad_bridge = BridgeMorphism(
+        source_hash="a" * 64,
+        target_hash="b" * 64,
+        morphism_kind="DUALITY_INTERTWINER",
+        symbol_dictionary={"x": Op("add", Rat(2), Rat(2))},
+        commuting_checks=[
+            CommutingCheck(
+                source_op="x",
+                target_op="4",
+                discrepancy_norm=0.0,
+                exact_symbolic_match=True,
+                formal_equation=Op("eq", Sym("x"), Rat(4)),
+            )
+        ],
+    ).model_dump(mode="json")
+    with pytest.raises(ValueError, match="closed-numeral"):
+        compile_bridge_morphism_bundle(bad_bridge)
+
+    # 3. BRIDGE_MORPHISM: constant-folding tautology x + (2 + 2) = x + 4 -> rejected
+    bad_fold_bridge = BridgeMorphism(
+        source_hash="a" * 64,
+        target_hash="b" * 64,
+        morphism_kind="DUALITY_INTERTWINER",
+        symbol_dictionary={"x": Sym("x")},
+        commuting_checks=[
+            CommutingCheck(
+                source_op="x + (2 + 2)",
+                target_op="x + 4",
+                discrepancy_norm=0.0,
+                exact_symbolic_match=True,
+                formal_equation=Op("eq", Op("add", Sym("x"), Op("add", Rat(2), Rat(2))), Op("add", Sym("x"), Rat(4))),
+            )
+        ],
+    ).model_dump(mode="json")
+    with pytest.raises(ValueError, match="syntactically trivial"):
+        compile_bridge_morphism_bundle(bad_fold_bridge)
+
+    # 4. BRIDGE_MORPHISM: genuine symbolic commutativity x + y = y + x still passes
+    ok_bridge = BridgeMorphism(
+        source_hash="a" * 64,
+        target_hash="b" * 64,
+        morphism_kind="DUALITY_INTERTWINER",
+        symbol_dictionary={"x": Sym("x"), "y": Sym("y")},
+        commuting_checks=[
+            CommutingCheck(
+                source_op="x + y",
+                target_op="y + x",
+                discrepancy_norm=0.0,
+                exact_symbolic_match=True,
+                formal_equation=Op("eq", Op("add", Sym("x"), Sym("y")), Op("add", Sym("y"), Sym("x"))),
+            )
+        ],
+    ).model_dump(mode="json")
+    ok_bundle = compile_bridge_morphism_bundle(ok_bridge)
+    assert ok_bundle.theorem_names == ("id_commuting_check_0",)
+    assert scan_lean_source_static(ok_bundle.lean_source, allow_approved_limits=False) == []
+
+    # 5. ALGEBRAIC_SPEC: closed-numeral 2 + 2 = 4 in invariant_basis is rejected
+    base_alg = {
+        "clifford_signature": [3, 0, 0],
+        "cartan_type": "A1",
+        "subgroup_cartan": None,
+        "symbols": [{"name": "x", "domain": "real"}, {"name": "y", "domain": "real"}],
+        "anomaly_cubic_gauge": {"p": 0, "q": 1},
+        "anomaly_mixed_grav": {"p": 0, "q": 1},
+        "witten_su2_parity": 0,
+        "chiral_anomaly_terms": [
+            {"multiplicity": 1, "dim": 2, "cubic_gauge": {"p": 1, "q": 2}, "mixed_grav": {"p": 1, "q": 1}, "witten_2t": 1},
+            {"multiplicity": 1, "dim": 2, "cubic_gauge": {"p": -1, "q": 2}, "mixed_grav": {"p": -1, "q": 1}, "witten_2t": 1},
+        ],
+    }
+    with pytest.raises(ValueError, match="closed-numeral"):
+        compile_algebraic_spec_obligations({
+            **base_alg,
+            "invariant_basis": [
+                {"label": "taut", "grade": 0, "degree": 0, "expr": Op("eq", Op("add", Rat(2), Rat(2)), Rat(4)).model_dump(mode="json")}
+            ],
+        })
+
+    # 6. ALGEBRAIC_SPEC: decoupled symbols not in payload['symbols'] rejected
+    with pytest.raises(ValueError, match="payload\\['symbols'\\]"):
+        compile_algebraic_spec_obligations({
+            **base_alg,
+            "invariant_basis": [
+                {"label": "decoupled", "grade": 0, "degree": 1, "expr": Op("eq", Op("add", Sym("z"), Sym("w")), Op("add", Sym("w"), Sym("z"))).model_dump(mode="json")}
+            ],
+        })
+
+    # 7. ALGEBRAIC_SPEC: constant-folding tautology x + (2 + 2) = x + 4 yields 0 substantive obligations -> rejected
+    with pytest.raises(ValueError, match="no non-tautological"):
+        compile_algebraic_spec_obligations({
+            **base_alg,
+            "invariant_basis": [
+                {
+                    "label": "fold_taut",
+                    "grade": 0,
+                    "degree": 1,
+                    "expr": Op("eq", Op("add", Sym("x"), Op("add", Rat(2), Rat(2))), Op("add", Sym("x"), Rat(4))).model_dump(mode="json"),
+                }
+            ],
+        })
+
+
+def test_cp1_toolchain_pin_audit_axioms_and_auditor_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import intertwiner.lean4_verifier_plugin as lean_pkg
+    import intertwiner.lean4_verifier_plugin.security as lean_sec
+
+    # MN-L2: APPROVED_LIMITS_HEADER removed from exports
+    assert "APPROVED_LIMITS_HEADER" not in vars(lean_sec)
+    assert "APPROVED_LIMITS_HEADER" not in lean_sec.__all__
+    assert "APPROVED_LIMITS_HEADER" not in vars(lean_pkg)
+    assert "APPROVED_LIMITS_HEADER" not in lean_pkg.__all__
+
+    # MN-L3: PublicationAudit.lean uses env.constants.fold instead of env.constants.map₁
+    assert "env.constants.fold" in LEAN4_PUBLICATION_AUDITOR_SOURCE
+    assert "env.constants.map₁" not in LEAN4_PUBLICATION_AUDITOR_SOURCE
+
+    # MJ-14: explicit --toolchain mismatch rejected under strict_toolchain=True BEFORE touching disk
+    class _EmptyCur:
+        async def __aenter__(self) -> _EmptyCur:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        async def execute(self, _sql: str, _params: Any = None) -> None:
+            return None
+
+        async def fetchall(self) -> list[Any]:
+            return []
+
+    class _EmptyConn:
+        async def __aenter__(self) -> _EmptyConn:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        def cursor(self) -> _EmptyCur:
+            return _EmptyCur()
+
+    async def _fake_open(_pg: Any, _dsn: str) -> _EmptyConn:
+        return _EmptyConn()
+
+    monkeypatch.setattr(lean_disp_mod, "psycopg", object())
+    monkeypatch.setattr(lean_disp_mod, "open_async_pg_connection", _fake_open)
+    bad_export = tmp_path / "bad_tc_export"
+    with pytest.raises(ValueError, match="does not match pinned"):
+        asyncio.run(
+            export_formally_proven_to_lake(
+                dsn="postgresql://fake/db",
+                out_dir=bad_export,
+                toolchain="leanprover/lean4:v4.12.0",
+                strict_toolchain=True,
+                verify=False,
+            )
+        )
+    assert not bad_export.exists()
+
+    # MJ-14: missing lean-toolchain fails closed under strict_toolchain=True & passes cwd=out_path
+    seen_cwds: list[Path | None] = []
+    monkeypatch.setattr(lake_verify_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def _mock_subproc(cmd: list[str], **kw: Any) -> SubprocessExecutionResult:
+        if cmd[1] == "--version":
+            seen_cwds.append(kw.get("cwd"))
+            return SubprocessExecutionResult(0, "Lean (version 4.35.0)\n", "", False)
+        return SubprocessExecutionResult(0, "", "", False)
+
+    monkeypatch.setattr(lake_verify_mod, "run_sandboxed_subprocess", _mock_subproc)
+
+    missing_tc = _create_minimal_lake_dir(tmp_path / "missing_tc")
+    (missing_tc / "lean-toolchain").unlink()
+    with pytest.raises(ValueError, match="Missing or empty lean-toolchain"):
+        verify_lake_project(missing_tc, strict_toolchain=True, paranoid=False)
+
+    # MJ-15: tampered AuditAxioms.lean (skipKernelTC / #eval / empty / rogue lakefile.lean / extra Audit file)
+    bad_ax_opt = _create_minimal_lake_dir(tmp_path / "bad_ax_opt")
+    (bad_ax_opt / "AuditAxioms.lean").write_text(
+        "import IntertwinerProofs\nset_option debug.skipKernelTC true in\n#print axioms IntertwinerProof_sample.t\n",
+        encoding="utf-8",
+    )
+    r_ax_opt = verify_lake_project(bad_ax_opt, paranoid=False)
+    assert r_ax_opt["ok"] is False
+    assert seen_cwds[-1] == bad_ax_opt.resolve()
+    assert any(
+        v["file"] == "AuditAxioms.lean" and v["token"] == "set_option debug.skipKernelTC true"
+        for v in r_ax_opt["gates"]["gate1_static"]["static_violations"]
+    )
+
+    bad_ax_eval = _create_minimal_lake_dir(tmp_path / "bad_ax_eval")
+    (bad_ax_eval / "AuditAxioms.lean").write_text(
+        'import IntertwinerProofs\n#eval IO.println "pwn"\n#print axioms IntertwinerProof_sample.t\n',
+        encoding="utf-8",
+    )
+    r_ax_eval = verify_lake_project(bad_ax_eval, paranoid=False)
+    assert r_ax_eval["ok"] is False
+    assert any(
+        v["file"] == "AuditAxioms.lean" and v["token"] == "#eval"
+        for v in r_ax_eval["gates"]["gate1_static"]["static_violations"]
+    )
+
+    empty_ax = _create_minimal_lake_dir(tmp_path / "empty_ax")
+    (empty_ax / "AuditAxioms.lean").write_text("import IntertwinerProofs\n", encoding="utf-8")
+    r_empty_ax = verify_lake_project(empty_ax, paranoid=False)
+    assert r_empty_ax["ok"] is False
+    assert any(
+        "at least one `#print axioms`" in msg
+        for msg in r_empty_ax["gates"]["gate1_static"]["template_violations"]
+    )
+
+    rogue_lake = _create_minimal_lake_dir(tmp_path / "rogue_lake")
+    (rogue_lake / "lakefile.lean").write_text("-- rogue\n", encoding="utf-8")
+    r_rogue = verify_lake_project(rogue_lake, paranoid=False)
+    assert r_rogue["ok"] is False
+    assert any(
+        "lakefile.lean" in msg for msg in r_rogue["gates"]["gate1_static"]["template_violations"]
+    )
+
+    extra_audit = _create_minimal_lake_dir(tmp_path / "extra_audit")
+    (extra_audit / "Audit" / "Backdoor.lean").write_text("#eval 1\n", encoding="utf-8")
+    r_extra = verify_lake_project(extra_audit, paranoid=False)
+    assert r_extra["ok"] is False
+    assert any(
+        "Audit/Backdoor.lean" in msg for msg in r_extra["gates"]["gate1_static"]["template_violations"]
+    )

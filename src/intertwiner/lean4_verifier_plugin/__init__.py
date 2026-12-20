@@ -49,7 +49,6 @@ from .prelude import (
     MAX_PEXPR_SRC_LEN,
 )
 from .security import (
-    APPROVED_LIMITS_HEADER,
     APPROVED_LIMITS_SCOPED_PREFIX,
     APPROVED_MAX_HEARTBEATS,
     APPROVED_MAX_REC_DEPTH,
@@ -68,7 +67,6 @@ from .security import (
 
 __all__ = [
     "ALLOWED_KERNEL_AXIOMS",
-    "APPROVED_LIMITS_HEADER",
     "APPROVED_LIMITS_SCOPED_PREFIX",
     "APPROVED_MAX_HEARTBEATS",
     "APPROVED_MAX_REC_DEPTH",

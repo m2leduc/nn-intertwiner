@@ -201,7 +201,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument(
         "--toolchain",
         default=None,
-        help="Explicit lean-toolchain string (auto-detected from lean --version if omitted)",
+        help="Explicit lean-toolchain string (must match pinned LEAN_TOOLCHAIN unless --no-strict-toolchain is passed; auto-detected if omitted)",
     )
     p_export.add_argument("--limit", type=_positive_int, default=500, help="Max FORMALLY_PROVEN artifacts to export")
     p_export.add_argument(
