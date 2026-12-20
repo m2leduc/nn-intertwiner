@@ -160,6 +160,18 @@ intertwiner worker \
 # Optional: --lake-dir /path/to/lake_project  --no-auto-lean4
 ```
 
+#### Diagnosing failed Lean jobs
+
+Run the [read-only diagnostic](../tools/audit_failed_lean_jobs.sql) from the checkout root with a role that can read the three blackboard tables.
+
+```bash
+psql -X -f tools/audit_failed_lean_jobs.sql "$DSN" > lean_jobs_audit.json
+```
+
+Compare each failed job's timestamps, attempt count and current artifact state with the other jobs and certificates for that target. Certificates refer to the target hash. A shared target alone cannot establish which job produced a certificate. The report omits raw errors, witness bodies and payloads.
+
+An exhausted job can have status `FAILED` with a `TIMEOUT` certificate. `LEAN4_HEARTBEAT_TIMEOUT` indicates a limit on Lean computation. Increasing the wall-clock timeout alone will not change that budget. Check the actual certificate before treating a job failure as a refutation. When replaying, verify the canonical payload hash, rerun the symbolic gate and use the approved Lean settings. A successful offline replay leaves the original database state unchanged.
+
 ### `intertwiner search`
 Runs the 4-arm NO/IO shooting `YukawaOuterSearchController`. Omit `--dsn` to run a zero-database in-memory smoke test.
 ```bash

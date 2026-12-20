@@ -331,6 +331,8 @@ def test_umbrella_sync_and_verify_lake_project_offline_gates(
     assert verify_umbrella_imports(bad_umb) == ["IntertwinerProofs.Proof_sample"]
     r_umb = verify_lake_project(bad_umb, paranoid=True)
     assert r_umb["ok"] is False
+    assert list(r_umb["gates"]) == ["gate1_static"]
+    assert r_umb["elapsed_ms"] >= r_umb["gates"]["gate1_static"]["elapsed_ms"]
     assert r_umb["gates"]["gate1_static"]["missing_umbrella_imports"] == ["IntertwinerProofs.Proof_sample"]
 
     # Gate 1 static scan failure short-circuits before Lake
@@ -344,6 +346,7 @@ def test_umbrella_sync_and_verify_lake_project_offline_gates(
 
     r_blocked = verify_lake_project(good_dir, paranoid=True, allow_no_sandbox=False)
     assert r_blocked["ok"] is False
+    assert r_blocked["elapsed_ms"] >= sum(g["elapsed_ms"] for g in r_blocked["gates"].values())
     assert r_blocked["gates"]["gate4_paranoid"]["status"] == "UNDECIDED_SANDBOX_UNAVAILABLE"
     assert r_blocked["sandbox_disabled"] is False
 
@@ -354,6 +357,7 @@ def test_umbrella_sync_and_verify_lake_project_offline_gates(
 
     r_noparanoid = verify_lake_project(good_dir, paranoid=False)
     assert r_noparanoid["ok"] is True
+    assert "elapsed_ms" not in r_noparanoid["gates"]["gate4_paranoid"]
     assert r_noparanoid["gates"]["gate4_paranoid"]["status"] == "SKIPPED"
 
     # CLI parser & verify-lean command dispatch

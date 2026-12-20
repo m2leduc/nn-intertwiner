@@ -76,6 +76,9 @@ def takagi_factorization(M: np.ndarray, *, deg_tol: float = 1e-10) -> tuple[np.n
     Handles distinct, degenerate, and small-norm (e.g. ~1e-11 GeV) matrices to
     relative FP64 machine precision.
     """
+    # Check before the n=0/1 shortcuts and before M + M.T can broadcast.
+    if M.ndim != 2 or M.shape[0] != M.shape[1]:
+        raise ValueError(f"Takagi factorization requires a square matrix, got shape {M.shape}.")
     n = M.shape[0]
     if n == 0:
         return np.zeros((0, 0), dtype=np.complex128), np.zeros((0,), dtype=np.float64)

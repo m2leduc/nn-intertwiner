@@ -81,6 +81,14 @@ Artifacts promoted to `SYMBOLIC_PASS` can be upgraded to the terminal `FORMALLY_
    - **Gate 4 (Independent Multi-Kernel Replay):** Runs `lake check --paranoid` (`leanchecker-paranoid`, `lean4lean`, `nanoda`, `con-leche`, `con-ron`) by default during export verification (`--no-paranoid` and `--allow-no-sandbox` are explicit flags recorded in `manifest.json`).
 7. **Optional Mathlib Lake Project:** Pass `--lake-dir /path/to/lake_project` to invoke `lake env lean` against a precompiled Mathlib `.olean` cache when formalizing transcendental or manifold theorems.
 
+### Reading a Lake verification report
+
+Run `intertwiner verify-lean "$LAKE_DIR" --json` for an existing export. The same verification fields appear in `manifest.json` after `export-lean --verify`. Each executed gate reports monotonic wall time in `elapsed_ms`. The top-level time also includes toolchain detection and orchestration. A skipped replay has no duration. A failure can prevent later gates from running.
+
+The default `--timeout 180` applies separately to each build, audit or replay subprocess. Gate 3 can run several subprocesses. On timeout the report retains up to the last 2,048 characters of each captured stream in `stdout_tail` and `stderr_tail`. A stream containing a PostgreSQL URI or password assignment is withheld. Buffered output may be empty. Look under `gate3_audit.native_audit` for an auditor timeout and `gate3_audit.axiom_print_timeout` for a cross-check timeout.
+
+Gate 4 maps Lake's display label `Lean paranoid` to `leanchecker-paranoid`. The `Lean default` kernel is separate. A start message yields `OBSERVED`, explicit acceptance yields `PASS`, and rejection or an interaction error yields `FAIL`. Missing evidence yields `NOT_OBSERVED`. The [report parser](../src/intertwiner/lean4_verifier_plugin/lake_reporting.py) examines both streams before truncation. An individual checker can accept before another times out. The gate still fails on timeout. Use the [verifier's](../src/intertwiner/lean4_verifier_plugin/lake_verify.py) overall `ok` field for the result.
+
 ### Universal SINDy Conservation & Symmetry Proofs (`lean4_sindy_conservation/`)
 When Jet-Space SINDy discovers a polynomial vector field $F(x)$ and candidate invariants $h(x)$ (plus optional polynomial symmetry generators $L_a$), the plugin generates universal polymorphic Lean 4 theorems over `{α : Type} [CommRingLaw α]`:
 - **Algebraic $\mathbb{Z} \to \mathbb{R}/\mathbb{Q}$ Lift:** Because `PExpr.norm_sound_ring` proves normal-form equality implies evaluation equality in *every* commutative ring `α`, all emitted conservation, symmetry-commutator, and Lie-closure theorems hold directly over $\mathbb{Z}, \mathbb{Q}, \mathbb{R}, \mathbb{C}$ (purely algebraic Lie-derivative cancellation; analytic ODE existence/uniqueness along trajectories remains outside scope).

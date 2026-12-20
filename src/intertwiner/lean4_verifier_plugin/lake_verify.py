@@ -11,6 +11,7 @@ from typing import Any
 from intertwiner._shared import run_sandboxed_subprocess
 
 from .auditor import LEAN4_PUBLICATION_AUDITOR_SOURCE
+from .lake_reporting import _parse_paranoid_checkers, timed_report, timeout_details
 from .plugin import parse_lean_axioms_and_diagnostics
 from .security import (
     LEAN_TOOLCHAIN,
@@ -23,13 +24,6 @@ from .security import (
 logger = logging.getLogger(__name__)
 
 _LEAN_VER_RE = re.compile(r"version\s+(\d+\.\d+\.\d+(?:-[^\s,)]+)?)")
-_PARANOID_CHECKERS: tuple[str, ...] = (
-    "leanchecker-paranoid",
-    "lean4lean",
-    "nanoda",
-    "con-leche",
-    "con-ron",
-)
 
 
 def _detect_lean_toolchain(lean_binary: str = "lean", *, strict: bool = False) -> str:
@@ -67,6 +61,7 @@ def _detect_lean_toolchain(lean_binary: str = "lean", *, strict: bool = False) -
     return detected
 
 
+@timed_report
 def _run_gate1_static(lake_dir: Path, *, lib_name: str = "IntertwinerProofs") -> dict[str, Any]:
     """Gate 1: comment-stripped static scan + umbrella root import sync."""
     lib_dir = lake_dir / lib_name
@@ -106,6 +101,7 @@ def _run_gate1_static(lake_dir: Path, *, lib_name: str = "IntertwinerProofs") ->
     }
 
 
+@timed_report
 def _run_gate2_build(lake_exe: str, lake_dir: Path, *, timeout_sec: float) -> dict[str, Any]:
     """Gate 2: warnings-as-errors Lake build (`lake --wfail build --no-ansi`)."""
     proc = run_sandboxed_subprocess(
@@ -116,6 +112,7 @@ def _run_gate2_build(lake_exe: str, lake_dir: Path, *, timeout_sec: float) -> di
     if proc.timed_out:
         return {
             "ok": False,
+            **timeout_details(proc),
             "returncode": -1,
             "error": f"`lake --wfail build --no-ansi` timed out after {timeout_sec}s.",
             "diagnostics": [],
@@ -148,6 +145,7 @@ def _extract_last_json_object(stdout: str) -> dict[str, Any] | None:
     return None
 
 
+@timed_report
 def _run_gate3_audit(
     lake_exe: str,
     lake_dir: Path,
@@ -173,6 +171,7 @@ def _run_gate3_audit(
             native_ok = False
             native_result = {
                 "ok": False,
+                **(timeout_details(b_proc) if b_proc.timed_out else {}),
                 "returncode": -1 if b_proc.timed_out else b_proc.returncode,
                 "error": (
                     f"`lake --wfail build publication_audit` timed out after {timeout_sec}s."
@@ -190,6 +189,7 @@ def _run_gate3_audit(
                 native_ok = False
                 native_result = {
                     "ok": False,
+                    **timeout_details(run_proc),
                     "returncode": -1,
                     "error": f"`lake exe publication_audit` timed out after {timeout_sec}s.",
                 }
@@ -223,6 +223,7 @@ def _run_gate3_audit(
     missing: tuple[str, ...] = ()
     diags: list[dict[str, Any]] = []
     crosscheck_rc: int | None = None
+    crosscheck_timeout: dict[str, str] | None = None
 
     if audit_axioms_file.is_file():
         ax_proc = run_sandboxed_subprocess(
@@ -231,7 +232,7 @@ def _run_gate3_audit(
             timeout_sec=timeout_sec,
         )
         if ax_proc.timed_out:
-            crosscheck_ok = False
+            crosscheck_timeout = timeout_details(ax_proc)
             diags = [{"severity": "error", "message": f"AuditAxioms.lean timed out after {timeout_sec}s."}]
         else:
             crosscheck_rc = ax_proc.returncode
@@ -277,6 +278,7 @@ def _run_gate3_audit(
     return {
         "ok": native_ok and crosscheck_ok and verified_count > 0 and not merged_forbidden and not missing,
         "native_audit": native_result,
+        **({"axiom_print_timeout": crosscheck_timeout} if crosscheck_timeout else {}),
         "axiom_print_returncode": crosscheck_rc,
         "verified_theorems_count": verified_count,
         "axiom_print_theorems_count": len(found_ax),
@@ -287,23 +289,7 @@ def _run_gate3_audit(
     }
 
 
-def _parse_paranoid_checkers(combined_output: str, *, overall_ok: bool) -> dict[str, str]:
-    statuses: dict[str, str] = {}
-    lower = combined_output.lower()
-    for checker in _PARANOID_CHECKERS:
-        if checker in lower:
-            if overall_ok:
-                statuses[checker] = "PASS"
-            else:
-                # Inspect lines mentioning this checker
-                lines = [ln for ln in lower.splitlines() if checker in ln]
-                failed = any("error" in ln or "fail" in ln for ln in lines)
-                statuses[checker] = "FAIL" if failed else "OBSERVED"
-        else:
-            statuses[checker] = "NOT_OBSERVED"
-    return statuses
-
-
+@timed_report
 def _run_gate4_paranoid(
     lake_exe: str,
     lake_dir: Path,
@@ -316,17 +302,17 @@ def _run_gate4_paranoid(
     if allow_no_sandbox:
         cmd.append("--inadvisably-no-sandbox")
     proc = run_sandboxed_subprocess(cmd, cwd=lake_dir, timeout_sec=timeout_sec)
+    combined = f"{proc.stdout}\n{proc.stderr}"
     if proc.timed_out:
         return {
             "ok": False,
-            "status": "TIMEOUT",
+            **timeout_details(proc),
             "sandbox_disabled": allow_no_sandbox,
             "returncode": -1,
             "error": f"`{' '.join(cmd[1:])}` timed out after {timeout_sec}s.",
-            "checkers": {},
+            "checkers": _parse_paranoid_checkers(combined, overall_ok=False),
         }
 
-    combined = f"{proc.stdout}\n{proc.stderr}"
     lower = combined.lower()
     is_bwrap_blocked = (
         not allow_no_sandbox
@@ -363,6 +349,7 @@ def _run_gate4_paranoid(
     }
 
 
+@timed_report
 def verify_lake_project(
     lake_dir: str | Path,
     *,

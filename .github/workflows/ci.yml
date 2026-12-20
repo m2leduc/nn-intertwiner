@@ -52,11 +52,11 @@ jobs:
       - name: Run full offline pytest suite with branch coverage
         run: pytest -v --cov=src/intertwiner --cov-branch --cov-report=term-missing:skip-covered --cov-report=xml --cov-fail-under=75
 
-      - name: Exercise optional review tools over stdio and Z3
+      - name: Exercise optional MCP, Z3 and matrix contracts
         run: |
-          python -m pip install -e ".[review]"
-          python -c "import mcp, z3"
-          pytest -v tests/tools/test_physics_review_mcp.py tests/tools/test_gate_predicates.py
+          python -m pip install -e ".[review,matrix-checks]"
+          python -c "import beartype, jaxtyping, mcp, z3"
+          pytest -v tests/tools/test_physics_review_mcp.py tests/tools/test_gate_predicates.py tests/tools/test_matrix_contracts.py tests/tools/test_benchmark_matrix_contracts.py
 
       - name: Upload coverage report artifact
         if: always()

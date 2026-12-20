@@ -31,6 +31,10 @@ Use up to eight ASCII identifiers beginning with a letter. Expressions accept in
 
 SMT uses binary prefix arrays with Int or Real variables, integer constants, arithmetic `+ - * %`, comparisons `= < <= > >=` and Boolean `and or implies`. Check implication premises for satisfiability separately. The solver has two seconds. Each server call runs in a separate worker with an eight-second timeout, extended to 25 seconds for GAP.
 
+## Checking matrix contracts
+
+The [Takagi pilot](matrix-contracts.md) provides opt-in NumPy and PyTorch shape and dtype checks, negative controls, gradient tests and CPU overhead measurements. Use it to review a new caller. Check reconstruction, unitarity and mass ordering independently.
+
 ## Checking nullable gates
 
 Run `.venv/bin/pytest -q tests/tools/test_gate_predicates.py` with the review extra installed. The [Z3 tests](../tests/tools/test_gate_predicates.py) model grant presence, bridge endpoint and check shape, and algebraic anomaly declarations. Each compares the modeled acceptance predicate with the intended rule, checks that both acceptance and rejection are reachable, and requires a counterexample for a weakened guard. A solver timeout or unknown result fails the test. CI runs these tests after installing the optional review dependencies.

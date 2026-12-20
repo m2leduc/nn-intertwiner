@@ -32,6 +32,7 @@ sindy = [
 topology = [
     "ripser>=0.6",
 ]
+matrix-checks = ["jaxtyping>=0.3.11,<0.4", "beartype>=0.23.1,<0.24"]
 review = ["mcp>=1.12,<2", "z3-solver>=4.13"]
 dev = [
     "pytest>=8.2",

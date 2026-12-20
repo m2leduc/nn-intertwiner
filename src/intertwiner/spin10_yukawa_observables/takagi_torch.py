@@ -322,6 +322,15 @@ def _takagi_ascending(M: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
       - When autograd is disabled (evaluation), delegates to exact `takagi_factorization`.
       - When autograd is enabled (differentiable optimization), runs `_TakagiAutogradFunction`.
     """
+    if M.ndim < 2 or M.shape[-2] != M.shape[-1]:
+        raise ValueError(f"Takagi factorization requires square matrices, got shape {tuple(M.shape)}.")
+    if M.numel() == 0:
+        # No slices to stack or diagonalize. Preserve batch axes and the autograd connection.
+        empty = M.to(torch.complex128)
+        return empty, empty.diagonal(dim1=-2, dim2=-1).real
+    # The phase alignment and backward pass use complex FP64 even for real inputs.
+    if M.dtype != torch.complex128:
+        M = M.to(torch.complex128)
     M_sym = 0.5 * (M + M.transpose(-1, -2))
     if not torch.is_grad_enabled() or not M_sym.requires_grad:
         return _takagi_exact_batch(M_sym)
@@ -339,6 +348,10 @@ def _takagi_neutrino_ordered(
       - NO: (s_0, s_1, s_2) -> (m_1, m_2, m_3) with m_1 <= m_2 <= m_3.
       - IO: permute ascending Takagi by [1, 2, 0] -> (s_1, s_2, s_0) = (m_1, m_2, m_3).
     """
+    if ordering not in ("NO", "IO"):
+        raise ValueError(f"ordering must be 'NO' or 'IO', got {ordering!r}.")
+    if M_nu.shape[-2:] != (3, 3):
+        raise ValueError(f"Expected neutrino matrices of shape (..., 3, 3), got {tuple(M_nu.shape)}.")
     U_asc, s_asc = _takagi_ascending(M_nu)
     if ordering == "NO":
         return U_asc, s_asc
