@@ -167,7 +167,7 @@ def test_sm_nusm_1loop_and_2loop_gauge_quartic_yukawa_weinberg(seed: int) -> Non
     np.testing.assert_allclose(p1[8] / INV_16PI2, ref.bMR_1, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(p1[9] / INV_16PI2, ref.bWnu_1, rtol=1e-13, atol=1e-13)
 
-    # 2-loop exact checks (gauge, Higgs quartic, and all 4 non-commuting 3x3 Yukawa matrices)
+    # 2-loop exact checks (gauge, Higgs quartic, all 4 Yukawas, and heavy RHN Majorana mass)
     assert (p2[0] - p1[0]) / INV_16PI2_SQ == pytest.approx(ref.b1_2, rel=1e-12, abs=1e-12)
     assert (p2[1] - p1[1]) / INV_16PI2_SQ == pytest.approx(ref.b2_2, rel=1e-12, abs=1e-12)
     assert (p2[2] - p1[2]) / INV_16PI2_SQ == pytest.approx(ref.b3_2, rel=1e-12, abs=1e-12)
@@ -176,6 +176,7 @@ def test_sm_nusm_1loop_and_2loop_gauge_quartic_yukawa_weinberg(seed: int) -> Non
     np.testing.assert_allclose((p2[5] - p1[5]) / INV_16PI2_SQ, ref.bYd_2, rtol=1e-10, atol=1e-10)
     np.testing.assert_allclose((p2[6] - p1[6]) / INV_16PI2_SQ, ref.bYe_2, rtol=1e-10, atol=1e-10)
     np.testing.assert_allclose((p2[7] - p1[7]) / INV_16PI2_SQ, ref.bYnu_2, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose((p2[8] - p1[8]) / INV_16PI2_SQ, ref.bMR_2, rtol=1e-11, atol=1e-11)
 
 
 def test_sympy_buttazzo_quartic_exact_rationals() -> None:
@@ -195,8 +196,8 @@ def test_sympy_buttazzo_quartic_exact_rationals() -> None:
     }
 
 
-def test_sm_nusm_2loop_majorana_mass_pure_yukawa_and_isolated_gauge_discrepancy() -> None:
-    """Verify pure-Yukawa bMR_2 is exact and isolate the exact rge.py:235 gauge-Yukawa discrepancy."""
+def test_sm_nusm_2loop_majorana_mass_exact_msbar_and_negative_control() -> None:
+    """Verify exact MSbar bMR_2 (51/40 g1^2 + 51/8 g2^2) and reject old (3/4, 15/4) defect."""
     rng = np.random.default_rng(314)
     yu, yd, ye, ynu = (_rand_cmat(rng) for _ in range(4))
     mr, wnu = _rand_csym(rng), _rand_csym(rng)
@@ -211,8 +212,7 @@ def test_sm_nusm_2loop_majorana_mass_pure_yukawa_and_isolated_gauge_discrepancy(
     ref0 = derive_sm_nusm_betas(yu, yd, ye, ynu, mr, wnu, 0.13, 0.0, 0.0, 0.0)
     np.testing.assert_allclose((p2_0[8] - p1_0[8]) / INV_16PI2_SQ, ref0.bMR_2, rtol=1e-12, atol=1e-12)
 
-    # 2. With nonzero gauge couplings, the ENTIRE residual between exact MSbar and rge.py:235
-    #    is isolated to ((51/40 - 3/4) g1^2 + (51/8 - 15/4) g2^2) R_nu = ((21/40) g1^2 + (21/8) g2^2) R_nu.
+    # 2. Full gauged MSbar bMR_2 matches exact MV II to 1e-11
     g1, g2, g3, lam = 0.461, 0.652, 1.184, 0.129
     st = CoupledRGState(
         scale_log_mu=0.0, g1=g1, g2=g2, g3=g3, lam=lam,
@@ -222,34 +222,13 @@ def test_sm_nusm_2loop_majorana_mass_pure_yukawa_and_isolated_gauge_discrepancy(
     p2 = compute_coupled_betas(st, loop_order=2)
     ref = derive_sm_nusm_betas(yu, yd, ye, ynu, mr, wnu, lam, g1, g2, g3)
     bmr2_prod = (p2[8] - p1[8]) / INV_16PI2_SQ
+    np.testing.assert_allclose(bmr2_prod, ref.bMR_2, rtol=1e-11, atol=1e-11)
 
+    # 3. Negative control: the old Landau-gauge-only (3/4, 15/4) formula misses (21/40 g1^2 + 21/8 g2^2)
     rnu = ynu.conj().T @ ynu
     d_gam = ((21.0 / 40.0) * g1 * g1 + (21.0 / 8.0) * g2 * g2) * rnu
-    expected_discrepancy = d_gam.T @ mr + mr @ d_gam
-    np.testing.assert_allclose(ref.bMR_2 - bmr2_prod, expected_discrepancy, rtol=1e-12, atol=1e-12)
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "CP-9 fail-safe finding awaiting user approval: rge.py:235 uses (3/4 g1^2 + 15/4 g2^2) R_nu "
-        "instead of exact MSbar (51/40 g1^2 + 51/8 g2^2) R_nu (see docs/rge-symbolic-audit.md)."
-    ),
-)
-def test_sm_nusm_2loop_majorana_mass_exact_msbar() -> None:
-    """Strict xfail until rge.py:235 is approved and patched to (51/40 g1^2 + 51/8 g2^2)."""
-    rng = np.random.default_rng(314)
-    yu, yd, ye, ynu = (_rand_cmat(rng) for _ in range(4))
-    mr, wnu = _rand_csym(rng), _rand_csym(rng)
-    g1, g2, g3, lam = 0.461, 0.652, 1.184, 0.129
-    st = CoupledRGState(
-        scale_log_mu=0.0, g1=g1, g2=g2, g3=g3, lam=lam,
-        Y_u=yu, Y_d=yd, Y_e=ye, Y_nu=ynu, M_R=mr, W_nu=wnu,
-    )
-    p1 = compute_coupled_betas(st, loop_order=1)
-    p2 = compute_coupled_betas(st, loop_order=2)
-    ref = derive_sm_nusm_betas(yu, yd, ye, ynu, mr, wnu, lam, g1, g2, g3)
-    np.testing.assert_allclose((p2[8] - p1[8]) / INV_16PI2_SQ, ref.bMR_2, rtol=1e-11, atol=1e-11)
+    bmr2_old_bug = bmr2_prod - (d_gam.T @ mr + mr @ d_gam)
+    assert float(np.linalg.norm(bmr2_old_bug - ref.bMR_2)) > 1e-2
 
 
 @pytest.mark.parametrize("has_delta_l", [False, True])

@@ -215,7 +215,12 @@ def test_coupled_2loop_analytic_beta_lambda_and_neutrino_sector() -> None:
     b1_nu = compute_coupled_betas(st_nu, loop_order=1)
     b2_nu = compute_coupled_betas(st_nu, loop_order=2)
     bmr2_num = float(np.real((b2_nu[8][2, 2] - b1_nu[8][2, 2]) / INV_16PI2_SQ))
-    bmr2_ref = (0.5 * ynu**4 - 3.5 * ytau**2 * ynu**2 + 1.5 * g1**2 * ynu**2 + 7.5 * g2**2 * ynu**2) * m3
+    bmr2_ref = (
+        0.5 * ynu**4
+        - 3.5 * ytau**2 * ynu**2
+        + (51.0 / 20.0) * g1**2 * ynu**2
+        + (51.0 / 4.0) * g2**2 * ynu**2
+    ) * m3
     assert bmr2_num == pytest.approx(bmr2_ref, rel=1e-12, abs=0.0)
     bynu2_num = float(np.real((b2_nu[7][2, 2] - b1_nu[7][2, 2]) / (INV_16PI2_SQ * ynu)))
     bynu2_ref = (

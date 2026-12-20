@@ -58,18 +58,18 @@ Before auditing production code, `mv_engine.py` is self-certified on five indepe
 | SM+$\nu$SM 2-loop Yukawas (`bYu_2..bYnu_2`, 60+ terms incl. non-commuting $H_u H_d$) | `rge.py:123-193` | **EXACT MATCH** | $\le 10^{-10}$ |
 | SM+$\nu$SM 2-loop Higgs quartic (`blam_2`, all 33 terms) | `rge.py:196-224` | **EXACT MATCH** | $\le 10^{-11}$ |
 | SM+$\nu$SM 2-loop `bMR_2` pure-Yukawa terms | `rge.py:232-237` | **EXACT MATCH** | $\le 10^{-12}$ |
-| SM+$\nu$SM 2-loop `bMR_2` gauge–Yukawa terms | `rge.py:235` | **DISCREPANCY FOUND** (see below) | Isolated exact diff |
+| SM+$\nu$SM 2-loop `bMR_2` gauge–Yukawa terms | `rge.py:235` | **RECTIFIED & EXACT MATCH** (see below) | $\le 10^{-11}$ |
 | Stage-1 LR (`LR_3221`/`LR_3221D`, `has_delta_l` $\in \{\text{F},\text{T}\}$) | `stage1_rge.py:58-137` | **EXACT MATCH** (`bYq1..bfL, Y4`) | $\le 10^{-12}$ |
 | Stage-1 PS (`PS_422`/`PS_422D`, all 4 $(\Sigma_{15}, \Delta_L)$ configs) | `stage1_rge.py:140-236` | **EXACT MATCH** (`bY1..bfL, Y4`) | $\le 10^{-11}$ |
 
-## Confirmed Discrepancy: 2-Loop Gauge–Yukawa Term in `bMR_2` (`rge.py:235`)
+## Confirmed & Rectified Discrepancy: 2-Loop Gauge–Yukawa Term in `bMR_2` (`rge.py:235`)
 
-> [!IMPORTANT]
-> Per the CP-9 fail-safe rule, `src/intertwiner/rg_gauge_yukawa/rge.py` has **not** been silently patched. This finding is reported here and tracked by a strict `xfail` test (`test_sm_nusm_2loop_majorana_mass_exact_msbar`) awaiting explicit user approval.
+> [!NOTE]
+> Detected during the CP-9 audit, reported with its full numerical impact before modification per the CP-9 fail-safe rule, and subsequently rectified in [`src/intertwiner/rg_gauge_yukawa/rge.py:235`](../src/intertwiner/rg_gauge_yukawa/rge.py#L235) and [`tests/rg_cosmo/test_rg_flow.py:218`](../tests/rg_cosmo/test_rg_flow.py#L218) after explicit user approval.
 
 ### Exact term & derivation
 
-In [`src/intertwiner/rg_gauge_yukawa/rge.py:232-237`](../src/intertwiner/rg_gauge_yukawa/rge.py#L232-L237):
+Prior to rectification, [`src/intertwiner/rg_gauge_yukawa/rge.py:232-237`](../src/intertwiner/rg_gauge_yukawa/rge.py#L232-L237) contained:
 
 ```python
 gam2_nuR = (
@@ -82,13 +82,13 @@ bMR_2 = gam2_nuR.T @ MR + MR @ gam2_nuR + 4.0 * (Rnu.T @ MR @ Rnu)
 
 - **Pure-Yukawa terms** (`-1/4 Rnu^2`, `-1/4 Ynu^dag He Ynu`, `-3/2 T Rnu`, `+4 Rnu^T MR Rnu`): **all 4 exact.**
 - **Gauge–Yukawa term in `gam2_nuR`:**
-  - **Current production (`rge.py:235`):**
+  - **Pre-fix (`rge.py:235`):**
     $$\left(\frac{3}{4} g_1^2 + \frac{15}{4} g_2^2\right) R_\nu = \frac{5}{2} \cdot 2 C_2(L_L)\, R_\nu = (0.75\, g_1^2 + 3.75\, g_2^2) R_\nu$$
-  - **Exact $\overline{\text{MS}}$ result** (Machacek–Vaughn II, Nucl. Phys. B236 (1984) 221; Luo–Wang–Xiao, PRD 67, 065019 (2003); Ibarra–Strobl–Toma, PRD 102, 055011 (2020), Eq. 7; and independently proved by Oracle #3 above):
+  - **Rectified exact $\overline{\text{MS}}$ result** (Machacek–Vaughn II, Nucl. Phys. B236 (1984) 221; Luo–Wang–Xiao, PRD 67, 065019 (2003); Ibarra–Strobl–Toma, PRD 102, 055011 (2020), Eq. 7; and independently proved by Oracle #3 above):
     $$\frac{17}{4} \cdot 2 C_2(L_L)\, R_\nu = \frac{17}{2} \left(\frac{3}{20} g_1^2 + \frac{3}{4} g_2^2\right) R_\nu = \mathbf{\left(\frac{51}{40} g_1^2 + \frac{51}{8} g_2^2\right) R_\nu} = (1.275\, g_1^2 + 6.375\, g_2^2) R_\nu$$
     (For diagonal $M_R$, $\beta^{(2)}_{M_R} = \gamma_2^T M_R + M_R \gamma_2 + \dots$ yields $\left(\frac{51}{20} g_1^2 + \frac{51}{4} g_2^2\right) R_\nu M_R$, or $\left(\frac{17}{4} g'^2 + \frac{51}{4} g_2^2\right) R_\nu M_R$ in hypercharge $g'$ normalization.)
-  - **Exact discrepancy:** Missing $+\left(\frac{21}{40} g_1^2 + \frac{21}{8} g_2^2\right) R_\nu = \frac{7}{4} \cdot 2 C_2(L_L) R_\nu$ in `gam2_nuR`.
-  - **Root cause:** The production formula retained only the bare Landau-gauge $+\frac{5}{2} Y_2^F(F)$ fermion anomalous-dimension contribution (`(5/2) * 2 * (3/20 g1^2 + 3/4 g2^2) = 3/4 g1^2 + 15/4 g2^2`) and omitted the $+\frac{1}{4} Y_2^F(F) + \frac{3}{2} C_2(S)_{bc} Y^b Y^{c\dagger}$ gauge-vertex and internal-scalar-Casimir contributions.
+  - **Exact discrepancy fixed:** $+\left(\frac{21}{40} g_1^2 + \frac{21}{8} g_2^2\right) R_\nu = \frac{7}{4} \cdot 2 C_2(L_L) R_\nu$ in `gam2_nuR`.
+  - **Root cause:** The original transcription retained only the bare Landau-gauge $+\frac{5}{2} Y_2^F(F)$ fermion anomalous-dimension contribution (`(5/2) * 2 * (3/20 g1^2 + 3/4 g2^2) = 3/4 g1^2 + 15/4 g2^2`) and omitted the $+\frac{1}{4} Y_2^F(F) + \frac{3}{2} C_2(S)_{bc} Y^b Y^{c\dagger}$ gauge-vertex and internal-scalar-Casimir contributions.
 
 ### Measured numerical impact on Spin(10) observables
 

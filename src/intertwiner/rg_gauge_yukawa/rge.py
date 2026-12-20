@@ -223,16 +223,16 @@ def compute_coupled_betas(
         + (-(9.0 / 100.0) * g1_4 - (3.0 / 10.0) * g1_2 * g2_2 - 0.75 * g2_4) * tr_Hnu
     )
 
-    # 5. Exact 2-loop heavy RHN Majorana mass (Machacek-Vaughn 1984 Eq. 3.7-3.8 /
-    #    Luo-Wang-Xiao 2003 / Ibarra-Strobl-Toma 2020):
+    # 5. Exact 2-loop heavy RHN Majorana mass (Machacek-Vaughn 1984 /
+    #    Luo-Wang-Xiao 2003 / Ibarra-Strobl-Toma PRD 102, 055011, 2020):
     #    gamma_2(nu^c) = -(1/4) R_nu^2 - (1/4) Y_nu^dag H_e Y_nu
-    #                    + (-(3/2) T + (3/4) g1^2 + (15/4) g2^2) R_nu
+    #                    + (-(3/2) T + (51/40) g1^2 + (51/8) g2^2) R_nu
     #    plus 1PI crossed-Higgs box term +4 R_nu^T M_R R_nu
     if n_R > 0:
         gam2_nuR = (
             -0.25 * (Rnu @ Rnu)
             - 0.25 * (Ynu.conj().T @ He @ Ynu)
-            + (-1.5 * T + 0.75 * g1_2 + (15.0 / 4.0) * g2_2) * Rnu
+            + (-1.5 * T + (51.0 / 40.0) * g1_2 + (51.0 / 8.0) * g2_2) * Rnu
         )
         bMR_2 = gam2_nuR.T @ MR + MR @ gam2_nuR + 4.0 * (Rnu.T @ MR @ Rnu)
     else:
