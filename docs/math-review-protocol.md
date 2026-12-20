@@ -33,7 +33,7 @@ SMT uses binary prefix arrays with Int or Real variables, integer constants, ari
 
 ## Checking matrix contracts
 
-The [Takagi pilot](matrix-contracts.md) provides opt-in NumPy and PyTorch shape and dtype checks, negative controls, gradient tests and CPU overhead measurements. Use it to review a new caller. Check reconstruction, unitarity and mass ordering independently.
+Use the [production Takagi contracts](matrix-contracts.md) when adding NumPy or PyTorch callers. Test a low-precision input before any cast and a malformed shape that would otherwise broadcast. Check reconstruction, unitarity and mass ordering independently.
 
 ## Checking nullable gates
 

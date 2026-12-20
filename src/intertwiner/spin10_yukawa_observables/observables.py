@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import torch
 
 from .benchmarks import ExtractedMassMatrices, GUTTargetBenchmarks, NeutrinoOrdering
+from .takagi_contract import checked_neutrino_takagi
 from .takagi_torch import (
     _io_perm_tensor,
     _svd_ascending,
@@ -113,11 +114,13 @@ def compute_flavor_observables(
     ordering: NeutrinoOrdering = "NO",
 ) -> FlavorObservables:
     """Compute all 18+ flavor & seesaw observables in exact PDG NO or IO convention."""
+    if masses.M_nu_light_ev.shape != masses.M_e.shape:
+        raise ValueError("Light neutrino and charged lepton matrices must have identical batch and matrix shapes.")
+    U_nu, m_nu = checked_neutrino_takagi(masses.M_nu_light_ev, ordering)
     # Single stacked SVD across (M_u, M_d, M_e) avoids 3 separate batched SVD kernel launches
     U_ude, m_ude = _svd_ascending(torch.stack((masses.M_u, masses.M_d, masses.M_e), dim=0))
     U_u, U_d, U_e = U_ude[0], U_ude[1], U_ude[2]
     m_u, m_d, m_e = m_ude[0], m_ude[1], m_ude[2]
-    U_nu, m_nu = _takagi_neutrino_ordered(masses.M_nu_light_ev, ordering)
     m_R = masses.m_R_sv if masses.m_R_sv is not None else _svd_ascending(masses.M_R)[1]
 
     V_ckm = torch.matmul(U_u.transpose(-1, -2), U_d.conj())

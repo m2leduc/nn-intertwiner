@@ -43,6 +43,28 @@ docker compose up -d postgres
 TORCH_INDEX_URL=https://download.pytorch.org/whl/cu128 docker compose build
 ```
 
+### Checking the local CUDA runtime
+
+Run this from the checkout root after changing PyTorch or CUDA packages. It checks the virtual environment and exercises a complex FP64 factorization on the GPU. Device discovery alone can succeed even when the first tensor allocation fails.
+
+```bash
+uv pip check --python .venv/bin/python
+.venv/bin/python - <<'PY'
+import torch
+from intertwiner.spin10_yukawa_observables.takagi_torch import _takagi_neutrino_ordered
+
+print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name())
+matrix = torch.diag(torch.tensor([1j, 2, 3], device="cuda", dtype=torch.complex128)).requires_grad_()
+_, masses = _takagi_neutrino_ordered(matrix, "NO")
+masses.square().sum().backward()
+torch.cuda.synchronize()
+torch.testing.assert_close(matrix.grad, 2 * matrix)
+print(masses.detach())
+PY
+```
+
+For the [tested CUDA 13.2 environment](matrix-contracts.md#cuda-reference-and-rollout-decision), PyTorch loaded `libcudart.so.13` from `nvidia/cu13/lib`. That same directory supplied `libcufft.so.12`, `libcusolver.so.12` and `libcusparse.so.12`. Those component versions match the installed CUDA 13 dependencies. A `.so.12` suffix alone is insufficient evidence of a second CUDA runtime. The optional Docker build index above applies only to the container.
+
 ### Local GPU + Docker PostgreSQL Runbook
 
 With PostgreSQL running via `sudo docker compose up -d postgres` (using the default `docker-compose.yml` DSN `postgresql://blackboard:blackboard_dev@127.0.0.1:5432/physics_blackboard`), activate Lean 4 once if installed via `elan`:

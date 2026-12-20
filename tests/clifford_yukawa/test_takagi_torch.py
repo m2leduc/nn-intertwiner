@@ -4,8 +4,13 @@ from typing import cast
 
 import pytest
 import torch
+from jaxtyping import TypeCheckError
 
-from intertwiner.spin10_yukawa_observables import NeutrinoOrdering
+from intertwiner.spin10_yukawa_observables import (
+    ExtractedMassMatrices,
+    NeutrinoOrdering,
+    compute_flavor_observables,
+)
 from intertwiner.spin10_yukawa_observables.takagi_torch import _takagi_ascending, _takagi_neutrino_ordered
 
 
@@ -59,3 +64,25 @@ def test_empty_neutrino_batch_preserves_axes_and_autograd() -> None:
     assert (u.shape, masses.shape) == ((2, 0, 3, 3), (2, 0, 3))
     (grad,) = torch.autograd.grad(masses.sum(), matrix)
     assert grad.shape == matrix.shape
+
+
+def _observable_input(light: torch.Tensor) -> ExtractedMassMatrices:
+    matrix = torch.diag(torch.tensor([1, 2, 4], dtype=torch.complex128)).expand(2, 3, 3)
+    return ExtractedMassMatrices(
+        M_u=matrix, M_d=matrix, M_e=matrix, M_nu_D=matrix, M_R=matrix,
+        M_L=torch.zeros_like(matrix), M_nu_light_ev=light,
+        color_universality_err=torch.zeros(2, dtype=torch.float64),
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_flavor_observables_reject_rounded_neutrino_matrices(dtype: torch.dtype) -> None:
+    masses = _observable_input(torch.eye(3, dtype=dtype).expand(2, 3, 3))
+    with pytest.raises(TypeCheckError, match="parameters"):
+        compute_flavor_observables(masses)
+
+
+def test_flavor_observables_reject_silent_batch_broadcast() -> None:
+    masses = _observable_input(torch.eye(3, dtype=torch.complex128).expand(1, 3, 3))
+    with pytest.raises(ValueError, match="identical batch and matrix shapes"):
+        compute_flavor_observables(masses)

@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from intertwiner._contracts import GUTYukawaBoundaryExport
-from intertwiner.rg_gauge_yukawa import takagi_factorization
+from intertwiner.rg_gauge_yukawa.takagi_contract import checked_takagi, require_majorana_matrix
 from intertwiner.spin10_yukawa_observables import (
     BatchedSpin10YukawaTexture,
     DifferentiableSpin10MassExtractor,
@@ -17,10 +17,6 @@ from intertwiner.spin10_yukawa_observables import (
     NeutrinoOrdering,
     TextureMode,
 )
-
-# =============================================================================
-# PART B: Amortized Spin(10) Yukawa Forward-Inverse Generator & Flow Prior
-# =============================================================================
 
 LEGACY_CONDITION_DIM = 20
 CONDITION_DIM = 24
@@ -273,6 +269,7 @@ def invert_m1_boundary_to_theta(
     """
     if codec.mode != "M1_10_126":
         return None
+    require_majorana_matrix(boundary.M_R_gev, "M_R_gev")
     if float(np.linalg.norm(boundary.M_R_gev)) < 1e-12:
         return None
 
@@ -297,7 +294,7 @@ def invert_m1_boundary_to_theta(
 
     # Exact Takagi rotation putting M_R / k_126R into positive diagonal form
     C_R = 0.5 * ((M_R / k["k_126R"]) + (M_R / k["k_126R"]).T)
-    U_tak, m_diag = takagi_factorization(C_R)
+    U_tak, m_diag = checked_takagi(C_R)
     if float(m_diag[0]) <= 1e-30:
         return None
 

@@ -15,10 +15,12 @@ if TYPE_CHECKING:
     from .batched_texture import BatchedSpin10YukawaTexture
     from .extractor import DifferentiableSpin10MassExtractor
     from .observables import FlavorObservables, compute_flavor_observables, compute_gut_chi2_loss
+    from .takagi_contract import checked_neutrino_takagi
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "BatchedSpin10YukawaTexture": (".batched_texture", "BatchedSpin10YukawaTexture"),
     "DifferentiableSpin10MassExtractor": (".extractor", "DifferentiableSpin10MassExtractor"),
+    "checked_neutrino_takagi": (".takagi_contract", "checked_neutrino_takagi"),
     "FlavorObservables": (".observables", "FlavorObservables"),
     "compute_flavor_observables": (".observables", "compute_flavor_observables"),
     "compute_gut_chi2_loss": (".observables", "compute_gut_chi2_loss"),
@@ -44,6 +46,7 @@ __all__ = [
     "NUFIT60_PRESETS",
     "NeutrinoOrdering",
     "TextureMode",
+    "checked_neutrino_takagi",
     "compute_flavor_observables",
     "compute_gut_chi2_loss",
 ]

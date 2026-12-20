@@ -17,6 +17,7 @@ from intertwiner.rg_gauge_yukawa import (
     _integrate_segment_fp64,
     extract_low_energy_observables,
 )
+from intertwiner.rg_gauge_yukawa.takagi_contract import symmetric_majorana_matrix
 
 from .models import M_Z_GEV, SUPER_K_TAU_E_PI0_YR, IntermediateChain
 from .proton_decay import ProtonDecayReport, compute_proton_decay_e_pi0
@@ -330,7 +331,7 @@ def run_two_stage_coupled_gut_to_ir_rg(
             else float("nan")
         )
         if (not unif.is_hierarchy_physical) or (t_mi >= t_gut) or (t_mz >= t_mi):
-            M_L_sym = 0.5 * (boundary.M_L_gev + boundary.M_L_gev.T).astype(np.complex128)
+            M_L_sym = symmetric_majorana_matrix(boundary.M_L_gev, "M_L_gev")
             fallback = CoupledRGState(
                 scale_log_mu=t_gut if math.isfinite(t_gut) else 0.0,
                 g1=unif.g_gut,
@@ -341,7 +342,7 @@ def run_two_stage_coupled_gut_to_ir_rg(
                 Y_d=boundary.Y_d.astype(np.complex128).copy(),
                 Y_e=boundary.Y_e.astype(np.complex128).copy(),
                 Y_nu=boundary.Y_nu.astype(np.complex128).copy(),
-                M_R=0.5 * (boundary.M_R_gev + boundary.M_R_gev.T).astype(np.complex128),
+                M_R=symmetric_majorana_matrix(boundary.M_R_gev, "M_R_gev"),
                 W_nu=-M_L_sym / (boundary.v_ew_gev ** 2),
             )
             all_states, thresholds, cur_state, hit_landau = [fallback], [], fallback, True

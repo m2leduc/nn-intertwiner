@@ -67,7 +67,7 @@ def _fit(
     device = extractor.device
     calls: Counter[str] = Counter()
     numpy_solver = checked_takagi if checked else takagi_factorization
-    torch_solver = checked_neutrino_takagi if checked else observables._takagi_neutrino_ordered
+    torch_solver = checked_neutrino_takagi if checked else takagi_torch._takagi_neutrino_ordered
 
     def numpy_call(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         calls["numpy"] += 1
@@ -79,8 +79,8 @@ def _fit(
         return torch_solver(matrix, ordering)
 
     with (
-        patch.object(takagi_torch, "takagi_factorization", numpy_call),
-        patch.object(observables, "_takagi_neutrino_ordered", torch_call),
+        patch.object(takagi_torch, "checked_takagi", numpy_call),
+        patch.object(observables, "checked_neutrino_takagi", torch_call),
     ):
         if device.type == "cuda":
             torch.cuda.synchronize(device)

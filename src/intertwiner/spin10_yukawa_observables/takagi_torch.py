@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from intertwiner.rg_gauge_yukawa import takagi_factorization
+from intertwiner.rg_gauge_yukawa import checked_takagi
 
 from .benchmarks import NeutrinoOrdering
 
@@ -33,7 +33,7 @@ def _takagi_exact_batch(M_sym: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     u_list = []
     s_list = []
     for idx in range(flat.shape[0]):
-        u_np, s_np = takagi_factorization(flat[idx])
+        u_np, s_np = checked_takagi(flat[idx])
         u_list.append(u_np)
         s_list.append(s_np)
     u_out = torch.from_numpy(np.stack(u_list, axis=0)).to(

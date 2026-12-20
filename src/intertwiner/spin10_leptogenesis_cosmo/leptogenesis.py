@@ -6,7 +6,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from intertwiner._contracts import GUTYukawaBoundaryExport
-from intertwiner.rg_gauge_yukawa import CoupledRGResult, takagi_factorization
+from intertwiner.rg_gauge_yukawa import CoupledRGResult, checked_takagi
+from intertwiner.rg_gauge_yukawa.takagi_contract import require_majorana_matrix
 
 from .boltzmann import _matrix_expm, _solve_flavored_boltzmann_ode
 from .constants import (
@@ -223,9 +224,11 @@ def evaluate_flavored_leptogenesis(
     m_nu_ev_ref: list[float] | None = None
     if rg_result is not None:
         m_nu_ev_ref = [float(x) for x in rg_result.final_observables.get("m_nu_ev", [])] or None
-    elif float(np.linalg.norm(boundary.M_nu_light_ev)) > 1e-30:
-        _, m_nu_arr = takagi_factorization(boundary.M_nu_light_ev.astype(np.complex128))
-        m_nu_ev_ref = [float(x) for x in m_nu_arr]
+    else:
+        require_majorana_matrix(boundary.M_nu_light_ev, "M_nu_light_ev")
+        if float(np.linalg.norm(boundary.M_nu_light_ev)) > 1e-30:
+            _, m_nu_arr = checked_takagi(boundary.M_nu_light_ev)
+            m_nu_ev_ref = [float(x) for x in m_nu_arr]
 
     if rg_result is not None:
         eval_mu_gev, cp, c_scatt = extract_rg_cp_report(

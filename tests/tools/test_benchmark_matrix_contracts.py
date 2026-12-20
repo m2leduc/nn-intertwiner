@@ -3,13 +3,10 @@ from __future__ import annotations
 import json
 import sys
 from dataclasses import replace
-from importlib import import_module
 
 import pytest
 
-pytest.importorskip("jaxtyping")
-pytest.importorskip("beartype")
-bench = import_module("tools.benchmark_matrix_contracts")
+from tools import benchmark_matrix_contracts as bench
 
 
 def test_real_cpu_pairs(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

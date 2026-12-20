@@ -1,4 +1,4 @@
-"""Short-distance proton-decay running with small or vanishing beta coefficients."""
+"""Proton-decay current normalization and short-distance running."""
 
 from __future__ import annotations
 
@@ -9,12 +9,15 @@ from fractions import Fraction
 
 import numpy as np
 import pytest
+import sympy as sp
+from sympy.physics.matrices import msigma
 
 from intertwiner.spin10_unification_proton import (
     _short_distance_rg_factor,
     compute_proton_decay_e_pi0,
     solve_two_stage_unification,
 )
+from intertwiner.spin10_unification_proton.models import M_PI0_GEV, M_PROTON_GEV
 from intertwiner.spin10_unification_proton.proton_decay import _wilson_square
 
 
@@ -90,3 +93,40 @@ def test_custom_zero_beta_does_not_overflow_in_wilson_squares() -> None:
     assert math.isfinite(report.tau_e_pi0_yr) and 0 < report.tau_e_pi0_yr < report.super_k_bound_yr
     assert report.hyper_k_status == "EXCLUDED_BY_SUPER_K"
     assert not report.passes_super_k
+
+
+def _weyl_current_contraction() -> sp.Matrix:
+    """Group the two dotted indices as rows and the two undotted indices as columns."""
+    # bar-sigma^mu = (I, -sigma^i), Minkowski metric (+---).
+    current = sp.eye(4)
+    for index in (1, 2, 3):
+        spatial = -msigma(index)
+        current -= sp.kronecker_product(spatial, spatial)
+    return current
+
+
+def test_fierz_all_weyl_components() -> None:
+    # Row-major flattening of epsilon with epsilon_12 = +1, epsilon_21 = -1.
+    epsilon = sp.Matrix([0, 1, -1, 0])
+    current = _weyl_current_contraction()
+    assert current == 2 * epsilon * epsilon.T
+    # Exchanging just the two undotted spinors must reverse the antisymmetric contraction.
+    assert current[1, 2] == -2
+
+
+def test_fierz_normalization_enters_proton_amplitude_once() -> None:
+    unif = solve_two_stage_unification("PS_422")
+    x, xp = 1.25, 1.75
+    report = compute_proton_decay_e_pi0(unif, m_x_ratio=x, m_xprime_ratio=xp)
+    # Independent scalar-current matching. Unequal masses distinguish the two chiralities.
+    vertex = math.sqrt(4 * math.pi * unif.alpha_gut) / math.sqrt(2)
+    fierz = int(_weyl_current_contraction()[1, 1])
+    gx = fierz * (vertex / (x * unif.m_gut_gev)) ** 2
+    gxp = fierz * (vertex / (xp * unif.m_gut_gev)) ** 2
+    v2 = 0.9742**2
+    amp_r = report.A_SR * (1 + v2) * gx
+    amp_l = report.A_SL * (gx + v2 * gxp)
+    momentum = (M_PROTON_GEV**2 - M_PI0_GEV**2) / (2 * M_PROTON_GEV)
+    phase_space = momentum**2 / (8 * math.pi * M_PROTON_GEV)
+    width = phase_space * (report.A_L * report.w0_lattice_gev2) ** 2 * (amp_r**2 + amp_l**2)
+    assert report.gamma_e_pi0_gev == pytest.approx(width, rel=2e-14, abs=0.0)

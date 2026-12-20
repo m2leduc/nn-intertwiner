@@ -1,15 +1,14 @@
-"""Typed pilot entry points are optional. Core Takagi guards run in every environment."""
+"""The production and compatibility entry points share the same contracts."""
 from __future__ import annotations
 
-from importlib import import_module
-
+import jaxtyping
 import numpy as np
 import pytest
 import torch
 
-jaxtyping = pytest.importorskip("jaxtyping")
-pytest.importorskip("beartype")
-contracts = import_module("tools.matrix_contracts")
+from intertwiner.rg_gauge_yukawa import takagi_contract as numpy_contract
+from intertwiner.spin10_yukawa_observables import takagi_contract as torch_contract
+from tools import matrix_contracts as contracts
 
 
 @pytest.mark.parametrize("n", [0, 1, 2, 3, 4])
@@ -42,7 +41,7 @@ def test_checked_tensor_rejects_invalid_inputs(shape: tuple[int, ...], dtype: to
 
 
 def test_checked_numpy_rejects_inconsistent_output_size(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(contracts, "takagi_factorization", lambda *_a, **_kw: (np.eye(3, dtype=complex), np.ones(2)))
+    monkeypatch.setattr(numpy_contract, "takagi_factorization", lambda *_a, **_kw: (np.eye(3, dtype=complex), np.ones(2)))
     with pytest.raises(jaxtyping.TypeCheckError, match="return value"):
         contracts.checked_takagi(np.eye(3))
 
@@ -52,7 +51,15 @@ def test_checked_tensor_rejects_lost_batch_or_precision(
     monkeypatch: pytest.MonkeyPatch, shape: tuple[int, ...], dtype: torch.dtype,
 ) -> None:
     monkeypatch.setattr(
-        contracts, "_takagi_neutrino_ordered", lambda x, _: (x, torch.ones(shape, dtype=dtype))
+        torch_contract, "_takagi_neutrino_ordered", lambda x, _: (x, torch.ones(shape, dtype=dtype))
     )
     with pytest.raises(jaxtyping.TypeCheckError, match="return value"):
         contracts.checked_neutrino_takagi(torch.zeros((2, 3, 3), dtype=torch.complex128), "NO")
+
+
+def test_production_contracts_cannot_be_silently_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(jaxtyping.config, "jaxtyping_disable", True)
+    with pytest.raises(RuntimeError, match="require runtime checks enabled"):
+        contracts.checked_takagi(np.eye(3))
+    with pytest.raises(RuntimeError, match="require runtime checks enabled"):
+        contracts.checked_neutrino_takagi(torch.eye(3, dtype=torch.float64), "NO")

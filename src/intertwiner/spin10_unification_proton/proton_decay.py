@@ -337,6 +337,8 @@ def compute_proton_decay_e_pi0(
 
     kin = (M_PROTON_GEV / (32.0 * math.pi)) * ((1.0 - (M_PI0_GEV / M_PROTON_GEV) ** 2) ** 2)
     kin_piplus = (M_PROTON_GEV / (32.0 * math.pi)) * ((1.0 - (M_PIPLUS_GEV / M_PROTON_GEV) ** 2) ** 2)
+    # Two g/sqrt(2) vertices give g²/(2 M²). The Weyl current contraction
+    # contributes 2 at amplitude level, leaving g²/M² for the scalar matrix element.
     g2_over_m2 = (4.0 * math.pi * unif.alpha_gut) / (unif.m_gut_gev ** 2)
     # Apply the small dimensionful prefactor before squaring large enhancements.
     w_sr = resolved_A_L * g2_over_m2 * A_SR

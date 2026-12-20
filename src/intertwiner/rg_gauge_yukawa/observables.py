@@ -9,7 +9,7 @@ from intertwiner._contracts import GUTYukawaBoundaryExport
 
 from .models import CoupledRGResult, CoupledRGState, ThresholdDecouplingEvent
 from .rge import _decouple_heaviest_rhn, _integrate_segment_fp64
-from .takagi import takagi_factorization
+from .takagi_contract import checked_takagi, require_majorana_matrix, symmetric_majorana_matrix
 
 
 def _wrap_deg(rad: float) -> float:
@@ -68,16 +68,19 @@ def extract_low_energy_observables(
     M_u = v_ew_gev * state.Y_u
     M_d = v_ew_gev * state.Y_d
     M_e = v_ew_gev * state.Y_e
+    require_majorana_matrix(state.W_nu, "W_nu")
+    require_majorana_matrix(state.M_R, "M_R", size=state.n_active_rhn)
     W_eff = state.effective_weinberg_gev_inv()
     M_nu_gev = -(v_ew_gev ** 2) * W_eff
     if M_L_gev is not None:
+        require_majorana_matrix(M_L_gev, "M_L_gev")
         M_nu_gev = M_L_gev + M_nu_gev
     M_nu_ev = 1e9 * 0.5 * (M_nu_gev + M_nu_gev.T)
 
     Uu, mu = _svd_asc(M_u)
     Ud, md = _svd_asc(M_d)
     Ue, me = _svd_asc(M_e)
-    Unu_asc, mnu_asc = takagi_factorization(M_nu_ev)
+    Unu_asc, mnu_asc = checked_takagi(M_nu_ev)
 
     if ordering == "NO":
         perm = [0, 1, 2]
@@ -180,7 +183,10 @@ def run_coupled_gut_to_ir_rg(
     t_start = math.log(mu_gut_gev)
     t_end = math.log(mu_ir_gev)
 
-    M_L_sym = 0.5 * (boundary.M_L_gev + boundary.M_L_gev.T).astype(np.complex128)
+    # The SM limit has Y_nu of shape (3, 0) and an empty Majorana sector.
+    if boundary.Y_nu.ndim != 2 or boundary.Y_nu.shape[0] != 3 or boundary.Y_nu.shape[1] > 3:
+        raise ValueError(f"Y_nu must have shape (3, n_R) with 0 <= n_R <= 3, got {boundary.Y_nu.shape}.")
+    M_L_sym = symmetric_majorana_matrix(boundary.M_L_gev, "M_L_gev")
     W_nu_gut = -M_L_sym / (boundary.v_ew_gev ** 2)
 
     cur_state = CoupledRGState(
@@ -193,7 +199,7 @@ def run_coupled_gut_to_ir_rg(
         Y_d=boundary.Y_d.astype(np.complex128).copy(),
         Y_e=boundary.Y_e.astype(np.complex128).copy(),
         Y_nu=boundary.Y_nu.astype(np.complex128).copy(),
-        M_R=0.5 * (boundary.M_R_gev + boundary.M_R_gev.T).astype(np.complex128),
+        M_R=symmetric_majorana_matrix(boundary.M_R_gev, "M_R_gev", size=boundary.Y_nu.shape[1]),
         W_nu=W_nu_gut,
     )
 

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from intertwiner._contracts import GUTYukawaBoundaryExport
-from intertwiner.rg_gauge_yukawa import CoupledRGResult, CoupledRGState, takagi_factorization
+from intertwiner.rg_gauge_yukawa import CoupledRGResult, CoupledRGState, checked_takagi
 
 from .constants import equilibrium_neutrino_mass_ev
 
@@ -97,7 +97,7 @@ def compute_active_rhn_cp_block(
     U_e_desc, _, _ = np.linalg.svd(Y_e.astype(np.complex128))
     U_e = U_e_desc[:, ::-1]
 
-    U_tak, m_R = takagi_factorization(M_R_gev.astype(np.complex128))
+    U_tak, m_R = checked_takagi(M_R_gev)
     if float(m_R[0]) <= 1e-6:
         raise ValueError(
             f"Rank-deficient heavy Majorana matrix M_R: lightest RHN mass {float(m_R[0]):.3e} GeV <= 1e-6 GeV."
@@ -307,18 +307,15 @@ def extract_rg_cp_report(
     ref_multi = st_2 if st_2 is not None else st_3
     quasi_degenerate = False
     if ref_multi is not None:
-        _, m_multi = takagi_factorization(ref_multi.M_R.astype(np.complex128))
+        _, m_multi = checked_takagi(ref_multi.M_R)
         if m_multi.size >= 2 and float(m_multi[1]) < 3.0 * max(float(m_multi[0]), 1e-30):
             quasi_degenerate = True
 
     if st_1 is None or quasi_degenerate:
-        use_st3 = st_3 is not None and (
-            st_2 is None
-            or (
-                float(takagi_factorization(st_3.M_R.astype(np.complex128))[1][2])
-                < 3.0 * max(float(takagi_factorization(st_3.M_R.astype(np.complex128))[1][0]), 1e-30)
-            )
-        )
+        use_st3 = st_3 is not None and st_2 is None
+        if st_3 is not None and st_2 is not None:
+            _, m_three = checked_takagi(st_3.M_R)
+            use_st3 = float(m_three[2]) < 3.0 * max(float(m_three[0]), 1e-30)
         st_eval = st_3 if use_st3 else (st_2 if st_2 is not None else st_3)
         if st_eval is None:
             # Never rely on a bare assert (stripped under `python -O`): fail closed.

@@ -8,7 +8,7 @@ import numpy as np
 from intertwiner._shared import attach_ivp_event_attrs
 
 from .models import INV_16PI2, INV_16PI2_SQ, CoupledRGState, ThresholdDecouplingEvent
-from .takagi import takagi_factorization
+from .takagi_contract import checked_takagi
 
 # =============================================================================
 # 3. Exact 1-Loop & 2-Loop Machacek-Vaughn SM + nuSM Beta Functions
@@ -313,8 +313,8 @@ def _decouple_heaviest_rhn(
     if n_R == 0:
         raise ValueError("No active RHNs left to decouple.")
 
+    U_tak, m_vals = checked_takagi(state.M_R)
     W_before = state.effective_weinberg_gev_inv()
-    U_tak, m_vals = takagi_factorization(state.M_R)
     Y_tilde = state.Y_nu @ U_tak.conj()
 
     m_heavy = float(m_vals[-1])

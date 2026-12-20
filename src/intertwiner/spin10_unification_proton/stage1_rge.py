@@ -10,6 +10,7 @@ import numpy as np
 
 from intertwiner._contracts import GUTYukawaBoundaryExport
 from intertwiner.rg_gauge_yukawa import INV_16PI2, CoupledRGState
+from intertwiner.rg_gauge_yukawa.takagi_contract import symmetric_majorana_matrix
 
 from .models import IntermediateChain, _safe_alpha_inv
 from .unification import _match_intermediate_to_sm
@@ -246,8 +247,8 @@ def match_gut_boundary_to_stage1(
 
     Yu, Yd = boundary.Y_u.astype(np.complex128), boundary.Y_d.astype(np.complex128)
     Ye, Ynu = boundary.Y_e.astype(np.complex128), boundary.Y_nu.astype(np.complex128)
-    M_R = 0.5 * (boundary.M_R_gev + boundary.M_R_gev.T).astype(np.complex128)
-    M_L = 0.5 * (boundary.M_L_gev + boundary.M_L_gev.T).astype(np.complex128)
+    M_R = symmetric_majorana_matrix(boundary.M_R_gev, "M_R_gev")
+    M_L = symmetric_majorana_matrix(boundary.M_L_gev, "M_L_gev")
     W_nu_ii = -M_L / (boundary.v_ew_gev ** 2)
 
     f_R = M_R / v_R_gev

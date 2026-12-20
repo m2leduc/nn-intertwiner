@@ -70,6 +70,19 @@ Non-SUSY $\text{Spin}(10)$ requires an intermediate breaking scale $M_I$. This m
 | **`PS_422D`** (unbroken $D$-parity) | $\sim 10^{13.7}\text{ GeV}$ | $\sim 10^{15.2}\text{ GeV}$ | $10^{32}\text{–}10^{33}\text{ yr}$ (**EXCLUDED by Super-K** $>2.4\times 10^{34}\text{ yr}$) |
 | **`LR_3221` / `LR_3221D`** | $\sim 10^{10}\text{ GeV}$ | $\sim 10^{15.9}\text{–}10^{16.4}\text{ GeV}$ | **PASSES Super-K** (`LR_3221D` in Hyper-K $7.8\times 10^{34}\text{–}1.3\times 10^{35}\text{ yr}$ reach) |
 
+#### Fierz normalization for proton decay
+
+With metric $(+,-,-,-)$, $\bar\sigma^\mu=(I,-\vec\sigma)$ and $\epsilon_{12}=+1$, the spinor tensor obeys
+
+$$
+\bar\sigma^\mu_{\dot a b}\,\bar\sigma_{\mu\,\dot c d}
+= 2\,\epsilon_{\dot a\dot c}\,\epsilon_{bd}.
+$$
+
+The [exact SymPy test](../tests/rg_cosmo/test_proton_decay_factors.py) groups the dotted and undotted indices into rows and columns and checks all 16 components. Each gauge vertex contributes $g/\sqrt{2}$. Multiplying the two vertices by the Fierz factor gives $g^2/M_X^2$ after including the propagator. The [decay calculation](../src/intertwiner/spin10_unification_proton/proton_decay.py) already uses this coefficient. Adding another factor of two would quadruple the width.
+
+A second test reconstructs the $p\to e^+\pi^0$ width with unequal $X$ and $X'$ masses using the reported running factors and lattice matrix element. It checks the normalization in the minimal symmetric flavor limit. It does not independently derive the running, lattice inputs or general flavor rotations.
+
 ### 2.4 Flavored Thermal Leptogenesis & Neutrino Cosmology (`spin10_leptogenesis_cosmo.py`)
 - **Flavored CP Asymmetries & Boltzmann ODEs:** Rotates $\tilde{Y}_\nu = U_e^\dagger Y_\nu U_{\text{Tak}}^*$, computes vertex, Breit–Wigner resonant self-energy, and flavor-violating CP asymmetries $\varepsilon_{i,\alpha}$ (plus $N_2$-dominated diagnostics), and integrates coupled flavored Boltzmann ODEs with exact rational SM spectator matrices $C_\ell + C_\phi$ across 1-flavor ($M_1 > 10^{12}\text{ GeV}$), 2-flavor ($10^9 < M_1 \le 10^{12}\text{ GeV}$), and 3-flavor ($M_1 \le 10^9\text{ GeV}$) regimes to predict $\eta_B$ ($\approx 6.1 \times 10^{-10}$) and its matter-vs-antimatter sign.
 - **Cosmological & $0\nu\beta\beta$ Gates:** Enforces configurable $\sum m_\nu$ policies—DESI DR2 $\Lambda$CDM ($<0.064\text{ eV}$), DESI DR2 + ACT/SPT ($<0.072\text{ eV}$), Planck 2018 ($<0.120\text{ eV}$), and DESI DR2 $w_0 w_a$CDM ($<0.160\text{ eV}$)—alongside KamLAND-Zen 800 ($m_{\beta\beta} < 28\text{–}122\text{ meV}$), LEGEND-200 ($75\text{–}200\text{ meV}$), and LEGEND-1000 discovery reach ($10\text{–}20\text{ meV}$).
