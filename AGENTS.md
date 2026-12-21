@@ -10,6 +10,8 @@ This file defines mandatory conventions, invariants, and validation gates for al
 - `src/intertwiner/sql/` — PostgreSQL DDL schemas and migrations (`01_blackboard_schema.sql`, `02_artifact_blobs_migration.sql`).
 - `tests/` — Offline and live integration/regression suites (`test_integration_*.py`, domain suites, and `tests/tools/`).
 - `tools/physics_lint/` and `tools/ast_grep/` — Enforcement and advisory review rules, respectively.
+- `scripts/` — Repository utility and figure-generation scripts (e.g., `scripts/generate_paper_figures.py`; Apache-2.0, checked by `ruff` and `ast-grep` in CI).
+- `paper/` — Companion manuscript sources (`main.tex`, modular `sections/`, `tables/`, `figures/`, `references.bib`); **All Rights Reserved** under `paper/LICENSE` (do not relicense prose, figures, or tables under Apache-2.0 or CC-BY-4.0; keep `paper/build/` gitignored).
 - `.github/workflows/ci.yml` — Automated CI checks.
 
 ---

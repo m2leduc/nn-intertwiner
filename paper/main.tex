@@ -1,0 +1,71 @@
+\documentclass[11pt, a4paper]{article}
+\usepackage[a4paper, margin=2.5cm]{geometry}
+\usepackage{fontspec}
+\usepackage[english]{babel}
+\babelfont{rm}{Noto Sans}
+\usepackage{amsmath, amssymb}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{threeparttable}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+\definecolor{accent}{HTML}{1E3A5F}
+\hypersetup{
+    colorlinks=true,
+    linkcolor=accent,
+    citecolor=accent,
+    urlcolor=accent
+}
+
+\emergencystretch=2em
+
+\title{\textbf{Certificate-Gated Neuro-Symbolic Physics Discovery:\\
+Amortized $\mathrm{Spin}(10)$ Yukawa Flows, Closed-Loop SINDy CEGAR,\\
+and Zero-Mathlib Lean~4 Verification}}
+\author{Martin Leduc}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We present \texttt{nn-intertwiner}, a single-GPU, certificate-gated neuro-symbolic research system for Grand Unified Theory (GUT) phenomenology and dynamical invariant discovery. The architecture couples a content-addressed PostgreSQL symbolic blackboard and monotonic epistemic state machine with non-LLM equivariant neural specialists---including a conditional RealNVP normalizing flow over 21--23-dimensional $\mathrm{Spin}(10)$ Yukawa parameters conditioned on a 24-dimensional observable and discrete sign-sector context, an $\mathrm{SU}(2)$ gauge-equivariant simplicial GNN, and a Jet-Space SINDy pipeline with an Amortized AI Poincar\'e intrinsic-dimension estimator---gated by exact symbolic verifiers (GAP/SLA, SymPy) and a zero-Mathlib Lean~4 reflection kernel. Across a compute-matched 192-run $2\times 2$ paired ablation on \texttt{M3\_\allowbreak 10\_\allowbreak 126\_\allowbreak 120\_\allowbreak scpv} (Normal Ordering), the amortized Yukawa flow prior increases strict phenomenological pass rates from $18.8\%$ to $65.6\%$ (McNemar $p = 5.7\times 10^{-10}$) and yields a $4.75\times$ wall-clock speedup per passing model. Across an $N=8$ paired-seed SINDy ablation, closed-loop Counterexample-Guided Abstraction Refinement (CEGAR) reduces clean two-loop RG false-positive rates by $9.1\times$ ($1.0000 \to 0.1094$, Wilcoxon $p = 0.007812$), achieves $2.15\times$--$3.15\times$ lower intrinsic-dimension MAE than Levina--Bickel MLE on seen manifolds, and saves $51.8\%$--$53.3\%$ of live Lean~4 subprocess calls ($2.13\times$--$2.19\times$ speedup) at $100.0\%$ exact proof recall.
+\end{abstract}
+
+% --- Manuscript body: modular fragments (paper/sections/, paper/tables/) ---
+\input{sections/01_intro}
+\input{sections/02_architecture}
+\input{sections/03_spin10}
+\input{tables/yukawa_2x2}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_yukawa_2x2.pdf}
+\caption{Compute-matched $2\times 2$ paired ablation (192 runs) of the amortized \textsc{RealNVP} Yukawa flow prior versus cold-start random initialization across \texttt{PS\_\allowbreak 422}/\texttt{LR\_\allowbreak 3221} $\times$ Type-I/Type-I+II blocks: (A)~all-gates pass rates with Fisher exact $p$-values, (B)~GPU-seconds per verified certificate, (C)~paired final $\chi^2_{M_Z}$ reduction, and (D)~$m_{\beta\beta}$ versus $\delta_{\rm CP}^\ell$ for verified Normal-Ordering certificates.}
+\label{fig:yukawa_2x2}
+\end{figure}
+\input{sections/04_sindy_cegar}
+\input{tables/sindy_ablation}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_sindy_cegar.pdf}
+\caption{SINDy CEGAR and Amortized AI Poincar\'e ablation ($N=8$ paired seeds; unloaded single-GPU Dec~15 benchmark snapshot): (A)~Track~A two-loop false-positive rates under CEGAR hard-negative training, (B)~Track~B1 intrinsic-dimension MAE versus Levina--Bickel MLE and TwoNN (\texttt{synth\_\allowbreak cegar} omitted for legibility and reported in Table~\ref{tab:sindy_ablation}), and (C)~Track~B2 live Lean~4 wall-clock speedup at exact proof recall.}
+\label{fig:sindy_cegar}
+\end{figure}
+\input{sections/05_lean4_tcb}
+\input{tables/lean4_audit}
+\input{sections/06_related_work}
+\input{sections/07_conclusion}
+
+\section{Discussion and Reproducibility}
+\label{sec:discussion}
+
+We note four transparent scope boundaries intended to help readers across physics phenomenology, machine learning, and formal verification evaluate our claims accurately: (i)~in Track~A, 153 of 161 historical PostgreSQL counterexamples fell back to synthetic trajectories alongside 8 direct post-refactor witness counterexamples, showing that the dominant safety gain stems from CEGAR hard-negative training itself while closed-loop replay preserves that gain and nudges unseen-family accuracy upward ($+2.84$\,pp, $p = 0.0781$); (ii)~Track~B2 wall-clock speedups ($2.13\times$--$2.19\times$) reflect unloaded single-GPU timing (Dec~15 benchmark snapshot), whereas total Lean~4 call reduction ($51.8\%$--$53.3\%$) and $100.0\%$ exact proof recall are hardware- and load-independent; (iii)~amortized normalizing flows exhibit strong generative mode concentration on Type-I+II ($37/37$ \texttt{flow} passes in a single Sylvester sign sector vs.\ 3 sectors under cold-start \texttt{random}), motivating explicit diversity quotas; and (iv)~structural algebraic/dynamical proofs (\texttt{FORMALLY\_\allowbreak PROVEN}, verified polymorphically over commutative rings via \texttt{CommRingLaw}) are kept strictly distinct from numerical phenomenological fits, which remain capped at \texttt{NUMERICAL\_\allowbreak PASS} and pinned to content-addressed SHA-256 blobs.
+
+All source code, PostgreSQL schemas, ablation scripts, and standalone Lean~4 Lake export tooling are released under the Apache-2.0 license at \url{https://github.com/m2leduc/nn-intertwiner} (Zenodo Software DOI: \href{https://doi.org/10.5281/zenodo.25465161}{\texttt{10.5281/zenodo.25465161}}, Concept DOI: \href{https://doi.org/10.5281/zenodo.25465160}{\texttt{10.5281/zenodo.25465160}}), and the accompanying research-data artifacts (content-addressed blackboard blobs, checkpoints, and result JSON) are archived under CC-BY-4.0 alongside the Apache-2.0 Lean~4 proof export (Zenodo Dataset DOI: \href{https://doi.org/10.5281/zenodo.25465259}{\texttt{10.5281/zenodo.25465259}}). The manuscript itself, including its figures and tables, is \textcopyright~2026 Martin Leduc, all rights reserved, pending selection of a publication venue.
+
+\bibliographystyle{unsrt}
+\bibliography{references}
+
+\end{document}

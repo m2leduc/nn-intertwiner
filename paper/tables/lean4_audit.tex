@@ -1,0 +1,48 @@
+% paper/tables/lean4_audit.tex
+% Drop-in LaTeX table for \input{tables/lean4_audit} in paper/main.tex
+% Required packages in main.tex: booktabs, threeparttable, amsmath, amssymb
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{threeparttable}
+\caption{Zero-Mathlib Lean~4 formal verification audit (\texttt{intertwiner export-lean --verify}, toolchain \texttt{leanprover/\allowbreak lean4:v4.35.0}). Deduplicating 1{,}803 \texttt{FORMALLY\_\allowbreak PROVEN} blackboard artifacts yields 8 canonical proof modules that compile cleanly inside a standalone, zero-Python Lake project (\texttt{ok=True}, all 5 of 5 independent \texttt{lake check --paranoid} checkers \texttt{PASS}, 341 total verified theorems across proof modules and reflective kernel preludes) with zero \texttt{sorry\allowbreak Ax}, \texttt{Lean.of\allowbreak Reduce\allowbreak Bool}, or \texttt{Lean.trust\allowbreak Compiler} dependencies.}
+\label{tab:lean4_audit}
+
+\begin{tabular}{@{}p{2.8cm}p{2.0cm}p{3.4cm}p{4.4cm}rc@{}}
+\toprule
+\multicolumn{6}{@{}p{15cm}@{}}{\textbf{Panel A: Deduplicated \texttt{FORMALLY\_\allowbreak PROVEN} Artifact Proof Modules (\texttt{Intertwiner\allowbreak Proofs/})}} \\
+\midrule
+\textbf{Artifact Hash} & \textbf{Kind} & \textbf{Physical / Algebraic System} & \textbf{Certified Kernel Obligations} & \textbf{Thms} & \textbf{Axioms} \\
+\midrule
+\texttt{0690b59755cb} & \texttt{DISCRETE\_\allowbreak COMPLEX} & $L=6$ $\mathbb{Z}$ 2D Torus ($36\times 72 / 72\times 36$ CSR) & $\partial_1 \partial_2 = 0$ over $\mathbb{Z}$ (\texttt{csr\allowbreak Product\allowbreak Is\allowbreak Zero\allowbreak Checked}) & 1 & Clean \\
+\texttt{8b56c8a6d4e4} & \texttt{DISCRETE\_\allowbreak COMPLEX} & $L=8$ $\mathbb{Z}$ 2D Torus ($64\times 128 / 128\times 64$ CSR) & $\partial_1 \partial_2 = 0$ over $\mathbb{Z}$ ($O(\log N)$ balanced CSR) & 1 & Clean \\
+\texttt{8610ac24e572} & \texttt{DISCRETE\_\allowbreak COMPLEX} & $d=8$ $\mathrm{GF}(2)$ QEC CSS Complex & $\partial_1 \partial_2 \equiv 0 \pmod{2}$ (\texttt{mod2 = true}) & 1 & Clean \\
+\addlinespace[2pt]
+\texttt{eccfe6db57d3} & \texttt{DYNAMICAL\_\allowbreak INVARIANT} & 3D 1-Loop SM Gauge RG & $h_0 = a_1^{-1} + \frac{41}{70}a_3^{-1}$, $h_1 = a_2^{-1} - \frac{19}{42}a_3^{-1}$; $\mathcal{L}_F(h)=0$, $\det J \neq 0$ & 14 & Clean \\
+\texttt{66635d7b3086} & \texttt{DYNAMICAL\_\allowbreak INVARIANT} & 4D Cubic H\'enon--Heiles & Exact cubic Hamiltonian; $F \neq 0$, non-constant, $\mathcal{L}_F(H)=0$ & 3 & Clean \\
+\texttt{bdaf133bc230} & \texttt{DYNAMICAL\_\allowbreak INVARIANT} & 7D Coupled SM Gauge--Yukawa--$\lambda$ RG & 2 Laurent invariants in $(a_1,a_2,a_3,a_\lambda,a_t,a_b,a_\tau)$; $\det J \neq 0$ & 14 & Clean \\
+\texttt{fd57e02b7fe4} & \texttt{DYNAMICAL\_\allowbreak INVARIANT} & 3D 1-Loop Pati--Salam (\texttt{PS\_\allowbreak 422}) RG & $a_{2R}^{-1} + \frac{11}{23}a_{4C}^{-1}$, $a_{2L}^{-1} + \frac{9}{11}a_{2R}^{-1}$; $\mathcal{L}_F(h)=0$, $\det J \neq 0$ & 14 & Clean \\
+\texttt{d9d335631a63} & \texttt{DYNAMICAL\_\allowbreak INVARIANT} & 6D Isotropic Anharmonic Oscillator & $L_x,L_y,L_z$, $2(\|\mathbf{p}\|^2\!+\!\|\mathbf{q}\|^2)\!+\!\|\mathbf{q}\|^4$, $SO(3)$ Lie closure & 52 & Clean \\
+\midrule
+\multicolumn{6}{@{}p{15cm}@{}}{\textbf{Panel B: Standalone Lake Project \& 4-Gate Trusted Computing Base (TCB) Audit}} \\
+\midrule
+\textbf{Verification Component} & \textbf{Scope} & \textbf{Core Soundness / Audit Guarantees} & \textbf{Engine / Toolchain} & \textbf{Thms} & \textbf{Status} \\
+\midrule
+Proof Modules (8 files) & Artifact Claims & Deduplicated \texttt{FORMALLY\_\allowbreak PROVEN} blackboard certificates & \texttt{lake build} (v4.35.0) & 100\tnote{$\dagger$} & \textbf{PASS} \\
+Preludes (2 files) & Reflective TCB & \texttt{PExpr.norm\_\allowbreak sound}, \texttt{CommRingLaw}, \texttt{quot\_\allowbreak conservation\_\allowbreak of\_\allowbreak norm}, CSR/Lie/Rep & Zero-Mathlib / 4-Gate & 241\tnote{$\ddagger$} & \textbf{PASS} \\
+\midrule
+\textbf{Total Standalone Export} & \textbf{End-to-End} & \textbf{Zero \texttt{sorry\allowbreak Ax}, zero \texttt{of\allowbreak Reduce\allowbreak Bool}, zero \texttt{trust\allowbreak Compiler}} & \textbf{\texttt{lean4\_\allowbreak exported\_\allowbreak proofs}} & \textbf{341} & \textbf{PASS} \\
+\bottomrule
+\end{tabular}
+
+\begin{tablenotes}[flushleft]
+\scriptsize
+\item[\textbf{Axioms}] ``Clean'' denotes that \texttt{\#print axioms} reports only standard Lean~4 kernel axioms ($\subseteq \{\texttt{propext}, \texttt{Quot.sound}, \texttt{Classical.choice}\}$), with zero \texttt{sorry\allowbreak Ax}, \texttt{Lean.of\allowbreak Reduce\allowbreak Bool} (\texttt{native\_\allowbreak decide}), or \texttt{Lean.trust\allowbreak Compiler}.
+\item[\textbf{Scope}] \texttt{DYNAMICAL\_\allowbreak INVARIANT} certificates formally verify algebraic Lie-derivative cancellation $\mathcal{L}_F(h)=0$ polymorphically over any commutative ring \texttt{[CommRingLaw $\alpha$]} (including $\mathbb{Z}, \mathbb{Q}, \mathbb{R}, \mathbb{C}$) after structural denominator clearing, alongside non-vanishing denominators/vector fields, non-constancy, Lie bracket closure, and Jacobian functional independence (SymPy remains outside the TCB).
+\item[$\dagger$] Exact per-module theorem counts verified against \texttt{lean4\_\allowbreak exported\_\allowbreak proofs/\allowbreak manifest.json} and \texttt{AuditAxioms.lean}: $1+1+1+14+3+14+14+52 = 100$ deduplicated proof-module theorems (collapsed from 1{,}803 \texttt{FORMALLY\_\allowbreak PROVEN} artifacts).
+\item[$\ddagger$] Remaining 241 theorems comprise kernel soundness and Lean-generated equational theorems in \texttt{Intertwiner\allowbreak Proofs/\allowbreak Prelude.lean} and \texttt{Conservation\allowbreak Prelude.lean} (including exact-divisibility and reflection soundness proofs for Bourbaki Dynkin-label representation invariants), audited out-of-process by \texttt{Audit/\allowbreak Publication\allowbreak Audit.lean} (Gate~3) and re-checked by \texttt{lake check --paranoid} (Gate~4: \texttt{ok=True}, all 5 of 5 independent checkers \texttt{con-leche}, \texttt{con-ron}, \texttt{lean4lean}, \texttt{leanchecker-paranoid}, and \texttt{nanoda} report \texttt{PASS}).
+\end{tablenotes}
+\end{threeparttable}
+\end{table*}

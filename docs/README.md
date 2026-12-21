@@ -16,6 +16,7 @@
 | [Scanner governance](scanner-governance.md) | Enforced rules, advisory findings, exception review, reproducible evidence and blind spots. |
 | [Test selection](test-selection.md) | Choose local tests with short offline queries, expand for risk and preserve CI gates. |
 | [Roadmap](roadmap.md) | Open physics completeness, neuro-symbolic autonomy, and repository engineering milestones. |
+| [Companion Manuscript](../paper/README.md) | Modular LaTeX sources (`paper/main.tex`, sections, tables, figures), PDF build steps, and figure regeneration guide (`paper/LICENSE`: all rights reserved). |
 
 ## Quick Orientation
 

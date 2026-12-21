@@ -1,0 +1,65 @@
+% paper/sections/05_lean4_tcb.tex - manuscript fragment; assembled by paper/main.tex via \input{sections/05_lean4_tcb}
+% --- BEGIN SECTION CONTENT ---
+\section{Zero-Mathlib Lean~4 Reflective Kernel and Trusted Computing Base}
+\label{sec:lean4_tcb}
+
+To elevate symbolic claims from heuristic computer-algebra checks to machine-checked mathematical theorems without stalling an automated single-GPU search loop, Stage~2 of \texttt{nn-intertwiner} compiles \texttt{SYMBOLIC\_\allowbreak PASS} blackboard artifacts into standalone Lean~4~\cite{demoura2021lean4} proof obligations. Rather than importing Mathlib inside the live worker—which incurs heavy \texttt{.olean} startup overhead and large dependency surfaces—we build a minimal, zero-Mathlib computational reflection kernel on top of Lean~4's pure \texttt{Init} library.
+
+\subsection{Design Principle: Keeping SymPy Outside the TCB}
+\label{sec:tcb_rationale}
+
+A common pitfall in neuro-symbolic verification pipelines is allowing a computer algebra system (CAS) to expand, differentiate, or simplify expressions before handing a trivialized identity to a theorem prover, thereby silently placing the CAS inside the trusted computing base (TCB). \texttt{nn-intertwiner} enforces a strict separation:
+\begin{itemize}
+    \item \textbf{Structural denominator clearing only:} Python (\texttt{lean4\_\allowbreak verifier\_\allowbreak plugin} and \texttt{lean4\_\allowbreak sindy\_\allowbreak conservation}) translates \texttt{Expr\allowbreak AST} trees into Lean~4 \texttt{PExpr} syntax solely by lifting rational constants to a common positive integer denominator $D > 0$, with zero algebraic expansion (\texttt{sp.expand} is never invoked during compilation).
+    \item \textbf{In-kernel normalization and differentiation:} All polynomial expansion, monomial merging, partial differentiation ($\partial/\partial x_i$), Lie-derivative evaluation ($\mathcal{L}_F(h)$), sparse matrix multiplication, and Lie-bracket checks execute inside the Lean~4 kernel via proved reflective procedures.
+    \item \textbf{Deterministic, zero-Python export:} Every \texttt{FORMALLY\_\allowbreak PROVEN} artifact in PostgreSQL can be deterministically re-emitted into a standalone Lake project (\texttt{intertwiner export-lean --verify}) and audited offline with \texttt{lake build}, removing Python, PostgreSQL, SymPy~\cite{meurer2017sympy}, and GAP~\cite{gap_system} completely from the final verification chain.
+\end{itemize}
+
+\subsection{Reflective Algebraic, Conservation, and Topological Primitives}
+\label{sec:tcb_primitives}
+
+The zero-Mathlib kernel is organized into two pure-Lean preludes (\texttt{Intertwiner\allowbreak Proofs/\allowbreak Prelude.lean} and \texttt{Conservation\allowbreak Prelude.lean}) containing kernel-checked soundness theorems linking fast decidable checkers to universally quantified mathematical propositions:
+
+\paragraph{Multivariate Polynomial Reflection (\texttt{PExpr}).}
+Polynomials are represented by an inductive type \texttt{PExpr} (\texttt{c}, \texttt{v}, \texttt{add}, \texttt{mul}) with a canonical lexicographically sorted normalizer \texttt{PExpr.norm : PExpr -> List (Int * List Nat)}. The meta-level soundness theorem \texttt{PExpr.norm\_\allowbreak sound} proves by structural induction that normalized forms preserve evaluation, yielding the reflection rule \texttt{peq\_\allowbreak of\_\allowbreak norm} over $\mathbb{Z}$ and its polymorphic lifting via the typeclass \texttt{CommRingLaw} $\alpha$: whenever \texttt{e1.norm = e2.norm} reduces by \texttt{decide}, the two expressions agree universally for all assignments $\text{env} : \mathbb{N} \to \alpha$ in any commutative ring $\alpha$ (including $\mathbb{Z}, \mathbb{Q}, \mathbb{R}, \mathbb{C}$).
+
+\paragraph{In-Kernel Formal Differentiation and Quotient Conservation.}
+For \texttt{DYNAMICAL\_\allowbreak INVARIANT} artifacts, formal partial differentiation \texttt{PExpr.deriv} and the symbolic Lie derivative $\mathcal{L}_F(h) = \sum_i (\partial h / \partial x_i) F_i$ (\texttt{PExpr.lie\allowbreak Deriv}) are defined directly in Lean~4. Pure polynomial invariants (such as angular momentum $L_k$ or quartic Hamiltonians $H$) are certified universally by \texttt{conservation\_\allowbreak of\_\allowbreak norm}:
+\begin{equation}
+\label{eq:lean_poly_cons}
+(\texttt{PExpr.lie\allowbreak Deriv}\; F\; h).\texttt{norm} = [] \;\Longrightarrow\; \forall\,\text{env},\; \sum_{i} \frac{\partial h}{\partial x_i}(\text{env})\, F_i(\text{env}) = 0.
+\end{equation}
+Because 1-loop RG invariants are Laurent polynomials in inverse couplings ($h = P/M$, e.g., $a_1^{-1} + \frac{41}{70}a_3^{-1}$), the kernel avoids division altogether via the exact quotient-rule reflection theorem \texttt{quot\_\allowbreak conservation\_\allowbreak of\_\allowbreak norm}:
+\begin{equation}
+\label{eq:lean_quot_cons}
+\resizebox{0.92\textwidth}{!}{$\big(M \cdot \mathcal{L}_F(P)\big).\texttt{norm} = \big(P \cdot \mathcal{L}_F(M)\big).\texttt{norm} \,\Longrightarrow\, \forall\,\text{env},\, M(\text{env})\,\mathcal{L}_F(P)(\text{env}) = P(\text{env})\,\mathcal{L}_F(M)(\text{env}).$}
+\end{equation}
+Similarly, polynomial symmetry generators $L_a$ are certified componentwise via \texttt{symmetry\_\allowbreak commutator\_\allowbreak of\_\allowbreak norm}, proving $[L_a, F]^j = \mathcal{L}_{L_a}(F_j) - \mathcal{L}_F(L_{a,j}) = 0$ universally.
+
+\paragraph{Non-Vacuity and Functional Independence.}
+An unconstrained conservation checker can be satisfied vacuously by an identically zero vector field ($F \equiv 0$), a constant invariant, a vanishing denominator, or algebraically dependent duplicates. Every \texttt{DYNAMICAL\_\allowbreak INVARIANT} proof bundle therefore records the positive cleared vector-field denominator ($D_F > 0$) at compile time and discharges explicit non-vacuity obligations inside the Lean~4 kernel: non-vanishing vector field (\texttt{vf\allowbreak Exists\allowbreak Non\allowbreak Zero}), non-vanishing Laurent denominators and sub-denominators (\texttt{exists\allowbreak Non\allowbreak Zero}) together with a joint non-empty domain witness (\texttt{all\allowbreak Dens\allowbreak Non\allowbreak Zero}), non-constancy (\texttt{exists\allowbreak Non\allowbreak Constant} / \texttt{quot\allowbreak Exists\allowbreak Non\allowbreak Constant}, backed by the decidable \texttt{is\allowbreak Non\allowbreak Constant} checker) for each invariant, and non-zero integer Jacobian minor determinant ($\det J \neq 0$) certifying functional independence across multi-invariant bundles.
+
+\paragraph{Sparse CSR Chain-Complex Exactness and Lie Closure.}
+For \texttt{DISCRETE\_\allowbreak COMPLEX} artifacts, \texttt{csr\allowbreak Product\allowbreak Is\allowbreak Zero\allowbreak Checked} certifies $\partial_{k-1}\partial_k = 0$ over $\mathbb{Z}$ (\texttt{mod2 = false}) or $\mathrm{GF}(2)$ (\texttt{mod2 = true}) with a kernel-checked soundness proof (\texttt{csr\allowbreak Product\allowbreak Is\allowbreak Zero\allowbreak Checked\_\allowbreak sound}). To prevent Lean~4 elaborator stack overflows (\texttt{max\allowbreak Rec\allowbreak Depth}) on larger complexes such as $L=8$ 2D tori ($64 \times 128$ and $128 \times 64$ CSR boundary matrices), array literals are emitted as $O(\log N)$ balanced \texttt{Array.append} trees. For Lie algebras, \texttt{check\allowbreak Lie\allowbreak Antisym} and \texttt{check\allowbreak Lie\allowbreak Jacobi} certify antisymmetry and the Jacobi identity over denominator-cleared integer structure constants.
+
+\subsection{Fail-Closed Axiom Auditing and 4-Gate Standalone Export}
+\label{sec:tcb_audit}
+
+Every emitted theorem is immediately followed by \texttt{\#print axioms <thm>}. After Lean~4 exits with status~0, the plugin parses all axiom reports fail-closed: any theorem missing from the output (\texttt{MISSING\_\allowbreak PROOF\_\allowbreak OBLIGATION}) or depending on \texttt{sorry\allowbreak Ax}, \texttt{Lean.of\allowbreak Reduce\allowbreak Bool} (\texttt{native\_\allowbreak decide}), \texttt{Lean.trust\allowbreak Compiler}, or any undeclared axiom (\texttt{UNTRUSTED\_\allowbreak AXIOM\_\allowbreak DETECTED}) is rejected. Only standard Lean~4 kernel axioms ($\subseteq \{\texttt{propext},\allowbreak\ \texttt{Quot.sound},\allowbreak\ \texttt{Classical.choice}\}$) are permitted.
+
+Running \texttt{intertwiner export-lean --verify} against the live blackboard deduplicates 1{,}803 \texttt{FORMALLY\_\allowbreak PROVEN} artifacts (collapsing 1{,}795 structural duplicates) into 8 canonical proof modules inside a version-pinned Lake project (\texttt{leanprover/\allowbreak lean4:v4.35.0}) and executes a 4-gate audit (Gate~1 static scan, Gate~2 \texttt{lake build}, Gate~3 out-of-process \texttt{Audit/\allowbreak Publication\allowbreak Audit.lean} plus \texttt{\#print axioms} cross-check, and Gate~4 \texttt{lake check --paranoid} multi-kernel replay). As summarized in Table~\ref{tab:lean4_audit}, the standalone export passes all four gates with \texttt{ok=True} (all 5 of 5 independent paranoid checkers---\texttt{con-leche}, \texttt{con-ron}, \texttt{lean4lean}, \texttt{leanchecker-paranoid}, and \texttt{nanoda}---report \texttt{PASS}), certifying \textbf{341 total verified theorems} in \texttt{Intertwiner\allowbreak Proofs} (100 deduplicated proof-module theorems across 8 artifact modules plus 241 soundness and equational theorems in \texttt{Prelude.lean} and \texttt{Conservation\allowbreak Prelude.lean}, including exact-divisibility and reflection soundness proofs for the Dynkin-label representation checker):
+\begin{itemize}
+    \item \textbf{Discrete chain complexes (3 modules):} $L=6$ and $L=8$ $\mathbb{Z}$ 2D toric gauge complexes (\texttt{0690b59755cb}, \texttt{8b56c8a6d4e4}) and a $d=8$ $\mathrm{GF}(2)$ QEC CSS complex (\texttt{8610ac24e572}), each proving $\partial_1\partial_2 = 0$ in-kernel.
+    \item \textbf{Dynamical invariants and symmetries (5 modules):} 3D 1-loop Standard Model gauge RG (\texttt{eccfe6db57d3}, 14 theorems: $h_0 = a_1^{-1} + \frac{41}{70}a_3^{-1}$, $h_1 = a_2^{-1} - \frac{19}{42}a_3^{-1}$ with $\det J \neq 0$), 4D cubic H\'enon--Heiles (\texttt{66635d7b3086}, 3 theorems), 7D coupled SM gauge--Yukawa--quartic RG (\texttt{bdaf133bc230}, 14 theorems), 3D 1-loop Pati--Salam \texttt{PS\_\allowbreak 422} RG with broken $D$-parity (\texttt{fd57e02b7fe4}, 14 theorems: $a_{2R}^{-1} + \frac{11}{23}a_{4C}^{-1}$ and $a_{2L}^{-1} + \frac{9}{11}a_{2R}^{-1}$), and the 6D isotropic anharmonic oscillator (\texttt{d9d335631a63}, 52 theorems certifying $L_x, L_y, L_z$, the exact quartic Hamiltonian $2(\|\mathbf{p}\|^2 + \|\mathbf{q}\|^2) + \|\mathbf{q}\|^4$, and $SO(3)$ Lie closure).
+\end{itemize}
+
+\subsection{Explicit Soundness Boundaries and TCB Limitations}
+\label{sec:tcb_limits}
+
+To keep all formal claims strictly scoped, we highlight three boundaries of the current TCB:
+\begin{enumerate}
+    \item \textbf{Algebraic ring reflection vs.\ real-analytic ODE flows:} \texttt{DYNAMICAL\_\allowbreak INVARIANT} certificates prove exact algebraic Lie-derivative cancellation $\mathcal{L}_F(h) = 0$ polymorphically over any commutative ring \texttt{[CommRingLaw $\alpha$]} (including $\mathbb{Z}, \mathbb{Q}, \mathbb{R}, \mathbb{C}$) after structural denominator clearing, rather than real-analytic Picard--Lindel\"of existence or global flow invariance along ODE trajectories over $\mathbb{R}$. Bridging \texttt{CommRingLaw} to Mathlib's~\cite{mathlib2020lean} \texttt{Mv\allowbreak Polynomial} and real manifolds (or upstreaming headline theorems to Physlib/HepLean~\cite{toobysmith2025heplean}) is a clean next step that leaves the low-latency worker kernel intact.
+    \item \textbf{Strict separation from numerical phenomenology:} Experimental GUT fits ($\chi^2_{M_Z}$, DESI~DR2 $\sum m_\nu$, Super-K $\tau_p$, thermal leptogenesis $\eta_B$) are inherently numerical and remain capped at \texttt{NUMERICAL\_\allowbreak PASS} with content-addressed SHA-256 blob provenance; \texttt{BRIDGE\_\allowbreak MORPHISM} artifacts are never permitted to escalate vacuously to \texttt{FORMALLY\_\allowbreak PROVEN} on unrelated auxiliary equalities.
+    \item \textbf{Resource bounds and scaling:} Because \texttt{PExpr.norm} uses list-insertion polynomial expansion ($O(T^2)$ in monomial count), high-degree dense polynomials can exhaust kernel heartbeats. The compiler enforces explicit pre-expansion AST node, exponent, and integer bit-length budgets alongside subprocess timeouts to prevent denial-of-service stalls during automated search, returning \texttt{UNDECIDED}/\texttt{TIMEOUT} rather than silently weakening any proof obligation.
+\end{enumerate}
+% --- END SECTION CONTENT ---

@@ -18,6 +18,19 @@ In representation theory, an *intertwiner* is a structure-preserving map between
 * **Structure over scale:** Uses syntax-tree representations and algebraic invariants instead of brute-force text modeling.
 * **Verifiable extrapolation:** Treats every OOD proposal as a formal hypothesis subject to exact symbolic verification rather than statistical fluency.
 
+## Documentation & Manuscript
+
+- **Technical documentation:** [`docs/README.md`](docs/README.md) (architecture, blackboard schema, verification/Lean 4 pipeline, physics engines, CLI & testing).
+- **Companion manuscript sources:** [`paper/README.md`](paper/README.md) (`paper/main.tex`, modular sections, tables, figures, and figure generator [`scripts/generate_paper_figures.py`](scripts/generate_paper_figures.py); compiled PDF is kept out of git).
+- **Archived evidence & checkpoints (`v0.1.0`):** Zenodo Dataset [`10.5281/zenodo.25465259`](https://doi.org/10.5281/zenodo.25465259) (reports, replay buffers, content-addressed blobs, verified 341-theorem Lean 4 proof export, and model checkpoints).
+
+## Citation
+
+Please cite via [`CITATION.cff`](CITATION.cff) (Martin Leduc, ORCID [`0009-0004-7104-8842`](https://orcid.org/0009-0004-7104-8842)):
+- **Software (all versions, Concept DOI):** [`10.5281/zenodo.25465160`](https://doi.org/10.5281/zenodo.25465160)
+- **Software (`v0.1.0`):** [`10.5281/zenodo.25465161`](https://doi.org/10.5281/zenodo.25465161)
+- **Research data & checkpoints (`v0.1.0`):** [`10.5281/zenodo.25465259`](https://doi.org/10.5281/zenodo.25465259)
+
 ## Licensing
 
 Three tiers apply to this repository:

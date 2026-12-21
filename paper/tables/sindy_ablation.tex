@@ -1,0 +1,68 @@
+% Table: SINDy CEGAR & Amortized AI Poincare Ablation (Tracks A, B1, B2)
+% Source: sindy_cegar_ablation_n8_final.md (N=8 paired seeds: 2001--2008, 100 steps/arm)
+
+\begin{table*}[t]
+\centering
+\begin{threeparttable}
+\caption{SINDy CEGAR and Amortized AI Poincar\'e ablation across $N=8$ paired seeds (\texttt{2001--2008}; 100 gradient steps/arm, \texttt{batch\_\allowbreak size}=10, 16 validation draws/family) plus the fresh 300-step production checkpoint (\texttt{prod\_\allowbreak ckpt}; unloaded single-GPU Dec~15 benchmark snapshot). Mean $\pm$ SD reported across seeds; bold denotes best per column.}
+\label{tab:sindy_ablation}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+% --- Panel A: Track A (reconstructed from sindy_cegar_ablation_n8_final.md; all 7 columns) ---
+{\scriptsize\setlength{\tabcolsep}{2pt}\begin{tabular}{@{}p{2.2cm}>{\centering\arraybackslash}p{1.5cm}>{\centering\arraybackslash}p{1.5cm}>{\centering\arraybackslash}p{1.5cm}>{\centering\arraybackslash}p{1.5cm}>{\centering\arraybackslash}p{1.5cm}>{\centering\arraybackslash}p{1.5cm}>{\centering\arraybackslash}p{2.2cm}@{}}
+\toprule
+\multicolumn{8}{@{}p{13.5cm}@{}}{\textbf{Panel A: Track A — Compute-Matched Training-Loop Ablation (Mean $\pm$ SD Across Paired Seeds)}} \\
+\midrule
+\textbf{Arm} & \textbf{2-Loop FP (Clean)} & \textbf{2-Loop FP (High-Noise)} & \textbf{Exact Inv Recall} & \textbf{Inv Acc} & \textbf{AUROC} & \textbf{Unseen-Fam Inv Acc} & \textbf{Term Prec / Rec} \\
+\midrule
+\texttt{open\_\allowbreak loop} & $1.0000$ $\pm 0.0000$ & $1.0000$ $\pm 0.0000$ & $0.9954$ $\pm 0.0043$ & $0.8220$ $\pm 0.0036$ & $0.9091$ $\pm 0.0261$ & $0.9524$ $\pm 0.0406$ & $0.5593$ $\pm 0.0215$ / $0.5977$ $\pm 0.0772$ \\
+\texttt{synth\_\allowbreak cegar} & $0.1133$ $\pm 0.0072$ & $0.3887$ $\pm 0.0468$ & $\mathbf{1.0000}$ $\mathbf{\pm 0.0000}$ & $0.9701$ $\pm 0.0041$ & $0.9956$ $\pm 0.0016$ & $0.9467$ $\pm 0.0353$ & $0.5780$ $\pm 0.0230$ / $0.5454$ $\pm 0.0597$ \\
+\texttt{closed\_\allowbreak loop} & $0.1094$ $\pm 0.0000$ & $0.3887$ $\pm 0.0476$ & $0.9993$ $\pm 0.0018$ & $0.9708$ $\pm 0.0019$ & $0.9961$ $\pm 0.0012$ & $\mathbf{0.9751}$ $\mathbf{\pm 0.0265}$ & $0.5745$ $\pm 0.0169$ / $0.5381$ $\pm 0.0428$ \\
+\texttt{prod\_\allowbreak ckpt} (300 steps) & $\mathbf{0.0781}$ & $\mathbf{0.2812}$ & $0.9948$ & $\mathbf{0.9837}$ & $\mathbf{0.9982}$ & $0.9034$ & $\mathbf{0.5805}$ / $\mathbf{0.6232}$ \\
+\bottomrule
+\end{tabular}}
+
+\vspace{6pt}
+
+% --- Panel B: Track B1 ---
+\begin{tabular}{@{}p{4.4cm}>{\centering\arraybackslash}p{3.0cm}>{\centering\arraybackslash}p{2.6cm}>{\centering\arraybackslash}p{3.0cm}@{}}
+\toprule
+\multicolumn{4}{@{}p{13.5cm}@{}}{\textbf{Panel B: Track B1 — Intrinsic-Dimension Estimation MAE (\texttt{set\_\allowbreak attention} vs.\ Classical MLE)}} \\
+\midrule
+\textbf{Estimator} & \textbf{Seen Families} ($D\in\{2,3,4,6,7\}$) & \textbf{Unseen Families} & \textbf{Unseen Ambient Dim} ($D\in\{5,8\}$) \\
+\midrule
+Levina--Bickel (MLE) & 0.3382 & 0.2345 & 0.2939 \\
+TwoNN & 2.4941 & 2.1667 & 3.4261 \\
+Amortized AI Poincar\'e (\texttt{open\_\allowbreak loop}) & $0.1674 \pm 0.0175$ & $\mathbf{0.2041 \pm 0.0262}$ & $\mathbf{0.2863 \pm 0.0523}$ \\
+Amortized AI Poincar\'e (\texttt{synth\_\allowbreak cegar}) & $\mathbf{0.1561 \pm 0.0145}$ & $0.2156 \pm 0.0435$ & $0.3369 \pm 0.0890$ \\
+Amortized AI Poincar\'e (\texttt{closed\_\allowbreak loop}) & $0.1571 \pm 0.0150$ & $0.2184 \pm 0.0473$ & $0.3424 \pm 0.0826$ \\
+\midrule
+Amortized AI Poincar\'e (\texttt{prod\_\allowbreak ckpt}) & \textbf{0.1074} & 0.2821 & 0.4677 \\
+\bottomrule
+\end{tabular}
+
+\vspace{6pt}
+
+% --- Panel C: Track B2 ---
+\begin{tabular}{@{}p{3.2cm}>{\centering\arraybackslash}p{1.9cm}>{\centering\arraybackslash}p{1.9cm}>{\centering\arraybackslash}p{1.9cm}>{\centering\arraybackslash}p{1.9cm}>{\centering\arraybackslash}p{1.9cm}@{}}
+\toprule
+\multicolumn{6}{@{}p{13.5cm}@{}}{\textbf{Panel C: Track B2 — Live Lean 4 Subprocess Compute Savings (\texttt{pruner OFF} vs.\ \texttt{pruner ON})}} \\
+\midrule
+\textbf{Gate Configuration} & \textbf{Lean 4 Calls Saved} & \textbf{False Rej.\ Avoided} & \textbf{Exact Proof Recall} & \textbf{Sec / Proof} & \textbf{Wall-Clock Speedup} \\
+\midrule
+Pruner OFF (Baseline) & 0.0\% & 0.0\% & 100.0\% & 0.674\,s & 1.00$\times$ \\
+Pruner ON (\texttt{open\_\allowbreak loop}) & $26.8 \pm 0.8\%$ & $49.5 \pm 1.1\%$ & $99.2 \pm 0.7\%$ & $0.51 \pm 0.00$\,s & $1.33 \pm 0.01\times$ \\
+Pruner ON (\texttt{synth\_\allowbreak cegar}) & $51.7 \pm 0.4\%$ & $96.9 \pm 0.8\%$ & $\mathbf{100.0 \pm 0.0\%}$ & $0.32 \pm 0.00$\,s & $2.12 \pm 0.02\times$ \\
+Pruner ON (\texttt{closed\_\allowbreak loop}) & $\mathbf{51.8 \pm 0.2\%}$ & $\mathbf{97.2 \pm 0.4\%}$ & $\mathbf{100.0 \pm 0.0\%}$ & $\mathbf{0.32 \pm 0.00}$\,s & $\mathbf{2.13 \pm 0.01\times}$ \\
+\midrule
+Pruner ON (\texttt{prod\_\allowbreak ckpt}) & \textbf{53.3\%} & \textbf{100.0\%} & \textbf{100.0\%} & \textbf{0.31\,s} & \textbf{2.19$\times$} \\
+\bottomrule
+\end{tabular}
+
+\begin{tablenotes}[flushleft]
+\footnotesize
+\item $^{\dagger}$Two-sided paired Wilcoxon signed-rank test vs.\ \texttt{open\_\allowbreak loop}: $p = 0.007812$ (exact minimum for $N=8$, i.e., 8/8 seeds improved). \texttt{closed\_\allowbreak loop} vs.\ \texttt{synth\_\allowbreak cegar} unseen-family invariant accuracy: $+2.84$\,pp ($p=0.0781$). Closed-loop replay provenance: 256 positives ingested, 161 negatives total (8 direct witness counterexamples, 153 synthetic fallback).
+\end{tablenotes}
+\end{threeparttable}
+\end{table*}
+

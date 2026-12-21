@@ -1,0 +1,46 @@
+% paper/sections/04_sindy_cegar.tex - manuscript fragment; assembled by paper/main.tex via \input{sections/04_sindy_cegar}
+% --- BEGIN SECTION CONTENT (for \input{sections/04_sindy_cegar} in paper/main.tex) ---
+\section{Jet-Space SINDy, Amortized AI Poincar\'e, and Closed-Loop CEGAR}
+\label{sec:sindy_cegar}
+
+\subsection{Amortized Manifold Estimation and CEGAR Advisory Pruning}
+\label{sec:sindy_arch}
+
+Discovering exact algebraic conservation laws $\mathcal{L}_F(h) = \nabla h \cdot F = 0$ from noisy dynamical trajectories requires solving two coupled problems: estimating the intrinsic manifold dimension $d_{\mathrm{int}}$ of the invariant level set (which bounds the number of independent conserved quantities $D - d_{\mathrm{int}}$), and filtering spurious or merely approximate invariants before invoking an expensive formal theorem prover.
+
+Our continuous discovery arm pairs two lightweight neural specialists with a downstream Lean~4 reflection kernel:
+\begin{itemize}
+    \item \textbf{Amortized AI Poincar\'e (\texttt{Amortized\allowbreak AIPoincare\allowbreak Estimator}):} Rather than training a separate 800-step denoising score model per trajectory, we use a dimension-agnostic \texttt{set\_\allowbreak attention} spectral encoder that ingests multi-scale local-PCA tokens and predicts $d_{\mathrm{int}}$ in a single forward pass across arbitrary ambient dimensions $D$.
+    \item \textbf{Dual-Head SINDy CEGAR Pruner (\texttt{SINDy\allowbreak Pruner\allowbreak Net}):} Given candidate symbolic invariants extracted by Jet-Space SINDy, \texttt{SINDy\allowbreak Pruner\allowbreak Net} computes 16 trajectory-level coherence, autocorrelation, and Lie-orthogonality features to separate exact conservation laws from slow adiabatic or two-loop drifts, while pruning spurious library monomials.
+\end{itemize}
+Both models are trained on a multi-system exact ground-truth curriculum spanning ambient dimensions $D \in \{2,3,4,6,7\}$ and intrinsic dimensions $d_{\mathrm{int}} \in \{1,2,3\}$ (including 1-loop and 2-loop SM gauge RG, 7D coupled SM gauge--Yukawa--quartic RG, Duffing, Euler rigid body, incommensurate oscillators, ergodic H\'enon--Heiles, and 6D isotropic anharmonic oscillators). Crucially, CEGAR hard-negative mining pairs 2-loop RG trajectories with approximate 1-loop Laurent invariants ($a_3^{-1} - \frac{42}{19}a_2^{-1}$ and $a_3^{-1} + \frac{70}{41}a_1^{-1}$), whose $\mathcal{O}(a)$ drift can fool loose numerical thresholds yet fails exact Lean~4 \texttt{PExpr} reflection, alongside real PostgreSQL \texttt{counterexample\_\allowbreak feedback} (\texttt{LEAN4\_\allowbreak PROOF\_\allowbreak REJECTED}, \texttt{INVARIANT\_\allowbreak DRIFT\_\allowbreak EXCEEDED}). To prevent unlabeled 1-D RG replay blobs (\texttt{true\_\allowbreak intrinsic\_\allowbreak dim=0}) from diluting \texttt{p\_\allowbreak net} or starving \texttt{s\_\allowbreak net} of 2-loop hard negatives, geometric Step-A batches are decoupled (\texttt{positive\_\allowbreak replay\_\allowbreak ratio=0.0}).
+
+\subsection{Track A: Compute-Matched Training-Loop Ablation}
+\label{sec:sindy_track_a}
+
+We benchmark three compute-matched training arms across $N=8$ paired seeds (\texttt{2001--2008}, 100 gradient steps/arm, \texttt{batch\_\allowbreak size}=10, 16 validation draws/family): \texttt{open\_\allowbreak loop} (synthetic trajectories without 2-loop CEGAR hard negatives or replay), \texttt{synth\_\allowbreak cegar} (adding synthetic 2-loop Laurent hard negatives), and \texttt{closed\_\allowbreak loop} (full synthetic CEGAR plus PostgreSQL counterexample replay), alongside a fresh 300-step single-commit production checkpoint (\texttt{prod\_\allowbreak ckpt}; Table~\ref{tab:sindy_ablation}, Panel~A).
+
+Across all 8 paired seeds, CEGAR hits the exact theoretical minimum two-sided paired Wilcoxon $p$-value for $N=8$ ($p = 2^{-7} = 0.007812$, i.e., $8/8$ seeds improved) on every primary safety and accuracy metric:
+\begin{itemize}
+    \item \textbf{2-Loop False-Positive Suppression:} \texttt{open\_\allowbreak loop} suffers a $100.0\%$ false-positive rate on both clean and high-noise ($\sigma \in \{2\times 10^{-3}, 5\times 10^{-3}\}$) 2-loop RG distractors ($\mathrm{AUROC} = 0.9091$). Enabling CEGAR cuts clean 2-loop FP by $8.8\times$--$9.1\times$ ($0.1133 \pm 0.0072$ for \texttt{synth\_\allowbreak cegar}, $0.1094 \pm 0.0000$ for \texttt{closed\_\allowbreak loop}; $p = 0.007812$) and high-noise 2-loop FP by $2.57\times$ ($0.3887$; $p = 0.007812$). The 300-step \texttt{prod\_\allowbreak ckpt} pushes clean 2-loop FP down $12.8\times$ to $0.0781$ (high-noise $0.2812$).
+    \item \textbf{Accuracy and Recall Preservation:} Overall invariant accuracy rises by $+14.8$--$14.9$\,pp ($0.8220 \to 0.9701$ / $0.9708$; $\mathrm{AUROC} = 0.9956$--$0.9961$; \texttt{prod\_\allowbreak ckpt} $0.9837$ / $0.9982$) while preserving near-unit exact-invariant recall ($1.0000$ for \texttt{synth\_\allowbreak cegar}, $0.9993$ for \texttt{closed\_\allowbreak loop}).
+    \item \textbf{Closed-Loop Provenance and Parity:} In the live replay pool (256 positives ingested, 161 negatives total), 8 negatives originated from direct post-refactor witness counterexamples and 153 fell back to synthetic trajectories. Consequently, \texttt{synth\_\allowbreak cegar} and \texttt{closed\_\allowbreak loop} are statistically indistinguishable on in-distribution metrics ($p \ge 0.50$), isolating CEGAR hard-negative training itself as the primary driver while closed-loop replay preserves that gain and nudges unseen-family invariant accuracy upward ($0.9751$ vs.\ $0.9467$, $+2.84$\,pp, Wilcoxon $p = 0.0781$).
+\end{itemize}
+
+\subsection{Track B1: Intrinsic-Dimension Baselines and Out-of-Distribution Diagnostics}
+\label{sec:sindy_track_b1}
+
+Panel~B of Table~\ref{tab:sindy_ablation} compares \texttt{Amortized\allowbreak AIPoincare\allowbreak Estimator} (\texttt{set\_\allowbreak attention}) against classical Levina--Bickel MLE (with MacKay--Ghahramani harmonic debiasing) and TwoNN across three splits:
+\begin{itemize}
+    \item \textbf{Seen Families ($D \in \{2,3,4,6,7\}$):} Every amortized arm outperforms classical baselines by a wide margin. The 300-step \texttt{prod\_\allowbreak ckpt} achieves $0.1074$ MAE ($3.15\times$ lower than Levina--Bickel's $0.3382$ and $23.2\times$ lower than TwoNN's $2.4941$), while 100-step \texttt{synth\_\allowbreak cegar} ($0.1561$) and \texttt{closed\_\allowbreak loop} ($0.1571$) beat Levina--Bickel by $2.15\times$--$2.17\times$.
+    \item \textbf{Unseen Dynamical Families:} All three 100-step compute-matched arms ($0.2041$--$0.2184$ MAE) beat Levina--Bickel ($0.2345$) and TwoNN ($2.1667$).
+    \item \textbf{Strictly Unseen Ambient Dimensions ($D \in \{5, 8\}$):} Without any exposure to $D=5$ or $D=8$ during training, \texttt{open\_\allowbreak loop} ($0.2863$) edges out Levina--Bickel ($0.2939$), and neither \texttt{synth\_\allowbreak cegar} ($0.3369$, $p=0.383$) nor \texttt{closed\_\allowbreak loop} ($0.3424$, $p=0.195$) shows statistically significant degradation relative to \texttt{open\_\allowbreak loop}. Per-family diagnostics on the 300-step \texttt{prod\_\allowbreak ckpt} ($0.4677$ combined MAE vs.\ Levina--Bickel $0.2939$) show moderate zero-shot interpolation error on $D=5$ (\texttt{rigid\_\allowbreak osc\_\allowbreak 5d}: $0.3133$ MAE vs.\ $0.2555$ for Levina--Bickel), whereas extrapolation error doubles on $D=8$ (\texttt{iso\_\allowbreak osc\_\allowbreak 8d}, $d=3$: $0.6220$ MAE, mean prediction $2.38$, vs.\ $0.3323$ for Levina--Bickel), which is structurally \texttt{iso\_\allowbreak anharm\_\allowbreak 6d} $\times S^1$ and shares a nearly identical local-PCA spectrum with the $D=6, d=2$ training family in the absence of an integrable $T^3$ training manifold.
+\end{itemize}
+
+\subsection{Track B2: Live Lean~4 Subprocess Compute Savings}
+\label{sec:sindy_track_b2}
+
+Finally, we deploy \texttt{SINDy\allowbreak Pruner\allowbreak Net} ahead of the live Lean~4 conservation plugin on an unloaded single-GPU host (Dec~15 benchmark snapshot) to measure end-to-end formal verification compute savings (Table~\ref{tab:sindy_ablation}, Panel~C). With the pruner disabled (\texttt{Pruner OFF}), every numerically surviving candidate invokes a Lean~4 subprocess, averaging $0.674\,\mathrm{s}$ per proven theorem at $100.0\%$ recall ($1.00\times$).
+
+An \texttt{open\_\allowbreak loop} pruner saves only $26.8 \pm 0.8\%$ of Lean~4 calls ($1.33 \pm 0.01\times$ speedup) while avoiding less than half of false rejections ($49.5 \pm 1.1\%$) and dropping exact proof recall to $99.2 \pm 0.7\%$. By contrast, both 100-step CEGAR arms recover \textbf{$100.0 \pm 0.0\%$ exact proof recall} with tight cross-seed variance: \texttt{closed\_\allowbreak loop} saves $51.8 \pm 0.2\%$ of Lean~4 subprocess calls and avoids $97.2 \pm 0.4\%$ of false rejections ($0.32 \pm 0.00\,\mathrm{s}$ per proof, $2.13 \pm 0.01\times$ wall-clock speedup). The 300-step \texttt{prod\_\allowbreak ckpt} achieves \textbf{$100.0\%$ false-rejection avoidance} at \textbf{$100.0\%$ exact proof recall}, cutting total Lean~4 calls by $53.3\%$ and delivering a \textbf{$2.19\times$ wall-clock speedup} ($0.31\,\mathrm{s}$ per proven theorem).
+% --- END SECTION CONTENT ---

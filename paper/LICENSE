@@ -1,0 +1,20 @@
+nn-intertwiner paper manuscript — All Rights Reserved
+======================================================
+
+Copyright (c) 2026 Martin Leduc. All rights reserved.
+
+This directory (paper/) contains the manuscript (main.tex, sections/,
+references.bib) together with its figures (figures/) and tables (tables/).
+No part of this manuscript may be reproduced, distributed, or transmitted
+in any form or by any means, electronic or mechanical, without the prior
+written permission of the copyright holder, except as permitted by
+applicable law.
+
+This all-rights-reserved status is interim, pending selection of a
+publication venue. The copyright and licensing terms for the manuscript
+will be updated to match the chosen venue's policy upon submission or
+acceptance.
+
+Note: the figures and tables can be regenerated from the Apache-2.0-licensed
+generator scripts in this repository; the generated artifacts themselves
+are part of the manuscript and are covered by this notice.

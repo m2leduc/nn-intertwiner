@@ -1,0 +1,82 @@
+% paper/sections/02_architecture.tex - manuscript fragment; assembled by paper/main.tex via \input{sections/02_architecture}
+% --- BEGIN SECTION CONTENT ---
+\section{System Architecture: Certificate-Gated Symbolic Blackboard}
+\label{sec:architecture}
+
+Rather than orchestrating large language models via unconstrained natural-language prompts, \texttt{nn-intertwiner}~\cite{leduc2026nnintertwiner} coordinates compact, domain-native equivariant neural specialists behind a single content-addressed PostgreSQL~16+ symbolic blackboard. The central architectural invariant is \emph{strict latent isolation}: no specialist ever passes raw hidden activations or uncalibrated embeddings to another module. Instead, all inter-module communication occurs through canonical, coordinate-free mathematical records whose epistemic status is enforced at the database layer.
+
+\subsection{Content-Addressed Blackboard and Off-Blackboard Blob Store}
+\label{sec:arch_blackboard}
+
+Every hypothesis published to the blackboard is stored as an immutable row in \texttt{blackboard\_\allowbreak artifacts}, keyed by a deterministic SHA-256 \texttt{canonical\_\allowbreak hash} over its normalized payload and tagged with one of five typed artifact kinds (\texttt{ALGEBRAIC\_\allowbreak SPEC}, \texttt{SYMMETRY\_\allowbreak CHAIN}, \texttt{DISCRETE\_\allowbreak COMPLEX}, \texttt{DYNAMICAL\_\allowbreak INVARIANT}, or \texttt{BRIDGE\_\allowbreak MORPHISM}). Database-level \texttt{CHECK} constraints make raw neural latent tensors (\texttt{raw\_\allowbreak latent}, \texttt{hidden\_\allowbreak state}, \texttt{embedding\_\allowbreak vector}) schema-illegal on the blackboard (\texttt{chk\_\allowbreak no\_\allowbreak raw\_\allowbreak latents}), require every \texttt{BRIDGE\_\allowbreak MORPHISM} to carry explicit \texttt{commuting\_\allowbreak checks} and endpoint hashes (\texttt{chk\_\allowbreak bridge\_\allowbreak requires\_\allowbreak commuting\_\allowbreak checks}), and forbid any \texttt{ALGEBRAIC\_\allowbreak SPEC} with non-zero cubic gauge, mixed gravitational, or Witten $SU(2)$ anomalies from holding a verified state (\texttt{chk\_\allowbreak algebraic\_\allowbreak anomaly\_\allowbreak free\_\allowbreak on\_\allowbreak pass}).
+
+To keep the relational store lightweight and purely symbolic, large numerical arrays and model weights are stored outside PostgreSQL in an append-only, SHA-256 content-addressed \texttt{Local\allowbreak Artifact\allowbreak Store} (\texttt{blobs/\allowbreak <h[:2]>/\allowbreak <h[2:4]>/\allowbreak }) and linked via \texttt{artifact\_\allowbreak blobs} and \texttt{artifact\_\allowbreak blob\_\allowbreak links}. This separates exact symbolic claims from heavy numerical payloads—specifically $3\times 3$ complex Yukawa boundary matrices (\texttt{GUT\_\allowbreak YUKAWA\_\allowbreak BOUNDARY}, \texttt{.npz}), coupled two-loop RG state grids (\texttt{COUPLED\_\allowbreak RG\_\allowbreak RESULT}, \texttt{.npz}), jet-space trajectory ensembles (\texttt{JET\_\allowbreak TRAJECTORY\_\allowbreak ENSEMBLE}, \texttt{.parquet}), and neural checkpoints (\texttt{NEURAL\_\allowbreak CHECKPOINT}, \texttt{.pt}). Every blackboard artifact stamps its \texttt{model\_\allowbreak version} with the short SHA-256 checkpoint identifier (\texttt{<family>@<hash8>}), preserving end-to-end provenance from any formally proven theorem or phenomenological certificate back to the exact neural weights and training curriculum that proposed it.
+
+Exact symbolic expressions—including Casimir invariants, two-loop $\beta$-functions, conserved dynamical quantities, and bridge dictionaries—are canonicalized into rational abstract syntax trees (\texttt{Expr\allowbreak AST}) via SymPy~\cite{meurer2017sympy} and indexed by \texttt{expr\_\allowbreak hash} in \texttt{expr\_\allowbreak ast\_\allowbreak index}. Cross-module invariant discovery thereby reduces to an indexed $O(1)$ SQL self-join (\texttt{v\_\allowbreak cross\_\allowbreak module\_\allowbreak invariant\_\allowbreak matches}) flagging whenever two distinct \texttt{producer\_\allowbreak module}s independently emit the same canonical algebraic expression.
+
+\subsection{Database-Enforced Epistemic State Machine}
+\label{sec:arch_epistemic}
+
+Every artifact traverses a monotone five-tier epistemic lattice enforced directly by PostgreSQL triggers:
+\begin{equation}
+\label{eq:epistemic_lattice}
+\texttt{CONJECTURED}\,(0) \,\longrightarrow\, \texttt{NUMERICAL\_\allowbreak PASS}\,(1) \,\longrightarrow\, \texttt{SYMBOLIC\_\allowbreak PASS}\,(2) \,\longrightarrow\, \texttt{FORMALLY\_\allowbreak PROVEN}\,(3),
+\end{equation}
+with a terminal branch to \texttt{REFUTED}\,($-1$) upon any gate failure. Three database invariants guarantee epistemic soundness even if a neural producer or training script misbehaves:
+\begin{enumerate}
+    \item \textbf{Immutable payloads and gate-only transitions:} A \texttt{BEFORE INSERT OR UPDATE} trigger (\texttt{trg\_\allowbreak guard\_\allowbreak artifact\_\allowbreak immutability}) restricts non-verifier producers to inserting \texttt{CONJECTURED} rows, freezes \texttt{canonical\_\allowbreak hash}, \texttt{artifact\_\allowbreak kind}, \texttt{payload}, and \texttt{producer\_\allowbreak module}, forbids downgrades or exits from terminal states (\texttt{FORMALLY\_\allowbreak PROVEN}, \texttt{REFUTED}), and rejects any client \texttt{UPDATE} to \texttt{epistemic\_\allowbreak state} unless the transaction-local guard \texttt{blackboard.internal\_\allowbreak gate = 'on'} is active.
+    \item \textbf{Append-only certificate audit trail:} \texttt{verification\_\allowbreak certificates} forbids \texttt{UPDATE} and \texttt{DELETE} (\texttt{trg\_\allowbreak forbid\_\allowbreak cert\_\allowbreak mutation}). Every \texttt{PASS} certificate must declare a \texttt{granted\_\allowbreak state} and carry a null witness, whereas every \texttt{FAIL} certificate must attach a structured, non-null \texttt{counterexample\_\allowbreak witness} JSONB object.
+    \item \textbf{Atomic promotion and counterexample routing:} Inserting a certificate fires \texttt{trg\_\allowbreak apply\_\allowbreak verification\_\allowbreak certificate}, which atomically promotes \texttt{epistemic\_\allowbreak state} on \texttt{PASS}, or marks the artifact \texttt{REFUTED}, writes a typed row into \texttt{counterexample\_\allowbreak feedback} keyed by \texttt{violation\_\allowbreak code} and \texttt{target\_\allowbreak producer}, and emits a \texttt{pg\_\allowbreak notify} event.
+\end{enumerate}
+
+\subsection{Two-Stage Asynchronous Verification Pipeline}
+\label{sec:arch_worker}
+
+Inserting a \texttt{CONJECTURED} artifact automatically enqueues a prioritized job in \texttt{verification\_\allowbreak jobs} and wakes \texttt{Unified\allowbreak Async\allowbreak Blackboard\allowbreak Worker} via event-driven \texttt{psycopg} v3 \texttt{LISTEN/\allowbreak NOTIFY}. Workers claim jobs atomically with \texttt{FOR UPDATE SKIP LOCKED} and execute verification off the async event loop across two stages (Table~\ref{tab:arch_gates}):
+\begin{itemize}
+    \item \textbf{Stage~1 (\texttt{requested\_\allowbreak gate='AUTO'}):} \texttt{Unified\allowbreak Gate\allowbreak Dispatcher} routes each artifact to its domain oracle: SymPy~\cite{meurer2017sympy} and GAP/SLA~\cite{gap_system,degraaf_sla} for Lie-algebra closure, Dynkin branching, and five-channel anomaly cancellation; exact sparse CSR multiplication for chain-complex exactness ($\partial_{k-1}\partial_k = 0$ over $\mathbb{Z}$ or $\mathrm{GF}(2)$); FP64 trajectory-drift and Killing-signature checks for dynamical invariants; and \texttt{Yukawa\allowbreak Aware\allowbreak Gate\allowbreak Dispatcher} for $\mathrm{Spin}(10)$ little-group certification, two-loop RG stability, proton decay, leptogenesis, and cosmological bounds.
+    \item \textbf{Stage~2 (\texttt{requested\_\allowbreak gate='LEAN4'}):} Whenever Stage~1 grants \texttt{SYMBOLIC\_\allowbreak PASS} to a formally verifiable artifact, the worker automatically enqueues a priority-90 \texttt{LEAN4} promotion job. \texttt{Lean4Conservation\allowbreak Plugin} compiles the obligations against a zero-Mathlib Lean~4 reflective kernel~\cite{demoura2021lean4} (keeping SymPy outside the trusted computing base), performs a fail-closed \texttt{\#print axioms} audit forbidding \texttt{sorry\allowbreak Ax}, \texttt{Lean.of\allowbreak Reduce\allowbreak Bool}, and \texttt{Lean.trust\allowbreak Compiler}, and promotes verified artifacts to \texttt{FORMALLY\_\allowbreak PROVEN} (Section~\ref{sec:lean4_tcb}).
+\end{itemize}
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{threeparttable}
+\caption{Typed blackboard artifact contracts, two-stage verification oracles, and closed-loop CEGAR feedback routing in \texttt{nn-intertwiner}.}
+\label{tab:arch_gates}
+\begin{tabular}{@{}p{2.4cm}p{2.0cm}p{3.4cm}p{3.2cm}p{3.6cm}@{}}
+\toprule
+\textbf{Artifact Kind} & \textbf{Producer(s)} & \textbf{Stage-1 Oracle (\texttt{AUTO})} & \textbf{Stage-2 Gate (\texttt{LEAN4})} & \textbf{Example CEGAR Violations} \\
+\midrule
+\texttt{ALGEBRAIC\_\allowbreak SPEC} & \texttt{clifford\_\allowbreak gatr} & SymPy + GAP/SLA (anomalies, Killing) & Lie closure, polynomial ASTs & \texttt{ANOMALY\_\allowbreak CANCELLATION\_\allowbreak FAILED} \\
+\texttt{SYMMETRY\_\allowbreak CHAIN} & \texttt{clifford\_\allowbreak gatr} & GAP/SLA multi-step branching & --- (delegates to spec/RG) & \texttt{STAGE\_\allowbreak ANOMALY\_\allowbreak CANCELLATION\_\allowbreak FAILED} \\
+\texttt{DISCRETE\_\allowbreak COMPLEX} & \texttt{equivariant\_\allowbreak gnn} & Exact $\partial_{k-1}\partial_k=0$ + WL hash & CSR $\partial_1\partial_2=0$ ($\mathbb{Z}$, $\mathrm{GF}(2)$) & \texttt{BOUNDARY\_\allowbreak SQUARED\_\allowbreak NONZERO} \\
+\texttt{DYNAMICAL\_\allowbreak INVARIANT} & \texttt{jet\_\allowbreak sindy} & FP64 drift + GAP Lie/Killing & $\mathcal{L}_F(h)=0$, $\det J \neq 0$, Lie & \texttt{INVARIANT\_\allowbreak DRIFT\_\allowbreak EXCEEDED}, \texttt{LEAN4\_\allowbreak PROOF\_\allowbreak REJECTED} \\
+\texttt{BRIDGE\_\allowbreak MORPHISM} & \texttt{bridge\_\allowbreak opt}, \texttt{rg\_\allowbreak generator} & $Cl(10,0)$ + 2-loop RG + pheno gates & Polynomial bridge identities & \texttt{HIGH\_\allowbreak CHI2\_\allowbreak FIT}, \texttt{PROTON\_\allowbreak DECAY\_\allowbreak SUPER\_\allowbreak K\_\allowbreak EXCLUDED} \\
+\bottomrule
+\end{tabular}
+\end{threeparttable}
+\end{table*}
+
+\subsection{Dual-Timescale Closed-Loop CEGAR and Neural Specialists}
+\label{sec:arch_cegar}
+
+Inspired by counterexample-guided abstraction refinement (CEGAR)~\cite{clarke2003cegar}, structured failure witnesses in \texttt{counterexample\_\allowbreak feedback} drive two decoupled refinement loops operating on separate timescales:
+
+\paragraph{Online Tactical Control (\texttt{intertwiner search}).}
+\texttt{Yukawa\allowbreak Outer\allowbreak Search\allowbreak Controller} schedules proposals across four arms—\texttt{coset\_\allowbreak chain}, \texttt{higgs\_\allowbreak vev}, \texttt{yukawa\_\allowbreak fit}, and \texttt{rg\_\allowbreak sindy}—combining three mechanisms: (i) a \emph{counterexample-first repair queue} that compiles violation codes into deterministic adjustments (e.g., completing an anomalous $SU(5)$ spectrum, dropping $D$-parity from \texttt{PS\_\allowbreak 422D} to \texttt{PS\_\allowbreak 422} on Super-K proton-decay exclusion, nudging $\lambda_{\text{GUT}}$ on Higgs instability, or refining integration steps on invariant drift), bounded by per-configuration retry caps to prevent repair spirals; (ii) a \emph{UCB1 multi-armed bandit} with $0.5 + 0.5$ split credit for multi-artifact arms and reward shaping over epistemic promotions and cross-module \texttt{Expr\allowbreak AST} collisions; and (iii) a \emph{MAP-Elites structural novelty archive} tracking distinct symmetry-breaking, sign-sector, and dynamical niches.
+
+\paragraph{Offline Strategic Learning (\texttt{intertwiner train}).}
+To prevent gradient updates from blocking verification or search, neural training runs asynchronously in a separate process. Every specialist family implements a unified \texttt{Base\allowbreak Training\allowbreak Generator} protocol (\texttt{sample\_\allowbreak synthetic}, \texttt{ingest\_\allowbreak feedback}, \texttt{mix\_\allowbreak batch}), claiming unconsumed \texttt{counterexample\_\allowbreak feedback} rows atomically via \texttt{FOR UPDATE SKIP LOCKED} alongside verified \texttt{Local\allowbreak Artifact\allowbreak Store} blobs:
+\begin{enumerate}
+    \item \textbf{Clifford and $\mathrm{Spin}(10)$ Yukawa specialists (\texttt{clifford\_\allowbreak gatr}, \texttt{bridge\_\allowbreak opt}):} Clifford-group equivariant bivector and spinor-bilinear layers~\cite{ruhe2023clifford} across canonical $Cl(p,q)$ signatures, paired with a 21--23-D RealNVP normalizing flow~\cite{dinh2017realnvp} (\texttt{Conditional\allowbreak Yukawa\allowbreak Flow\allowbreak Prior}) conditioned on a 24-D observable and discrete sign-sector context vector and trained on forward-sampled Yukawa observables, verified low-$\chi^2$ positive anchors, and contrastive hard-negative margin loss (\texttt{neg\_\allowbreak margin\_\allowbreak loss}) from refuted basins (Section~\ref{sec:spin10}).
+    \item \textbf{Simplicial and Tanner GNN specialists (\texttt{equivariant\_\allowbreak gnn}):} $SU(2)$ lattice gauge-equivariant simplicial layers~\cite{favoni2022lgecnn} trained against RK3 Wilson gradient-flow targets~\cite{luscher2010wilsonflow}, alongside an equivariant Tanner Neural Belief Propagation decoder (\texttt{Equivariant\allowbreak Tanner\allowbreak Neural\allowbreak BP}) for CSS and qLDPC error-correction complexes.
+    \item \textbf{Jet-Space SINDy and AI Poincar\'e specialists (\texttt{jet\_\allowbreak sindy}):} A dimension-agnostic set-attention intrinsic-dimension estimator (\texttt{Amortized\allowbreak AIPoincare\allowbreak Estimator})~\cite{liu2021aipoincare} and a candidate-invariant classifier (\texttt{SINDy\allowbreak Pruner\allowbreak Net})~\cite{brunton2016sindy} trained directly on synthetic and historical Lean~4 \texttt{LEAN4\_\allowbreak PROOF\_\allowbreak REJECTED} two-loop RG hard negatives (Section~\ref{sec:sindy_cegar}).
+\end{enumerate}
+
+\subsection{Scope Boundary: Physics Coupling vs.\ Shared Infrastructure}
+\label{sec:arch_scope}
+
+For scientific clarity, we distinguish between physical coupling and shared systems infrastructure across the four arms. Along the \emph{GUT phenomenology spine} (\texttt{coset\_\allowbreak chain} $\to$ \texttt{higgs\_\allowbreak vev} $\to$ \texttt{yukawa\_\allowbreak fit} $\to$ \texttt{rg\_\allowbreak sindy}), artifacts impose genuine mathematical constraints on downstream stages: anomaly-free breaking chains set the intermediate scale $M_I$ and unification boundary conditions, Clifford VEV contractions define the Yukawa mass matrices, and coupled two-loop RG solutions export \texttt{JET\_\allowbreak TRAJECTORY\_\allowbreak ENSEMBLE} flows directly into Jet-Space SINDy. By contrast, the 2D $SU(2)$ simplicial lattice and $\mathbb{Z}_2$ QEC Tanner sub-tracks within \texttt{rg\_\allowbreak sindy} share the same PostgreSQL blackboard, content-addressed checkpoint store, and zero-Mathlib Lean~4 prover as a multi-domain stress test of the architecture, but do not yet derive physical constraints on the 4D $\mathrm{Spin}(10)$ Yukawa sector.
+% --- END SECTION CONTENT ---
